@@ -157,11 +157,14 @@ pub(crate) fn start_server(
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let access = Arc::new(AccessStore::open(&config.data_dir)?);
+    // Construct OperatorManager with background loops deferred until PlatformUpdater wires
+    // the Last-Known-Good (LKG) rollback hook into Supervisor, so auto-started instances are
+    // protected on cold boot from the very first launch.
     let operator = OperatorManager::new(
         config.data_dir.clone(),
         dmrun_bin.clone(),
         Arc::clone(&shutdown),
-        enable_background_loops,
+        false,
     )?;
 
     let listener = TcpListener::bind(SocketAddr::new(config.bind, config.http_port))
@@ -183,6 +186,9 @@ pub(crate) fn start_server(
         Arc::clone(&shutdown),
         enable_background_loops,
     );
+    if enable_background_loops {
+        operator.start_background_loops()?;
+    }
     let shared = Arc::new(SharedState {
         started_at: Instant::now(),
         bind: config.bind,

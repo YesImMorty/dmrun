@@ -1,8 +1,8 @@
 //! Live DMRun process supervisor, 2000-line ring buffer + SSE log broadcaster,
 //! prewarm runner, round-end deploy coordinator, and live telemetry poller.
 
-use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,7 +15,7 @@ use serde::Serialize;
 
 use crate::now_ms;
 
-use super::store::{InstanceConfig, LiveTelemetry, Store};
+use super::store::{InstanceConfig, InstanceRecord, LiveTelemetry, Store};
 use super::{lock_checkout, WorkspaceLock};
 use dmrun_core::deployment::{
     join_world, DRAINED, PROTOCOL, REBOOT_CHANNEL, REBOOT_PROTOCOL, REBOOT_REQUESTED,
@@ -29,6 +29,43 @@ use release::{Binary, Plan};
 
 const MAX_LOG_LINES: usize = 2_000;
 const STOP_GRACE_MS: u64 = 12_000;
+const ENGINE_PREWARM_GATE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Identity of an engine executable passed across the Supervisor <-> PlatformUpdater boundary.
+#[derive(Clone, Debug)]
+pub struct EngineBinaryInfo {
+    pub path: PathBuf,
+    pub sha256: String,
+}
+
+/// Outcome returned when a cold-start rollback to Last-Known-Good succeeds.
+#[derive(Clone, Debug)]
+pub struct EngineRollbackOutcome {
+    pub binary_path: PathBuf,
+    pub release_dir: PathBuf,
+    pub message: String,
+}
+
+/// Callback hook wired by `PlatformUpdater` into `Supervisor` to record Last-Known-Good (LKG)
+/// engine binaries once a managed instance reaches `ready: true`, and to automatically roll back
+/// to LKG when a cold-started instance hits crash-limit on a broken binary.
+pub trait EngineLkgHook: Send + Sync {
+    /// Record that `instance_id` reached `ready: true` while running `binary`.
+    fn record_healthy_engine(&self, instance_id: &str, binary: &EngineBinaryInfo);
+
+    /// True if `sha256` matches the persisted `last_known_good_engine` binary digest.
+    fn is_known_good_binary_sha256(&self, sha256: &str) -> bool;
+
+    /// Attempt automatic rollback from `broken` to `last_known_good_engine`.
+    /// The caller already holds `deployment_lock(instance_id)` and supplies `prewarm_candidate`
+    /// to validate the LKG binary without re-acquiring `deployment_lock`.
+    fn try_cold_start_rollback(
+        &self,
+        instance_id: &str,
+        broken: &EngineBinaryInfo,
+        prewarm_candidate: &dyn Fn(&Path) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Option<EngineRollbackOutcome>>;
+}
 
 /// One log line stored in an instance's ring buffer and broadcast over SSE.
 #[derive(Clone, Debug, Serialize)]
@@ -153,6 +190,10 @@ struct ManagedChild {
     workspace: Mutex<Option<Arc<WorkspaceLock>>>,
     plan: Mutex<Option<Plan>>,
     accepted: AtomicBool,
+    /// True once this process generation has confirmed `ready: true` at least once.
+    ever_ready: AtomicBool,
+    /// Ensures `EngineLkgHook::record_healthy_engine` is invoked at most once per generation.
+    lkg_recorded: AtomicBool,
 }
 
 // Never treat the Windows handoff as a crash, a successful drain, or
@@ -169,6 +210,9 @@ pub struct Supervisor {
     deployments: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     logs: Mutex<HashMap<String, Arc<LogHub>>>,
     crashes: Mutex<HashMap<String, VecDeque<Instant>>>,
+    lkg_hook: RwLock<Option<Arc<dyn EngineLkgHook>>>,
+    verified_engine_sha256s: RwLock<HashSet<String>>,
+    boot_rollback_attempted: Mutex<HashMap<String, HashSet<String>>>,
     next_gen: AtomicU64,
     shutdown: Arc<AtomicBool>,
 }
@@ -186,8 +230,154 @@ impl Supervisor {
             deployments: Mutex::new(HashMap::new()),
             logs: Mutex::new(HashMap::new()),
             crashes: Mutex::default(),
+            lkg_hook: RwLock::new(None),
+            verified_engine_sha256s: RwLock::new(HashSet::new()),
+            boot_rollback_attempted: Mutex::new(HashMap::new()),
             next_gen: AtomicU64::new(1),
             shutdown,
+        }
+    }
+
+    pub fn set_lkg_hook(&self, hook: Arc<dyn EngineLkgHook>) {
+        *self.lkg_hook.write().unwrap() = Some(hook);
+    }
+
+    pub(crate) fn pin_binary_sha256(path: &Path) -> anyhow::Result<String> {
+        Ok(Binary::pin(path)?.sha256)
+    }
+
+    pub(crate) fn record_verified_engine_binary(&self, sha256: &str) {
+        let lower = sha256.trim().to_ascii_lowercase();
+        if !lower.is_empty() {
+            self.verified_engine_sha256s.write().unwrap().insert(lower);
+        }
+    }
+
+    pub(crate) fn is_engine_binary_verified_globally(&self, sha256: &str) -> bool {
+        let lower = sha256.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return false;
+        }
+        if self.verified_engine_sha256s.read().unwrap().contains(&lower) {
+            return true;
+        }
+        self.lkg_hook
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|hook| hook.is_known_good_binary_sha256(&lower))
+    }
+
+    pub(crate) fn is_engine_binary_verified_for_instance(
+        &self,
+        rec: &InstanceRecord,
+        sha256: &str,
+    ) -> bool {
+        if self.is_engine_binary_verified_globally(sha256) {
+            return true;
+        }
+        let d = &rec.runtime.deployment;
+        if d.active_sha256
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case(sha256))
+        {
+            return true;
+        }
+        if d.candidate_sha256
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case(sha256))
+            && d.blocked.as_deref() != Some("prewarm_failed")
+        {
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn notify_engine_healthy(&self, instance_id: &str, binary: &Binary) {
+        self.record_verified_engine_binary(&binary.sha256);
+        if let Some(hook) = self.lkg_hook.read().unwrap().clone() {
+            hook.record_healthy_engine(
+                instance_id,
+                &EngineBinaryInfo {
+                    path: binary.path.clone(),
+                    sha256: binary.sha256.clone(),
+                },
+            );
+        }
+    }
+
+    fn reset_crashes(&self, id: &str) {
+        self.crashes.lock().unwrap().remove(id);
+    }
+
+    fn claim_boot_rollback_once(&self, id: &str, broken_sha256: &str) -> bool {
+        let mut map = self.boot_rollback_attempted.lock().unwrap();
+        let set = map.entry(id.to_owned()).or_default();
+        set.insert(broken_sha256.to_ascii_lowercase())
+    }
+
+    fn try_cold_start_lkg_rollback(
+        &self,
+        id: &str,
+        broken: &Binary,
+        workspace: &WorkspaceLock,
+        hub: &LogHub,
+    ) -> Option<Binary> {
+        let hook = self.lkg_hook.read().unwrap().clone()?;
+        if !self.claim_boot_rollback_once(id, &broken.sha256) {
+            return None;
+        }
+        let broken_info = EngineBinaryInfo {
+            path: broken.path.clone(),
+            sha256: broken.sha256.clone(),
+        };
+        let prewarm_check = |candidate_bin: &Path| -> anyhow::Result<()> {
+            self.validate_engine_binary_for_instance_locked(
+                id,
+                candidate_bin,
+                "last_known_good",
+                Some(workspace),
+            )
+        };
+        match hook.try_cold_start_rollback(id, &broken_info, &prewarm_check) {
+            Ok(Some(outcome)) => match Binary::pin(&outcome.binary_path) {
+                Ok(lkg_binary) => {
+                    self.reset_crashes(id);
+                    let _ = self.store.mutate_record(id, true, |r| {
+                        r.runtime.deployment.rollback_count =
+                            r.runtime.deployment.rollback_count.saturating_add(1);
+                        r.runtime
+                            .deployment
+                            .transition("rolled_back", Some("engine_boot_rollback"));
+                    });
+                    let msg = format!(
+                        "[studio][rollback] instance '{id}' rolled back to last_known_good_engine ({}) after cold-start crash limit: {}",
+                        outcome.release_dir.display(),
+                        outcome.message
+                    );
+                    eprintln!("{msg}");
+                    hub.push("studio", msg);
+                    Some(lkg_binary)
+                }
+                Err(err) => {
+                    let msg = format!(
+                        "[studio][rollback] failed to pin last_known_good_engine binary {} for '{id}': {err:#}",
+                        outcome.binary_path.display()
+                    );
+                    eprintln!("{msg}");
+                    hub.push("studio", msg);
+                    None
+                }
+            },
+            Ok(None) => None,
+            Err(err) => {
+                let msg = format!(
+                    "[studio][rollback] automatic LKG rollback failed for '{id}': {err:#}"
+                );
+                eprintln!("{msg}");
+                hub.push("studio", msg);
+                None
+            }
         }
     }
 
@@ -494,6 +684,8 @@ impl Supervisor {
             workspace: Mutex::new(Some(workspace)),
             plan: Mutex::default(),
             accepted: AtomicBool::new(hold.is_none()),
+            ever_ready: AtomicBool::new(false),
+            lkg_recorded: AtomicBool::new(false),
         });
 
         {
@@ -591,6 +783,7 @@ impl Supervisor {
                 let authorized = !was_stopped && code == Some(DRAINED)
                     && plan.as_ref().is_some_and(|p| p.sent.is_some() || p.round_end_armed);
                 let accepted = managed.accepted.load(Ordering::Acquire);
+                let ever_ready = managed.ever_ready.load(Ordering::Acquire);
                 let reboot = can_resume_reboot(code, reboot_config.is_some(), was_stopped, accepted);
                 let crashed = !was_stopped && !authorized && !reboot && code != Some(0);
                 let auto_restart = sup.store.mutate_record(&id_owned, true, |r| {
@@ -652,6 +845,29 @@ impl Supervisor {
                     }
                 } else if authorized || (crashed && auto_restart.unwrap_or(false)) {
                     if !sup.allow_restart(&id_owned) {
+                        if crashed && !ever_ready {
+                            if let Some(lkg_binary) = sup.try_cold_start_lkg_rollback(
+                                &id_owned,
+                                &managed.binary,
+                                &workspace,
+                                &hub_watch,
+                            ) {
+                                if let Err(e) = sup.start_claimed(
+                                    &id_owned,
+                                    Some(lkg_binary),
+                                    None,
+                                    workspace,
+                                ) {
+                                    let msg = format!(
+                                        "[studio][rollback] failed to restart '{}' on last_known_good_engine: {e:#}",
+                                        id_owned
+                                    );
+                                    eprintln!("{msg}");
+                                    hub_watch.push("studio", msg);
+                                }
+                                return;
+                            }
+                        }
                         hub_watch.push("studio", "auto restart blocked by crash limit".into());
                         return;
                     }
@@ -901,6 +1117,99 @@ impl Supervisor {
         self.arm_upgrade_locked(instance_id)
     }
 
+    /// Validate a staged or candidate `dmrun` binary against `instance_id`'s live worktree
+    /// without mutating the worktree or disturbing any running world.
+    ///
+    /// Runs `dmrun prewarm` against the live DME using the instance's parser inputs (`-D`,
+    /// `--config`, `--lenient`, etc.). When caching is disabled on the instance (`no_cache`,
+    /// `--no-cache`, or `DMRUN_CACHE=0`), uses a temporary `DMRUN_CACHE_DIR` with `DMRUN_CACHE=1`
+    /// so parse/preflight/map/skin validation still runs cleanly without leaving cache files on disk.
+    ///
+    /// Caller MUST hold `deployment_lock(instance_id)`. Pass `held_workspace` when the caller
+    /// already owns the instance's `WorkspaceLock` (e.g. inside the exit monitor).
+    pub(crate) fn validate_engine_binary_for_instance_locked(
+        &self,
+        instance_id: &str,
+        staged_bin: &Path,
+        release_label: &str,
+        held_workspace: Option<&WorkspaceLock>,
+    ) -> anyhow::Result<()> {
+        let Some(rec) = self.store.get(instance_id) else {
+            return Ok(());
+        };
+        if rec.config.external_managed {
+            return Ok(());
+        }
+        let worktree = self.store.resolve_worktree_dir(&rec.config);
+        let dme = resolve_dme_arg(&worktree, &rec.config.dme_path);
+        if !worktree.is_dir() || !dme.is_file() {
+            return Ok(());
+        }
+        let _owned_lock = match held_workspace {
+            Some(ws) => {
+                ws.verify(&worktree)
+                    .context("managed checkout changed during engine compile gate")?;
+                None
+            }
+            None => Some(self.live_workspace(&rec.config)?),
+        };
+        let _temp_cache = if cache_enabled(&rec.config) {
+            None
+        } else {
+            Some(
+                tempfile::Builder::new()
+                    .prefix("dmrun-prewarm-gate-")
+                    .tempdir()
+                    .context("create temporary cache dir for no_cache compile gate")?,
+            )
+        };
+        let mut cmd = build_prewarm_command_inner(
+            staged_bin,
+            &worktree,
+            &rec.config,
+            _temp_cache.as_ref().map(|d| d.path()),
+        )?;
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let hub = self.log_hub(instance_id);
+        hub.push(
+            "studio",
+            format!(
+                "[engine-gate] validating engine '{release_label}' via prewarm for {} ({})",
+                rec.config.id, rec.config.dme_path
+            ),
+        );
+        let t0 = Instant::now();
+        let (code, stdout, stderr) =
+            run_prewarm_command_with_timeout(&mut cmd, staged_bin, ENGINE_PREWARM_GATE_TIMEOUT)?;
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        for line in stdout.lines() {
+            hub.push("stdout", line.to_string());
+        }
+        for line in stderr.lines() {
+            hub.push("stderr", line.to_string());
+        }
+        if code != 0 {
+            let snippet = format_diagnostic_snippet(&stderr, &stdout);
+            let msg = format!(
+                "[engine-gate] pre-flip compile gate FAILED for instance '{}' (release={release_label}, exit={code}, {elapsed_ms} ms): {snippet}",
+                rec.config.id
+            );
+            hub.push("studio", msg.clone());
+            bail!("{msg}");
+        }
+        hub.push(
+            "studio",
+            format!(
+                "[engine-gate] pre-flip compile gate passed for '{}' (release={release_label}, {elapsed_ms} ms)",
+                rec.config.id
+            ),
+        );
+        Ok(())
+    }
+
     pub fn poll_telemetry_tick(self: &Arc<Self>) {
         let managed_ids: Vec<_> = self.processes.lock().unwrap().keys().cloned().collect();
         let external_ids: Vec<_> = self
@@ -927,16 +1236,28 @@ impl Supervisor {
             let recovered = rec.runtime.deployment.phase == "recovering"
                 && rec.runtime.telemetry.as_ref().zip(current.as_ref())
                     .is_some_and(|(prev, next)| confirmed_recovery(prev, next));
+            let is_ready = current.as_ref().is_some_and(|t| t.ready);
             let _ = self.store.mutate_record(&id, recovered, |r| {
                 if r.runtime.pid != rec.runtime.pid { return; }
                 if recovered {
                     r.runtime.deployment.transition("active", None);
                 }
-                if r.runtime.state == "starting" && current.as_ref().is_some_and(|t| t.ready) {
+                if r.runtime.state == "starting" && is_ready {
                     r.runtime.state = "running".into();
                 }
                 r.runtime.telemetry.clone_from(&current);
             });
+            if is_ready {
+                let managed = self.processes.lock().unwrap().get(&id).cloned();
+                if let Some(child) = managed.filter(|c| Some(c.pid) == rec.runtime.pid) {
+                    if child.accepted.load(Ordering::Acquire) {
+                        child.ever_ready.store(true, Ordering::Release);
+                        if !child.lkg_recorded.swap(true, Ordering::AcqRel) {
+                            self.notify_engine_healthy(&id, &child.binary);
+                        }
+                    }
+                }
+            }
             if rec.runtime.pending_deploy && !self.shutdown.load(Ordering::Relaxed) {
                 if let Err(error) = self.try_drain(&rec, current.as_ref()) {
                     self.push_studio_log(&id, format!("deployment deferred: {error:#}"));
@@ -1027,6 +1348,15 @@ fn build_prewarm_command(
     if !cache_enabled(config) {
         bail!("cache disabled for this instance");
     }
+    build_prewarm_command_inner(dmrun_bin, worktree, config, None)
+}
+
+fn build_prewarm_command_inner(
+    dmrun_bin: &Path,
+    worktree: &Path,
+    config: &InstanceConfig,
+    temp_cache_dir: Option<&Path>,
+) -> anyhow::Result<Command> {
     // Project the normal launch onto the parser's inputs. Preserve repeated
     // definitions and config overrides without forwarding credentials or
     // run-only options such as replay, snapshot and network flags.
@@ -1056,7 +1386,119 @@ fn build_prewarm_command(
             }
         }
     }
+    if let Some(cache_dir) = temp_cache_dir {
+        cmd.env("DMRUN_CACHE", "1").env("DMRUN_CACHE_DIR", cache_dir);
+    }
     Ok(cmd)
+}
+
+fn run_prewarm_command_with_timeout(
+    cmd: &mut Command,
+    bin: &Path,
+    timeout: Duration,
+) -> anyhow::Result<(i32, String, String)> {
+    #[cfg(windows)]
+    let (mut child, job) = crate::job::spawn(cmd)
+        .with_context(|| format!("spawn prewarm {}", bin.display()))?;
+    #[cfg(not(windows))]
+    let mut child = {
+        let spawn_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match cmd.spawn() {
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && Instant::now() < spawn_deadline =>
+                {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                other => {
+                    break other.with_context(|| format!("spawn prewarm {}", bin.display()))?;
+                }
+            }
+        }
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let deadline = Instant::now() + timeout;
+
+    let read_pipe = |pipe: Option<std::process::ChildStdout>| -> String {
+        let mut buf = Vec::new();
+        if let Some(mut p) = pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+    let read_err_pipe = |pipe: Option<std::process::ChildStderr>| -> String {
+        let mut buf = Vec::new();
+        if let Some(mut p) = pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+
+    let mut timed_out = false;
+    let mut exit_code = 1i32;
+    let (stdout_str, stderr_str) = thread::scope(|scope| {
+        let out_t = scope.spawn(move || read_pipe(stdout_pipe));
+        let err_t = scope.spawn(move || read_err_pipe(stderr_pipe));
+        loop {
+            match child.try_wait() {
+                Ok(Some(st)) => {
+                    exit_code = st.code().unwrap_or(1);
+                    break;
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        timed_out = true;
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
+        #[cfg(windows)]
+        drop(job);
+        let out = out_t.join().unwrap_or_default();
+        let err = err_t.join().unwrap_or_default();
+        (out, err)
+    });
+
+    if timed_out {
+        bail!(
+            "prewarm timed out after {}s ({})",
+            timeout.as_secs(),
+            format_diagnostic_snippet(&stderr_str, &stdout_str)
+        );
+    }
+    Ok((exit_code, stdout_str, stderr_str))
+}
+
+fn format_diagnostic_snippet(stderr: &str, stdout: &str) -> String {
+    let source = if !stderr.trim().is_empty() {
+        stderr
+    } else {
+        stdout
+    };
+    let lines: Vec<&str> = source
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return "(no stderr output)".to_string();
+    }
+    let tail_start = lines.len().saturating_sub(6);
+    let joined = lines[tail_start..].join(" | ");
+    let clipped: String = joined.chars().take(400).collect();
+    clipped
 }
 
 /// Build the `Command` used to spawn a managed `dmrun` instance.
@@ -1198,7 +1640,7 @@ pub(super) fn round_http_base(config: &InstanceConfig) -> Option<String> {
     addr.ip().is_loopback().then_some(base)
 }
 
-fn resolve_dme_arg(worktree_dir: &Path, dme_path: &str) -> PathBuf {
+pub(crate) fn resolve_dme_arg(worktree_dir: &Path, dme_path: &str) -> PathBuf {
     let p = Path::new(dme_path);
     if p.is_absolute() {
         p.to_path_buf()

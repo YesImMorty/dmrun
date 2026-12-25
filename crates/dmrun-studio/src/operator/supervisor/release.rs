@@ -18,7 +18,7 @@ pub(crate) struct Binary {
 }
 
 impl Binary {
-    fn pin(path: &Path) -> anyhow::Result<Self> {
+    pub(super) fn pin(path: &Path) -> anyhow::Result<Self> {
         let path = path.canonicalize().context("resolve managed executable")?;
         anyhow::ensure!(path.is_file(), "managed executable is not a file");
         let mut input = std::fs::File::open(&path)?;
@@ -191,6 +191,7 @@ impl Supervisor {
     pub(crate) fn prewarm_checked(&self, id: &str) -> anyhow::Result<Option<PrewarmResult>> {
         let rec = self.store.get(id).context("missing instance")?;
         if self.dmrun_bin().is_none() { bail!("no managed executable for deployment preflight"); }
+        let attempted_sha = self.resolve_binary().ok().map(|b| b.sha256);
         let result = (|| {
             if rec.runtime.deployment.candidate_commit.is_some() {
                 let dir = self.store.candidate_dir(&rec.config)?;
@@ -210,6 +211,7 @@ impl Supervisor {
             } else { None };
             self.store.mutate_record(id, true, |r| {
                 r.runtime.deployment.candidate_sha256 = Some(binary.sha256);
+                r.runtime.deployment.failed_prewarm_sha256 = None;
                 r.runtime.deployment.transition("prepared", None);
             })?;
             Ok(warm)
@@ -217,6 +219,7 @@ impl Supervisor {
         if let Err(e) = &result {
             self.push_studio_log(id, format!("prewarm failed: {e:#}"));
             self.store.mutate_record(id, true, |r| {
+                r.runtime.deployment.failed_prewarm_sha256 = attempted_sha.clone();
                 r.runtime.deployment.transition("failed", Some("prewarm_failed"));
             })?;
         }
@@ -689,6 +692,10 @@ impl Supervisor {
                         r.runtime.telemetry = current;
                     })?;
                     managed.accepted.store(true, Ordering::Release);
+                    managed.ever_ready.store(true, Ordering::Release);
+                    if !managed.lkg_recorded.swap(true, Ordering::AcqRel) {
+                        self.notify_engine_healthy(id, &managed.binary);
+                    }
                     return Ok(());
                 }
                 previous = Some((t.epoch, t.tick));
@@ -849,6 +856,10 @@ impl Supervisor {
                 }
             };
             child.accepted.store(true, Ordering::Release);
+            child.ever_ready.store(true, Ordering::Release);
+            if !child.lkg_recorded.swap(true, Ordering::AcqRel) {
+                self.notify_engine_healthy(id, &child.binary);
+            }
             self.store.mutate_record(id, true, |r| {
                 let rt = &mut r.runtime;
                 rt.state = "running".into();
@@ -861,6 +872,7 @@ impl Supervisor {
                 d.previous_sha256 = old.map(|b| b.sha256.clone()).or_else(|| d.active_sha256.clone());
                 d.active_sha256 = Some(plan.binary.sha256.clone());
                 d.candidate_sha256 = None;
+                d.failed_prewarm_sha256 = None;
                 d.candidate_commit = None;
                 d.base_commit = None;
                 d.retry_held = false;

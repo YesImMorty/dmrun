@@ -24,7 +24,7 @@ use std::io::{self, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::now_ms;
+use crate::operator::supervisor::{EngineBinaryInfo, EngineLkgHook, EngineRollbackOutcome};
 use crate::operator::OperatorManager;
 use crate::self_update::SelfUpdater;
 
@@ -247,6 +248,27 @@ pub struct InstalledComponent {
     pub release_dir: Option<String>,
 }
 
+/// Last-Known-Good (LKG) engine binary confirmed healthy by a managed instance reaching `ready: true`.
+/// Permanently protected from release pruning and used for automatic cold-start boot rollback.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastKnownGoodEngine {
+    pub release_dir: String,
+    pub binary_path: String,
+    /// SHA-256 digest of the verified `dmrun` executable binary.
+    pub sha256: String,
+    #[serde(default)]
+    pub archive_sha256: Option<String>,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub commit: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    pub verified_at_ms: u64,
+    #[serde(default)]
+    pub verified_by_instance: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UpdateEvent {
     pub ts_ms: u64,
@@ -275,9 +297,13 @@ struct PersistedState {
     #[serde(default)]
     installed_engine: Option<InstalledComponent>,
     #[serde(default)]
+    last_known_good_engine: Option<LastKnownGoodEngine>,
+    #[serde(default)]
     failed_web_client_sha256: Option<String>,
     #[serde(default)]
     failed_engine_sha256: Option<String>,
+    #[serde(default)]
+    failed_engine_binary_sha256: Option<String>,
     #[serde(default)]
     last_check_ms: Option<u64>,
     #[serde(default)]
@@ -375,6 +401,8 @@ pub struct PlatformUpdater {
     progress: Mutex<RuntimeProgress>,
     busy: AtomicBool,
     op_lock: Mutex<()>,
+    /// Leaf lock protecting symlink flips + state updates (strictly ordered after `deployment_lock`).
+    link_lock: Mutex<()>,
     shutdown: Arc<AtomicBool>,
     operator: Arc<OperatorManager>,
     self_updater: Arc<SelfUpdater>,
@@ -401,6 +429,7 @@ impl PlatformUpdater {
             progress: Mutex::new(RuntimeProgress::default()),
             busy: AtomicBool::new(false),
             op_lock: Mutex::new(()),
+            link_lock: Mutex::new(()),
             shutdown,
             operator,
             self_updater,
@@ -408,10 +437,22 @@ impl PlatformUpdater {
             bg_thread: Mutex::new(None),
         });
 
+        updater
+            .operator
+            .set_lkg_hook(Arc::new(WeakLkgHook(Arc::downgrade(&updater))));
+
         if enable_background_loop {
             updater.spawn_background_poller();
         }
         updater
+    }
+
+    pub fn last_known_good_engine(&self) -> Option<LastKnownGoodEngine> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_known_good_engine
+            .clone()
     }
 
     pub fn is_busy(&self) -> bool {
@@ -543,6 +584,7 @@ impl PlatformUpdater {
                     st.last_manifest = None;
                     st.failed_web_client_sha256 = None;
                     st.failed_engine_sha256 = None;
+                    st.failed_engine_binary_sha256 = None;
                 }
                 st.policy.channel = Some(ch);
             }
@@ -807,9 +849,19 @@ impl PlatformUpdater {
                         }
                         Err(err) => {
                             let msg = format!("engine update failed: {err:#}");
+                            eprintln!("[studio][platform-update] {msg}");
                             {
                                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                                 st.failed_engine_sha256 = Some(art.sha256.to_ascii_lowercase());
+                                if let Some(bin_sha) = art
+                                    .dmrun_sha256
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    st.failed_engine_binary_sha256 =
+                                        Some(bin_sha.to_ascii_lowercase());
+                                }
                                 st.last_error = Some(msg.clone());
                                 let _ = save_persisted_state(&self.state_path, &st);
                             }
@@ -937,6 +989,22 @@ impl PlatformUpdater {
                 .is_some_and(|f| f.eq_ignore_ascii_case(&want_sha))
         {
             return false;
+        }
+        if automatic {
+            if let Some(want_bin) = art
+                .dmrun_sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if st
+                    .failed_engine_binary_sha256
+                    .as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case(want_bin))
+                {
+                    return false;
+                }
+            }
         }
         drop(st);
         // Check if active dmrun binary(ies) on disk already match the manifest's binary SHA-256.
@@ -1149,6 +1217,23 @@ impl PlatformUpdater {
             validate_studio_web_dir(&staged_web)?;
         }
 
+        // Pre-flip compile gate: validate the newly staged engine binary against EVERY managed
+        // (non-external_managed) instance whose worktree + DME exist on disk and which is
+        // currently running or configured with `auto_start: true`.
+        //
+        // If ANY managed instance fails prewarm/compile validation, abort BEFORE publishing
+        // `final_dir`, BEFORE flipping `game_active_link` or `studio_active_link`, BEFORE touching
+        // `*-previous` or `installed_engine`, and BEFORE notifying `SelfUpdater` (`stage_dir` is
+        // automatically cleaned up on drop).
+        self.set_progress(
+            "verifying",
+            Some(format!("Running pre-flip compile gate for engine {}", art.id)),
+        );
+        let gated_instances = self
+            .operator
+            .validate_engine_binary_pre_flip(&staged_bin, &art.id)
+            .with_context(|| format!("pre-flip compile gate rejected engine {}", art.id))?;
+
         // Normalize into a clean directory directly under releases_dir so symlink targets
         // always have `<release_dir>/dmrun` and optional `<release_dir>/web/`.
         let final_name = format!(
@@ -1184,20 +1269,48 @@ impl PlatformUpdater {
         }
 
         let canonical_final = fs::canonicalize(&final_dir).unwrap_or(final_dir.clone());
-        let mut flipped = Vec::new();
-        if let Some(game_link) = self.config.game_active_link.as_deref() {
-            atomic_flip_release_link(game_link, &canonical_final)
-                .with_context(|| format!("flip game active link {}", game_link.display()))?;
-            let link_bin = game_link.join(crate::platform_bin_name("dmrun"));
-            if crate::is_executable_file(&link_bin) {
-                self.operator.set_dmrun_bin(link_bin);
-            }
-            flipped.push("game");
+        if let Ok(final_bin_sha) =
+            crate::operator::supervisor::Supervisor::pin_binary_sha256(&canonical_final.join(bin_name))
+        {
+            self.operator
+                .supervisor
+                .record_verified_engine_binary(&final_bin_sha);
         }
-        if let Some(studio_link) = self.config.studio_active_link.as_deref() {
-            atomic_flip_release_link(studio_link, &canonical_final)
-                .with_context(|| format!("flip studio active link {}", studio_link.display()))?;
-            flipped.push("studio");
+
+        let mut flipped = Vec::new();
+        {
+            let _link_guard = self.link_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(game_link) = self.config.game_active_link.as_deref() {
+                atomic_flip_release_link(game_link, &canonical_final)
+                    .with_context(|| format!("flip game active link {}", game_link.display()))?;
+                let link_bin = game_link.join(crate::platform_bin_name("dmrun"));
+                if crate::is_executable_file(&link_bin) {
+                    self.operator.set_dmrun_bin(link_bin);
+                }
+                flipped.push("game");
+            }
+            if let Some(studio_link) = self.config.studio_active_link.as_deref() {
+                atomic_flip_release_link(studio_link, &canonical_final)
+                    .with_context(|| format!("flip studio active link {}", studio_link.display()))?;
+                flipped.push("studio");
+            }
+
+            let installed = InstalledComponent {
+                id: art.id.clone(),
+                commit: art.commit.clone(),
+                version: art.version.clone(),
+                sha256: art.sha256.to_ascii_lowercase(),
+                installed_at_ms: now_ms(),
+                release_dir: Some(canonical_final.display().to_string()),
+            };
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.installed_engine = Some(installed);
+                st.failed_engine_sha256 = None;
+                st.failed_engine_binary_sha256 = None;
+                st.last_error = None;
+                let _ = save_persisted_state(&self.state_path, &st);
+            }
         }
 
         // Immediately notify SelfUpdater so Studio sees the newly staged Studio binary.
@@ -1211,32 +1324,21 @@ impl PlatformUpdater {
             Vec::new()
         };
 
-        // Prune older Studio-managed releases while protecting active, previous, and running exe.
+        // Prune older Studio-managed releases while protecting active, previous, LKG, and running exe.
         let _ = self.prune_old_releases(releases_dir);
 
-        let installed = InstalledComponent {
-            id: art.id.clone(),
-            commit: art.commit.clone(),
-            version: art.version.clone(),
-            sha256: art.sha256.to_ascii_lowercase(),
-            installed_at_ms: now_ms(),
-            release_dir: Some(canonical_final.display().to_string()),
+        let gated_note = if gated_instances.is_empty() {
+            String::new()
+        } else {
+            format!(" [compile-gated: {}]", gated_instances.join(","))
         };
-        {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.installed_engine = Some(installed);
-            st.failed_engine_sha256 = None;
-            st.last_error = None;
-            let _ = save_persisted_state(&self.state_path, &st);
-        }
-
         let armed_note = if armed_instances.is_empty() {
             String::new()
         } else {
             format!(" [armed round-end: {}]", armed_instances.join(","))
         };
         let msg = format!(
-            "engine staged to {} ({}) [links: {}]{armed_note}",
+            "engine staged to {} ({}) [links: {}]{gated_note}{armed_note}",
             art.id,
             short_sha(&art.commit),
             flipped.join(",")
@@ -1308,26 +1410,34 @@ impl PlatformUpdater {
             RollbackTarget::Engine | RollbackTarget::Game | RollbackTarget::Studio => {
                 self.set_progress("applying", Some("Rolling back engine release".to_string()));
                 let mut rolled = Vec::new();
-                if matches!(target, RollbackTarget::Engine | RollbackTarget::Game) {
-                    if let Some(link) = self.config.game_active_link.as_deref() {
-                        rollback_release_link(link)
-                            .with_context(|| format!("rollback game link {}", link.display()))?;
-                        let link_bin = link.join(crate::platform_bin_name("dmrun"));
-                        if crate::is_executable_file(&link_bin) {
-                            self.operator.set_dmrun_bin(link_bin);
+                {
+                    let _link_guard = self.link_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if matches!(target, RollbackTarget::Engine | RollbackTarget::Game) {
+                        if let Some(link) = self.config.game_active_link.as_deref() {
+                            rollback_release_link(link)
+                                .with_context(|| format!("rollback game link {}", link.display()))?;
+                            let link_bin = link.join(crate::platform_bin_name("dmrun"));
+                            if crate::is_executable_file(&link_bin) {
+                                self.operator.set_dmrun_bin(link_bin);
+                            }
+                            rolled.push("game");
                         }
-                        rolled.push("game");
                     }
-                }
-                if matches!(target, RollbackTarget::Engine | RollbackTarget::Studio) {
-                    if let Some(link) = self.config.studio_active_link.as_deref() {
-                        rollback_release_link(link)
-                            .with_context(|| format!("rollback studio link {}", link.display()))?;
-                        rolled.push("studio");
+                    if matches!(target, RollbackTarget::Engine | RollbackTarget::Studio) {
+                        if let Some(link) = self.config.studio_active_link.as_deref() {
+                            rollback_release_link(link)
+                                .with_context(|| format!("rollback studio link {}", link.display()))?;
+                            rolled.push("studio");
+                        }
                     }
-                }
-                if rolled.is_empty() {
-                    bail!("no matching engine active symlink is configured");
+                    if rolled.is_empty() {
+                        bail!("no matching engine active symlink is configured");
+                    }
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(cur) = st.installed_engine.take() {
+                        st.failed_engine_sha256 = Some(cur.sha256);
+                    }
+                    let _ = save_persisted_state(&self.state_path, &st);
                 }
                 let _ = self.self_updater.check_staged_now();
                 let armed_instances = if rolled.iter().any(|l| *l == "game") {
@@ -1335,13 +1445,6 @@ impl PlatformUpdater {
                 } else {
                     Vec::new()
                 };
-                {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(cur) = st.installed_engine.take() {
-                        st.failed_engine_sha256 = Some(cur.sha256);
-                    }
-                    let _ = save_persisted_state(&self.state_path, &st);
-                }
                 let armed_note = if armed_instances.is_empty() {
                     String::new()
                 } else {
@@ -1392,6 +1495,22 @@ impl PlatformUpdater {
                 if let Ok(c) = fs::canonicalize(parent) {
                     protected.insert(c);
                 }
+            }
+        }
+        // Always protect `last_known_good_engine` from pruning so a working release can never
+        // be evicted by repeated newer/broken releases.
+        if let Some(lkg_dir) = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_known_good_engine
+            .as_ref()
+            .map(|lkg| PathBuf::from(&lkg.release_dir))
+        {
+            if let Ok(c) = fs::canonicalize(&lkg_dir) {
+                protected.insert(c);
+            } else {
+                protected.insert(lkg_dir);
             }
         }
 
@@ -1518,6 +1637,7 @@ impl PlatformUpdater {
                     "studio_active_link": self.config.studio_active_link.as_ref().map(|p| p.display().to_string()),
                     "studio_active_target": studio_active_target,
                     "installed": st.installed_engine,
+                    "last_known_good": st.last_known_good_engine,
                     "available": avail_engine.map(|a| json!({
                         "id": a.id,
                         "commit": a.commit,
@@ -1536,6 +1656,312 @@ impl PlatformUpdater {
             "update_available": web_update_available || engine_update_available,
             "history": st.history,
         })
+    }
+}
+
+/// Weak-reference adapter so `Supervisor -> PlatformUpdater -> OperatorManager -> Supervisor`
+/// never forms an `Arc` reference cycle and always releases `.studio.lock` cleanly on drop.
+struct WeakLkgHook(Weak<PlatformUpdater>);
+
+impl EngineLkgHook for WeakLkgHook {
+    fn record_healthy_engine(&self, instance_id: &str, binary: &EngineBinaryInfo) {
+        if let Some(updater) = self.0.upgrade() {
+            updater.record_healthy_engine(instance_id, binary);
+        }
+    }
+
+    fn is_known_good_binary_sha256(&self, sha256: &str) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|updater| updater.is_known_good_binary_sha256(sha256))
+    }
+
+    fn try_cold_start_rollback(
+        &self,
+        instance_id: &str,
+        broken: &EngineBinaryInfo,
+        prewarm_candidate: &dyn Fn(&Path) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Option<EngineRollbackOutcome>> {
+        match self.0.upgrade() {
+            Some(updater) => {
+                updater.try_cold_start_rollback(instance_id, broken, prewarm_candidate)
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+impl EngineLkgHook for PlatformUpdater {
+    fn record_healthy_engine(&self, instance_id: &str, binary: &EngineBinaryInfo) {
+        let canon_bin = fs::canonicalize(&binary.path).unwrap_or_else(|_| binary.path.clone());
+        let Some(release_dir) = canon_bin.parent().map(Path::to_path_buf) else {
+            return;
+        };
+        if !release_dir.is_dir() || !canon_bin.is_file() {
+            return;
+        }
+        let canon_dir = fs::canonicalize(&release_dir).unwrap_or(release_dir);
+        let marker = fs::read_to_string(canon_dir.join(MANAGED_MARKER_FILENAME))
+            .ok()
+            .and_then(|s| serde_json::from_str::<ManagedReleaseMarker>(&s).ok());
+
+        let platform = self.config.platform_key();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut id = marker.as_ref().map(|m| m.id.clone());
+        let mut commit = marker.as_ref().map(|m| m.commit.clone());
+        let mut version = marker.as_ref().map(|m| m.version.clone());
+        let mut archive_sha256 = marker.as_ref().map(|m| m.sha256.to_ascii_lowercase());
+
+        if id.is_none() {
+            if let Some(inst) = st.installed_engine.as_ref() {
+                let matches_dir = inst
+                    .release_dir
+                    .as_deref()
+                    .and_then(|d| fs::canonicalize(d).ok())
+                    .is_some_and(|d| d == canon_dir);
+                if matches_dir {
+                    id = Some(inst.id.clone());
+                    commit = Some(inst.commit.clone());
+                    version = Some(inst.version.clone());
+                    archive_sha256 = Some(inst.sha256.to_ascii_lowercase());
+                }
+            }
+        }
+        if id.is_none() {
+            if let Some(art) = st
+                .last_manifest
+                .as_ref()
+                .and_then(|m| m.components.engine.get(&platform))
+            {
+                if art
+                    .dmrun_sha256
+                    .as_deref()
+                    .is_some_and(|d| d.trim().eq_ignore_ascii_case(&binary.sha256))
+                {
+                    id = Some(art.id.clone());
+                    commit = Some(art.commit.clone());
+                    version = Some(art.version.clone());
+                    archive_sha256 = Some(art.sha256.to_ascii_lowercase());
+                }
+            }
+        }
+
+        let changed = st.last_known_good_engine.as_ref().is_none_or(|prev| {
+            !prev.sha256.eq_ignore_ascii_case(&binary.sha256)
+                || prev.release_dir != canon_dir.display().to_string()
+        });
+        st.last_known_good_engine = Some(LastKnownGoodEngine {
+            release_dir: canon_dir.display().to_string(),
+            binary_path: canon_bin.display().to_string(),
+            sha256: binary.sha256.to_ascii_lowercase(),
+            archive_sha256,
+            id,
+            commit,
+            version,
+            verified_at_ms: now_ms(),
+            verified_by_instance: Some(instance_id.to_string()),
+        });
+        let _ = save_persisted_state(&self.state_path, &st);
+        if changed {
+            eprintln!(
+                "[studio][platform-update] recorded last_known_good_engine from '{}' -> {} (sha256={})",
+                instance_id,
+                canon_dir.display(),
+                short_sha(&binary.sha256),
+            );
+        }
+    }
+
+    fn is_known_good_binary_sha256(&self, sha256: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_known_good_engine
+            .as_ref()
+            .is_some_and(|lkg| lkg.sha256.eq_ignore_ascii_case(sha256.trim()))
+    }
+
+    fn try_cold_start_rollback(
+        &self,
+        instance_id: &str,
+        broken: &EngineBinaryInfo,
+        prewarm_candidate: &dyn Fn(&Path) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Option<EngineRollbackOutcome>> {
+        let Some(lkg) = self.last_known_good_engine() else {
+            return Ok(None);
+        };
+        let lkg_dir = fs::canonicalize(&lkg.release_dir).with_context(|| {
+            format!(
+                "last_known_good_engine release dir missing: {}",
+                lkg.release_dir
+            )
+        })?;
+        let lkg_bin = fs::canonicalize(&lkg.binary_path)
+            .or_else(|_| fs::canonicalize(resolve_release_binary_path(&lkg_dir)))
+            .with_context(|| {
+                format!(
+                    "last_known_good_engine binary missing: {}",
+                    lkg.binary_path
+                )
+            })?;
+        if !lkg_dir.is_dir() || !lkg_bin.is_file() {
+            bail!(
+                "last_known_good_engine target invalid: {} / {}",
+                lkg_dir.display(),
+                lkg_bin.display()
+            );
+        }
+
+        let broken_bin = fs::canonicalize(&broken.path).unwrap_or_else(|_| broken.path.clone());
+        let broken_dir = broken_bin.parent().map(Path::to_path_buf);
+        let game_active_dir = self
+            .config
+            .game_active_link
+            .as_deref()
+            .and_then(|l| fs::canonicalize(l).ok());
+
+        let binary_differs = !broken.sha256.eq_ignore_ascii_case(&lkg.sha256)
+            || broken_dir.as_deref() != Some(lkg_dir.as_path());
+        let active_link_differs = game_active_dir
+            .as_deref()
+            .is_some_and(|d| d != lkg_dir.as_path());
+        if !binary_differs && !active_link_differs {
+            return Ok(None);
+        }
+
+        // Validate LKG binary cleanly BEFORE touching active links.
+        verify_dmrun_binary(&lkg_bin)
+            .context("last_known_good_engine binary failed --help sanity check")?;
+        prewarm_candidate(&lkg_bin)
+            .context("last_known_good_engine binary failed prewarm validation")?;
+
+        let broken_marker = broken_dir
+            .as_deref()
+            .and_then(|d| fs::read_to_string(d.join(MANAGED_MARKER_FILENAME)).ok())
+            .and_then(|s| serde_json::from_str::<ManagedReleaseMarker>(&s).ok());
+        let platform = self.config.platform_key();
+
+        let msg = {
+            let _link_guard = self.link_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut rolled_links = Vec::new();
+            if let Some(game_link) = self.config.game_active_link.as_deref() {
+                atomic_write_symlink(game_link, &lkg_dir).with_context(|| {
+                    format!(
+                        "rollback game_active_link {} to LKG {}",
+                        game_link.display(),
+                        lkg_dir.display()
+                    )
+                })?;
+                let link_bin = game_link.join(crate::platform_bin_name("dmrun"));
+                if crate::is_executable_file(&link_bin) {
+                    self.operator.set_dmrun_bin(link_bin);
+                } else {
+                    self.operator.set_dmrun_bin(lkg_bin.clone());
+                }
+                rolled_links.push("game");
+            } else {
+                self.operator.set_dmrun_bin(lkg_bin.clone());
+            }
+
+            if let Some(studio_link) = self.config.studio_active_link.as_deref() {
+                let studio_canon = fs::canonicalize(studio_link).ok();
+                let studio_on_broken = studio_canon.as_deref().is_some_and(|s| {
+                    broken_dir.as_deref() == Some(s) || game_active_dir.as_deref() == Some(s)
+                });
+                if studio_on_broken {
+                    atomic_write_symlink(studio_link, &lkg_dir).with_context(|| {
+                        format!(
+                            "rollback studio_active_link {} to LKG {}",
+                            studio_link.display(),
+                            lkg_dir.display()
+                        )
+                    })?;
+                    rolled_links.push("studio");
+                }
+            }
+
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let failed_archive_sha = broken_marker
+                .as_ref()
+                .map(|m| m.sha256.to_ascii_lowercase())
+                .or_else(|| {
+                    st.installed_engine.as_ref().and_then(|inst| {
+                        let inst_dir = inst
+                            .release_dir
+                            .as_deref()
+                            .and_then(|d| fs::canonicalize(d).ok());
+                        (inst_dir.is_some() && inst_dir == broken_dir)
+                            .then(|| inst.sha256.to_ascii_lowercase())
+                    })
+                })
+                .or_else(|| {
+                    st.last_manifest
+                        .as_ref()
+                        .and_then(|m| m.components.engine.get(&platform))
+                        .filter(|art| {
+                            art.dmrun_sha256
+                                .as_deref()
+                                .is_some_and(|d| d.trim().eq_ignore_ascii_case(&broken.sha256))
+                        })
+                        .map(|art| art.sha256.to_ascii_lowercase())
+                })
+                .unwrap_or_else(|| broken.sha256.to_ascii_lowercase());
+
+            st.failed_engine_sha256 = Some(failed_archive_sha.clone());
+            st.failed_engine_binary_sha256 = Some(broken.sha256.to_ascii_lowercase());
+
+            if let Some(lkg_archive_sha) = lkg.archive_sha256.clone() {
+                st.installed_engine = Some(InstalledComponent {
+                    id: lkg.id.clone().unwrap_or_else(|| "last_known_good".to_string()),
+                    commit: lkg.commit.clone().unwrap_or_default(),
+                    version: lkg.version.clone().unwrap_or_default(),
+                    sha256: lkg_archive_sha,
+                    installed_at_ms: now_ms(),
+                    release_dir: Some(lkg_dir.display().to_string()),
+                });
+            } else if st.installed_engine.as_ref().is_some_and(|inst| {
+                inst.release_dir
+                    .as_deref()
+                    .and_then(|d| fs::canonicalize(d).ok())
+                    == broken_dir
+            }) {
+                st.installed_engine = None;
+            }
+
+            let links_note = if rolled_links.is_empty() {
+                "dmrun_bin".to_string()
+            } else {
+                rolled_links.join(",")
+            };
+            let msg = format!(
+                "cold-start crash-limit rollback for '{instance_id}': restored LKG {} [links: {links_note}] (blacklisted {})",
+                lkg_dir.display(),
+                short_sha(&failed_archive_sha),
+            );
+            st.last_error = Some(msg.clone());
+            st.history.insert(
+                0,
+                UpdateEvent {
+                    ts_ms: now_ms(),
+                    kind: "rollback".to_string(),
+                    target: "engine".to_string(),
+                    ok: true,
+                    message: msg.clone(),
+                    id: lkg.id.clone(),
+                    commit: lkg.commit.clone(),
+                },
+            );
+            st.history.truncate(MAX_HISTORY_EVENTS);
+            let _ = save_persisted_state(&self.state_path, &st);
+            msg
+        };
+
+        let _ = self.self_updater.check_staged_now();
+        Ok(Some(EngineRollbackOutcome {
+            binary_path: lkg_bin,
+            release_dir: lkg_dir,
+            message: msg,
+        }))
     }
 }
 
@@ -3319,5 +3745,871 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         let _ = srv_thread.join();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_flip_compile_gate_rejects_failing_engine_without_flipping_links_or_arming_self_updater() {
+        use crate::operator::store::CreateInstanceRequest;
+
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("data");
+        let releases_dir = root.path().join("releases");
+        let active_dir = root.path().join("active");
+        let worktree_cache = root.path().join("wt-cache");
+        let worktree_nocache = root.path().join("wt-nocache");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&releases_dir).unwrap();
+        fs::create_dir_all(&active_dir).unwrap();
+        fs::create_dir_all(&worktree_cache).unwrap();
+        fs::create_dir_all(&worktree_nocache).unwrap();
+        fs::write(worktree_cache.join("tgstation.dme"), "// dummy dme\n").unwrap();
+        fs::write(worktree_nocache.join("tgstation.dme"), "// dummy dme\n").unwrap();
+
+        // Seed v0 (previous) and v1 (active) releases.
+        let v0_dir = releases_dir.join("v0");
+        let v1_dir = releases_dir.join("v1");
+        fs::create_dir_all(v0_dir.join("web")).unwrap();
+        fs::create_dir_all(v1_dir.join("web")).unwrap();
+        let good_script = b"#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo 'usage: dmrun run'; exit 0; fi\nif [ \"$1\" = \"prewarm\" ]; then exit 0; fi\nexit 0\n";
+        fs::write(v0_dir.join("dmrun"), good_script).unwrap();
+        fs::write(v1_dir.join("dmrun"), good_script).unwrap();
+        ensure_executable_mode(&v0_dir.join("dmrun")).unwrap();
+        ensure_executable_mode(&v1_dir.join("dmrun")).unwrap();
+        fs::write(v1_dir.join("web/index.html"), b"<!doctype html><html>v1</html>").unwrap();
+        fs::write(v1_dir.join("web/app.js"), b"console.log('v1');").unwrap();
+
+        let game_link = active_dir.join("game-active");
+        let studio_link = active_dir.join("studio-active");
+        atomic_write_symlink(&previous_link_path(&game_link), &v0_dir).unwrap();
+        atomic_write_symlink(&previous_link_path(&studio_link), &v0_dir).unwrap();
+        atomic_write_symlink(&game_link, &v1_dir).unwrap();
+        atomic_write_symlink(&studio_link, &v1_dir).unwrap();
+
+        // Build v2 archive: `--help` PASSES, `prewarm` FAILS with a DM compile diagnostic!
+        let bad_v2_script = b"#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo 'usage: dmrun run'; exit 0; fi\nif [ \"$1\" = \"prewarm\" ]; then echo 'fatal DM syntax error in code/game/foo.dm:42' >&2; exit 1; fi\nexit 0\n";
+        let (_ed, v2_tar, v2_sha) = build_targz(&[
+            ("dmrun", bad_v2_script, 0o755, b'0'),
+            ("web/index.html", b"<!doctype html><html>v2</html>", 0o644, b'0'),
+            ("web/app.js", b"console.log('v2');", 0o644, b'0'),
+        ]);
+        let v2_bytes = fs::read(&v2_tar).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tiny_http::Server::from_listener(listener, None).unwrap();
+        let manifest_json = serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "channel": "main",
+            "published_at": "2026-12-25T07:00:00Z",
+            "commit": "badc0ffe1234567890badc0ffe1234567890badc",
+            "short_commit": "badc0ff",
+            "version": "0.1.70+badc0ff",
+            "components": {
+                "engine": {
+                    "linux-x86_64": {
+                        "id": "20261225-badc0ff",
+                        "commit": "badc0ffe1234567890badc0ffe1234567890badc",
+                        "version": "0.1.70+badc0ff",
+                        "filename": "dmrun-engine-v2-bad.tar.gz",
+                        "url": format!("http://{addr}/v2.tar.gz"),
+                        "sha256": v2_sha,
+                        "size_bytes": v2_bytes.len(),
+                        "includes_studio_web": true
+                    }
+                }
+            }
+        }))
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = Arc::clone(&stop);
+        let dl_hits = Arc::new(AtomicUsize::new(0));
+        let dl_hits_t = Arc::clone(&dl_hits);
+        let srv_thread = thread::spawn(move || {
+            while !stop_t.load(Ordering::Relaxed) {
+                let Ok(Some(req)) = srv.recv_timeout(Duration::from_millis(40)) else {
+                    continue;
+                };
+                match req.url() {
+                    "/manifest.json" => {
+                        let _ = req.respond(tiny_http::Response::from_data(manifest_json.clone()));
+                    }
+                    "/v2.tar.gz" => {
+                        dl_hits_t.fetch_add(1, Ordering::Relaxed);
+                        let _ = req.respond(tiny_http::Response::from_data(v2_bytes.clone()));
+                    }
+                    _ => {
+                        let _ = req.respond(tiny_http::Response::empty(404));
+                    }
+                }
+            }
+        });
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let operator = OperatorManager::new(
+            data_dir.clone(),
+            Some(game_link.join("dmrun")),
+            Arc::clone(&shutdown),
+            false,
+        )
+        .unwrap();
+        operator
+            .store
+            .create(CreateInstanceRequest {
+                id: Some("prod-alpha".into()),
+                name: "Prod Alpha".into(),
+                worktree_dir: Some(worktree_cache.to_string_lossy().into_owned()),
+                dme_path: Some("tgstation.dme".into()),
+                http_port: Some(18381),
+                auto_start: Some(true),
+                no_cache: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        operator
+            .store
+            .create(CreateInstanceRequest {
+                id: Some("prod-nocache".into()),
+                name: "Prod NoCache".into(),
+                worktree_dir: Some(worktree_nocache.to_string_lossy().into_owned()),
+                dme_path: Some("tgstation.dme".into()),
+                http_port: Some(18382),
+                auto_start: Some(true),
+                no_cache: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let self_updater = Arc::new(SelfUpdater::new(crate::self_update::SelfUpdateConfig {
+            reboot_exe: Some(studio_link.join("dmrun")),
+            auto_restart_on_round_swap: true,
+            auto_restart_idle_secs: 1,
+            ..Default::default()
+        }));
+        assert!(!self_updater.check_staged_now());
+
+        let updater = PlatformUpdater::new(
+            PlatformUpdateConfig {
+                channel: UpdateChannel::Main,
+                manifest_urls: vec![format!("http://{addr}/manifest.json")],
+                poll_interval_secs: 0,
+                auto_apply_web_client: false,
+                auto_apply_engine: true,
+                client_dir: None,
+                client_verify_url: None,
+                releases_dir: Some(releases_dir.clone()),
+                game_active_link: Some(game_link.clone()),
+                studio_active_link: Some(studio_link.clone()),
+                keep_releases: 3,
+                auth_token: None,
+                platform_override: Some("linux-x86_64".to_string()),
+            },
+            data_dir,
+            Arc::clone(&operator),
+            Arc::clone(&self_updater),
+            shutdown,
+            false,
+        );
+
+        let res = updater
+            .run_check_and_maybe_apply(true, ApplyTarget::Engine, false)
+            .unwrap();
+        assert!(!res.ok, "expected pre-flip compile gate failure");
+        assert!(!res.engine_updated);
+        assert!(
+            res.message.contains("prod-alpha") && res.message.contains("fatal DM syntax error"),
+            "expected failing instance ID and diagnostic stderr in message, got: {}",
+            res.message
+        );
+
+        // Symlinks, *-previous, installed_engine, and SelfUpdater MUST remain completely untouched!
+        assert_eq!(
+            fs::canonicalize(&game_link).unwrap(),
+            fs::canonicalize(&v1_dir).unwrap()
+        );
+        assert_eq!(
+            fs::canonicalize(&studio_link).unwrap(),
+            fs::canonicalize(&v1_dir).unwrap()
+        );
+        assert_eq!(
+            fs::canonicalize(previous_link_path(&game_link)).unwrap(),
+            fs::canonicalize(&v0_dir).unwrap()
+        );
+        assert_eq!(
+            fs::canonicalize(previous_link_path(&studio_link)).unwrap(),
+            fs::canonicalize(&v0_dir).unwrap()
+        );
+        assert!(
+            !self_updater.check_staged_now(),
+            "SelfUpdater must not see a staged binary when compile gate failed"
+        );
+
+        let status = updater.status_json();
+        assert!(status["targets"]["engine"]["installed"].is_null());
+        assert_eq!(
+            status["targets"]["engine"]["failed_sha256"].as_str(),
+            Some(v2_sha.as_str())
+        );
+        assert!(
+            status["history"][0]["ok"] == false
+                && status["history"][0]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("prod-alpha")
+        );
+
+        // Rejected staging directory must be cleaned up (only v0 and v1 remain in releases_dir).
+        let remaining_dirs: Vec<String> = fs::read_dir(&releases_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !remaining_dirs.iter().any(|n| n.starts_with("studio-") || n.starts_with(".studio-")),
+            "rejected staged dir leaked in releases_dir: {remaining_dirs:?}"
+        );
+
+        // Instance Studio logs must record the compile-gate failure diagnostic.
+        let logs = operator.supervisor.log_hub("prod-alpha").snapshot(50, 0);
+        assert!(
+            logs.iter()
+                .any(|l| l.text.contains("compile gate FAILED") && l.text.contains("fatal DM syntax error")),
+            "expected diagnostic in instance studio logs: {logs:?}"
+        );
+
+        // Subsequent automatic poll skips the blacklisted failed_engine_sha256 without re-downloading.
+        assert_eq!(dl_hits.load(Ordering::Relaxed), 1);
+        let res2 = updater
+            .run_check_and_maybe_apply(true, ApplyTarget::Engine, false)
+            .unwrap();
+        assert!(res2.ok);
+        assert!(!res2.engine_updated);
+        assert_eq!(dl_hits.load(Ordering::Relaxed), 1);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv_thread.join();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_flip_compile_gate_passes_for_cache_and_no_cache_instances_and_flips_links() {
+        use crate::operator::store::CreateInstanceRequest;
+
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("data");
+        let releases_dir = root.path().join("releases");
+        let active_dir = root.path().join("active");
+        let wt_cache = root.path().join("wt-cache");
+        let wt_nocache = root.path().join("wt-nocache");
+        let wt_ext = root.path().join("wt-ext");
+        let trace_log = root.path().join("prewarm-trace.log");
+        for d in [&data_dir, &releases_dir, &active_dir, &wt_cache, &wt_nocache, &wt_ext] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(wt_cache.join("alpha.dme"), "// alpha\n").unwrap();
+        fs::write(wt_nocache.join("beta.dme"), "// beta\n").unwrap();
+        fs::write(wt_ext.join("ext.dme"), "// ext\n").unwrap();
+
+        let v1_dir = releases_dir.join("v1");
+        fs::create_dir_all(v1_dir.join("web")).unwrap();
+        fs::write(v1_dir.join("dmrun"), b"#!/bin/sh\necho 'usage: dmrun run'\n").unwrap();
+        ensure_executable_mode(&v1_dir.join("dmrun")).unwrap();
+        fs::write(v1_dir.join("web/index.html"), b"<!doctype html><html>v1</html>").unwrap();
+        fs::write(v1_dir.join("web/app.js"), b"console.log('v1');").unwrap();
+
+        let game_link = active_dir.join("game-active");
+        let studio_link = active_dir.join("studio-active");
+        atomic_write_symlink(&game_link, &v1_dir).unwrap();
+        atomic_write_symlink(&studio_link, &v1_dir).unwrap();
+
+        let v2_script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo 'usage: dmrun run'; exit 0; fi\nif [ \"$1\" = \"prewarm\" ]; then\n  echo \"PREWARM dme=$2 cache=$DMRUN_CACHE dir=$DMRUN_CACHE_DIR\" >> '{}'\n  exit 0\nfi\nexit 0\n",
+            trace_log.display()
+        );
+        let (_ed, v2_tar, v2_sha) = build_targz(&[
+            ("dmrun", v2_script.as_bytes(), 0o755, b'0'),
+            ("web/index.html", b"<!doctype html><html>v2</html>", 0o644, b'0'),
+            ("web/app.js", b"console.log('v2');", 0o644, b'0'),
+        ]);
+        let v2_bytes = fs::read(&v2_tar).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tiny_http::Server::from_listener(listener, None).unwrap();
+        let manifest_json = serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "channel": "main",
+            "published_at": "2026-12-25T07:00:00Z",
+            "commit": "1111222233334444555566667777888899990000",
+            "short_commit": "1111222",
+            "version": "0.1.71+1111222",
+            "components": {
+                "engine": {
+                    "linux-x86_64": {
+                        "id": "20261225-1111222",
+                        "commit": "1111222233334444555566667777888899990000",
+                        "version": "0.1.71+1111222",
+                        "filename": "dmrun-engine-v2-good.tar.gz",
+                        "url": format!("http://{addr}/v2.tar.gz"),
+                        "sha256": v2_sha,
+                        "size_bytes": v2_bytes.len(),
+                        "includes_studio_web": true
+                    }
+                }
+            }
+        }))
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = Arc::clone(&stop);
+        let srv_thread = thread::spawn(move || {
+            while !stop_t.load(Ordering::Relaxed) {
+                let Ok(Some(req)) = srv.recv_timeout(Duration::from_millis(40)) else {
+                    continue;
+                };
+                match req.url() {
+                    "/manifest.json" => {
+                        let _ = req.respond(tiny_http::Response::from_data(manifest_json.clone()));
+                    }
+                    "/v2.tar.gz" => {
+                        let _ = req.respond(tiny_http::Response::from_data(v2_bytes.clone()));
+                    }
+                    _ => {
+                        let _ = req.respond(tiny_http::Response::empty(404));
+                    }
+                }
+            }
+        });
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let operator = OperatorManager::new(
+            data_dir.clone(),
+            Some(game_link.join("dmrun")),
+            Arc::clone(&shutdown),
+            false,
+        )
+        .unwrap();
+        operator
+            .store
+            .create(CreateInstanceRequest {
+                id: Some("managed-cache".into()),
+                name: "Managed Cache".into(),
+                worktree_dir: Some(wt_cache.to_string_lossy().into_owned()),
+                dme_path: Some("alpha.dme".into()),
+                http_port: Some(18383),
+                auto_start: Some(true),
+                no_cache: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        operator
+            .store
+            .create(CreateInstanceRequest {
+                id: Some("managed-nocache".into()),
+                name: "Managed NoCache".into(),
+                worktree_dir: Some(wt_nocache.to_string_lossy().into_owned()),
+                dme_path: Some("beta.dme".into()),
+                http_port: Some(18384),
+                auto_start: Some(true),
+                no_cache: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        operator
+            .store
+            .create(CreateInstanceRequest {
+                id: Some("external-skip".into()),
+                name: "External".into(),
+                worktree_dir: Some(wt_ext.to_string_lossy().into_owned()),
+                dme_path: Some("ext.dme".into()),
+                http_port: Some(18385),
+                auto_start: Some(true),
+                external_managed: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let self_updater = Arc::new(SelfUpdater::new(crate::self_update::SelfUpdateConfig {
+            reboot_exe: Some(studio_link.join("dmrun")),
+            ..Default::default()
+        }));
+        let updater = PlatformUpdater::new(
+            PlatformUpdateConfig {
+                channel: UpdateChannel::Main,
+                manifest_urls: vec![format!("http://{addr}/manifest.json")],
+                poll_interval_secs: 0,
+                auto_apply_web_client: false,
+                auto_apply_engine: true,
+                client_dir: None,
+                client_verify_url: None,
+                releases_dir: Some(releases_dir.clone()),
+                game_active_link: Some(game_link.clone()),
+                studio_active_link: Some(studio_link.clone()),
+                keep_releases: 3,
+                auth_token: None,
+                platform_override: Some("linux-x86_64".to_string()),
+            },
+            data_dir,
+            Arc::clone(&operator),
+            Arc::clone(&self_updater),
+            shutdown,
+            false,
+        );
+
+        let res = updater.apply_now(ApplyTarget::Engine).unwrap();
+        assert!(res.ok, "apply failed: {}", res.message);
+        assert!(res.engine_updated);
+
+        // Both links flipped to v2, *-previous points to v1, and SelfUpdater sees verified v2.
+        let v2_game = fs::canonicalize(&game_link).unwrap();
+        let v2_studio = fs::canonicalize(&studio_link).unwrap();
+        assert_eq!(v2_game, v2_studio);
+        assert_ne!(v2_game, fs::canonicalize(&v1_dir).unwrap());
+        assert_eq!(
+            fs::canonicalize(previous_link_path(&game_link)).unwrap(),
+            fs::canonicalize(&v1_dir).unwrap()
+        );
+        assert!(self_updater.check_staged_now());
+
+        let live_mapping = crate::live_mapping::LiveMappingManager::new();
+        let worlds = crate::preview::Worlds::default();
+        let busy = self_updater.busy_reasons(&operator, &live_mapping, &worlds, false);
+        assert!(
+            !busy.contains(&"staged_engine_unverified"),
+            "verified engine must not be marked unverified: {busy:?}"
+        );
+
+        // Confirm both managed instances ran prewarm (no_cache got DMRUN_CACHE=1 + temp dir),
+        // while external_managed was skipped!
+        let trace = fs::read_to_string(&trace_log).unwrap();
+        assert!(trace.contains("alpha.dme"), "trace: {trace}");
+        assert!(
+            trace.lines().any(|l| l.contains("beta.dme")
+                && l.contains("cache=1")
+                && l.contains("dmrun-prewarm-gate-")),
+            "expected no_cache instance to run compile check with temp DMRUN_CACHE_DIR: {trace}"
+        );
+        assert!(!trace.contains("ext.dme"), "external instance should be skipped: {trace}");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv_thread.join();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_old_releases_always_protects_last_known_good_engine() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("data");
+        let releases_dir = root.path().join("releases");
+        let active_dir = root.path().join("active");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&releases_dir).unwrap();
+        fs::create_dir_all(&active_dir).unwrap();
+
+        let mut dirs = Vec::new();
+        for idx in 1..=6u64 {
+            let d = releases_dir.join(format!("studio-rel-{idx}"));
+            fs::create_dir_all(&d).unwrap();
+            let bin = d.join("dmrun");
+            fs::write(&bin, format!("#!/bin/sh\necho 'usage: dmrun rel-{idx}'\n")).unwrap();
+            ensure_executable_mode(&bin).unwrap();
+            let marker = ManagedReleaseMarker {
+                id: format!("rel-{idx}"),
+                commit: format!("{idx:040x}"),
+                version: format!("0.1.{idx}"),
+                sha256: format!("{idx:064x}"),
+                staged_at_ms: idx * 10_000,
+            };
+            write_json_atomic(&d.join(MANAGED_MARKER_FILENAME), &marker).unwrap();
+            dirs.push(d);
+        }
+
+        let game_link = active_dir.join("game-active");
+        atomic_write_symlink(&previous_link_path(&game_link), &dirs[4]).unwrap(); // rel-5
+        atomic_write_symlink(&game_link, &dirs[5]).unwrap(); // rel-6
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let operator = OperatorManager::new(
+            data_dir.clone(),
+            Some(game_link.join("dmrun")),
+            Arc::clone(&shutdown),
+            false,
+        )
+        .unwrap();
+        let self_updater = Arc::new(SelfUpdater::new(crate::self_update::SelfUpdateConfig::default()));
+        let updater = PlatformUpdater::new(
+            PlatformUpdateConfig {
+                channel: UpdateChannel::Main,
+                releases_dir: Some(releases_dir.clone()),
+                game_active_link: Some(game_link.clone()),
+                keep_releases: 2,
+                ..Default::default()
+            },
+            data_dir.clone(),
+            Arc::clone(&operator),
+            Arc::clone(&self_updater),
+            Arc::clone(&shutdown),
+            false,
+        );
+
+        // Record the OLDEST release (rel-1) as Last-Known-Good.
+        let lkg_bin = dirs[0].join("dmrun");
+        let lkg_sha = sha256_file(&lkg_bin).unwrap();
+        updater.record_healthy_engine(
+            "tianguan",
+            &EngineBinaryInfo {
+                path: lkg_bin,
+                sha256: lkg_sha.clone(),
+            },
+        );
+        assert!(updater.last_known_good_engine().is_some());
+
+        // Prune with keep_releases=2: rel-5 & rel-6 kept (newest 2 + active/prev),
+        // rel-2, rel-3, rel-4 MUST be pruned, and rel-1 (LKG) MUST SURVIVE!
+        updater.prune_old_releases(&releases_dir).unwrap();
+        assert!(dirs[0].is_dir(), "last_known_good_engine rel-1 must NEVER be pruned");
+        assert!(!dirs[1].exists(), "unprotected rel-2 should be pruned");
+        assert!(!dirs[2].exists(), "unprotected rel-3 should be pruned");
+        assert!(!dirs[3].exists(), "unprotected rel-4 should be pruned");
+        assert!(dirs[4].is_dir(), "previous rel-5 should be kept");
+        assert!(dirs[5].is_dir(), "active rel-6 should be kept");
+
+        // Verify persistence across cold reload of PlatformUpdater.
+        let updater_reloaded = PlatformUpdater::new(
+            PlatformUpdateConfig {
+                channel: UpdateChannel::Main,
+                releases_dir: Some(releases_dir),
+                game_active_link: Some(game_link),
+                keep_releases: 2,
+                ..Default::default()
+            },
+            data_dir,
+            operator,
+            self_updater,
+            shutdown,
+            false,
+        );
+        let lkg = updater_reloaded
+            .last_known_good_engine()
+            .expect("LKG must persist across restart");
+        assert_eq!(lkg.sha256, lkg_sha);
+        assert_eq!(lkg.id.as_deref(), Some("rel-1"));
+        assert_eq!(
+            updater_reloaded.status_json()["targets"]["engine"]["last_known_good"]["sha256"]
+                .as_str(),
+            Some(lkg_sha.as_str())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cold_start_crash_limit_auto_rolls_back_to_last_known_good_without_looping() {
+        use crate::operator::store::CreateInstanceRequest;
+
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("data");
+        let releases_dir = root.path().join("releases");
+        let active_dir = root.path().join("active");
+        let worktree = root.path().join("game-repo");
+        let pid_marker = root.path().join("v1-running.pid");
+        for d in [&data_dir, &releases_dir, &active_dir, &worktree] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(worktree.join("tgstation.dme"), "// test dme\n").unwrap();
+
+        // Bind an ephemeral HTTP port for the instance's health/ready/status probes.
+        let mock_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let inst_port = mock_listener.local_addr().unwrap().port();
+        drop(mock_listener);
+
+        // v1 (good LKG release): passes `--help` and `prewarm`, and on `run` writes its PID
+        // to `pid_marker` and serves HTTP health/ready/status via our helper thread until SIGTERM.
+        let v1_dir = releases_dir.join("studio-v1-good");
+        fs::create_dir_all(&v1_dir).unwrap();
+        let v1_script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo 'usage: dmrun run'; exit 0; fi\nif [ \"$1\" = \"prewarm\" ]; then exit 0; fi\necho $$ > '{marker}'\ntrap 'rm -f \"{marker}\"; exit 0' TERM INT\nwhile true; do sleep 1; done\n",
+            marker = pid_marker.display()
+        );
+        fs::write(v1_dir.join("dmrun"), v1_script).unwrap();
+        ensure_executable_mode(&v1_dir.join("dmrun")).unwrap();
+        let v1_archive_sha = "1".repeat(64);
+        write_json_atomic(
+            &v1_dir.join(MANAGED_MARKER_FILENAME),
+            &ManagedReleaseMarker {
+                id: "20261224-goodv1".into(),
+                commit: "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111".into(),
+                version: "0.1.68+aaaa111".into(),
+                sha256: v1_archive_sha.clone(),
+                staged_at_ms: 1000,
+            },
+        )
+        .unwrap();
+
+        // v2 (broken release): passes `--help`, but ALWAYS crashes immediately on `run`!
+        let v2_dir = releases_dir.join("studio-v2-broken");
+        fs::create_dir_all(&v2_dir).unwrap();
+        let v2_script = b"#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo 'usage: dmrun run'; exit 0; fi\nif [ \"$1\" = \"prewarm\" ]; then exit 0; fi\necho 'fatal startup parse crash in v2' >&2\nexit 1\n";
+        fs::write(v2_dir.join("dmrun"), v2_script).unwrap();
+        ensure_executable_mode(&v2_dir.join("dmrun")).unwrap();
+        let v2_archive_sha = "2".repeat(64);
+        write_json_atomic(
+            &v2_dir.join(MANAGED_MARKER_FILENAME),
+            &ManagedReleaseMarker {
+                id: "20261225-badv2".into(),
+                commit: "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222".into(),
+                version: "0.1.69+bbbb222".into(),
+                sha256: v2_archive_sha.clone(),
+                staged_at_ms: 2000,
+            },
+        )
+        .unwrap();
+
+        let game_link = active_dir.join("game-active");
+        let studio_link = active_dir.join("studio-active");
+        atomic_write_symlink(&game_link, &v1_dir).unwrap();
+        atomic_write_symlink(&studio_link, &v1_dir).unwrap();
+
+        // Phase 1: Boot instance on v1, confirm `ready: true` via telemetry poll -> records LKG!
+        let shutdown1 = Arc::new(AtomicBool::new(false));
+        let op1 = OperatorManager::new(
+            data_dir.clone(),
+            Some(game_link.join("dmrun")),
+            Arc::clone(&shutdown1),
+            false,
+        )
+        .unwrap();
+        op1.store
+            .create(CreateInstanceRequest {
+                id: Some("game-lkg".into()),
+                name: "Game LKG".into(),
+                worktree_dir: Some(worktree.to_string_lossy().into_owned()),
+                dme_path: Some("tgstation.dme".into()),
+                http_port: Some(inst_port),
+                bind_addr: Some("127.0.0.1".into()),
+                auto_start: Some(true),
+                auto_restart: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let su1 = Arc::new(SelfUpdater::new(crate::self_update::SelfUpdateConfig {
+            reboot_exe: Some(studio_link.join("dmrun")),
+            ..Default::default()
+        }));
+        let pu1 = PlatformUpdater::new(
+            PlatformUpdateConfig {
+                channel: UpdateChannel::Main,
+                releases_dir: Some(releases_dir.clone()),
+                game_active_link: Some(game_link.clone()),
+                studio_active_link: Some(studio_link.clone()),
+                ..Default::default()
+            },
+            data_dir.clone(),
+            Arc::clone(&op1),
+            Arc::clone(&su1),
+            Arc::clone(&shutdown1),
+            false,
+        );
+
+        // Start v1 and bind mock telemetry responder ONLY after v1 starts (so check_unmanaged passes!).
+        let _pid1 = op1.supervisor.start("game-lkg").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pid_marker.is_file() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(pid_marker.is_file(), "v1 child failed to write pid marker");
+
+        let probe_stop = Arc::new(AtomicBool::new(false));
+        let probe_stop_t = Arc::clone(&probe_stop);
+        let marker_clone = pid_marker.clone();
+        let probe_srv = tiny_http::Server::http(format!("127.0.0.1:{inst_port}")).unwrap();
+        let probe_thread = thread::spawn(move || {
+            while !probe_stop_t.load(Ordering::Relaxed) {
+                let Ok(Some(req)) = probe_srv.recv_timeout(Duration::from_millis(40)) else {
+                    continue;
+                };
+                let pid_num: u64 = fs::read_to_string(&marker_clone)
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or(0);
+                if pid_num == 0 {
+                    let _ = req.respond(tiny_http::Response::empty(503));
+                    continue;
+                }
+                let body = match req.url() {
+                    "/healthz" => json!({"status":"ok","pid":pid_num,"boot":1000}).to_string(),
+                    "/readyz" => json!({"ready":true,"phase":"ready","players":0,"tick":10}).to_string(),
+                    "/status" => json!({"players":0,"boot":1000}).to_string(),
+                    _ => "{}".to_string(),
+                };
+                let _ = req.respond(tiny_http::Response::from_string(body));
+            }
+        });
+
+        op1.supervisor.poll_telemetry_tick();
+        let lkg = pu1
+            .last_known_good_engine()
+            .expect("reaching ready: true must record last_known_good_engine");
+        assert_eq!(
+            fs::canonicalize(&lkg.release_dir).unwrap(),
+            fs::canonicalize(&v1_dir).unwrap()
+        );
+        assert_eq!(lkg.id.as_deref(), Some("20261224-goodv1"));
+
+        // Stop mock telemetry server & Studio #1 cleanly to simulate cold restart onto broken v2.
+        probe_stop.store(true, Ordering::Relaxed);
+        probe_thread.join().unwrap();
+        op1.shutdown_and_join();
+        drop(pu1);
+        drop(op1);
+        let _ = fs::remove_file(&pid_marker);
+
+        // Phase 2: Point both game & studio links at broken v2 and cold-start Studio #2!
+        atomic_flip_release_link(&game_link, &v2_dir).unwrap();
+        atomic_flip_release_link(&studio_link, &v2_dir).unwrap();
+
+        let reopen_operator = |bin: PathBuf, sd: Arc<AtomicBool>| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match OperatorManager::new(data_dir.clone(), Some(bin.clone()), Arc::clone(&sd), false) {
+                    Ok(op) => return op,
+                    Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(40)),
+                    Err(e) => panic!("failed to reopen OperatorManager on cold start: {e:#}"),
+                }
+            }
+        };
+
+        let shutdown2 = Arc::new(AtomicBool::new(false));
+        let op2 = reopen_operator(game_link.join("dmrun"), Arc::clone(&shutdown2));
+        let su2 = Arc::new(SelfUpdater::new(crate::self_update::SelfUpdateConfig {
+            reboot_exe: Some(studio_link.join("dmrun")),
+            ..Default::default()
+        }));
+        let pu2 = PlatformUpdater::new(
+            PlatformUpdateConfig {
+                channel: UpdateChannel::Main,
+                releases_dir: Some(releases_dir.clone()),
+                game_active_link: Some(game_link.clone()),
+                studio_active_link: Some(studio_link.clone()),
+                ..Default::default()
+            },
+            data_dir.clone(),
+            Arc::clone(&op2),
+            Arc::clone(&su2),
+            Arc::clone(&shutdown2),
+            false,
+        );
+
+        // Cold-start auto_start instance on broken v2!
+        op2.supervisor.start_auto_start_instances();
+
+        // Wait for 4 startup crashes (~6s) -> crash-limit triggers automatic LKG rollback ->
+        // v1 starts up and writes pid_marker!
+        let rb_deadline = Instant::now() + Duration::from_secs(20);
+        while !pid_marker.is_file() && Instant::now() < rb_deadline {
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            pid_marker.is_file(),
+            "expected cold-start crash limit to auto-rollback and bring game-lkg back up on v1! state={:?}",
+            op2.store.get("game-lkg").map(|r| r.runtime)
+        );
+        assert!(op2.supervisor.is_running("game-lkg"));
+
+        // Verify symlinks, Supervisor dmrun_bin, blacklist, deployment metadata, and logs!
+        assert_eq!(
+            fs::canonicalize(&game_link).unwrap(),
+            fs::canonicalize(&v1_dir).unwrap(),
+            "game_active_link must roll back to LKG"
+        );
+        assert_eq!(
+            fs::canonicalize(&studio_link).unwrap(),
+            fs::canonicalize(&v1_dir).unwrap(),
+            "studio_active_link on same broken release must also roll back to LKG"
+        );
+        assert_eq!(
+            fs::canonicalize(op2.dmrun_bin().unwrap()).unwrap(),
+            fs::canonicalize(v1_dir.join("dmrun")).unwrap()
+        );
+        assert_eq!(
+            pu2.status_json()["targets"]["engine"]["failed_sha256"].as_str(),
+            Some(v2_archive_sha.as_str()),
+            "broken v2 archive sha256 must be blacklisted in failed_engine_sha256"
+        );
+        let rec = op2.store.get("game-lkg").unwrap();
+        assert_eq!(rec.runtime.deployment.rollback_count, 1);
+        assert_eq!(rec.runtime.deployment.phase, "rolled_back");
+        assert_eq!(
+            rec.runtime.deployment.last_failure.as_deref(),
+            Some("engine_boot_rollback")
+        );
+        let logs = op2.supervisor.log_hub("game-lkg").snapshot(80, 0);
+        assert!(
+            logs.iter().any(|l| l.text.contains("[studio][rollback]")),
+            "expected [studio][rollback] entry in studio logs: {logs:?}"
+        );
+
+        op2.shutdown_and_join();
+        drop(pu2);
+        drop(op2);
+
+        // Phase 3: Non-looping guarantee — if LKG itself crashes on boot, it stops cleanly at
+        // `restart_limit` without infinite-looping or incrementing rollback_count!
+        let _ = fs::remove_file(&pid_marker);
+        let v1_crashing = b"#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo 'usage: dmrun run'; exit 0; fi\nif [ \"$1\" = \"prewarm\" ]; then exit 0; fi\nexit 1\n";
+        fs::write(v1_dir.join("dmrun"), v1_crashing).unwrap();
+        ensure_executable_mode(&v1_dir.join("dmrun")).unwrap();
+        let v1_new_sha = sha256_file(&v1_dir.join("dmrun")).unwrap();
+
+        let shutdown3 = Arc::new(AtomicBool::new(false));
+        let op3 = reopen_operator(game_link.join("dmrun"), Arc::clone(&shutdown3));
+        let su3 = Arc::new(SelfUpdater::new(crate::self_update::SelfUpdateConfig::default()));
+        let pu3 = PlatformUpdater::new(
+            PlatformUpdateConfig {
+                channel: UpdateChannel::Main,
+                releases_dir: Some(releases_dir),
+                game_active_link: Some(game_link),
+                studio_active_link: Some(studio_link),
+                ..Default::default()
+            },
+            data_dir,
+            Arc::clone(&op3),
+            su3,
+            Arc::clone(&shutdown3),
+            false,
+        );
+        // Point LKG to the updated v1 hash so broken == LKG.
+        pu3.record_healthy_engine(
+            "game-lkg",
+            &EngineBinaryInfo {
+                path: v1_dir.join("dmrun"),
+                sha256: v1_new_sha,
+            },
+        );
+        let rb_count_before = op3.store.get("game-lkg").unwrap().runtime.deployment.rollback_count;
+        op3.supervisor.start_auto_start_instances();
+
+        let stop_deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let cur = op3.store.get("game-lkg").unwrap();
+            if cur.runtime.deployment.blocked.as_deref() == Some("restart_limit")
+                && !op3.supervisor.is_running("game-lkg")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < stop_deadline,
+                "expected non-looping stop at restart_limit, got {:?}",
+                cur.runtime
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+        let final_rec = op3.store.get("game-lkg").unwrap();
+        assert_eq!(final_rec.runtime.deployment.rollback_count, rb_count_before);
+        assert_eq!(
+            final_rec.runtime.deployment.blocked.as_deref(),
+            Some("restart_limit")
+        );
+        op3.shutdown_and_join();
     }
 }

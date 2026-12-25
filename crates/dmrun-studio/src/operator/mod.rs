@@ -228,14 +228,184 @@ impl OperatorManager {
         });
 
         if enable_background_loops {
-            let mgr_bg = Arc::clone(&mgr);
-            let handle = thread::Builder::new()
-                .name("studio-operator-bg".to_string())
-                .spawn(move || mgr_bg.background_loop())?;
-            *mgr.scheduler_thread.lock().unwrap() = Some(handle);
+            mgr.start_background_loops()?;
         }
 
         Ok(mgr)
+    }
+
+    /// Start the background telemetry & auto-pull scheduler thread if not already running.
+    pub fn start_background_loops(self: &Arc<Self>) -> anyhow::Result<()> {
+        let mut slot = self.scheduler_thread.lock().unwrap();
+        if slot.is_some() {
+            return Ok(());
+        }
+        let mgr_bg = Arc::clone(self);
+        let handle = thread::Builder::new()
+            .name("studio-operator-bg".to_string())
+            .spawn(move || mgr_bg.background_loop())?;
+        *slot = Some(handle);
+        Ok(())
+    }
+
+    pub fn set_lkg_hook(&self, hook: Arc<dyn supervisor::EngineLkgHook>) {
+        self.supervisor.set_lkg_hook(hook);
+    }
+
+    fn instance_has_dme_on_disk(&self, config: &store::InstanceConfig) -> bool {
+        let worktree = self.store.resolve_worktree_dir(config);
+        if !worktree.is_dir() {
+            return false;
+        }
+        supervisor::resolve_dme_arg(&worktree, &config.dme_path).is_file()
+    }
+
+    /// Pre-flip engine compile gate: validates `staged_bin` via `dmrun prewarm` against every
+    /// managed (non-`external_managed`) instance whose worktree + DME exist on disk and which is
+    /// currently running or configured with `auto_start: true`.
+    ///
+    /// Does not mutate any live worktree or disturb any running world. Only marks `staged_bin`
+    /// verified if ALL eligible managed instances pass.
+    pub fn validate_engine_binary_pre_flip(
+        &self,
+        staged_bin: &Path,
+        release_id: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        let staged_sha = Supervisor::pin_binary_sha256(staged_bin)?;
+        let mut checked = Vec::new();
+        for rec in self.store.list_records() {
+            let id = rec.config.id.clone();
+            if rec.config.external_managed {
+                continue;
+            }
+            if !rec.config.auto_start && !self.supervisor.is_running(&id) {
+                continue;
+            }
+            if !self.instance_has_dme_on_disk(&rec.config) {
+                continue;
+            }
+            let lock = self.supervisor.deployment_lock(&id);
+            let _guard = lock.lock().unwrap();
+            let Some(current) = self.store.get(&id) else {
+                continue;
+            };
+            if current.config.external_managed
+                || (!current.config.auto_start && !self.supervisor.is_running(&id))
+                || !self.instance_has_dme_on_disk(&current.config)
+            {
+                continue;
+            }
+            self.supervisor.validate_engine_binary_for_instance_locked(
+                &id,
+                staged_bin,
+                release_id,
+                None,
+            )?;
+            checked.push(id);
+        }
+        self.supervisor.record_verified_engine_binary(&staged_sha);
+        Ok(checked)
+    }
+
+    /// Defense-in-depth check used by `SelfUpdater::busy_reasons()`:
+    /// blocks automatic Studio self-replacement when a staged Studio/Game engine binary has not
+    /// been verified against managed instances or when any managed instance failed prewarm
+    /// against the staged binary.
+    pub fn has_unverified_staged_engine(
+        &self,
+        staged_studio_sha: Option<&str>,
+        game_bin_sha: Option<&str>,
+    ) -> bool {
+        let managed: Vec<_> = self
+            .store
+            .list_records()
+            .into_iter()
+            .filter(|r| !r.config.external_managed)
+            .collect();
+        if managed.is_empty() {
+            return false;
+        }
+
+        // 1. Explicit `prewarm_failed` on any managed instance matching the staged binary.
+        for rec in &managed {
+            let d = &rec.runtime.deployment;
+            let blocked_prewarm = d.blocked.as_deref() == Some("prewarm_failed");
+            let last_prewarm = d.last_failure.as_deref() == Some("prewarm_failed");
+            if !blocked_prewarm && !last_prewarm {
+                continue;
+            }
+            if let Some(failed_sha) = d.failed_prewarm_sha256.as_deref() {
+                if staged_studio_sha.is_some_and(|s| s.eq_ignore_ascii_case(failed_sha))
+                    || game_bin_sha.is_some_and(|g| g.eq_ignore_ascii_case(failed_sha))
+                {
+                    return true;
+                }
+            }
+            if let Some(s) = staged_studio_sha {
+                if !self.supervisor.is_engine_binary_verified_for_instance(rec, s) {
+                    return true;
+                }
+            }
+            if let Some(g) = game_bin_sha {
+                if blocked_prewarm
+                    && !self.supervisor.is_engine_binary_verified_for_instance(rec, g)
+                {
+                    return true;
+                }
+                if last_prewarm
+                    && d.failed_prewarm_sha256.is_none()
+                    && d.phase == "failed"
+                    && !self.supervisor.is_engine_binary_verified_for_instance(rec, g)
+                {
+                    return true;
+                }
+            }
+            if staged_studio_sha.is_none()
+                && game_bin_sha.is_none()
+                && (blocked_prewarm || (last_prewarm && d.phase == "failed"))
+            {
+                return true;
+            }
+        }
+
+        // 2. Manually flipped `studio_active_link` without compile-gate/prewarm verification.
+        let protected_instances: Vec<_> = managed
+            .iter()
+            .filter(|rec| {
+                self.supervisor.is_running(&rec.config.id)
+                    || (rec.config.auto_start && self.instance_has_dme_on_disk(&rec.config))
+            })
+            .collect();
+        if let Some(staged_sha) = staged_studio_sha {
+            if !protected_instances.is_empty()
+                && !self.supervisor.is_engine_binary_verified_globally(staged_sha)
+            {
+                let all_verified = protected_instances.iter().all(|rec| {
+                    self.supervisor
+                        .is_engine_binary_verified_for_instance(rec, staged_sha)
+                });
+                if !all_verified {
+                    return true;
+                }
+            }
+        }
+
+        // 3. Manually flipped `game_active_link` relative to a running managed child.
+        if let Some(game_sha) = game_bin_sha {
+            for rec in &managed {
+                if let Some(running_sha) = self.supervisor.running_binary_sha256(&rec.config.id) {
+                    if !running_sha.eq_ignore_ascii_case(game_sha)
+                        && !self
+                            .supervisor
+                            .is_engine_binary_verified_for_instance(rec, game_sha)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        false
     }
 
     pub fn shutdown_and_join(&self) {

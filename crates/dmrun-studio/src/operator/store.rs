@@ -226,6 +226,7 @@ pub struct DeploymentStatus {
     pub candidate_commit: Option<String>,
     pub base_commit: Option<String>,
     pub candidate_sha256: Option<String>,
+    pub failed_prewarm_sha256: Option<String>,
     pub active_sha256: Option<String>,
     pub previous_sha256: Option<String>,
     pub last_success_ms: Option<u64>,

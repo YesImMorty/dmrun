@@ -10,12 +10,14 @@
 //! of Studio's PID, so Studio can replace itself in < 1s with zero player disruption.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::live_mapping::LiveMappingManager;
 use crate::operator::OperatorManager;
@@ -37,7 +39,7 @@ pub struct SelfUpdateConfig {
     pub reboot_exit_code: Option<i32>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct BinaryFingerprint {
     canonical: PathBuf,
     len: u64,
@@ -120,6 +122,7 @@ struct WatcherState {
     seen_boots: HashMap<String, u64>,
     round_swap_pending: bool,
     restart_reason: Option<String>,
+    sha_cache: HashMap<BinaryFingerprint, String>,
 }
 
 pub(crate) struct SelfUpdater {
@@ -170,6 +173,7 @@ impl SelfUpdater {
                 seen_boots: HashMap::new(),
                 round_swap_pending: false,
                 restart_reason: None,
+                sha_cache: HashMap::new(),
             }),
         }
     }
@@ -232,6 +236,51 @@ impl SelfUpdater {
         pending
     }
 
+    fn cached_sha256(&self, path: &Path) -> Option<String> {
+        let fp = BinaryFingerprint::capture(path)?;
+        {
+            let st = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = st.sha_cache.get(&fp) {
+                return Some(hit.clone());
+            }
+        }
+        let mut f = std::fs::File::open(&fp.canonical).ok()?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = f.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let digest = format!("{:x}", hasher.finalize());
+        let mut st = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+        if st.sha_cache.len() >= 16 {
+            st.sha_cache.clear();
+        }
+        st.sha_cache.insert(fp, digest.clone());
+        Some(digest)
+    }
+
+    fn has_unverified_staged_engine(&self, operator: &OperatorManager) -> bool {
+        let staged_studio_sha = if self.compute_staged_pending() {
+            self.target_exe
+                .as_deref()
+                .and_then(|p| self.cached_sha256(p))
+        } else {
+            None
+        };
+        let game_bin_sha = operator
+            .dmrun_bin()
+            .as_deref()
+            .and_then(|p| self.cached_sha256(p));
+        operator.has_unverified_staged_engine(
+            staged_studio_sha.as_deref(),
+            game_bin_sha.as_deref(),
+        )
+    }
+
     pub(crate) fn busy_reasons(
         &self,
         operator: &OperatorManager,
@@ -245,6 +294,9 @@ impl SelfUpdater {
         }
         if operator.has_active_deployment_job() {
             reasons.push("deployment_job_active");
+        }
+        if self.has_unverified_staged_engine(operator) {
+            reasons.push("staged_engine_unverified");
         }
         if live_mapping.is_active() {
             reasons.push("live_mapping_active");
@@ -488,5 +540,178 @@ mod tests {
         fs::write(&staged, b"brand-new-binary").unwrap();
         fs::rename(&staged, &target).unwrap();
         assert!(updater2.check_staged_now());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocks_round_swap_and_idle_when_staged_engine_unverified_or_prewarm_failed() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        use crate::operator::store::{CreateInstanceRequest, LiveTelemetry};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let wt = dir.path().join("worktree");
+        let v1_dir = dir.path().join("v1");
+        let v2_dir = dir.path().join("v2");
+        for d in [&data_dir, &wt, &v1_dir, &v2_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(wt.join("tgstation.dme"), "// dme\n").unwrap();
+
+        let v1_bin = v1_dir.join("dmrun");
+        let v2_bin = v2_dir.join("dmrun");
+        fs::write(&v1_bin, b"#!/bin/sh\necho 'usage: dmrun v1'\n").unwrap();
+        fs::write(&v2_bin, b"#!/bin/sh\nif [ \"$1\" = \"prewarm\" ]; then exit 0; fi\necho 'usage: dmrun v2'\n").unwrap();
+        fs::set_permissions(&v1_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&v2_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let studio_link = dir.path().join("studio-active");
+        std::os::unix::fs::symlink(&v1_dir, &studio_link).unwrap();
+        let target_exe = studio_link.join("dmrun");
+        let fp1 = BinaryFingerprint::capture(&target_exe).unwrap();
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let operator = OperatorManager::new(
+            data_dir,
+            Some(v1_bin.clone()),
+            shutdown,
+            false,
+        )
+        .unwrap();
+        operator
+            .store
+            .create(CreateInstanceRequest {
+                id: Some("managed-game".into()),
+                name: "Managed Game".into(),
+                worktree_dir: Some(wt.to_string_lossy().into_owned()),
+                dme_path: Some("tgstation.dme".into()),
+                http_port: Some(18390),
+                auto_start: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        operator
+            .store
+            .mutate_record("managed-game", false, |r| {
+                r.runtime.telemetry = Some(LiveTelemetry {
+                    online: true,
+                    ready: true,
+                    phase: "ready".into(),
+                    players: 0,
+                    tick: 10,
+                    boot: 1000,
+                    sampled_at_ms: crate::now_ms(),
+                    raw_status: Some(json!({"boot": 1000, "players": 0})),
+                    ..Default::default()
+                });
+            })
+            .unwrap();
+
+        let live_mapping = LiveMappingManager::new();
+        let worlds = Worlds::default();
+
+        // Start SelfUpdater pointing at studio_link/dmrun (initially v1).
+        let self_updater = SelfUpdater::with_target_and_fp(
+            SelfUpdateConfig {
+                reboot_exe: Some(target_exe.clone()),
+                auto_restart_idle_secs: 0,
+                auto_restart_on_round_swap: true,
+                reboot_exit_code: Some(75),
+            },
+            Some(target_exe),
+            Some(fp1),
+        );
+        // Observe initial boot epoch 1000.
+        self_updater.poll_tick(&operator, &live_mapping, &worlds, false);
+        assert!(!self_updater.restart_requested());
+
+        // 1. Operator manually flips studio_active_link to UNVERIFIED v2 (bypassing compile gate)!
+        let tmp_link = dir.path().join("studio-active.new");
+        std::os::unix::fs::symlink(&v2_dir, &tmp_link).unwrap();
+        fs::rename(&tmp_link, &studio_link).unwrap();
+        assert!(self_updater.check_staged_now());
+
+        let busy = self_updater.busy_reasons(&operator, &live_mapping, &worlds, false);
+        assert!(
+            busy.contains(&"staged_engine_unverified"),
+            "manual unverified symlink flip must block self-replace: {busy:?}"
+        );
+
+        // Advance boot epoch 1000 -> 2000 (simulating round swap!).
+        operator
+            .store
+            .mutate_record("managed-game", false, |r| {
+                let t = r.runtime.telemetry.as_mut().unwrap();
+                t.boot = 2000;
+                t.raw_status = Some(json!({"boot": 2000, "players": 0}));
+            })
+            .unwrap();
+        self_updater.poll_tick(&operator, &live_mapping, &worlds, false);
+        assert!(
+            !self_updater.restart_requested(),
+            "SelfUpdater must REFUSE round-swap replacement when staged engine is unverified"
+        );
+
+        // 2. Even if an instance explicitly has `prewarm_failed`, SelfUpdater stays blocked
+        // for both round_swap AND idle auto-restart!
+        operator
+            .store
+            .mutate_record("managed-game", false, |r| {
+                r.runtime
+                    .deployment
+                    .transition("failed", Some("prewarm_failed"));
+            })
+            .unwrap();
+        let busy_pf = self_updater.busy_reasons(&operator, &live_mapping, &worlds, false);
+        assert!(
+            busy_pf.contains(&"staged_engine_unverified"),
+            "prewarm_failed must report staged_engine_unverified: {busy_pf:?}"
+        );
+        self_updater.poll_tick(&operator, &live_mapping, &worlds, false);
+        assert!(!self_updater.restart_requested());
+
+        // Also check idle auto-restart is blocked by staged_engine_unverified.
+        let idle_updater = SelfUpdater::with_target_and_fp(
+            SelfUpdateConfig {
+                reboot_exe: Some(studio_link.join("dmrun")),
+                auto_restart_idle_secs: 1,
+                auto_restart_on_round_swap: false,
+                reboot_exit_code: Some(75),
+            },
+            Some(studio_link.join("dmrun")),
+            Some(BinaryFingerprint::capture(&v1_bin).unwrap()),
+        );
+        assert!(idle_updater.check_staged_now());
+        std::thread::sleep(Duration::from_millis(1100));
+        idle_updater.poll_tick(&operator, &live_mapping, &worlds, false);
+        assert!(
+            !idle_updater.restart_requested(),
+            "SelfUpdater must REFUSE idle replacement when staged engine is unverified"
+        );
+
+        // 3. Once pre-flip compile gate verifies v2 and prewarm failure is cleared,
+        // `staged_engine_unverified` clears and round-swap self-replacement arms cleanly!
+        operator
+            .store
+            .mutate_record("managed-game", false, |r| {
+                r.runtime.deployment.transition("active", None);
+                r.runtime.deployment.last_failure = None;
+            })
+            .unwrap();
+        operator
+            .validate_engine_binary_pre_flip(&v2_bin, "v2")
+            .unwrap();
+        let busy_ok = self_updater.busy_reasons(&operator, &live_mapping, &worlds, false);
+        assert!(
+            !busy_ok.contains(&"staged_engine_unverified"),
+            "verified engine should clear staged_engine_unverified: {busy_ok:?}"
+        );
+        self_updater.poll_tick(&operator, &live_mapping, &worlds, false);
+        assert!(
+            self_updater.restart_requested(),
+            "SelfUpdater should arm round_swap once staged engine is verified"
+        );
+        assert_eq!(self_updater.restart_reason().as_deref(), Some("round_swap"));
     }
 }
