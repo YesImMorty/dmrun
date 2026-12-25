@@ -55,7 +55,8 @@ impl Vm {
             "fexists" => match a.first() {
                 Some(value @ (Value::Text(_) | Value::Resource(ResourceFile::Filesystem(_)))) => {
                     let p = path_of(self, value);
-                    let path = std::path::Path::new(&p);
+                    let resolved = self.resolve_prompt_fs_path(&p);
+                    let path = resolved.as_path();
                     crate::standby::opened(path);
                     if self.standby_mode && crate::standby::overlay_active() {
                         let exists = match crate::standby::overlay_read_path(path) {
@@ -93,13 +94,15 @@ impl Vm {
             }
             "fcopy" => {
                 let source = self.icon_var_value(arg(a, 0));
-                let (from, to) = (path_of(self, &source), path_of(self, &arg(a, 1)));
+                let (from_raw, to) = (path_of(self, &source), path_of(self, &arg(a, 1)));
+                let from_resolved = self.resolve_prompt_fs_path(&from_raw);
+                let from = from_resolved.as_path();
                 if self.standby_mode && crate::standby::overlay_active() {
                     self.snapshot_file_icons(&to);
                     let src_read = if matches!(&source, Value::Resource(ResourceFile::Cached(_))) {
                         None
                     } else {
-                        Some(crate::standby::overlay_read_path(std::path::Path::new(&from)))
+                        Some(crate::standby::overlay_read_path(from))
                     };
                     let staged = crate::standby::overlay_write_path(std::path::Path::new(&to))
                         .unwrap_or_else(|| crate::standby::abort_standby(&format!("fcopy outside sandbox: {to}")));
@@ -114,7 +117,7 @@ impl Vm {
                             crate::standby::OverlayRead::Overlay(src) => {
                                 if src == staged { Ok(()) } else { std::fs::copy(&src, &staged).map(|_| ()) }
                             }
-                            crate::standby::OverlayRead::Real => std::fs::copy(&from, &staged).map(|_| ()),
+                            crate::standby::OverlayRead::Real => std::fs::copy(from, &staged).map(|_| ()),
                         },
                     };
                     let copied = result.is_ok();
@@ -124,7 +127,7 @@ impl Vm {
                     return Ok(Some(Value::bool(copied)));
                 }
                 if !matches!(&source, Value::Resource(ResourceFile::Cached(_))) {
-                    self.ext.sf.io_flush_path(std::path::Path::new(&from));
+                    self.ext.sf.io_flush_path(from);
                 }
                 self.ext.sf.io_before_overwrite(std::path::Path::new(&to));
                 if let Some(parent) = std::path::Path::new(&to).parent() {
@@ -134,10 +137,10 @@ impl Vm {
                 let result = match &source {
                     Value::Resource(file @ ResourceFile::Cached(_)) => self.read_resource(file)
                         .and_then(|bytes| std::fs::write(&to, bytes)),
-                    _ => std::fs::copy(&from, &to).map(|_| ()),
+                    _ => std::fs::copy(from, &to).map(|_| ()),
                 };
                 // DreamDaemon opens/truncates the destination even for an absent source.
-                if result.is_err() && std::fs::metadata(&from).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                if result.is_err() && std::fs::metadata(from).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
                     if std::fs::File::create(&to).is_ok() { crate::icons::invalidate(&to); }
                 }
                 let copied = result.is_ok();

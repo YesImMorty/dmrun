@@ -5088,6 +5088,8 @@ mod workspace_tests {
             labels: vec!["Yes".into(), "No".into()],
             cancelable: false,
             default: Some("stay".into()),
+            upload_token: None,
+            max_bytes: None,
         });
         let mut actions = vec![];
         let mut frame = |events| {

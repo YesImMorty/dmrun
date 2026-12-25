@@ -1009,6 +1009,14 @@ body:is(.splitting, .floating-drag, .map-dragging) iframe { pointer-events: none
   color: var(--fg);
 }
 .modal-box textarea { min-height: 96px; padding: 8px 10px; height: auto; resize: vertical; }
+.modal-box input.modal-file { height: auto; padding: 6px 10px; cursor: pointer; }
+.modal-file-hint { font-size: 12px; }
+.modal-file-status { font-size: 12px; min-height: 0; color: var(--muted); }
+.modal-file-status:empty { display: none; }
+.modal-file-status[data-state="error"] { color: var(--danger, #f87171); }
+.modal-color-row { display: flex; align-items: center; gap: 10px; }
+.modal-box input.modal-color-picker { width: 48px; min-width: 48px; height: 36px; padding: 3px; cursor: pointer; }
+.modal-box input.modal-color-hex { flex: 1; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .modal-buttons { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 .modal-choices { min-height: 0; overflow-y: auto; }
 .modal-box .modal-list { min-height: 0; min-width: 0; width: 100%; height: auto; padding: 4px; overflow: auto; }

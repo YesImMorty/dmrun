@@ -302,6 +302,8 @@ export type ServerMsg =
       labels?: string[];
       cancelable?: boolean;
       default: string | null;
+      upload_token?: string;
+      max_bytes?: number;
     };
 
 // ── DMRB v1 Binary View Protocol Decoder ─────────────────────────────────────

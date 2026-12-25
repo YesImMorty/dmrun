@@ -33,6 +33,8 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PROMPT_UPLOAD_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PROMPT_UPLOAD_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_UPSTREAM_ASSET_BYTES: usize = 64 * 1024 * 1024;
 const MAX_MEMORY_ASSETS_BYTES: usize = 32 * 1024 * 1024;
 /// Bounded concurrency for background NTFS/Defender disk-cache writes so WebView2
@@ -1944,14 +1946,27 @@ async fn handle_connection(mut stream: TcpStream, shared: Arc<BridgeShared>) {
             .get("content-length")
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(0);
-        if content_len > MAX_HTTP_BODY_BYTES {
+        let max_body_bytes = if req.path == "/api/prompt-upload" {
+            MAX_PROMPT_UPLOAD_BODY_BYTES
+        } else {
+            MAX_HTTP_BODY_BYTES
+        };
+        if content_len > max_body_bytes {
+            let (ct, body): (&str, &[u8]) = if req.path == "/api/prompt-upload" {
+                (
+                    "application/json; charset=utf-8",
+                    br#"{"ok":false,"error":"file exceeds maximum allowed size"}"#,
+                )
+            } else {
+                ("text/plain; charset=utf-8", b"Request body exceeds limit")
+            };
             let _ = write_http_response(
                 &mut stream,
                 413,
                 "Payload Too Large",
-                "text/plain; charset=utf-8",
-                &[],
-                b"Request body exceeds limit",
+                ct,
+                &[("Cache-Control", "no-store")],
+                body,
                 false,
             )
             .await;
@@ -2234,6 +2249,9 @@ async fn dispatch_http_request(
         "/api/storage" => {
             return handle_storage_api(stream, req, shared, keep_alive).await;
         }
+        "/api/prompt-upload" => {
+            return handle_prompt_upload_api(stream, req, shared, keep_alive).await;
+        }
         _ => {}
     }
 
@@ -2294,6 +2312,126 @@ async fn handle_hero_station_request(
     )
     .await
     .is_ok()
+}
+
+async fn handle_prompt_upload_api(
+    stream: &mut TcpStream,
+    req: ParsedHttpRequest,
+    shared: &Arc<BridgeShared>,
+    keep_alive: bool,
+) -> bool {
+    if !req.method.eq_ignore_ascii_case("POST") {
+        return write_http_response(
+            stream,
+            405,
+            "Method Not Allowed",
+            "application/json; charset=utf-8",
+            &[("Allow", "POST, OPTIONS"), ("Cache-Control", "no-store")],
+            br#"{"ok":false,"error":"method not allowed"}"#,
+            keep_alive,
+        )
+        .await
+        .is_ok();
+    }
+
+    let Some(base) = shared.remote_server_url.read().clone() else {
+        return write_http_response(
+            stream,
+            503,
+            "Service Unavailable",
+            "application/json; charset=utf-8",
+            &[("Cache-Control", "no-store")],
+            br#"{"ok":false,"error":"not connected to game server"}"#,
+            keep_alive,
+        )
+        .await
+        .is_ok();
+    };
+
+    // Strip the loopback UI bridge token (`dmrun_tok`) before forwarding upstream.
+    let forwarded_query = strip_query_param(&req.query, AUTH_COOKIE_NAME);
+    let forwarded_target = if forwarded_query.is_empty() {
+        req.path.clone()
+    } else {
+        format!("{}?{forwarded_query}", req.path)
+    };
+    let upstream_url = build_upstream_proxy_url(&base, &forwarded_target);
+    let req_content_type = req
+        .headers
+        .get("content-type")
+        .cloned()
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let req_body = req.body;
+    let agent = shared.http_agent.clone();
+
+    let forward_res = tokio::task::spawn_blocking(move || -> Result<(u16, String, Vec<u8>), String> {
+        use std::io::Read;
+
+        let resp_res = agent
+            .post(&upstream_url)
+            .timeout(Duration::from_secs(60))
+            .set("Content-Type", &req_content_type)
+            .send_bytes(&req_body);
+
+        let (status, resp) = match resp_res {
+            Ok(r) => (r.status(), r),
+            Err(ureq::Error::Status(code, r)) => (code, r),
+            Err(ureq::Error::Transport(t)) => return Err(t.to_string()),
+        };
+        let content_type = resp
+            .header("Content-Type")
+            .map(str::to_owned)
+            .unwrap_or_else(|| "application/json; charset=utf-8".to_string());
+        let mut body = Vec::new();
+        resp.into_reader()
+            .take(MAX_PROMPT_UPLOAD_RESPONSE_BYTES as u64)
+            .read_to_end(&mut body)
+            .map_err(|e| e.to_string())?;
+        Ok((status, content_type, body))
+    })
+    .await;
+
+    match forward_res {
+        Ok(Ok((status, content_type, body))) => write_http_response(
+            stream,
+            status,
+            http_reason_phrase(status),
+            &content_type,
+            &[
+                ("Cache-Control", "no-store"),
+                ("X-Content-Type-Options", "nosniff"),
+            ],
+            &body,
+            keep_alive,
+        )
+        .await
+        .is_ok(),
+        Ok(Err(e)) => {
+            tracing::debug!("UiBridge prompt upload upstream error: {e}");
+            write_http_response(
+                stream,
+                502,
+                "Bad Gateway",
+                "application/json; charset=utf-8",
+                &[("Cache-Control", "no-store")],
+                br#"{"ok":false,"error":"upstream upload failed"}"#,
+                keep_alive,
+            )
+            .await
+            .is_ok()
+        }
+        Err(_) => write_http_response(
+            stream,
+            500,
+            "Internal Server Error",
+            "application/json; charset=utf-8",
+            &[("Cache-Control", "no-store")],
+            br#"{"ok":false,"error":"upload worker cancelled"}"#,
+            keep_alive,
+        )
+        .await
+        .is_ok(),
+    }
 }
 
 async fn handle_storage_api(
@@ -4153,6 +4291,7 @@ pub fn guess_content_type(path: &str) -> &'static str {
         "ogg" | "oga" => "audio/ogg",
         "wav" => "audio/wav",
         "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
         "txt" | "log" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
@@ -6175,6 +6314,175 @@ mod tests {
             "background disk writes exceeded semaphore limit: {}",
             bridge.shared.test_max_concurrent_disk_writes.load(Ordering::SeqCst)
         );
+
+        bridge.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prompt_upload_proxy_enforces_auth_forwards_raw_body_and_strips_bridge_token() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let root = temp_test_dir("prompt-upload-proxy");
+        let received = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+        let received_srv = Arc::clone(&received);
+
+        let mock_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_port = mock_listener.local_addr().unwrap().port();
+        mock_listener.set_nonblocking(true).unwrap();
+        rt.spawn(async move {
+            let listener = TcpListener::from_std(mock_listener).unwrap();
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let rec = Arc::clone(&received_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let Ok(Some(end)) = read_http_headers(&mut s, &mut buf).await else {
+                        return;
+                    };
+                    let Some(req) = parse_http_head(&buf[..end]) else {
+                        return;
+                    };
+                    let content_len = req
+                        .headers
+                        .get("content-length")
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let mut body = buf.split_off(end);
+                    while body.len() < content_len {
+                        let mut tmp = [0u8; 4096];
+                        let Ok(n) = s.read(&mut tmp).await else { return };
+                        if n == 0 { break; }
+                        body.extend_from_slice(&tmp[..n]);
+                    }
+                    body.truncate(content_len);
+                    rec.lock().push((req.raw_target.clone(), body.clone()));
+
+                    if req.query.contains("oversize=1") {
+                        let _ = write_http_response(
+                            &mut s,
+                            413,
+                            "Payload Too Large",
+                            "application/json",
+                            &[],
+                            br#"{"ok":false,"error":"file exceeds maximum allowed size"}"#,
+                            false,
+                        )
+                        .await;
+                    } else {
+                        let resp = format!(r#"{{"ok":true,"name":"clip.ogg","size":{}}}"#, body.len());
+                        let _ = write_http_response(
+                            &mut s,
+                            200,
+                            "OK",
+                            "application/json",
+                            &[],
+                            resp.as_bytes(),
+                            false,
+                        )
+                        .await;
+                    }
+                });
+            }
+        });
+
+        let bridge = UiBridgeServer::start(
+            rt.handle(),
+            UiBridgeConfig {
+                shell_bundle_dir: None,
+                cache_dir: Some(root.join("cache")),
+                storage_dir: Some(root.join("storage")),
+                remote_server_url: Some(format!("http://127.0.0.1:{mock_port}")),
+            },
+        )
+        .unwrap();
+
+        let agent = ureq::AgentBuilder::new().build();
+
+        // 1. Unauthenticated POST must be rejected with 403 and never reach upstream.
+        let unauth = agent
+            .post(&format!(
+                "{}/api/prompt-upload?id=42&token=tok123&name=clip.ogg",
+                bridge.base_url()
+            ))
+            .send_bytes(b"OggS-audio");
+        assert!(matches!(unauth, Err(ureq::Error::Status(403, _))));
+        assert!(received.lock().is_empty());
+
+        // 2. Non-POST method with auth returns 405.
+        let bad_method = agent
+            .get(&format!(
+                "{}/api/prompt-upload?id=42&token=tok123&name=clip.ogg",
+                bridge.base_url()
+            ))
+            .set("X-DMRun-Token", bridge.token())
+            .call();
+        assert!(matches!(bad_method, Err(ureq::Error::Status(405, _))));
+
+        // 3. Authenticated POST forwards exact raw bytes + query with `dmrun_tok` stripped.
+        let payload = b"OggS-test-binary-\x00\xff-clip";
+        let ok = agent
+            .post(&format!(
+                "{}/api/prompt-upload?id=42&token=tok123&name=clip.ogg&dmrun_tok={}",
+                bridge.base_url(),
+                bridge.token()
+            ))
+            .send_bytes(payload)
+            .unwrap();
+        assert_eq!(ok.status(), 200);
+        let ok_json: Value = ok.into_json().unwrap();
+        assert_eq!(ok_json, serde_json::json!({"ok": true, "name": "clip.ogg", "size": payload.len()}));
+        {
+            let guard = received.lock();
+            assert_eq!(guard.len(), 1);
+            assert_eq!(guard[0].0, "/api/prompt-upload?id=42&token=tok123&name=clip.ogg");
+            assert!(!guard[0].0.contains(bridge.token()));
+            assert_eq!(guard[0].1, payload);
+        }
+
+        // 4. Upstream non-200 status (e.g. 413) + JSON body are passed through verbatim.
+        let err = agent
+            .post(&format!(
+                "{}/api/prompt-upload?id=42&token=tok123&name=big.ogg&oversize=1",
+                bridge.base_url()
+            ))
+            .set("X-DMRun-Token", bridge.token())
+            .send_bytes(b"big");
+        match err {
+            Err(ureq::Error::Status(413, resp)) => {
+                let err_json: Value = resp.into_json().unwrap();
+                assert_eq!(
+                    err_json,
+                    serde_json::json!({"ok": false, "error": "file exceeds maximum allowed size"})
+                );
+            }
+            other => panic!("expected 413 passthrough, got: {other:?}"),
+        }
+
+        // 5. PromptMsg JSON decoder preserves upload_token and max_bytes.
+        let parsed = crate::protocol::ServerPacket::from_value(serde_json::json!({
+            "t": "prompt",
+            "id": 99,
+            "kind": "sound",
+            "message": "Pick sound",
+            "title": "Sound",
+            "choices": [],
+            "labels": [],
+            "cancelable": true,
+            "default": null,
+            "upload_token": "deadbeef",
+            "max_bytes": 16777216,
+        }));
+        match parsed {
+            crate::protocol::ServerPacket::Prompt(p) => {
+                assert_eq!(p.id, 99);
+                assert_eq!(p.kind, "sound");
+                assert_eq!(p.upload_token.as_deref(), Some("deadbeef"));
+                assert_eq!(p.max_bytes, Some(16_777_216));
+            }
+            other => panic!("expected Prompt packet, got {other:?}"),
+        }
 
         bridge.shutdown();
         let _ = std::fs::remove_dir_all(&root);

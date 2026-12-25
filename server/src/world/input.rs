@@ -1124,15 +1124,31 @@ impl Vm {
                 // Accept the first valid reply from the connection that owns the prompt.
                 let id = msg["id"].as_u64().unwrap_or(0);
                 if let Some(prompt) = self.prompts.get_mut(&id).filter(|prompt| prompt.client == client && prompt.answer.is_none()) {
-                    match msg.get("value") {
-                        Some(serde_json::Value::Null) if prompt.cancelable => prompt.answer = Some(Value::Null),
-                        Some(serde_json::Value::String(value)) => {
-                            let answer: String = value.chars().take(4096).collect();
-                            if prompt.choices.is_empty() || prompt.choices.contains(&answer) {
-                                prompt.answer = Some(Value::str(&answer));
+                    if let Some(expected_token) = prompt.upload_token.as_deref() {
+                        match msg.get("value") {
+                            Some(serde_json::Value::Null) if prompt.cancelable => {
+                                prompt.answer = Some(Value::Null);
                             }
+                            Some(serde_json::Value::String(tok)) => {
+                                if crate::prompt_upload::tokens_eq(expected_token, tok) {
+                                    if let Some(rel_path) = crate::prompt_upload::take_uploaded(id, tok) {
+                                        prompt.answer = Some(Value::Resource(ResourceFile::Filesystem(rel_path.into())));
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
+                    } else {
+                        match msg.get("value") {
+                            Some(serde_json::Value::Null) if prompt.cancelable => prompt.answer = Some(Value::Null),
+                            Some(serde_json::Value::String(value)) => {
+                                let answer: String = value.chars().take(4096).collect();
+                                if prompt.choices.is_empty() || prompt.choices.contains(&answer) {
+                                    prompt.answer = Some(Value::str(&answer));
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 return;
@@ -2308,7 +2324,7 @@ world/maxz = 1
         let owner = vm.connect(&Login { key: "Tester".into(), locale: "en".into(), token: String::new(), cid: String::new(), address: "127.0.0.1".into(), view_delta: false }, crate::net::WsOut::from_native_channel(tx.clone()));
         let other = vm.connect(&Login { key: "Other".into(), locale: "en".into(), token: String::new(), cid: String::new(), address: "127.0.0.1".into(), view_delta: false }, crate::net::WsOut::from_native_channel(tx));
         for (id, cancelable) in [(42, true), (43, false)] {
-            vm.prompts.insert(id, PromptState { client: owner, choices: vec!["".into(), "One".into()], cancelable, answer: None });
+            vm.prompts.insert(id, PromptState { client: owner, choices: vec!["".into(), "One".into()], cancelable, upload_token: None, answer: None });
         }
         let reply = |vm: &mut Vm, client, id, value| {
             vm.handle_input(client, &json!({"t":"prompt_reply","id":id,"value":value}).to_string());
@@ -3575,5 +3591,212 @@ world/maxz = 1
         assert_eq!(vm.format_inspect_value(&vm.override_ref(["mob", "kid", "mv"].into_iter()).unwrap()), "/mob/kid/mv");
         assert_eq!(vm.format_inspect_value(&vm.declared_proc_ref(None, "g")), "/proc/g");
         assert_eq!(vm.format_inspect_value(&vm.override_ref(["g"].into_iter()).unwrap()), "/g");
+    }
+
+    #[test]
+    fn input_as_sound_file_icon_and_color_enforces_tokens_and_works_in_bytecode_and_ast() {
+        let dmi_bytes = include_bytes!("../../../tests/native/equipment.dmi");
+        for vm_enabled in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let dme = root.path().join("prompt_uploads.dme");
+            let copy_dst = root.path().join("copied_sound.ogg").to_string_lossy().replace('\\', "/");
+            std::fs::write(
+                &dme,
+                format!(
+                    r##"
+/world
+    maxx = 1
+    maxy = 1
+    maxz = 1
+    mob = /mob/player
+/mob/player
+    var/sound_report = ""
+    var/file_report = ""
+    var/cancel_report = ""
+    var/icon_report = ""
+    var/bad_icon_report = ""
+    var/color_report = ""
+    proc/ask_sound()
+        var/f = input(src, "Pick a sound", "Sound Upload") as sound|null
+        if(!f)
+            sound_report = "null"
+            return
+        var/copied = fcopy(f, "{copy_dst}")
+        src << sound(f)
+        sound_report = "isfile=[isfile(f)]|fexists=[fexists(f)]|len=[length(f)]|txt=[file2text(f)]|copied=[copied]"
+    proc/ask_file()
+        var/f = input(src, "Pick a file", "File Upload") as file|null
+        if(!f)
+            file_report = "null"
+            return
+        file_report = "isfile=[isfile(f)]|fexists=[fexists(f)]|len=[length(f)]|txt=[file2text(f)]"
+    proc/ask_cancel()
+        var/f = input(src, "Cancel me", "Cancel") as file|null
+        cancel_report = isnull(f) ? "null" : "got"
+    proc/ask_icon()
+        var/icon/I = input(src, "Pick an icon", "Icon Upload") as icon|null
+        if(!I)
+            icon_report = "null"
+            return
+        icon_report = "isicon=[isicon(I)]|istype=[istype(I, /icon)]|w=[I.Width()]|h=[I.Height()]|states=[length(icon_states(I))]"
+    proc/ask_bad_icon()
+        var/I = input(src, "Pick corrupt icon", "Bad Icon") as icon|null
+        bad_icon_report = isnull(I) ? "null" : "not-null"
+    proc/ask_color()
+        var/c = input(src, "Pick color", "Color", "#112233") as color|null
+        color_report = isnull(c) ? "null" : c
+"##
+                ),
+            )
+            .unwrap();
+
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, root.path().to_path_buf(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            vm.boot(&[]).unwrap();
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let client = vm.connect(
+                &Login {
+                    key: "Tester".into(),
+                    locale: "en".into(),
+                    token: String::new(),
+                    cid: String::new(),
+                    address: "127.0.0.1".into(),
+                    view_delta: false,
+                },
+                crate::net::WsOut::from_channel(tx),
+            );
+            let mob = vm.client_mob(client).unwrap();
+            let drain_json = || -> Vec<serde_json::Value> {
+                rx.try_iter()
+                    .filter_map(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                    .collect()
+            };
+            let _ = drain_json();
+
+            // 1. input() as sound|null — rejects forged paths & wrong tokens, accepts valid upload.
+            let _ = vm.run_task(move |vm| vm.call_proc(Value::Ref(mob), "ask_sound", vec![], Value::Ref(mob)));
+            let prompt_msg = drain_json()
+                .into_iter()
+                .find(|m| m["t"] == "prompt")
+                .expect("sound prompt sent");
+            assert_eq!(prompt_msg["kind"], "sound");
+            assert_eq!(prompt_msg["cancelable"], true);
+            let sound_id = prompt_msg["id"].as_u64().unwrap();
+            let sound_tok = prompt_msg["upload_token"].as_str().unwrap().to_string();
+            assert_eq!(sound_tok.len(), 64);
+            assert!(prompt_msg["max_bytes"].as_u64().unwrap() >= crate::prompt_upload::MIN_MAX_BYTES as u64);
+
+            // Forged path, wrong token, and valid token BEFORE HTTP upload must ALL be ignored!
+            vm.handle_input(client, &json!({"t": "prompt_reply", "id": sound_id, "value": "/etc/passwd"}).to_string());
+            vm.handle_input(client, &json!({"t": "prompt_reply", "id": sound_id, "value": "config/dbconfig.txt"}).to_string());
+            vm.handle_input(client, &json!({"t": "prompt_reply", "id": sound_id, "value": "0".repeat(64)}).to_string());
+            vm.handle_input(client, &json!({"t": "prompt_reply", "id": sound_id, "value": sound_tok}).to_string());
+            assert!(vm.prompts[&sound_id].answer.is_none());
+
+            // Upload audio bytes and submit the token.
+            let audio_payload = b"OggS-hello-sound";
+            crate::prompt_upload::store_upload(root.path(), sound_id, &sound_tok, "jingle.ogg", audio_payload).unwrap();
+            vm.handle_input(client, &json!({"t": "prompt_reply", "id": sound_id, "value": sound_tok}).to_string());
+            vm.tick();
+            vm.tick();
+            let sound_report = vm.get_var(&Value::Ref(mob), "sound_report").unwrap();
+            assert_eq!(
+                vm.flat(&sound_report).as_ref(),
+                format!("isfile=1|fexists=1|len={}|txt=OggS-hello-sound|copied=1", audio_payload.len())
+            );
+            assert_eq!(std::fs::read(root.path().join("copied_sound.ogg")).unwrap(), audio_payload);
+            let sound_cue = drain_json()
+                .into_iter()
+                .find(|m| m["t"] == "sound")
+                .expect("sound cue emitted");
+            let cue_file = sound_cue["file"].as_str().unwrap();
+            assert!(cue_file.starts_with("tmp/dmrun-prompt/"), "{cue_file}");
+            assert!(cue_file.ends_with("/jingle.ogg"), "{cue_file}");
+
+            // 2. input() as file|null — returns Value::Resource readable by file2text/length/fexists.
+            let _ = vm.run_task(move |vm| vm.call_proc(Value::Ref(mob), "ask_file", vec![], Value::Ref(mob)));
+            let prompt_msg = drain_json().into_iter().find(|m| m["t"] == "prompt").unwrap();
+            assert_eq!(prompt_msg["kind"], "file");
+            let file_id = prompt_msg["id"].as_u64().unwrap();
+            let file_tok = prompt_msg["upload_token"].as_str().unwrap().to_string();
+            crate::prompt_upload::store_upload(root.path(), file_id, &file_tok, "readme.txt", b"dmrun-file").unwrap();
+            vm.handle_input(client, &json!({"t": "prompt_reply", "id": file_id, "value": file_tok}).to_string());
+            vm.tick();
+            vm.tick();
+            let file_report = vm.get_var(&Value::Ref(mob), "file_report").unwrap();
+            assert_eq!(vm.flat(&file_report).as_ref(), "isfile=1|fexists=1|len=10|txt=dmrun-file");
+
+            // 3. Cancelling after upload returns null and removes the unused uploaded file.
+            let _ = vm.run_task(move |vm| vm.call_proc(Value::Ref(mob), "ask_cancel", vec![], Value::Ref(mob)));
+            let prompt_msg = drain_json().into_iter().find(|m| m["t"] == "prompt").unwrap();
+            let cancel_id = prompt_msg["id"].as_u64().unwrap();
+            let cancel_tok = prompt_msg["upload_token"].as_str().unwrap().to_string();
+            crate::prompt_upload::store_upload(root.path(), cancel_id, &cancel_tok, "unused.bin", b"temp").unwrap();
+            let prompt_dir = root.path().join("tmp/dmrun-prompt");
+            let before_files: usize = walk_file_count(&prompt_dir);
+            vm.handle_input(client, &json!({"t": "prompt_reply", "id": cancel_id, "value": null}).to_string());
+            vm.tick();
+            vm.tick();
+            let cancel_report = vm.get_var(&Value::Ref(mob), "cancel_report").unwrap();
+            assert_eq!(vm.flat(&cancel_report).as_ref(), "null");
+            assert_eq!(walk_file_count(&prompt_dir), before_files - 1);
+
+            // 4. input() as icon|null with valid DMI returns a working /icon datum.
+            let _ = vm.run_task(move |vm| vm.call_proc(Value::Ref(mob), "ask_icon", vec![], Value::Ref(mob)));
+            let prompt_msg = drain_json().into_iter().find(|m| m["t"] == "prompt").unwrap();
+            assert_eq!(prompt_msg["kind"], "icon");
+            let icon_id = prompt_msg["id"].as_u64().unwrap();
+            let icon_tok = prompt_msg["upload_token"].as_str().unwrap().to_string();
+            crate::prompt_upload::store_upload(root.path(), icon_id, &icon_tok, "sprite.dmi", dmi_bytes).unwrap();
+            vm.handle_input(client, &json!({"t": "prompt_reply", "id": icon_id, "value": icon_tok}).to_string());
+            vm.tick();
+            vm.tick();
+            let icon_report = vm.get_var(&Value::Ref(mob), "icon_report").unwrap();
+            let icon_report_str = vm.flat(&icon_report).to_string();
+            assert!(icon_report_str.starts_with("isicon=1|istype=1|w=32|h=32|states="), "{icon_report_str}");
+            assert!(!icon_report_str.ends_with("states=0"), "{icon_report_str}");
+
+            // 5. input() as icon|null with corrupt bytes safely returns null instead of crashing.
+            let _ = vm.run_task(move |vm| vm.call_proc(Value::Ref(mob), "ask_bad_icon", vec![], Value::Ref(mob)));
+            let prompt_msg = drain_json().into_iter().find(|m| m["t"] == "prompt").unwrap();
+            let bad_id = prompt_msg["id"].as_u64().unwrap();
+            let bad_tok = prompt_msg["upload_token"].as_str().unwrap().to_string();
+            crate::prompt_upload::store_upload(root.path(), bad_id, &bad_tok, "broken.png", b"not-a-png").unwrap();
+            vm.handle_input(client, &json!({"t": "prompt_reply", "id": bad_id, "value": bad_tok}).to_string());
+            vm.tick();
+            vm.tick();
+            let bad_report = vm.get_var(&Value::Ref(mob), "bad_icon_report").unwrap();
+            assert_eq!(vm.flat(&bad_report).as_ref(), "null");
+
+            // 6. input() as color|null emits kind="color" with no upload_token and returns the hex string.
+            let _ = vm.run_task(move |vm| vm.call_proc(Value::Ref(mob), "ask_color", vec![], Value::Ref(mob)));
+            let prompt_msg = drain_json().into_iter().find(|m| m["t"] == "prompt").unwrap();
+            assert_eq!(prompt_msg["kind"], "color");
+            assert_eq!(prompt_msg["default"], "#112233");
+            assert!(prompt_msg.get("upload_token").is_none());
+            let color_id = prompt_msg["id"].as_u64().unwrap();
+            vm.handle_input(client, &json!({"t": "prompt_reply", "id": color_id, "value": "#44aa88"}).to_string());
+            vm.tick();
+            vm.tick();
+            let color_report = vm.get_var(&Value::Ref(mob), "color_report").unwrap();
+            assert_eq!(vm.flat(&color_report).as_ref(), "#44aa88");
+        }
+    }
+
+    fn walk_file_count(dir: &std::path::Path) -> usize {
+        let mut count = 0;
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    count += walk_file_count(&path);
+                } else if path.is_file() {
+                    count += 1;
+                }
+            }
+        }
+        count
     }
 }

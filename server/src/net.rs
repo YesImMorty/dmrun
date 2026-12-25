@@ -980,7 +980,7 @@ fn raw_rgba(path: &Path) -> anyhow::Result<Vec<u8>> {
 pub(crate) fn is_media(path: &Path) -> bool {
     const MEDIA: &[&str] = &[
         "dmi", "png", "jpg", "jpeg", "gif", "bmp",
-        "ogg", "wav", "mp3", "mid", "midi",
+        "ogg", "wav", "mp3", "flac", "mid", "midi",
         // BYOND tracker music: ProTracker, FastTracker II, Scream Tracker 3,
         // Impulse Tracker, and OXM (XM with Ogg Vorbis samples).
         "mod", "xm", "s3m", "it", "oxm",
@@ -1178,6 +1178,7 @@ fn content_type(name: &str) -> &'static str {
         "ogg" => "audio/ogg",
         "wav" => "audio/wav",
         "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
         "mid" | "midi" => "audio/midi",
         "mod" => "audio/x-mod",
         "xm" | "oxm" => "audio/x-xm",

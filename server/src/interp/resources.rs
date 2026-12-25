@@ -284,12 +284,28 @@ impl Vm {
         Ok(Some((file, entry.native_allowed)))
     }
 
+    /// Resolve a runtime filesystem resource path, falling back to `self.rsc_root`
+    /// for uploaded prompt files when the process CWD differs from `rsc_root` (e.g. tests).
+    pub(crate) fn resolve_prompt_fs_path(&self, rel: &str) -> PathBuf {
+        let p = Path::new(rel);
+        if p.exists()
+            || p.is_absolute()
+            || !rel.starts_with(crate::prompt_upload::PROMPT_UPLOAD_PREFIX)
+            || self.rsc_root.as_os_str().is_empty()
+        {
+            p.to_path_buf()
+        } else {
+            self.rsc_root.join(p)
+        }
+    }
+
     pub(crate) fn read_resource(&self, resource: &ResourceFile) -> io::Result<Vec<u8>> {
         if let Some((file, _)) = self.compiled_browser_resource(resource)? {
             return file.read_vec(usize::MAX);
         }
         let normalized = resource.normalized();
-        let path = Path::new(normalized.as_ref());
+        let resolved = self.resolve_prompt_fs_path(normalized.as_ref());
+        let path = resolved.as_path();
         crate::standby::opened(path);
         if self.standby_mode && crate::standby::overlay_active() {
             return match crate::standby::overlay_read_path(path) {
@@ -312,7 +328,8 @@ impl Vm {
             return file.read_vec(max);
         }
         let normalized = resource.normalized();
-        let path = Path::new(normalized.as_ref());
+        let resolved = self.resolve_prompt_fs_path(normalized.as_ref());
+        let path = resolved.as_path();
         crate::standby::opened(path);
         if self.standby_mode && crate::standby::overlay_active() {
             return match crate::standby::overlay_read_path(path) {
@@ -321,7 +338,7 @@ impl Vm {
                 }
                 crate::standby::OverlayRead::Overlay(staged) => CachedFile::from(staged).read_vec(max),
                 crate::standby::OverlayRead::Real => {
-                    CachedFile::from(std::path::PathBuf::from(normalized.as_ref())).read_vec(max)
+                    CachedFile::from(resolved).read_vec(max)
                 }
             };
         }
@@ -332,7 +349,7 @@ impl Vm {
             return Ok(bytes.to_vec());
         }
         self.ext.sf.io_flush_path(path);
-        CachedFile::from(std::path::PathBuf::from(normalized.as_ref())).read_vec(max)
+        CachedFile::from(resolved).read_vec(max)
     }
 
     pub(crate) fn read_resource_text(&self, resource: &ResourceFile) -> io::Result<String> {
@@ -350,7 +367,8 @@ impl Vm {
                 }
             }
         }
-        let path = Path::new(normalized.as_ref());
+        let resolved = self.resolve_prompt_fs_path(normalized.as_ref());
+        let path = resolved.as_path();
         crate::standby::opened(path);
         if self.standby_mode && crate::standby::overlay_active() {
             return match crate::standby::overlay_read_path(path) {

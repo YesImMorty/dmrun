@@ -2172,6 +2172,7 @@ pub(crate) struct PromptState {
     pub client: ObjId,
     pub choices: Vec<String>,
     pub cancelable: bool,
+    pub upload_token: Option<String>,
     /// None while waiting, Some(Null) after an explicit cancellation.
     pub answer: Option<Value>,
 }

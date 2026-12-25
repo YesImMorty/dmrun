@@ -748,11 +748,7 @@ impl Vm {
                 }
             }
             None => {
-                let kind = match spec.input_type {
-                    Some(t) if t.contains(dm::ast::InputType::NUM) => "num",
-                    Some(t) if t.contains(dm::ast::InputType::MESSAGE) => "message",
-                    _ => "text",
-                };
+                let kind = crate::natives::input_prompt_kind(spec.input_type);
                 self.prompt(&target, kind, &msg, &title, &[], default, cancelable)?
             }
         };

@@ -1997,11 +1997,7 @@ impl Vm {
                         options.into_iter().zip(labels).find(|(_, l)| **l == *chosen).map(|(o, _)| o).unwrap_or(Value::Null)
                     }
                     None => {
-                        let kind = match input_type {
-                            Some(t) if t.contains(InputType::NUM) => "num",
-                            Some(t) if t.contains(InputType::MESSAGE) => "message",
-                            _ => "text",
-                        };
+                        let kind = crate::natives::input_prompt_kind(*input_type);
                         self.prompt(&target, kind, &msg, &title, &[], default, cancelable)?
                     }
                 }

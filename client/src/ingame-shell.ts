@@ -2754,8 +2754,13 @@ export abstract class InGameShellController {
     messageEl.textContent = m.message;
     box.append(title, messageEl);
 
+    let closed = false;
+    let uploading = false;
+    let cancelBtn: HTMLButtonElement | undefined;
+
     const answer = (value: string | null) => {
-      if (!back.classList.contains('modal')) return;
+      if (closed || !back.classList.contains('modal')) return;
+      closed = true;
       back.className = 'modal-closing';
       const active = this.doc.activeElement as HTMLElement | null;
       if (active && back.contains(active)) {
@@ -2791,6 +2796,141 @@ export abstract class InGameShellController {
       });
       box.append(row);
       initialFocus = row.querySelector('button') ?? undefined;
+    } else if (m.kind === 'file' || m.kind === 'sound' || m.kind === 'icon') {
+      const maxBytes = typeof m.max_bytes === 'number' && m.max_bytes > 0 ? m.max_bytes : 16 * 1024 * 1024;
+      const input = this.doc.createElement('input');
+      input.setAttribute('type', 'file');
+      input.className = 'modal-file';
+      if (m.kind === 'sound') {
+        input.setAttribute('accept', '.ogg,.wav,.mp3,.flac,.mid,.midi,.mod,.xm,.s3m,.it,.oxm,audio/*');
+      } else if (m.kind === 'icon') {
+        input.setAttribute('accept', '.dmi,.png,.gif,.jpg,.jpeg,.bmp,image/*');
+      }
+
+      const hint = this.doc.createElement('div');
+      hint.className = 'muted modal-file-hint';
+      hint.textContent = text('promptFileMax', { size: formatByteLimit(maxBytes) });
+
+      const status = this.doc.createElement('div');
+      status.className = 'modal-file-status';
+      status.setAttribute('role', 'status');
+      status.setAttribute('aria-live', 'polite');
+
+      input.addEventListener('change', () => {
+        if (!uploading && status.dataset.state === 'error') {
+          status.dataset.state = '';
+          status.textContent = '';
+        }
+      });
+
+      const ok = this.doc.createElement('button');
+      ok.type = 'button';
+      translatedText(ok, 'confirm');
+
+      const setBusy = (busy: boolean) => {
+        uploading = busy;
+        input.disabled = busy;
+        ok.disabled = busy;
+        if (cancelBtn) cancelBtn.disabled = busy;
+      };
+
+      ok.onclick = async () => {
+        if (uploading || closed) return;
+        const file = input.files?.[0];
+        if (!file) {
+          status.dataset.state = 'error';
+          status.textContent = text('promptFileRequired');
+          return;
+        }
+        if (file.size > maxBytes) {
+          status.dataset.state = 'error';
+          status.textContent = text('promptFileTooLarge', { size: formatByteLimit(maxBytes) });
+          return;
+        }
+        setBusy(true);
+        status.dataset.state = 'busy';
+        status.textContent = text('promptFileUploading');
+        try {
+          const uploadUrl = serverPath(
+            '/api/prompt-upload?id=' + encodeURIComponent(String(m.id))
+            + '&token=' + encodeURIComponent(m.upload_token ?? '')
+            + '&name=' + encodeURIComponent(file.name),
+          );
+          const res = await fetch(uploadUrl, {
+            method: 'POST',
+            credentials: 'same-origin',
+            body: file,
+          });
+          let payload: { ok?: boolean; error?: string } | null = null;
+          try {
+            payload = await res.json();
+          } catch {
+            payload = null;
+          }
+          if (closed) return;
+          if (res.ok && payload?.ok === true) {
+            setBusy(false);
+            answer(m.upload_token ?? '');
+            return;
+          }
+          setBusy(false);
+          status.dataset.state = 'error';
+          status.textContent = text('promptFileUploadFailed', { error: payload?.error || `HTTP ${res.status}` });
+        } catch (err) {
+          if (closed) return;
+          setBusy(false);
+          status.dataset.state = 'error';
+          status.textContent = text('promptFileUploadFailed', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      };
+
+      box.append(input, hint, status);
+      actions.append(ok);
+      initialFocus = input;
+    } else if (m.kind === 'color') {
+      const initialColor = normalizeHexColor(m.default);
+      const row = this.doc.createElement('div');
+      row.className = 'modal-color-row';
+      const picker = this.doc.createElement('input');
+      picker.setAttribute('type', 'color');
+      picker.className = 'modal-color-picker';
+      picker.value = initialColor;
+      const hex = this.doc.createElement('input');
+      hex.setAttribute('type', 'text');
+      hex.className = 'modal-color-hex';
+      hex.setAttribute('maxlength', '7');
+      hex.setAttribute('spellcheck', 'false');
+      hex.value = initialColor;
+
+      const syncFromPicker = () => {
+        const norm = tryParseHexColor(picker.value);
+        if (norm) hex.value = norm;
+      };
+      picker.addEventListener('input', syncFromPicker);
+      picker.addEventListener('change', syncFromPicker);
+      hex.addEventListener('input', () => {
+        const norm = tryParseHexColor(hex.value);
+        if (norm) picker.value = norm;
+      });
+
+      const resolveColor = () => tryParseHexColor(hex.value) ?? tryParseHexColor(picker.value) ?? '#ffffff';
+      const ok = this.doc.createElement('button');
+      ok.type = 'button';
+      translatedText(ok, 'confirm');
+      ok.onclick = () => answer(resolveColor());
+      const composing = compositionGuard(hex);
+      hex.addEventListener('keydown', (e) => {
+        if (!composing(e as KeyboardEvent) && (e as KeyboardEvent).key === 'Enter') {
+          answer(resolveColor());
+        }
+      });
+
+      row.append(picker, hex);
+      box.append(row);
+      actions.append(ok);
+      initialFocus = hex;
     } else {
       const input = this.doc.createElement(m.kind === 'message' ? 'textarea' : 'input');
       if (m.kind === 'num') input.setAttribute('type', 'number');
@@ -2814,7 +2954,10 @@ export abstract class InGameShellController {
       const cancel = this.doc.createElement('button');
       cancel.type = 'button';
       translatedText(cancel, 'promptCancel');
-      cancel.onclick = () => answer(null);
+      cancel.onclick = () => {
+        if (!uploading) answer(null);
+      };
+      cancelBtn = cancel;
       actions.append(cancel);
     }
     if (actions.childElementCount) box.append(actions);
@@ -2824,7 +2967,7 @@ export abstract class InGameShellController {
 
     box.addEventListener('keydown', (e) => {
       if (isCompositionKey(e)) return;
-      if (e.key === 'Escape' && m.cancelable) {
+      if (e.key === 'Escape' && m.cancelable && !uploading) {
         e.preventDefault();
         answer(null);
         return;
@@ -3038,4 +3181,33 @@ export abstract class InGameShellController {
     return this.subMapBg.get(id) ?? sanitizeSubmapColor(this.controlProps(id)?.['background-color']);
   }
 
+}
+
+function formatByteLimit(bytes: number): string {
+  if (bytes >= 1024 * 1024) {
+    const mb = bytes / (1024 * 1024);
+    return `${Number.isInteger(mb) ? mb : mb.toFixed(1)} MB`;
+  }
+  if (bytes >= 1024) {
+    const kb = bytes / 1024;
+    return `${Number.isInteger(kb) ? kb : kb.toFixed(1)} KB`;
+  }
+  return `${bytes} B`;
+}
+
+function tryParseHexColor(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const s = raw.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(s)) return s.toLowerCase();
+  if (/^#[0-9a-fA-F]{3}$/.test(s)) {
+    const r = s[1], g = s[2], b = s[3];
+    return `#${r}${r}${g}${g}${b}${b}`.toLowerCase();
+  }
+  if (/^[0-9a-fA-F]{6}$/.test(s)) return `#${s.toLowerCase()}`;
+  if (/^#[0-9a-fA-F]{8}$/.test(s)) return s.slice(0, 7).toLowerCase();
+  return null;
+}
+
+function normalizeHexColor(raw: string | null | undefined): string {
+  return tryParseHexColor(raw) ?? '#ffffff';
 }

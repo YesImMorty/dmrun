@@ -767,6 +767,8 @@ pub struct PromptMsg {
     pub labels: Vec<String>,
     pub cancelable: bool,
     pub default: Option<String>,
+    pub upload_token: Option<String>,
+    pub max_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1245,6 +1247,11 @@ impl ServerPacket {
                         .and_then(Value::as_bool)
                         .unwrap_or(true),
                     default: v.get("default").and_then(Value::as_str).map(str::to_owned),
+                    upload_token: v
+                        .get("upload_token")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    max_bytes: v.get("max_bytes").and_then(json_as_u64),
                 })
             }
             "reboot" => Self::Reboot,

@@ -2547,3 +2547,108 @@ test('IME teardown blurs prompt/TGUI/cmd inputs before map focus, heals stuck co
   assert.ok(sent.some(m => m.t === 'map_key' && m.kind === 'down' && m.code === 'ShiftLeft'));
   assert.ok(sent.some(m => m.t === 'map_key' && m.kind === 'down' && m.code === 'ControlLeft'));
 });
+
+test('native shell sound/file/icon upload prompts and color prompt work end-to-end', async t => {
+  const { shell, sent, document, window } = createHarness(t);
+  shell.handleHostMessage({ t: 'native_mode', mode: 'ingame' });
+
+  const calls = [];
+  let failOnce = true;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    calls.push({ url, init });
+    if (failOnce) {
+      failOnce = false;
+      return new Response(JSON.stringify({ ok: false, error: 'upload rejected' }), { status: 413 });
+    }
+    return Response.json({ ok: true, name: 'theme.ogg', size: 12 });
+  });
+
+  // 1. Sound prompt uploads via /api/prompt-upload, recovers on error, and sends upload_token.
+  sent.length = 0;
+  shell.handleHostMessage({
+    t: 'prompt',
+    id: 301,
+    kind: 'sound',
+    title: 'Upload Sound',
+    message: 'Choose a sound file',
+    choices: [],
+    cancelable: true,
+    default: null,
+    upload_token: 'native-tok-301',
+    max_bytes: 4096,
+  });
+  let modal = document.querySelector('.modal');
+  let input = modal.querySelector('input[type="file"]');
+  assert.ok(input);
+  assert.ok(input.getAttribute('accept')?.includes('.ogg'));
+  const file = new window.Blob(['OggS-1234567'], { type: 'audio/ogg' });
+  Object.defineProperty(file, 'name', { value: 'theme.ogg' });
+  Object.defineProperty(input, 'files', { value: [file], configurable: true });
+
+  const [confirmBtn, cancelBtn] = modal.querySelectorAll('.modal-actions button');
+  await confirmBtn.onclick();
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].url, /\/api\/prompt-upload\?id=301&token=native-tok-301&name=theme\.ogg/);
+  assert.equal(confirmBtn.disabled, false);
+  assert.equal(cancelBtn.disabled, false);
+  assert.equal(modal.querySelector('.modal-file-status').dataset.state, 'error');
+  assert.equal(sent.filter(m => m.t === 'prompt_reply').length, 0);
+
+  await confirmBtn.onclick();
+  assert.equal(calls.length, 2);
+  assert.deepEqual(sent.find(m => m.t === 'prompt_reply'), {
+    t: 'prompt_reply',
+    id: 301,
+    value: 'native-tok-301',
+  });
+
+  // 2. Color prompt syncs picker & hex text and replies with #rrggbb.
+  sent.length = 0;
+  shell.handleHostMessage({
+    t: 'prompt',
+    id: 302,
+    kind: 'color',
+    title: 'Color',
+    message: 'Pick tint',
+    choices: [],
+    cancelable: true,
+    default: '#abcdef',
+  });
+  modal = document.querySelector('.modal');
+  const picker = modal.querySelector('input[type="color"]');
+  const hex = modal.querySelector('input.modal-color-hex');
+  assert.equal(picker.value, '#abcdef');
+  assert.equal(hex.value, '#abcdef');
+  picker.value = '#ff8800';
+  picker.dispatchEvent(new window.Event('input'));
+  assert.equal(hex.value, '#ff8800');
+  modal.querySelector('.modal-actions button').click();
+  assert.deepEqual(sent.find(m => m.t === 'prompt_reply'), {
+    t: 'prompt_reply',
+    id: 302,
+    value: '#ff8800',
+  });
+
+  // 3. Cancel on file prompt emits explicit null.
+  sent.length = 0;
+  shell.handleHostMessage({
+    t: 'prompt',
+    id: 303,
+    kind: 'file',
+    title: 'File',
+    message: 'Choose a file',
+    choices: [],
+    cancelable: true,
+    default: null,
+    upload_token: 'native-tok-303',
+    max_bytes: 4096,
+  });
+  modal = document.querySelector('.modal');
+  assert.equal(modal.querySelector('input[type="file"]').getAttribute('accept'), null);
+  modal.querySelectorAll('.modal-actions button')[1].click();
+  assert.deepEqual(sent.find(m => m.t === 'prompt_reply'), {
+    t: 'prompt_reply',
+    id: 303,
+    value: null,
+  });
+});

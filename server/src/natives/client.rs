@@ -6,12 +6,32 @@ use super::state::Flick;
 
 pub(crate) const MAX_CLIENT_PROMPTS: usize = 8;
 
+pub(crate) fn input_prompt_kind(input_type: Option<dm::ast::InputType>) -> &'static str {
+    use dm::ast::InputType;
+    match input_type {
+        Some(t) if t.contains(InputType::NUM) => "num",
+        Some(t) if t.contains(InputType::MESSAGE) => "message",
+        Some(t) if t.contains(InputType::SOUND) => "sound",
+        Some(t) if t.contains(InputType::ICON) => "icon",
+        Some(t) if t.contains(InputType::FILE) => "file",
+        Some(t) if t.contains(InputType::COLOR) => "color",
+        _ => "text",
+    }
+}
+
 impl Vm {
     pub(crate) fn client_pending_prompts(&self, client: ObjId) -> usize {
         self.prompts.values().filter(|prompt| prompt.client == client).count()
     }
 
     pub(crate) fn cancel_client_prompts(&mut self, client: ObjId) {
+        for (&id, prompt) in &self.prompts {
+            if prompt.client == client {
+                if let Some(tok) = prompt.upload_token.as_deref() {
+                    crate::prompt_upload::unregister_token(id, tok);
+                }
+            }
+        }
         self.prompts.retain(|_, prompt| prompt.client != client);
     }
 
@@ -42,16 +62,59 @@ impl Vm {
         }
         self.prompt_seq += 1;
         let id = self.prompt_seq;
-        self.prompts.insert(id, PromptState { client, choices: choices.to_vec(), cancelable, answer: None });
+        let (upload_token, max_bytes) = if matches!(kind, "file" | "sound" | "icon") {
+            let limit = crate::prompt_upload::configured_max_bytes();
+            let token = crate::prompt_upload::register(id, kind, limit);
+            (Some(token), Some(limit))
+        } else {
+            (None, None)
+        };
+        struct UploadCleanupGuard {
+            id: u64,
+            token: Option<String>,
+        }
+        impl Drop for UploadCleanupGuard {
+            fn drop(&mut self) {
+                if let Some(tok) = self.token.as_deref() {
+                    crate::prompt_upload::unregister_token(self.id, tok);
+                }
+            }
+        }
+        let _upload_guard = UploadCleanupGuard {
+            id,
+            token: upload_token.clone(),
+        };
+        self.prompts.insert(
+            id,
+            PromptState {
+                client,
+                choices: choices.to_vec(),
+                cancelable,
+                upload_token: upload_token.clone(),
+                answer: None,
+            },
+        );
         // Rendered in this player's language (rich text keeps its template).
         let (msg, title) = (self.render_for(client, message), self.render_for(client, title));
         // Choices are values the proc compares against: they stay as-is; each
         // gets a display label in the player's language.
         let labels: Vec<String> = choices.iter().map(|c| self.render_for(client, &Value::str(c))).collect();
-        self.send(
-            client,
-            serde_json::json!({ "t": "prompt", "id": id, "kind": kind, "message": msg, "title": title, "choices": choices, "labels": labels, "default": default, "cancelable": cancelable }),
-        );
+        let mut payload = serde_json::json!({
+            "t": "prompt",
+            "id": id,
+            "kind": kind,
+            "message": msg,
+            "title": title,
+            "choices": choices,
+            "labels": labels,
+            "default": default,
+            "cancelable": cancelable,
+        });
+        if let (Some(tok), Some(limit)) = (&upload_token, max_bytes) {
+            payload["upload_token"] = serde_json::Value::String(tok.clone());
+            payload["max_bytes"] = serde_json::json!(limit);
+        }
+        self.send(client, payload);
         loop {
             if !self.clients.contains_key(&client) {
                 self.prompts.remove(&id);
@@ -74,6 +137,13 @@ impl Vm {
                         .filter(|n| n.is_finite())
                         .map(Value::Num)
                         .unwrap_or(Value::Null),
+                    ("icon", Value::Resource(res)) => {
+                        if self.can_decode_icon_file(&res) {
+                            self.native_icon(&[Value::Resource(res)]).unwrap_or(Value::Null)
+                        } else {
+                            Value::Null
+                        }
+                    }
                     (_, answer) => answer,
                 }));
             }

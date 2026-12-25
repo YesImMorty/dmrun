@@ -111,6 +111,11 @@ pub fn spawn_http(bind: std::net::SocketAddr, client_dir: PathBuf, rsc_root: Pat
                 }
                 continue;
             }
+            if req_path == "/api/prompt-upload" {
+                let root = rsc_root.clone();
+                assets.submit(req, move |req| serve_prompt_upload(req, &root));
+                continue;
+            }
             if req.body_length().is_some_and(|len| len > 0)
                 || req.headers().iter().any(|h| h.field.equiv("Transfer-Encoding"))
             {
@@ -170,6 +175,191 @@ pub fn spawn_http(bind: std::net::SocketAddr, client_dir: PathBuf, rsc_root: Pat
         }
     });
     Ok(())
+}
+
+fn prompt_upload_json(
+    req: tiny_http::Request,
+    status: u16,
+    body: serde_json::Value,
+    allow_header: Option<&str>,
+) {
+    let mut response = tiny_http::Response::from_string(body.to_string())
+        .with_status_code(status)
+        .with_header(http_asset::header("Content-Type", "application/json"))
+        .with_header(http_asset::header("Cache-Control", "no-store"))
+        .with_header(http_asset::header("X-Content-Type-Options", "nosniff"))
+        .with_header(http_asset::header("Access-Control-Allow-Origin", "*"));
+    if let Some(allow) = allow_header {
+        response = response.with_header(http_asset::header("Allow", allow));
+    }
+    let _ = req.respond(response);
+}
+
+fn serve_prompt_upload(mut req: tiny_http::Request, rsc_root: &Path) {
+    match req.method() {
+        tiny_http::Method::Options => {
+            let response = empty_cors(204)
+                .with_header(http_asset::header("Allow", "POST, OPTIONS"))
+                .with_header(http_asset::header("Access-Control-Allow-Methods", "POST, OPTIONS"))
+                .with_header(http_asset::header(
+                    "Access-Control-Allow-Headers",
+                    "Content-Type, X-DMRun-Token",
+                ))
+                .with_header(http_asset::header("Cache-Control", "no-store"));
+            let _ = req.respond(response);
+        }
+        tiny_http::Method::Post => {
+            let query = req.url().split_once('?').map(|(_, q)| q).unwrap_or("");
+            let Ok(prompt_id) = query_param(query, "id").parse::<u64>() else {
+                prompt_upload_json(
+                    req,
+                    400,
+                    serde_json::json!({"ok": false, "error": "invalid prompt id"}),
+                    None,
+                );
+                return;
+            };
+            let token = query_param(query, "token");
+            let raw_name = query_param(query, "name");
+
+            let max_bytes = match crate::prompt_upload::preflight_upload(prompt_id, &token) {
+                Ok(limit) => limit,
+                Err(crate::prompt_upload::UploadError::Unauthorized) => {
+                    prompt_upload_json(
+                        req,
+                        403,
+                        serde_json::json!({"ok": false, "error": "invalid or expired upload token"}),
+                        None,
+                    );
+                    return;
+                }
+                Err(crate::prompt_upload::UploadError::Conflict) => {
+                    prompt_upload_json(
+                        req,
+                        409,
+                        serde_json::json!({"ok": false, "error": "upload already completed"}),
+                        None,
+                    );
+                    return;
+                }
+                Err(_) => {
+                    prompt_upload_json(
+                        req,
+                        400,
+                        serde_json::json!({"ok": false, "error": "invalid upload request"}),
+                        None,
+                    );
+                    return;
+                }
+            };
+
+            if let Some(len) = req.body_length() {
+                if len == 0 {
+                    prompt_upload_json(
+                        req,
+                        400,
+                        serde_json::json!({"ok": false, "error": "empty upload"}),
+                        None,
+                    );
+                    return;
+                }
+                if len > max_bytes {
+                    prompt_upload_json(
+                        req,
+                        413,
+                        serde_json::json!({"ok": false, "error": "file exceeds maximum allowed size"}),
+                        None,
+                    );
+                    return;
+                }
+            }
+
+            let initial_cap = req
+                .body_length()
+                .map(|n| n.min(max_bytes))
+                .unwrap_or(0)
+                .min(1024 * 1024);
+            let mut body = Vec::with_capacity(initial_cap);
+            if let Err(err) = req
+                .as_reader()
+                .take(max_bytes as u64 + 1)
+                .read_to_end(&mut body)
+            {
+                prompt_upload_json(
+                    req,
+                    400,
+                    serde_json::json!({"ok": false, "error": format!("failed to read upload body: {err}")}),
+                    None,
+                );
+                return;
+            }
+            if body.is_empty() {
+                prompt_upload_json(
+                    req,
+                    400,
+                    serde_json::json!({"ok": false, "error": "empty upload"}),
+                    None,
+                );
+                return;
+            }
+            if body.len() > max_bytes {
+                prompt_upload_json(
+                    req,
+                    413,
+                    serde_json::json!({"ok": false, "error": "file exceeds maximum allowed size"}),
+                    None,
+                );
+                return;
+            }
+
+            match crate::prompt_upload::store_upload(rsc_root, prompt_id, &token, &raw_name, &body) {
+                Ok(meta) => prompt_upload_json(
+                    req,
+                    200,
+                    serde_json::json!({"ok": true, "name": meta.name, "size": meta.size}),
+                    None,
+                ),
+                Err(crate::prompt_upload::UploadError::Unauthorized) => prompt_upload_json(
+                    req,
+                    403,
+                    serde_json::json!({"ok": false, "error": "invalid or expired upload token"}),
+                    None,
+                ),
+                Err(crate::prompt_upload::UploadError::Conflict) => prompt_upload_json(
+                    req,
+                    409,
+                    serde_json::json!({"ok": false, "error": "upload already completed"}),
+                    None,
+                ),
+                Err(crate::prompt_upload::UploadError::Empty) => prompt_upload_json(
+                    req,
+                    400,
+                    serde_json::json!({"ok": false, "error": "empty upload"}),
+                    None,
+                ),
+                Err(crate::prompt_upload::UploadError::TooLarge(_)) => prompt_upload_json(
+                    req,
+                    413,
+                    serde_json::json!({"ok": false, "error": "file exceeds maximum allowed size"}),
+                    None,
+                ),
+                Err(crate::prompt_upload::UploadError::Io(err)) => prompt_upload_json(
+                    req,
+                    500,
+                    serde_json::json!({"ok": false, "error": format!("failed to save upload: {err}")}),
+                    None,
+                ),
+            }
+        }
+        _ => {
+            prompt_upload_json(
+                req,
+                405,
+                serde_json::json!({"ok": false, "error": "method not allowed"}),
+                Some("POST, OPTIONS"),
+            );
+        }
+    }
 }
 
 fn cdn_game_resource(rel: &str) -> bool {
@@ -700,6 +890,128 @@ mod tests {
         let (h_js2, b_js2) = raw_get("/dist/entry.js", "identity", Some(&js_etag));
         assert!(h_js2.contains("200 OK"), "{h_js2}");
         assert_eq!(String::from_utf8(b_js2).unwrap(), entry_v2);
+
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn prompt_upload_http_route_enforces_security_limits_and_serves_uploaded_media() {
+        let root = tempfile::tempdir().unwrap();
+        let listener = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = listener.server_addr().to_ip().unwrap();
+        let root_path = root.path().to_path_buf();
+
+        let worker = thread::spawn(move || {
+            let client = ClientAssets {
+                client_dir: root_path.clone(),
+                skin: "{}".into(),
+                status: Default::default(),
+                cdn: None,
+                admin: None,
+                tile_dir: None,
+                branding: ServerBranding::default(),
+            };
+            for req in listener.incoming_requests().take(10) {
+                let req_path = req.url().split('?').next().unwrap_or("/").to_owned();
+                if req_path == "/api/prompt-upload" {
+                    serve_prompt_upload(req, &root_path);
+                    continue;
+                }
+                client.respond(req, &req_path, &root_path);
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let agent = ureq::Agent::new();
+
+        // 1. OPTIONS preflight returns 204 with CORS and Allow headers.
+        let opt = agent.request("OPTIONS", &format!("{base}/api/prompt-upload")).call().unwrap();
+        assert_eq!(opt.status(), 204);
+        assert_eq!(opt.header("Access-Control-Allow-Origin"), Some("*"));
+        assert_eq!(opt.header("Allow"), Some("POST, OPTIONS"));
+        assert_eq!(opt.header("Access-Control-Allow-Methods"), Some("POST, OPTIONS"));
+
+        // 2. Disallowed method (GET) returns 405 with Allow header.
+        let Err(ureq::Error::Status(405, get_resp)) = agent.get(&format!("{base}/api/prompt-upload")).call() else {
+            panic!("expected 405");
+        };
+        assert_eq!(get_resp.header("Allow"), Some("POST, OPTIONS"));
+
+        // Register a sound slot with minimum size cap (64 KiB) for testing.
+        let prompt_id = 777_001u64;
+        let tok = crate::prompt_upload::register(prompt_id, "sound", crate::prompt_upload::MIN_MAX_BYTES);
+
+        // 3. Wrong token is rejected with 403.
+        let Err(ureq::Error::Status(403, _)) = agent
+            .post(&format!("{base}/api/prompt-upload?id={prompt_id}&token=badtoken&name=a.flac"))
+            .send_bytes(b"fLaC-data")
+        else {
+            panic!("expected 403 for wrong token");
+        };
+
+        // 4. Empty body is rejected with 400.
+        let Err(ureq::Error::Status(400, _)) = agent
+            .post(&format!("{base}/api/prompt-upload?id={prompt_id}&token={tok}&name=a.flac"))
+            .send_bytes(&[])
+        else {
+            panic!("expected 400 for empty upload");
+        };
+
+        // 5. Oversized body (> max_bytes) is rejected with 413 without consuming the slot.
+        let oversized = vec![0x55u8; crate::prompt_upload::MIN_MAX_BYTES + 1];
+        let Err(ureq::Error::Status(413, _)) = agent
+            .post(&format!("{base}/api/prompt-upload?id={prompt_id}&token={tok}&name=big.flac"))
+            .send_bytes(&oversized)
+        else {
+            panic!("expected 413 for oversized upload");
+        };
+
+        // 6. Valid FLAC upload returns 200 JSON with sanitized name and size.
+        let flac_bytes = b"fLaC\x00\x00\x00\x22test-flac-audio";
+        let ok = agent
+            .post(&format!(
+                "{base}/api/prompt-upload?id={prompt_id}&token={tok}&name=..%2Fmusic%2FTrack%201.FLAC"
+            ))
+            .send_bytes(flac_bytes)
+            .unwrap();
+        assert_eq!(ok.status(), 200);
+        assert_eq!(ok.header("Access-Control-Allow-Origin"), Some("*"));
+        let json: serde_json::Value = serde_json::from_reader(ok.into_reader()).unwrap();
+        assert_eq!(json, serde_json::json!({"ok": true, "name": "Track 1.flac", "size": flac_bytes.len()}));
+
+        // 7. Re-uploading to the same slot returns 409 Conflict.
+        let Err(ureq::Error::Status(409, _)) = agent
+            .post(&format!("{base}/api/prompt-upload?id={prompt_id}&token={tok}&name=again.flac"))
+            .send_bytes(flac_bytes)
+        else {
+            panic!("expected 409 for duplicate upload");
+        };
+
+        // 8. Claimed path is excluded from CDN redirect and served over /rsc/ with audio/flac MIME.
+        let rel = crate::prompt_upload::take_uploaded(prompt_id, &tok).expect("uploaded rel path");
+        assert!(!cdn_game_resource(&rel));
+        let encoded_rel = rel.replace(' ', "%20");
+        let rsc = agent.get(&format!("{base}/rsc/{encoded_rel}")).call().unwrap();
+        assert_eq!(rsc.status(), 200);
+        assert_eq!(rsc.header("Content-Type"), Some("audio/flac"));
+        let mut fetched = Vec::new();
+        rsc.into_reader().read_to_end(&mut fetched).unwrap();
+        assert_eq!(fetched, flac_bytes);
+        crate::prompt_upload::unregister_token(prompt_id, &tok);
+
+        // 9 & 10. Non-media text file upload succeeds via API, but /rsc/ refuses to serve .txt!
+        let txt_id = 777_002u64;
+        let txt_tok = crate::prompt_upload::register(txt_id, "file", crate::prompt_upload::MIN_MAX_BYTES);
+        let txt_ok = agent
+            .post(&format!("{base}/api/prompt-upload?id={txt_id}&token={txt_tok}&name=secret.txt"))
+            .send_bytes(b"hello text")
+            .unwrap();
+        assert_eq!(txt_ok.status(), 200);
+        let txt_rel = crate::prompt_upload::take_uploaded(txt_id, &txt_tok).unwrap();
+        let Err(ureq::Error::Status(404, _)) = agent.get(&format!("{base}/rsc/{txt_rel}")).call() else {
+            panic!("expected 404 when requesting non-media .txt over /rsc/");
+        };
+        crate::prompt_upload::unregister_token(txt_id, &txt_tok);
 
         worker.join().unwrap();
     }

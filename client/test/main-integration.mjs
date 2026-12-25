@@ -2699,6 +2699,104 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     st.mock.timers.tick(120);
   });
 
+  await t.test('file, sound, icon, and color prompts upload via /api/prompt-upload, recover from errors, and support cancel', async st => {
+    const requests = [];
+    let nextResponse = () => Response.json({ ok: true, name: 'clip.ogg', size: 8 });
+    st.mock.method(globalThis, 'fetch', async (url, init) => {
+      requests.push({ url, init });
+      return nextResponse();
+    });
+
+    // 1. Sound prompt sets audio accept filter, retries after server error, then submits upload_token.
+    ws.receive({
+      t: 'prompt', id: 920, kind: 'sound', title: 'Sound', message: 'Pick audio',
+      choices: [], cancelable: true, default: null, upload_token: 'tok-sound-920', max_bytes: 1024,
+    });
+    let box = document.querySelector('.modal').querySelector('.modal-box');
+    let input = box.querySelector('input');
+    assert.equal(input.getAttribute('type'), 'file');
+    assert.ok(input.getAttribute('accept')?.includes('.ogg'));
+    assert.ok(input.getAttribute('accept')?.includes('.flac'));
+    let [ok, cancel] = box.querySelectorAll('button');
+    let status = box.querySelector('.modal-file-status');
+
+    // Confirming with no file selected shows an error without calling fetch.
+    await ok.onclick();
+    assert.equal(requests.length, 0);
+    assert.equal(status.dataset.state, 'error');
+
+    // Oversized file is rejected client-side without calling fetch.
+    input.files = [{ name: 'huge.ogg', size: 2048 }];
+    await ok.onclick();
+    assert.equal(requests.length, 0);
+    assert.equal(status.dataset.state, 'error');
+
+    // Failed HTTP upload re-enables controls so user can retry.
+    const fakeFile = { name: 'my clip.ogg', size: 8 };
+    input.files = [fakeFile];
+    nextResponse = () => new Response(JSON.stringify({ ok: false, error: 'temporary failure' }), { status: 500 });
+    await ok.onclick();
+    assert.equal(requests.length, 1);
+    assert.ok(requests[0].url.includes('/api/prompt-upload?id=920&token=tok-sound-920&name=my%20clip.ogg'));
+    assert.equal(requests[0].init.method, 'POST');
+    assert.equal(requests[0].init.credentials, 'same-origin');
+    assert.equal(requests[0].init.body, fakeFile);
+    assert.equal(ok.disabled, false);
+    assert.equal(input.disabled, false);
+    assert.equal(cancel.disabled, false);
+    assert.equal(status.dataset.state, 'error');
+    assert.ok(document.querySelector('.modal'));
+
+    // Retry succeeds and replies with upload_token.
+    nextResponse = () => Response.json({ ok: true, name: 'my clip.ogg', size: 8 });
+    await ok.onclick();
+    assert.equal(requests.length, 2);
+    assert.deepEqual(ws.sent.at(-1), { t: 'prompt_reply', id: 920, value: 'tok-sound-920' });
+    assert.equal(document.querySelector('.modal'), null);
+    await new Promise(r => setTimeout(r, 130));
+
+    // 2. Icon prompt sets image/.dmi accept filter; file prompt omits accept and supports cancel.
+    ws.receive({
+      t: 'prompt', id: 921, kind: 'icon', title: 'Icon', message: 'Pick icon',
+      choices: [], cancelable: true, default: null, upload_token: 'tok-icon-921', max_bytes: 1024,
+    });
+    box = document.querySelector('.modal').querySelector('.modal-box');
+    input = box.querySelector('input');
+    assert.ok(input.getAttribute('accept')?.includes('.dmi'));
+    assert.ok(input.getAttribute('accept')?.includes('.png'));
+    box.querySelectorAll('button')[1].onclick();
+    assert.deepEqual(ws.sent.at(-1), { t: 'prompt_reply', id: 921, value: null });
+    await new Promise(r => setTimeout(r, 130));
+
+    ws.receive({
+      t: 'prompt', id: 922, kind: 'file', title: 'File', message: 'Pick any file',
+      choices: [], cancelable: true, default: null, upload_token: 'tok-file-922', max_bytes: 1024,
+    });
+    box = document.querySelector('.modal').querySelector('.modal-box');
+    input = box.querySelector('input');
+    assert.equal(input.getAttribute('accept'), null);
+    box.querySelectorAll('button')[1].onclick();
+    assert.deepEqual(ws.sent.at(-1), { t: 'prompt_reply', id: 922, value: null });
+    await new Promise(r => setTimeout(r, 130));
+
+    // 3. Color prompt initializes picker + hex input from default and submits #rrggbb.
+    ws.receive({
+      t: 'prompt', id: 923, kind: 'color', title: 'Color', message: 'Pick color',
+      choices: [], cancelable: true, default: '#33AA77',
+    });
+    box = document.querySelector('.modal').querySelector('.modal-box');
+    const [picker, hex] = box.querySelectorAll('input');
+    assert.equal(picker.getAttribute('type'), 'color');
+    assert.equal(picker.value, '#33aa77');
+    assert.equal(hex.value, '#33aa77');
+    hex.value = '#123456';
+    event(hex, 'input');
+    assert.equal(picker.value, '#123456');
+    box.querySelectorAll('button')[0].onclick();
+    assert.deepEqual(ws.sent.at(-1), { t: 'prompt_reply', id: 923, value: '#123456' });
+    await new Promise(r => setTimeout(r, 130));
+  });
+
   await t.test('a busy GPU preserves the latest view and presents its final pose when the queue drains', st => {
     let available = true;
     st.mock.property(game, 'gpuMode', 'webgpu');

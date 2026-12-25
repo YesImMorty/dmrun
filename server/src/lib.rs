@@ -101,6 +101,7 @@ mod natives;
 mod net;
 mod perf_census;
 pub mod profiler;
+mod prompt_upload;
 pub mod replay;
 pub mod replay_visual;
 mod standby;

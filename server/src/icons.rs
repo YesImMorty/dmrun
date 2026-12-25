@@ -1929,6 +1929,10 @@ impl Vm {
         None
     }
 
+    pub(crate) fn can_decode_icon_file(&self, file: &ResourceFile) -> bool {
+        self.decoded_icon_file_fast(file).is_some()
+    }
+
     fn decoded_icon_file_fast(&self, file: &ResourceFile) -> Option<Rc<DecodedFile>> {
         let normalized_owned;
         let normalized = if file.contains('\\') {
@@ -2101,8 +2105,12 @@ impl Vm {
     ) -> std::io::Result<T>) -> std::io::Result<T> {
         match file {
             ResourceFile::Cached(_) => with_file(&self.ext.cached_icon_files, file, false, || self.read_resource_limited(file, dm::dmi::MAX_PNG_BYTES), run),
-            ResourceFile::Filesystem(_) => FILES.with(|files| with_file(files, file, true,
-                || dm::dmi::read_png(resolve_icon_disk_path(file.as_ref())?.as_ref()), run)),
+            ResourceFile::Filesystem(rel) => {
+                let disk_path = self.resolve_prompt_fs_path(rel.as_ref());
+                let disk_key = disk_path.to_string_lossy();
+                FILES.with(|files| with_file(files, disk_key.as_ref(), true,
+                    || dm::dmi::read_png(resolve_icon_disk_path(disk_key.as_ref())?.as_ref()), run))
+            }
         }
     }
 
