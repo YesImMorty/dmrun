@@ -37,6 +37,10 @@ fn create(vm: &mut Vm, path: &str) -> ObjId {
 fn wire(vm: &Vm, client: ObjId, id: ObjId) -> u32 {
     vm.clients[&client].native.as_ref().unwrap().wire_id(id).unwrap()
 }
+// Zero is never handed out, so an object that was not sent maps to nothing a frame carries.
+fn on_wire(vm: &Vm, client: ObjId, id: ObjId) -> u32 {
+    vm.clients[&client].native.as_ref().unwrap().wire_id(id).unwrap_or(0)
+}
 fn room() -> (tempfile::TempDir, Vm) {
     let root = tempfile::tempdir().unwrap();
     let dme = root.path().join("room.dme");
@@ -886,8 +890,27 @@ fn invisible_areas_stay_in_area_table_with_lighting_without_leaking_clicks() {
     vm.set_var(&Value::Ref(mob), "see_invisible", Value::Num(20.))
         .unwrap();
     let updated = view(&mut vm, client, &rx);
-    let updated32 = &updated.iter().find(|(t, _)| *t == 32).unwrap().1;
-    let (updated_grid, updated_table) = decode_type_32(updated32, cell_count);
+    // The newly seen turf arrives as a type-241 patch with its area and the new table entry.
+    let patch = &updated.iter().find(|(t, _)| *t == 241).unwrap().1;
+    let n = usize::from(u16::from_le_bytes([patch[0], patch[1]]));
+    let after_ids = &patch[2 + 4 * n..];
+    fn skip_runs(mut b: &[u8], len: usize) -> (Vec<u32>, &[u8]) {
+        let mut values = Vec::new();
+        while values.len() < len {
+            let v = u32::from_le_bytes(b[..4].try_into().unwrap());
+            b = &b[4..];
+            if v == TURF_GRID_SENTINEL {
+                values.extend(std::iter::repeat_n(*values.last().unwrap(), usize::from(b[0]) + 1));
+                b = &b[1..];
+            } else {
+                values.push(v);
+            }
+        }
+        (values, b)
+    }
+    let (_, rest) = skip_runs(after_ids, n);
+    let (updated_grid, rest) = skip_runs(rest, n);
+    let (_, updated_table) = decode_type_32(rest, 0);
     assert!(updated_grid.contains(&ghost_area.0));
     assert!(updated_table.contains_key(&ghost_area.0));
     assert!(vm.clients[&client].view_ids.contains(&dim_area));
@@ -1418,4 +1441,295 @@ fn native_view_cooldown_prevents_immediate_aba_and_stays_compact_across_churn() 
     }
     assert!(reused_first_wire, "expected freed wire ID {first_wire} to be recycled after cooldown");
     assert!(max_wire < 64, "expected churn wire IDs to remain compact, got {max_wire}");
+}
+
+#[test]
+fn ring_beyond_the_view_carries_real_turfs_and_near_movables_but_no_input() {
+    let (_root, mut vm) = open_room("");
+    let place = |vm: &mut Vm, x| {
+        let token = create(vm, "/obj/token");
+        let turf = *vm.grid.get(&(x, 20, 1)).unwrap();
+        vm.relocate(token, Some(turf));
+        token
+    };
+    let near = place(&mut vm, 22);
+    let ring = [place(&mut vm, 24), place(&mut vm, 25)];
+    let beyond = place(&mut vm, 26);
+    let (client, rx) = connect(&mut vm, "viewer");
+    let frames = view(&mut vm, client, &rx);
+    assert_eq!(kinds(&frames), [97, 32]);
+    let mut grid = CachedGrid::default();
+    grid.apply(&frames);
+    // DD 516 fills its whole buffer: view 3 centred on 20,20 caches x and y 11..29.
+    assert_eq!(grid.origin, [10, 10, 0]);
+    assert!(grid.cells.iter().all(|&id| id != 0));
+    assert_ne!(grid.turf(29, 29), grid.turf(28, 29));
+
+    // DD 516 sends movables out to the view radius plus two.
+    let sent = positioned_ids(&frames);
+    for token in [near, ring[0], ring[1]] { assert!(sent.contains(&on_wire(&vm, client, token))); }
+    assert!(!sent.contains(&on_wire(&vm, client, beyond)));
+
+    // The view still decides what input can reach.
+    let mob = vm.client_mob(client).unwrap();
+    let map = vm.client_map(client).unwrap();
+    let mut expected: crate::fast::HashSet<ObjId> = map.atoms.iter().copied().filter(|&id| vm.visible_to(mob, id)).collect();
+    expected.extend(map.atoms.iter().filter_map(|&id| vm.obj(id).filter(|o| o.kind == Kind::Turf).and_then(|o| o.loc)));
+    assert_eq!(vm.clients[&client].view_ids, expected);
+    let ring_turf = *vm.grid.get(&(24, 20, 1)).unwrap();
+    assert!(!vm.clients[&client].view_contains(ring_turf));
+    assert_eq!(native_click(&mut vm, client, near, (22, 20)), 1.);
+    assert_eq!(native_click(&mut vm, client, ring[0], (24, 20)), 1.);
+    assert_eq!(native_click(&mut vm, client, ring_turf, (24, 20)), 1.);
+}
+
+#[test]
+fn steps_inside_the_buffer_send_no_grid_and_leaving_it_scrolls() {
+    let (_root, mut vm) = open_room("");
+    let (client, rx) = connect(&mut vm, "walker");
+    let mob = vm.client_mob(client).unwrap();
+    let mut grid = CachedGrid::default();
+    grid.apply(&view(&mut vm, client, &rx));
+    for _ in 0..4 {
+        step(&mut vm, mob, 1, 0);
+        let frames = view(&mut vm, client, &rx);
+        assert_eq!(kinds(&frames), Vec::<u16>::new());
+        assert!(frames.iter().any(|f| f.0 == T_MOB_POSITION));
+    }
+    step(&mut vm, mob, 1, 0);
+    let frames = view(&mut vm, client, &rx);
+    assert_eq!(kinds(&frames), [20, 32]);
+    grid.apply(&frames);
+    assert_eq!(grid.origin, [15, 10, 0]);
+    assert!(grid.cells.iter().all(|&id| id != 0));
+    let names: HashMap<u32, String> = frames.iter().filter(|f| f.0 == T_APPEARANCE).map(|(_, b)| {
+        let end = b[4..].iter().position(|&c| c == 0).unwrap();
+        (u32::from_le_bytes(b[..4].try_into().unwrap()), String::from_utf8_lossy(&b[4..4 + end]).into_owned())
+    }).collect();
+    assert_eq!(names.get(&grid.turf(34, 20).unwrap()).map(String::as_str), Some("T34_20"));
+
+    // A jump past the buffer replaces it in one scroll frame, as DD 516 does.
+    let far = *vm.grid.get(&(5, 35, 1)).unwrap();
+    vm.relocate(mob, Some(far));
+    let frames = view(&mut vm, client, &rx);
+    assert_eq!(kinds(&frames), [20, 32]);
+    grid.apply(&frames);
+    assert_eq!(grid.origin, [0, 21, 0]);
+}
+
+#[test]
+fn the_ring_keeps_the_sight_rules_of_the_view() {
+    let (_root, mut vm) = open_room(r#"
+    for(var/yy in 18 to 22)
+        new /turf/wall(locate(23, yy, 1))
+    new /turf/wall(locate(16, 24, 1))
+"#);
+    let token = create(&mut vm, "/obj/token");
+    vm.relocate(token, Some(*vm.grid.get(&(16, 22, 1)).unwrap()));
+    vm.set_var(&Value::Ref(token), "invisibility", Value::Num(30.)).unwrap();
+    let (client, rx) = connect(&mut vm, "sight");
+    let mob = vm.client_mob(client).unwrap();
+    let frames = view(&mut vm, client, &rx);
+    let mut grid = CachedGrid::default();
+    grid.apply(&frames);
+    assert_eq!(grid.turf(27, 20), Some(0));
+    assert_ne!(grid.turf(23, 20), Some(0));
+    assert_ne!(grid.turf(11, 20), Some(0));
+    assert_seen_as_by_a_wider_view(&mut vm, client, &grid);
+    assert!(!positioned_ids(&frames).contains(&on_wire(&vm, client, token)));
+
+    // A step inside the buffer that changes what is seen sends a patch, not the grid.
+    step(&mut vm, mob, 0, 1);
+    let frames = view(&mut vm, client, &rx);
+    assert_eq!(kinds(&frames), [241]);
+    grid.apply(&frames);
+    assert_seen_as_by_a_wider_view(&mut vm, client, &grid);
+
+    vm.set_var(&Value::Ref(mob), "see_invisible", Value::Num(30.)).unwrap();
+    let frames = view(&mut vm, client, &rx);
+    assert!(positioned_ids(&frames).contains(&on_wire(&vm, client, token)));
+    assert!(!vm.clients[&client].view_contains(token));
+}
+
+// Inside the view a cell is drawn when its turf is clickable; in the ring, when a view reaching the buffer edge would include it.
+fn assert_seen_as_by_a_wider_view(vm: &mut Vm, client: ObjId, grid: &CachedGrid) {
+    let (cx, cy, _) = vm.coords(vm.client_mob(client).unwrap()).unwrap();
+    let [x0, y0] = [grid.origin[0], grid.origin[1]].map(|v| i32::from(v) + 1);
+    let side = i32::from(CachedGrid::SIDE);
+    let [wx, wy] = [(cx - x0).max(x0 + side - 1 - cx), (cy - y0).max(y0 + side - 1 - cy)];
+    vm.set_var(&Value::Ref(client), "view", Value::str(&format!("{}x{}", 2 * wx + 1, 2 * wy + 1))).unwrap();
+    let wide: crate::fast::HashSet<ObjId> = vm.client_map(client).unwrap().atoms.into_iter().collect();
+    vm.set_var(&Value::Ref(client), "view", Value::Num(3.)).unwrap();
+    for y in y0..y0 + side {
+        for x in x0..x0 + side {
+            let turf = *vm.grid.get(&(x, y, 1)).unwrap();
+            let drawn = grid.turf(x as u16, y as u16).unwrap() != 0;
+            let expected = if (x - cx).abs() <= 3 && (y - cy).abs() <= 3 {
+                vm.clients[&client].view_contains(turf)
+            } else {
+                wide.contains(&turf)
+            };
+            assert_eq!(drawn, expected, "turf {x},{y}");
+        }
+    }
+}
+
+fn open_room(extra: &str) -> (tempfile::TempDir, Vm) {
+    let root = tempfile::tempdir().unwrap();
+    let dme = root.path().join("open.dme");
+    std::fs::write(
+        root.path().join("equipment.dmi"),
+        include_bytes!("../../../../tests/native/equipment.dmi"),
+    )
+    .unwrap();
+    std::fs::write(
+        &dme,
+        format!(r#"
+/client/authenticate = 0
+/client/var/clicks = 0
+/world
+    maxx = 40
+    maxy = 40
+    maxz = 1
+    view = 3
+/turf/icon = 'equipment.dmi'
+/turf/New()
+    name = "T[x]_[y]"
+/turf/wall
+    opacity = 1
+/obj/token
+    icon = 'equipment.dmi'
+    icon_state = "body"
+/atom/Click()
+    usr.client.clicks += 1
+/mob/icon = 'equipment.dmi'
+/mob/Login()
+    ..()
+    loc = locate(20,20,1)
+{extra}
+"#),
+    )
+    .unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, root.path().into(), Default::default());
+    vm.ext.native_resources = Some(
+        crate::byond_resources::Resources::load(
+            root.path(),
+            vec!["equipment.dmi".into()],
+            &root.path().join("open.rsc"),
+            false,
+        )
+        .unwrap()
+        .into(),
+    );
+    vm.boot(&[]).unwrap();
+    (root, vm)
+}
+
+// What a stock client holds after the turf frames: buffer origin and one id per cell.
+#[derive(Default)]
+struct CachedGrid {
+    origin: [u16; 3],
+    cells: Vec<u32>,
+}
+
+impl CachedGrid {
+    const SIDE: u16 = 19;
+    const WORLD: u32 = 40;
+
+    fn apply(&mut self, frames: &[(u16, Vec<u8>)]) {
+        for (kind, body) in frames {
+            match kind {
+                97 | 20 => {
+                    let origin = [0, 2, 4].map(|i| u16::from_le_bytes([body[i], body[i + 1]]));
+                    let old = std::mem::replace(self, Self { origin, cells: vec![0; usize::from(Self::SIDE).pow(2)] });
+                    let missing: Vec<usize> = (0..self.cells.len())
+                        .filter(|&i| *kind == 97 || old.at(self.world(i)).is_none())
+                        .collect();
+                    let mut values = runs(&body[6..], missing.len()).into_iter();
+                    for i in 0..self.cells.len() {
+                        self.cells[i] = match old.at(self.world(i)) {
+                            Some(v) if *kind == 20 => v,
+                            _ => values.next().unwrap(),
+                        };
+                    }
+                    assert!(values.next().is_none());
+                }
+                241 => {
+                    let n = usize::from(u16::from_le_bytes([body[0], body[1]]));
+                    let apps = runs(&body[2 + 4 * n..], n);
+                    for (k, app) in apps.into_iter().enumerate() {
+                        let id = u32::from_le_bytes(body[2 + 4 * k..6 + 4 * k].try_into().unwrap());
+                        let pos = ((id % Self::WORLD) as u16, (id / Self::WORLD) as u16);
+                        if let Some(i) = self.index(pos) { self.cells[i] = app; }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn world(&self, i: usize) -> (u16, u16) {
+        let side = usize::from(Self::SIDE);
+        (self.origin[0] + (i % side) as u16, self.origin[1] + (i / side) as u16)
+    }
+
+    fn index(&self, (x, y): (u16, u16)) -> Option<usize> {
+        let (dx, dy) = (x.checked_sub(self.origin[0])?, y.checked_sub(self.origin[1])?);
+        (dx < Self::SIDE && dy < Self::SIDE && !self.cells.is_empty())
+            .then(|| usize::from(dy) * usize::from(Self::SIDE) + usize::from(dx))
+    }
+
+    fn at(&self, pos: (u16, u16)) -> Option<u32> {
+        self.index(pos).map(|i| self.cells[i])
+    }
+
+    // One-based world coordinates, like locate()
+    fn turf(&self, x: u16, y: u16) -> Option<u32> {
+        self.at((x - 1, y - 1))
+    }
+}
+
+fn runs(mut b: &[u8], len: usize) -> Vec<u32> {
+    let mut out = Vec::new();
+    while out.len() < len {
+        let v = u32::from_le_bytes(b[..4].try_into().unwrap());
+        b = &b[4..];
+        if v == TURF_GRID_SENTINEL {
+            let last = *out.last().unwrap();
+            out.extend(std::iter::repeat_n(last, usize::from(b[0]) + 1));
+            b = &b[1..];
+        } else {
+            out.push(v);
+        }
+    }
+    out
+}
+
+fn positioned_ids(frames: &[(u16, Vec<u8>)]) -> Vec<u32> {
+    // A new object carries its id after the leading flag, removal and field bytes.
+    frames.iter().filter(|(t, b)| matches!(*t, T_MOB_POSITION | T_OBJ_POSITION) && b.len() > 7 && b[..3] == [1, 0, 1])
+        .map(|(_, b)| u32::from_le_bytes(b[3..7].try_into().unwrap())).collect()
+}
+
+fn kinds(frames: &[(u16, Vec<u8>)]) -> Vec<u16> {
+    frames.iter().map(|f| f.0).filter(|k| matches!(k, 97 | 20 | 32 | 241)).collect()
+}
+
+fn step(vm: &mut Vm, mob: ObjId, dx: i32, dy: i32) {
+    let (x, y, z) = vm.coords(mob).unwrap();
+    let turf = *vm.grid.get(&(x + dx, y + dy, z)).unwrap();
+    vm.relocate(mob, Some(turf));
+}
+
+fn native_click(vm: &mut Vm, client: ObjId, target: ObjId, (x, y): (i32, i32)) -> f32 {
+    let target = match vm.clients[&client].native.as_ref().unwrap().wire_id(target) {
+        Some(wire) => json!({"kind": "ref", "id": wire}),
+        None => json!({"kind": "turf", "x": x, "y": y}),
+    };
+    vm.handle_input(client, &json!({
+        "t": "native_click", "control": "mapwindow.map", "params": "left=1",
+        "target": target, "loc": {"kind": "turf", "x": x, "y": y},
+    }).to_string());
+    vm.get_var(&Value::Ref(client), "clicks").unwrap().as_num().unwrap()
 }

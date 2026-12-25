@@ -3040,6 +3040,57 @@ impl Vm {
         Some((mob, center, (rx, ry)))
     }
 
+    /// Turfs over the client's cached `buffer` and movables within `reach`, under the sight rules of the view.
+    pub(super) fn client_map_margin(&self, client: ObjId, buffer: [(i32, i32); 2], reach: (i32, i32), out: &mut Vec<ObjId>) {
+        let Some((mob, eye, center @ (cx, cy, cz), (rx, ry))) = self.view_window(client) else { return };
+        let view_now = self.caches.view_time.unwrap_or(self.time);
+        let shift @ (min_dx, max_dx, min_dy, max_dy) = self.client_eye_tile_shift(client, self.world_icon_size(), view_now);
+        let (los_rx, los_ry) = expanded_los_extent((rx, ry), shift);
+        let ray = crate::appearance::render_pipeline() && self.clients.get(&client).is_some_and(|c| c.out.sight_shade());
+        let eye_step = self.eye_step(eye);
+        if matches!(self.eye_sight(client, mob, eye, center, los_rx, los_ry, ray, eye_step, [0, 0]), EyeSight::None) {
+            return;
+        }
+        let [(x0, x1), (y0, y1)] = buffer;
+        let wide_rx = (cx - x0).max(x1 - cx).max(reach.0).max(los_rx);
+        let wide_ry = (cy - y0).max(y1 - cy).max(reach.1).max(los_ry);
+        let sight = self.eye_sight(client, mob, eye, center, wide_rx, wide_ry, ray, eye_step, [0, 0]);
+        let in_view = |x: i32, y: i32| (cx - rx + min_dx..=cx + rx + max_dx).contains(&x) && (cy - ry + min_dy..=cy + ry + max_dy).contains(&y);
+        let has_multi = !self.ext.bound_locs.is_empty();
+        let mut seen_multi = crate::fast::HashSet::default();
+        for y in y0..=y1 {
+            let row = self.grid.row_slice(y, cz);
+            for x in x0..=x1 {
+                let Some(turf) = self.grid.get_in_row(row, x, y, cz) else { continue };
+                if !in_view(x, y) && sight.sees(self, turf, x, y) {
+                    out.push(turf);
+                }
+                if (x - cx).abs() > reach.0 || (y - cy).abs() > reach.1 {
+                    continue;
+                }
+                let Some(tile) = self.obj(turf) else { continue };
+                for id in tile.contents.iter() {
+                    let (ax, ay) = if has_multi && self.ext.bound_locs.contains_key(&id) {
+                        if !seen_multi.insert(id) { continue; }
+                        self.coords(id).map_or((x, y), |(bx, by, _)| (bx, by))
+                    } else {
+                        (x, y)
+                    };
+                    if !in_view(ax, ay) && (ax - cx).abs() <= reach.0 && (ay - cy).abs() <= reach.1 && sight.sees(self, id, ax, ay) {
+                        out.push(id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Tiles the view slides past its radius while the client's pixel offset moves it.
+    pub(super) fn client_view_shift(&self, client: ObjId) -> [u16; 2] {
+        let view_now = self.caches.view_time.unwrap_or(self.time);
+        let (min_dx, max_dx, min_dy, max_dy) = self.client_eye_tile_shift(client, self.world_icon_size(), view_now);
+        [min_dx.abs().max(max_dx.abs()) as u16, min_dy.abs().max(max_dy.abs()) as u16]
+    }
+
     pub(super) fn client_map(&self, client: ObjId) -> Option<ClientMap> {
         let mut positioned = Vec::new();
         let (mob, center, extent) = self.client_map_positioned(client, &mut positioned)?;

@@ -136,12 +136,16 @@ pub(super) fn collect(
 ) -> Scene {
     let mut scene = Scene::default();
     let mut indices: HashMap<_, _> = rows.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
+    // Owners pop from the end, so children reachable from the view are bound before ring-only ones.
     let mut owners: Vec<_> = rows
         .iter()
-        .map(|r| r.id)
-        .chain(images.iter().map(|i| i.id))
+        .filter(|r| r.ring)
+        .chain(rows.iter().filter(|r| !r.ring))
+        .map(|r| (r.id, r.ring))
+        .chain(images.iter().map(|i| (i.id, false)))
         .collect();
-    while let Some(owner) = owners.pop() {
+    while let Some((owner, ring)) = owners.pop() {
+        let ring = indices.get(&owner).map_or(ring, |&i| rows[i].ring);
         let mut children = children(vm, owner);
         if children.len() > usize::from(u16::MAX) {
             children.truncate(usize::from(u16::MAX));
@@ -172,6 +176,11 @@ pub(super) fn collect(
                     let (x, y, z) = vm.atom_var_coords(id);
                     (rows[index].x, rows[index].y, rows[index].z) = (x, y, z);
                 }
+                // Shown by something in view, so it stays as reachable as before the ring existed.
+                if !ring && rows[index].ring {
+                    rows[index].ring = false;
+                    owners.push((id, false));
+                }
                 continue;
             }
             let Some(obj) = vm.obj(id) else { continue };
@@ -198,6 +207,7 @@ pub(super) fn collect(
                 rank: 1,
                 flags,
                 visual_only: true,
+                ring,
                 invisibility: 0,
                 mouse_track: false,
                 mouse_flags: 0,
@@ -207,7 +217,7 @@ pub(super) fn collect(
                 app_json,
                 hud: None,
             });
-            owners.push(id);
+            owners.push((id, ring));
         }
     }
     scene

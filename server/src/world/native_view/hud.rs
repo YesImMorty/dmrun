@@ -44,7 +44,7 @@ pub(super) fn collect(
         let app_json = visual::appearance(vm, id, appearances).unwrap_or_else(|| visual::blank(vm, id));
         indices.insert(id, rows.len());
         rows.push(DrawRow {
-            id, kind, x: 0, y: 0, z: 0, visual_only: false, invisibility: 0, rank: 1, flags, mouse_track: false, mouse_flags: 0,
+            id, kind, x: 0, y: 0, z: 0, visual_only: false, ring: false, invisibility: 0, rank: 1, flags, mouse_track: false, mouse_flags: 0,
             revision: 0, dir: 2, appearance: 0, app_json, hud,
         });
     }

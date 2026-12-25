@@ -76,7 +76,7 @@ pub struct NativeView {
     pub(super) mob: Option<ObjId>,
     camera: Option<Camera>,
     hash: Option<u64>,
-    grid_hash: Option<u64>,
+    turfs: Option<grid_window::Cells>,
     palette: AppearanceTable,
     cached_rows: HashMap<(ObjId, bool), CachedNativeRow>,
     movables: HashMap<ObjId, (u16, [u16; 3], u8, bool, u32)>,
@@ -951,29 +951,19 @@ impl LayerEncoder<'_> {
     }
 }
 
-/// Hidden cells use a reserved empty appearance. Encode gaps directly rather
-/// than allocating a world grid.
-fn encode_turf_grid(width: u16, height: u16, cells: &[(u32, u32)]) -> Vec<u8> {
-    fn emit(b: &mut Vec<u8>, id: u32, count: u32) {
-        if count == 0 { return; }
-        push_u32(b, id);
-        let mut left = count - 1;
+/// Hidden cells use the reserved empty appearance. DreamDaemon writes even a pair as a sentinel run.
+fn encode_runs(cells: &[u32]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for run in cells.chunk_by(|a, b| a == b) {
+        push_u32(&mut out, run[0]);
+        let mut left = run.len() - 1;
         while left > 0 {
-            if left == 1 { push_u32(b, id); break; }
-            let run = left.min(256);
-            push_u32(b, TURF_GRID_SENTINEL);
-            b.push((run - 1) as u8);
-            left -= run;
+            let n = left.min(256);
+            push_u32(&mut out, TURF_GRID_SENTINEL);
+            out.push((n - 1) as u8);
+            left -= n;
         }
     }
-    let mut out = Vec::new();
-    let mut at = 0;
-    for &(index, id) in cells.iter() {
-        emit(&mut out, 0, index - at);
-        emit(&mut out, id, 1);
-        at = index + 1;
-    }
-    emit(&mut out, 0, width as u32 * height as u32 - at);
     out
 }
 
@@ -1129,6 +1119,8 @@ struct DrawRow {
     y: i32,
     z: i32,
     visual_only: bool,
+    // Cached around the view for scrolling, never an input target.
+    ring: bool,
     invisibility: u8,
     rank: u8,
     flags: u8,
@@ -1220,7 +1212,9 @@ impl Vm {
     pub(super) fn send_native_view(&mut self, client: ObjId, appearances: &mut HashMap<ObjId, Option<Rc<str>>>) {
         let started = (*VIEW_STATS).then(Instant::now);
         let Some(native) = self.clients.get(&client).and_then(|c| c.native.as_ref()) else { return };
-        let map = self.client_map(client).or_else(|| {
+        let positioned = self.client_map(client);
+        let on_map = positioned.is_some();
+        let map = positioned.or_else(|| {
             // A lobby mob or remote eye can be in nullspace. Screen controls,
             // private images, and revocations still belong to this connection.
             let mob = self.client_mob(client)?;
@@ -1229,6 +1223,15 @@ impl Vm {
                 extent: self.client_view_extent(client), atoms: Vec::new() })
         });
         let Some(super::view::ClientMap { mob, eye, center: (cx, cy, cz), extent: (rx, ry), mut atoms }) = map else { return };
+        let geometry = (self.maxx.max(0).min(u16::MAX as i32) as u16, self.maxy.max(0).min(u16::MAX as i32) as u16, rx.max(0) as u16, ry.max(0) as u16);
+        let center = [word(cx), word(cy), word(cz)];
+        let kept = native.turfs.as_ref().filter(|_| native.geometry == Some(geometry)).map(|t| &t.window);
+        let window = grid_window::GridWindow::follow(kept, [geometry.0, geometry.1], [geometry.2, geometry.3], center, 2,
+                                                     self.client_view_shift(client));
+        let in_view = atoms.len();
+        if on_map {
+            self.client_map_margin(client, window.bounds(), (rx + 2, ry + 2), &mut atoms);
+        }
 
         let mut rows: Vec<DrawRow> = Vec::with_capacity(atoms.len());
         let mut unsupported = 0u32;
@@ -1239,16 +1242,23 @@ impl Vm {
             .map(|i| ObjId(i.host)).collect();
         // The map iterator yields turfs and their movables. Areas have their
         // own appearance, image host and animation identity on the wire.
-        let areas: std::collections::BTreeSet<_> = atoms.iter().filter_map(|&id| {
-            let tile = self.obj(id)?;
-            if tile.kind != Kind::Turf || !self.visible_to(mob, id) {
+        let area_of = |id: &ObjId| {
+            let tile = self.obj(*id)?;
+            if tile.kind != Kind::Turf || !self.visible_to(mob, *id) {
                 return None;
             }
             let area = tile.loc?;
             self.obj(area).is_some_and(|o| o.kind == Kind::Area).then_some(area)
-        }).collect();
-        atoms.extend(areas);
-        for id in atoms {
+        };
+        let areas: std::collections::BTreeSet<_> = atoms[..in_view].iter().filter_map(area_of).collect();
+        let ring_areas: std::collections::BTreeSet<_> = atoms[in_view..].iter().filter_map(area_of)
+            .filter(|area| !areas.contains(area)).collect();
+        let ring_atoms = atoms.len() - in_view;
+        let atoms: Vec<(ObjId, bool)> = atoms.into_iter().enumerate().map(|(i, id)| (id, i >= in_view))
+            .chain(areas.into_iter().map(|id| (id, false)))
+            .chain(ring_areas.into_iter().map(|id| (id, true)))
+            .collect();
+        for (id, ring) in atoms {
             let Some(kind) = self.obj(id).map(|o| o.kind) else { continue };
             // Invisible areas still carry area lighting and turf references in
             // the type-32 area table; DreamSeeker hides their sprite client-side
@@ -1272,7 +1282,7 @@ impl Vm {
                 Kind::Obj => 1,
                 _ => 2,
             };
-            rows.push(DrawRow { id, kind, x, y, z, visual_only: false, invisibility: 0, rank, flags, mouse_track: false, mouse_flags: 0, revision: 0, dir: 2, appearance: 0, app_json, hud: None });
+            rows.push(DrawRow { id, kind, x, y, z, visual_only: false, ring, invisibility: 0, rank, flags, mouse_track: false, mouse_flags: 0, revision: 0, dir: 2, appearance: 0, app_json, hud: None });
         }
 
         unsupported |= hud::collect(self, client, appearances, &mut rows);
@@ -1289,8 +1299,6 @@ impl Vm {
             }
         }
 
-        let geometry = (self.maxx.max(0).min(u16::MAX as i32) as u16, self.maxy.max(0).min(u16::MAX as i32) as u16, rx.max(0) as u16, ry.max(0) as u16);
-        let center = [word(cx), word(cy), word(cz)];
         let body = if eye == mob { [center[0], center[1]] } else {
             self.coords(mob).map_or([0, 0], |(x, y, _)| [word(x), word(y)])
         };
@@ -1325,7 +1333,7 @@ impl Vm {
         let see_invisible = native_visibility(self, mob, sym::SEE_INVISIBLE);
         (perspective, see_invisible).hash(&mut h);
         (&mob_verbs, &client_verbs, client_mouse, tick_ms).hash(&mut h);
-        (geometry, camera, mob.0, rows.len()).hash(&mut h);
+        (geometry, camera, &window, mob.0, rows.len()).hash(&mut h);
         let icon_size = self.world_icon_size();
         icon_size.hash(&mut h);
         for row in &mut rows {
@@ -1342,7 +1350,7 @@ impl Vm {
                 row.invisibility, row.flags, &row.hud, vis, luminosity, icon_size,
                 row.kind == Kind::Area, row.id == mob,
             ));
-            (row.id.0, row.x, row.y, row.z, row.visual_only, row.rank, row.revision).hash(&mut h);
+            (row.id.0, row.x, row.y, row.z, row.visual_only, row.ring, row.rank, row.revision).hash(&mut h);
             if let Some(tracks) = self.ext.animations.get(&row.id) {
                 animation_fingerprint(tracks).hash(&mut h);
             }
@@ -1427,10 +1435,7 @@ impl Vm {
             encoder.frames.push((T_APPEARANCE, encode_appearance("", None, 0, &parse_appearance_with_defaults("{}", false, icon_size), &[], &Default::default())));
         }
         let mut current_movables = HashMap::default();
-        let mut cells = Vec::new();
-        let mut area_cells = Vec::new();
-        let grid = grid_window::GridWindow::new([geometry.0, geometry.1], [geometry.2, geometry.3],
-                                                [word(cx), word(cy), word(cz)], 2);
+        let mut cells = grid_window::Cells::new(window);
         let empty_anims = HashMap::default();
         let mut animations = animation::Updates {
             previous: prev.map_or(&empty_anims, |v| &v.sent_anims),
@@ -1439,7 +1444,6 @@ impl Vm {
             now: self.time,
         };
         let mut attachments = particles::Attachments::default();
-        let mut area_apps = std::collections::BTreeMap::new();
         for row in &mut rows {
             let key = (row.id, row.hud.is_some());
             let verbs: &[u16] = if row.id == mob { &mob_verb_ids } else { &[] };
@@ -1543,23 +1547,22 @@ impl Vm {
                 }
             }
             if row.kind == Kind::Area {
-                area_apps.insert(row.id.0, row.appearance);
+                cells.area_apps.insert(row.id.0, row.appearance);
             }
             if row.kind == Kind::Turf && !row.visual_only {
-                let Some(cell) = grid.index(row.x, row.y) else {
+                let Some(cell) = cells.window.index(row.x, row.y) else {
                     continue;
                 };
-                cells.push((cell, row.appearance));
+                cells.turfs[cell as usize] = row.appearance;
                 if let Some(area) = self
                     .obj(row.id)
                     .and_then(|o| o.loc)
                     .filter(|&area| self.obj(area).is_some_and(|o| o.kind == Kind::Area))
                 {
-                    area_cells.push((cell, area.0));
+                    cells.areas[cell as usize] = area.0;
                 }
             }
         }
-        cells.sort_unstable();
         let mut image_edits = Vec::new();
         let mut image_apps = Vec::new();
         let bindings = images
@@ -1600,36 +1603,17 @@ impl Vm {
             );
         }
         animations.finish();
-        cells.dedup_by_key(|c| c.0);
-        area_cells.sort_unstable();
-        area_cells.dedup_by_key(|c| c.0);
         let layer_count = encoder.layer_count;
         unsupported |= encoder.unsupported;
         let screen = hud::members(&rows, &mut wire);
         hud::update(prev.map_or(&[], |v| v.screen.as_slice()), &screen, &mut frames);
-        let grid_hash = foldhash::fast::FixedState::default()
-            .hash_one((geometry, &grid, &cells, &area_cells, &area_apps));
-        let grid_changed = prev.and_then(|v| v.grid_hash) != Some(grid_hash);
-        if grid_changed {
-            let mut turfs = Vec::new();
-            for v in grid.origin { push_u16(&mut turfs, v); }
-            turfs.extend(encode_turf_grid(grid.size[0], grid.size[1], &cells));
-            if *VIEW_STATS {
-                eprintln!("[native-grid] center={cx},{cy},{cz} origin={:?} size={:?} turfs={} areas={} bytes={}",
-                          grid.origin, grid.size, cells.len(), area_apps.len(), turfs.len());
-            }
-            frames.push((T_TURF_GRID, turfs));
-        }
-        if grid_changed {
-            let mut areas = encode_turf_grid(grid.size[0], grid.size[1], &area_cells);
-            push_u16(&mut areas, (area_apps.len() + 1) as u16);
-            push_u32(&mut areas, 0);
-            push_u32(&mut areas, 0);
-            for (slot, appearance) in area_apps {
-                push_u32(&mut areas, slot);
-                push_u32(&mut areas, appearance);
-            }
-            frames.push((32, areas));
+        let sent_turfs = prev.filter(|v| v.geometry == Some(geometry)).and_then(|v| v.turfs.as_ref());
+        let grid_start = frames.len();
+        grid_window::update(sent_turfs, &cells, [geometry.0, geometry.1], &mut frames);
+        if *VIEW_STATS && frames.len() > grid_start {
+            let kinds: Vec<u16> = frames[grid_start..].iter().map(|f| f.0).collect();
+            eprintln!("[native-grid] center={cx},{cy},{cz} origin={:?} size={:?} ring={ring_atoms} areas={} frames={kinds:?} bytes={}",
+                      cells.window.origin, cells.window.size, cells.area_apps.len(), frames[grid_start..].iter().map(|f| f.1.len()).sum::<usize>());
         }
         let image_start = frames.len();
         frames.append(&mut image_edits);
@@ -1719,7 +1703,7 @@ impl Vm {
             nv.mob = Some(mob);
             nv.camera = Some(camera);
             nv.hash = Some(hash);
-            nv.grid_hash = Some(grid_hash);
+            nv.turfs = Some(cells);
             nv.verbs = registered_verbs;
             nv.verb_ids = verb_id_map;
             nv.mob_verb_ids = mob_verb_ids;
@@ -1743,7 +1727,7 @@ impl Vm {
             }
         }
         // Hidden HUD members keep their wire bindings, but cannot receive input.
-        c.view_ids = rows.iter().filter(|r| r.invisibility < 101 && r.invisibility <= see_invisible)
+        c.view_ids = rows.iter().filter(|r| !r.ring && r.invisibility < 101 && r.invisibility <= see_invisible)
             .map(|r| r.id).collect();
         if let Some(started) = started {
             let definitions = frames.iter().filter(|f| f.0 == T_APPEARANCE).count();
@@ -1889,11 +1873,14 @@ mod tests {
 
     #[test]
     fn grid_spans_and_visible_cells() {
-        let b = encode_turf_grid(15, 11, &[(15, 5), (16, 2)]);
+        let mut cells = [0; 165];
+        (cells[15], cells[16]) = (5, 2);
+        let b = encode_runs(&cells);
         assert_eq!(&b[..4], &0u32.to_le_bytes());
         assert_eq!(&b[4..9], &[255,255,255,255,13]);
         assert_eq!(&b[9..17], &[5,0,0,0,2,0,0,0]);
         assert_eq!(&b[17..], &[0,0,0,0,255,255,255,255,146]);
+        assert_eq!(encode_runs(&[7, 7, 3]), [7,0,0,0,255,255,255,255,0,3,0,0,0]);
     }
 
     #[test]
