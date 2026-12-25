@@ -257,16 +257,17 @@ pub fn resolve_side_map_overlaps<T>(items: &mut [T], key_fn: impl Fn(&T) -> Side
                 }
 
                 // Iterative Tarjan SCC condensation: topologically orders SCCs by each
-                // component's minimum baseline index and emits multi-node cycles in their
-                // original baseline order so any cycle breaks locally at its own row/column.
+                // component's minimum baseline index, and breaks multi-node overlap cycles
+                // locally via Kahn's algorithm picking the lowest layer first.
                 let mut index_counter = 0u32;
                 let mut indices = vec![u32::MAX; m];
                 let mut lowlink = vec![0u32; m];
                 let mut on_stack = vec![false; m];
                 let mut tarjan_stack: Vec<usize> = Vec::with_capacity(m);
                 let mut call_stack: Vec<(usize, usize)> = Vec::new();
-                let mut comp_of = vec![0usize; m];
+                let mut comp_of = vec![usize::MAX; m];
                 let mut sccs: Vec<Vec<usize>> = Vec::with_capacity(m);
+                let mut scc_min: Vec<usize> = Vec::with_capacity(m);
 
                 for start_v in 0..m {
                     if indices[start_v] != u32::MAX {
@@ -312,10 +313,77 @@ pub fn resolve_side_map_overlaps<T>(items: &mut [T], key_fn: impl Fn(&T) -> Side
                                         break;
                                     }
                                 }
-                                if members.len() > 1 {
+                                let min_base = if members.len() > 1 {
                                     members.sort_unstable();
-                                }
+                                    let min_idx = members[0];
+                                    let k = members.len();
+                                    let mut local_in_deg = vec![0u32; k];
+                                    let mut local_adj: Vec<Vec<usize>> = vec![Vec::new(); k];
+                                    for (li, &node) in members.iter().enumerate() {
+                                        for &nbr in &adj[node] {
+                                            if comp_of[nbr] == cid {
+                                                if let Ok(lj) = members.binary_search(&nbr) {
+                                                    local_adj[li].push(lj);
+                                                    local_in_deg[lj] += 1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let mut emitted = vec![false; k];
+                                    let mut ordered = Vec::with_capacity(k);
+                                    for _ in 0..k {
+                                        let chosen = (0..k)
+                                            .find(|&li| !emitted[li] && local_in_deg[li] == 0)
+                                            .unwrap_or_else(|| {
+                                                let mut best = 0usize;
+                                                let mut found = false;
+                                                for li in 0..k {
+                                                    if emitted[li] {
+                                                        continue;
+                                                    }
+                                                    if !found {
+                                                        best = li;
+                                                        found = true;
+                                                        continue;
+                                                    }
+                                                    let nu = members[li];
+                                                    let nb = members[best];
+                                                    let ku = keys[start + nu];
+                                                    let kb = keys[start + nb];
+                                                    let pu = phys_y[nu];
+                                                    let pb = phys_y[nb];
+                                                    let syu = ku.side_y.unwrap_or(0.0);
+                                                    let syb = kb.side_y.unwrap_or(0.0);
+                                                    let better = if ku.layer != kb.layer {
+                                                        ku.layer < kb.layer
+                                                    } else if pu != pb {
+                                                        pu > pb
+                                                    } else if syu != syb {
+                                                        syu > syb
+                                                    } else {
+                                                        nu < nb
+                                                    };
+                                                    if better {
+                                                        best = li;
+                                                    }
+                                                }
+                                                best
+                                            });
+                                        emitted[chosen] = true;
+                                        ordered.push(members[chosen]);
+                                        for &next_lj in &local_adj[chosen] {
+                                            if !emitted[next_lj] {
+                                                local_in_deg[next_lj] -= 1;
+                                            }
+                                        }
+                                    }
+                                    members = ordered;
+                                    min_idx
+                                } else {
+                                    members[0]
+                                };
                                 sccs.push(members);
+                                scc_min.push(min_base);
                             }
                         }
                     }
@@ -338,7 +406,7 @@ pub fn resolve_side_map_overlaps<T>(items: &mut [T], key_fn: impl Fn(&T) -> Side
                 let mut heap: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::new();
                 for (cid, &deg) in scc_in_deg.iter().enumerate() {
                     if deg == 0 {
-                        heap.push(Reverse((sccs[cid][0], cid)));
+                        heap.push(Reverse((scc_min[cid], cid)));
                     }
                 }
 
@@ -350,7 +418,7 @@ pub fn resolve_side_map_overlaps<T>(items: &mut [T], key_fn: impl Fn(&T) -> Side
                     for &next_cid in &scc_adj[cid] {
                         scc_in_deg[next_cid] -= 1;
                         if scc_in_deg[next_cid] == 0 {
-                            heap.push(Reverse((sccs[next_cid][0], next_cid)));
+                            heap.push(Reverse((scc_min[next_cid], next_cid)));
                         }
                     }
                 }
@@ -691,8 +759,61 @@ mod tests {
             "plasteel_120 must still draw AFTER table_120 in cyclic column, got {cnames:?}"
         );
         assert!(
+            cpos("table_120") < cpos("overhang_121"),
+            "overhang_121 (L=3.0) must draw AFTER table_120 (L=2.8) when breaking 3-cycle by lowest layer, got {cnames:?}"
+        );
+        assert!(
             cpos("plasteel_120") < cpos("other_118") && cpos("other_118") < cpos("other_110"),
             "true 3-cycle must break locally before southern rows, got {cnames:?}"
+        );
+
+        // 2b) Feedback #299 (post299.png): stepped human next to vertically stacked tables
+        //     creates 3-cycle pizzabox(3.0) -> stepped_human(4.0) -> table_lower(2.8) -> pizzabox(3.0).
+        //     Local Kahn cycle breaking inside the Tarjan SCC emits table_lower (L=2.8) first so
+        //     pizzabox draws ON TOP of both tables and behind the stepped human.
+        let stepped_human = {
+            let ty = 11;
+            let step_x = -6.0f32;
+            let step_y = -15.0f32;
+            let side_y = (ty as f32) * TILE_SIZE_PX + step_y;
+            let side_row = side_map_step_row(ty, step_y);
+            let side_phys_y = (side_row as f32) * TILE_SIZE_PX;
+            Entry {
+                name: "stepped_human",
+                depth: Depth {
+                    plane: -4,
+                    layer: 4.0,
+                    stack_seq: 4,
+                    sub: 0.0,
+                    screen: false,
+                    side_y: Some(side_y),
+                    side_row: Some(side_row),
+                    seq: 4,
+                },
+                key: SideMapOverlapKey {
+                    plane: -4,
+                    layer: 4.0,
+                    screen: false,
+                    side_y: Some(side_y),
+                    side_phys_y: Some(side_phys_y),
+                    vis_x: 11.0 * TILE_SIZE_PX + step_x,
+                    vis_y: (ty as f32) * TILE_SIZE_PX + step_y,
+                },
+            }
+        };
+        let mut seam = vec![
+            mk("table_upper", 10, 11, 0.0, 0.0, 2.8, 1),
+            mk("pizzabox", 10, 11, -14.0, 0.0, 3.0, 2),
+            mk("table_lower", 10, 10, 0.0, 0.0, 2.8, 3),
+            stepped_human,
+        ];
+        seam.sort_by(|a, b| compare_depth(&a.depth, &b.depth, false));
+        resolve_side_map_overlaps(&mut seam, |e| e.key);
+        let snames: Vec<&str> = seam.iter().map(|e| e.name).collect();
+        assert_eq!(
+            snames,
+            vec!["table_upper", "table_lower", "pizzabox", "stepped_human"],
+            "#299: pizzabox on table seam must draw above both tables and behind stepped human"
         );
 
         // 3) 64x64 sprite with pixel_z = -16 has |vis_y_a - vis_y_b| = 16 < 32 and still resolves

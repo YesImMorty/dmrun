@@ -12,7 +12,9 @@ import {
   sideMapStepRow,
   sortDrawOps,
 } from '../dist/layer.js';
-import { flatten } from '../dist/sprites.js';
+import { flatten, flattenState } from '../dist/sprites.js';
+import { appearanceEnd } from '../dist/animate.js';
+import { bindAnimation } from '../dist/scene-animation.js';
 
 // The lighting backdrop must precede its lights, despite its larger number.
 const layers = [20, 20021, 3, 20020, 15003, 5003, 10003, 35003, 25003, 30003];
@@ -640,6 +642,68 @@ assert.equal(sideMapRow(10 * 32 - 32), 9);
       ['body', 'tie_under_apart', 'tie_low', 'pocket_protector', 'blood_tie', 'suit'],
       '#268: KEEP_TOGETHER tie group with nested accessory & blood must draw strictly below suit',
     );
+  }
+
+  // Regression #299 (post299.png): stepped human adjacent to vertically stacked tables creates
+  // a 3-cycle pizzabox(3.0) -> stepped_human(4.0) -> table_lower(2.8) -> pizzabox(3.0).
+  // Local Kahn cycle breaking inside the Tarjan SCC emits lowest layer (table_lower, L=2.8)
+  // first so pizzabox draws on top of both tables and behind the stepped human.
+  {
+    const tableUpper = [6001, 10, 11, 1, 'TableUpper', { i: 't.dmi', s: 'table_upper', p: -4, l: 2.8 }];
+    const pizzabox = [6002, 10, 11, 1, 'Pizzabox', { i: 'i.dmi', s: 'pizzabox', p: -4, l: 3.0, y: -14 }];
+    const tableLower = [6003, 10, 10, 1, 'TableLower', { i: 't.dmi', s: 'table_lower', p: -4, l: 2.8 }];
+    const steppedHuman = [6004, 11, 11, 2, 'SteppedHuman', {
+      i: 'h.dmi', s: 'stepped_human', p: -4, l: 4.0, f: 32, x: -6, y: -15, step: [-6, -15],
+    }];
+    const ops = [];
+    const seq = { n: 1 };
+    for (const row of [steppedHuman, pizzabox, tableLower, tableUpper]) {
+      flatten(row, ops, seq, undefined, undefined, false, true);
+    }
+    const ordered = orderGroupedDrawOps(ops).filter(o => !o.groupAnchor).map(o => o.state);
+    assert.deepEqual(
+      ordered,
+      ['table_upper', 'table_lower', 'pizzabox', 'stepped_human'],
+      '#299: pizzabox on table seam must draw above both tables and behind stepped human',
+    );
+  }
+
+  // Regression #299 (scene-animation): under SIDE_MAP, finite drop animation (do_drop_animation
+  // x:32->0, y:0->-14, l=1) must reject in-place binding so layout()+resolveSideMapOverlaps re-runs,
+  // while infinite ghost hover (l=0 / l=-1, y:0->2) stays on the fast in-place binding.
+  {
+    const flattenAt = (row, time) => {
+      const ops = [], hits = [], texts = [];
+      flattenState.animTime = time;
+      flattenState.maptext = texts;
+      try { flatten(row, ops, { n: 1 }, undefined, hits, false, true); }
+      finally { flattenState.animTime = null; flattenState.maptext = null; }
+      return { ops, hits, texts };
+    };
+    const dropRow = [6010, 10, 11, 1, 'PizzaboxDrop', {
+      i: 'i.dmi', s: 'pizzabox', p: -4, l: 3.0, x: 0, y: -14,
+      an: [{ s: 0, l: 1, st: [{ t: 2, e: 0, v: [['x', 32, 0], ['y', 0, -14]] }] }],
+    }];
+    const dropSnap = flattenAt(dropRow, 0);
+    assert.equal(
+      bindAnimation(dropRow, appearanceEnd(dropRow[5]), 0, 1, undefined, dropSnap.ops, dropSnap.hits, dropSnap.texts, true),
+      undefined,
+      '#299: do_drop_animation (x:32->0, y:0->-14, l=1) must reject in-place binding under SIDE_MAP',
+    );
+
+    const ghostHover = [6011, 10, 11, 2, 'Ghost', {
+      i: 'g.dmi', s: 'ghost', p: -4, l: 4.0, y: 0,
+      an: [{
+        s: 0, l: 0,
+        st: [
+          { t: 10, e: 0, v: [['y', 0, 2]] },
+          { t: 10, e: 0, v: [['y', 2, 0]] },
+        ],
+      }],
+    }];
+    const hoverSnap = flattenAt(ghostHover, 0);
+    const hoverBind = bindAnimation(ghostHover, appearanceEnd(ghostHover[5]), 0, 1, undefined, hoverSnap.ops, hoverSnap.hits, hoverSnap.texts, true);
+    assert.ok(hoverBind, '#299: infinite small positive ghost hover (l=0, y:0->2) must keep fast in-place binding under SIDE_MAP');
   }
 }
 

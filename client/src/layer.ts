@@ -490,7 +490,8 @@ export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; 
           }
         }
 
-        // Iterative Tarjan SCC condensation on A so cycles break locally in baseline order.
+        // Iterative Tarjan SCC condensation on A: orders SCCs by minimum baseline index and
+        // breaks multi-node overlap cycles locally via Kahn's algorithm picking lowest layer first.
         let indexCounter = 0;
         const indices = new Int32Array(aCount).fill(-1);
         const lowlink = new Int32Array(aCount);
@@ -498,7 +499,7 @@ export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; 
         const tarjanStack: number[] = [];
         const callNode: number[] = [];
         const callEdge: number[] = [];
-        const compOf = new Int32Array(aCount);
+        const compOf = new Int32Array(aCount).fill(-1);
         const sccs: number[][] = [];
         const sccMin: number[] = [];
 
@@ -548,9 +549,85 @@ export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; 
                   members.push(w);
                   if (w === u) break;
                 }
-                if (members.length > 1) members.sort((a, b) => a - b);
-                sccs.push(members);
-                sccMin.push(seeds[members[0]]);
+                let orderedMembers = members;
+                let minLocal = members[0];
+                if (members.length > 1) {
+                  members.sort((a, b) => a - b);
+                  minLocal = members[0];
+                  const k = members.length;
+                  const localInDeg = new Int32Array(k);
+                  const localAdj: number[][] = Array.from({ length: k }, () => []);
+                  const findSlot = (target: number): number => {
+                    let lo = 0, hi = k - 1;
+                    while (lo <= hi) {
+                      const mid = (lo + hi) >> 1;
+                      const mv = members[mid];
+                      if (mv === target) return mid;
+                      if (mv < target) lo = mid + 1;
+                      else hi = mid - 1;
+                    }
+                    return -1;
+                  };
+                  for (let li = 0; li < k; li++) {
+                    const nodeNbrs = adj[members[li]];
+                    for (let ni = 0; ni < nodeNbrs.length; ni++) {
+                      const nb = nodeNbrs[ni];
+                      if (compOf[nb] === cid) {
+                        const lj = findSlot(nb);
+                        if (lj >= 0) {
+                          localAdj[li].push(lj);
+                          localInDeg[lj]++;
+                        }
+                      }
+                    }
+                  }
+                  const emitted = new Uint8Array(k);
+                  const ordered: number[] = [];
+                  for (let step = 0; step < k; step++) {
+                    let chosen = -1;
+                    for (let li = 0; li < k; li++) {
+                      if (!emitted[li] && localInDeg[li] === 0) {
+                        chosen = li;
+                        break;
+                      }
+                    }
+                    if (chosen < 0) {
+                      for (let li = 0; li < k; li++) {
+                        if (emitted[li]) continue;
+                        if (chosen < 0) {
+                          chosen = li;
+                          continue;
+                        }
+                        const gu = seeds[members[li]];
+                        const gb = seeds[members[chosen]];
+                        const ou = ops[start + gu];
+                        const ob = ops[start + gb];
+                        const pu = physY[gu];
+                        const pb = physY[gb];
+                        const syu = ou.sideY ?? 0;
+                        const syb = ob.sideY ?? 0;
+                        const better = ou.layer !== ob.layer
+                          ? ou.layer < ob.layer
+                          : pu !== pb
+                            ? pu > pb
+                            : syu !== syb
+                              ? syu > syb
+                              : gu < gb;
+                        if (better) chosen = li;
+                      }
+                    }
+                    emitted[chosen] = 1;
+                    ordered.push(members[chosen]);
+                    const nextList = localAdj[chosen];
+                    for (let ni = 0; ni < nextList.length; ni++) {
+                      const nextLj = nextList[ni];
+                      if (!emitted[nextLj]) localInDeg[nextLj]--;
+                    }
+                  }
+                  orderedMembers = ordered;
+                }
+                sccs.push(orderedMembers);
+                sccMin.push(seeds[minLocal]);
               }
             }
           }

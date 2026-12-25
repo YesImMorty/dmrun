@@ -14,10 +14,17 @@ export interface AnimationBinding {
 const offsets = ['x', 'w', 'y', 'z'];
 const numericKeys = [...offsets, 'a', 'tr', 'c'];
 
-function yRange(app: App): [number, number] | null {
+interface YRangeInfo {
+  min: number;
+  max: number;
+  finite: boolean;
+}
+
+function yRange(app: App): YRangeInfo | null {
   const baseY = app.y ?? 0;
-  if (!app.an?.length) return [baseY, baseY];
+  if (!app.an?.length) return { min: baseY, max: baseY, finite: false };
   let hasY = false;
+  let hasFiniteY = false;
   let minBase = Infinity, maxBase = -Infinity;
   let parallelMinDelta = 0, parallelMaxDelta = 0;
   let sawBaseY = false;
@@ -43,6 +50,7 @@ function yRange(app: App): [number, number] | null {
       }
     }
     if (!hasTrackY) continue;
+    if (track.l > 0) hasFiniteY = true;
     if (overshoot) {
       const pad = (trackMax - trackMin) * 0.5;
       trackMin -= pad;
@@ -58,10 +66,10 @@ function yRange(app: App): [number, number] | null {
       if (trackMax > maxBase) maxBase = trackMax;
     }
   }
-  if (!hasY) return [baseY, baseY];
+  if (!hasY) return { min: baseY, max: baseY, finite: false };
   const lo = (sawBaseY ? Math.min(baseY, minBase) : baseY) + parallelMinDelta;
   const hi = (sawBaseY ? Math.max(baseY, maxBase) : baseY) + parallelMaxDelta;
-  return [lo, hi];
+  return { min: lo, max: hi, finite: hasFiniteY };
 }
 
 function supported(app: App, plane: number, sideMap: boolean, lockedSideY = false, minAccum = 0, maxAccum = 0, top = true): boolean {
@@ -71,9 +79,10 @@ function supported(app: App, plane: number, sideMap: boolean, lockedSideY = fals
     const range = yRange(app);
     if (!range) return false;
     const stepY = top ? (app.step?.[1] ?? 0) : 0;
-    nextMin = minAccum + range[0] - stepY;
-    nextMax = maxAccum + range[1] - stepY;
+    nextMin = minAccum + range.min - stepY;
+    nextMax = maxAccum + range.max - stepY;
     if (sideMapOffsetRow(0, nextMin) !== sideMapOffsetRow(0, nextMax)) return false;
+    if (range.finite || (nextMin !== nextMax && nextMin < 0)) return false;
   }
   const pl = app.p === undefined || app.p <= FLOAT_PLANE ? plane : app.p;
   const keepTogether = ((app.f ?? 0) & 32) !== 0;
