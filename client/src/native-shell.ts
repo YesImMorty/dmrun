@@ -538,7 +538,7 @@ const PREVENT_DEFAULT_MAP_CODES = new Set([
 
 const CONTROL_FOCUS_SELECTOR = 'iframe, .win, .modal, [data-shell-control], input, textarea, select, button, summary, [contenteditable]:not([contenteditable="false"])';
 const CHAT_FOCUS_SELECTOR = '#cmd, #cmd-send, #out, #jump-latest, #chat-pane iframe';
-const BLOCKING_SELECTOR = '.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open:not(.dm-settings-floating), #dm-settings-overlay.open.dm-settings-focused, .dm-modal-back.open, #gtb-locale-menu:not([hidden]), .dm-cselect-menu';
+const BLOCKING_SELECTOR = '.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open:not(.dm-settings-floating), #dm-settings-overlay.open.dm-settings-focused, .dm-modal-back.open, #gtb-locale-menu:not([hidden]), .dm-cselect-menu, .map-context';
 
 export interface NativeShellOptions {
   doc?: Document;
@@ -872,6 +872,7 @@ export class NativeShell extends InGameShellController {
     this.releaseHeldMapKeys();
     for (const w of this.windows.values()) w.box.classList.remove('overlay-blur');
     this.verbMenu.close();
+    this.skinActionRowCtl?.close();
   }
 
   /** Entry point for every Rust -> Shell NativeBridge v2 packet. */
@@ -1346,6 +1347,7 @@ export class NativeShell extends InGameShellController {
     }
     this.releaseHeldMapKeys();
     this.verbMenu.close();
+    this.skinActionRowCtl?.close();
     for (const w of this.windows.values()) {
       const state = this.frameOutput.get(w.frame);
       if (state?.commitRaf !== undefined && typeof cancelAnimationFrame === 'function') {
@@ -1809,6 +1811,7 @@ export class NativeShell extends InGameShellController {
       this.releaseHeldMapKeys();
       this.setStageFocus(false);
       this.verbMenu.close();
+      this.skinActionRowCtl?.close();
     } else {
       this.reportStageRect(true);
       this.layoutOverlays();
@@ -2808,7 +2811,7 @@ export class NativeShell extends InGameShellController {
 
     this.doc.addEventListener('keydown', e => {
       if (this.mode !== 'ingame' || !isSettingsShortcut(e) || this.composing || this.exitConfirmEl ||
-          this.doc.querySelector('.modal, dialog[open], .dm-cselect-menu')) return;
+          this.doc.querySelector('.modal, dialog[open], .dm-cselect-menu, .map-context')) return;
       e.preventDefault();
       e.stopPropagation();
       this.toggleSettingsDrawer();
@@ -3545,6 +3548,7 @@ export class NativeShell extends InGameShellController {
       }
     }
     this.verbMenu.close();
+    this.skinActionRowCtl?.dispose();
     this.replay?.dispose();
     this.settingsOverlay.dispose();
     this.launcher?.dispose();

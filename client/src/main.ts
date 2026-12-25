@@ -1258,6 +1258,7 @@ class Game extends InGameShellController {
     this.input.resetRound();
     this.cancelMousePress();
     this.verbMenu.close();
+    this.skinActionRowCtl?.close();
     void this.mapCursor.set(null);
     this.hovered = 0;
     this.lastMoveSent = undefined;

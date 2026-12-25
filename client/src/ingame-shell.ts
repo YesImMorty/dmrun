@@ -26,7 +26,7 @@ import {
   skinBrowserAliases, skinControlDefaults, skinFlag, skinMacroProperty, skinMacroWildcardProperties, skinTopActionButtons,
   skinWindowOptions, type MapControl, type Skin,
 } from './skin.js';
-import { skinActionRow } from './skin-action-row.js';
+import { skinActionRow, type SkinActionRowHandle } from './skin-action-row.js';
 import { SkinWindows } from './skin-windows.js';
 import {
   alphaAt, assetRevision, blendMode, failedIcon, flatten, frameIndex, icon, icons, opFrameIndex, TILE, tint, type DrawOp,
@@ -109,7 +109,7 @@ function encodeWinsetParams(params: Record<string, string>): string {
     .join(';');
 }
 
-const BLOCKING_SELECTOR = '.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open:not(.dm-settings-floating), #dm-settings-overlay.open.dm-settings-focused, .dm-modal-back.open, #gtb-locale-menu:not([hidden]), .dm-cselect-menu';
+const BLOCKING_SELECTOR = '.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open:not(.dm-settings-floating), #dm-settings-overlay.open.dm-settings-focused, .dm-modal-back.open, #gtb-locale-menu:not([hidden]), .dm-cselect-menu, .map-context';
 export interface InGameHostAdapter {
   readonly doc: Document;
   readonly native: boolean;
@@ -482,7 +482,7 @@ export abstract class InGameShellController {
     this.renderSkinActionButtons();
   }
 
-  private fitSkinActions?: () => void;
+  protected skinActionRowCtl?: SkinActionRowHandle;
 
   protected renderSkinActionButtons(): void {
     const bar = this.maybeEl('skin-actions');
@@ -512,7 +512,9 @@ export abstract class InGameShellController {
       return el;
     }));
     const more = this.maybeEl('skin-more');
-    if (more && bar.parentElement) (this.fitSkinActions ??= skinActionRow(bar, more, () => this.focusMap()))();
+    if (more && bar.parentElement) {
+      (this.skinActionRowCtl ??= skinActionRow(bar, more, () => this.focusMap())).fit();
+    }
   }
 
   protected refreshMacros(): void {

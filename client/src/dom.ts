@@ -21,7 +21,7 @@ export function guardShellInput(doc: Document, focusMap = () => doc.getElementBy
     if (!gameKeys.has(event.code)) shellKeys.add(event.code);
     event.stopImmediatePropagation();
   }, { capture: true });
-  const blockingSelector = '.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open:not(.dm-settings-floating), #dm-settings-overlay.open.dm-settings-focused, .dm-modal-back.open, #gtb-locale-menu:not([hidden])';
+  const blockingSelector = '.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open:not(.dm-settings-floating), #dm-settings-overlay.open.dm-settings-focused, .dm-modal-back.open, #gtb-locale-menu:not([hidden]), .map-context';
   doc.addEventListener('keydown', (event) => {
     if (fromShell(event) || blockIme(event)) {
       if (event.key === 'Escape' && !composing(event) && !event.defaultPrevented &&

@@ -4730,7 +4730,7 @@ function setupPlayerControls() {
     openSettings();
   });
   document.addEventListener('keydown', e => {
-    if (!isSettingsShortcut(e) || document.querySelector('.modal, dialog[open], .dm-cselect-menu')) return;
+    if (!isSettingsShortcut(e) || document.querySelector('.modal, dialog[open], .dm-cselect-menu, .map-context')) return;
     e.preventDefault();
     e.stopPropagation();
     if (gameOverlay?.isOpen) gameOverlay.close();

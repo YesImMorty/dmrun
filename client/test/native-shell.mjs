@@ -2242,7 +2242,7 @@ test('chat follow state survives docked TGUI and respects the game-owned command
 });
 
 test('DMF infobuttons render in #skin-actions, honor live winset updates, and route .reconnect locally', (t) => {
-  const { document, shell, sent } = createHarness(t);
+  const { window, document, shell, sent } = createHarness(t);
   const skin = {
     windows: {
       ...NOVA_SKIN.windows,
@@ -2291,6 +2291,47 @@ test('DMF infobuttons render in #skin-actions, honor live winset updates, and ro
   // Live winset hides relay button even though SkinWindows tracks infobuttons.
   shell.handleHostMessage({ t: 'winset', control: 'infobuttons.relay', params: 'is-visible=false' });
   assert.deepEqual(labels(), ['Menu', 'Emotes', 'Reconnect']);
+
+  // Overflow menu blocks game keys and Ctrl+, even if focus leaves buttons, and closes on launcher switch without swallowing Escape.
+  const more = document.getElementById('skin-more');
+  const barRow = bar.parentElement;
+  Object.defineProperty(bar, 'scrollWidth', { configurable: true, get: () => 400 });
+  Object.defineProperty(barRow, 'clientWidth', { configurable: true, get: () => 120 });
+  bar.getBoundingClientRect = () => ({ left: 0, top: 0, right: 120, bottom: 20, width: 120, height: 20 });
+  const origBtnRect = window.HTMLButtonElement.prototype.getBoundingClientRect;
+  window.HTMLButtonElement.prototype.getBoundingClientRect = function () {
+    if (this.parentElement === bar) {
+      const i = [...bar.children].indexOf(this);
+      return { left: i * 80, top: 0, right: (i + 1) * 80, bottom: 20, width: 80, height: 20 };
+    }
+    return origBtnRect.call(this);
+  };
+  t.after(() => { window.HTMLButtonElement.prototype.getBoundingClientRect = origBtnRect; });
+  shell.handleHostMessage({ t: 'winset', control: 'infobuttons.relay', params: 'is-visible=true' });
+  assert.equal(more.hidden, false);
+  more.click();
+  const popup = document.querySelector('.map-context');
+  assert.ok(popup, 'overflow .map-context should be open');
+  assert.equal(more.getAttribute('aria-expanded'), 'true');
+  const padDown = new window.MouseEvent('mousedown', { bubbles: true, cancelable: true });
+  popup.dispatchEvent(padDown);
+  assert.equal(padDown.defaultPrevented, true, 'clicking non-button .map-context padding should prevent blur');
+  // Even if focus moves to body while .map-context is open, map keys and Ctrl+, remain blocked.
+  document.body.focus();
+  sent.length = 0;
+  window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'w', code: 'KeyW', bubbles: true, cancelable: true }));
+  window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowDown', code: 'ArrowDown', bubbles: true, cancelable: true }));
+  assert.deepEqual(sent.filter((m) => m.t === 'map_key'), [], '.map-context must block map_key packets');
+  document.dispatchEvent(new window.KeyboardEvent('keydown', { key: ',', code: 'Comma', ctrlKey: true, bubbles: true, cancelable: true }));
+  assert.equal(shell.settingsOverlay.isOpen, false, 'Ctrl+, must not open settings over open .map-context');
+  // Switching to launcher mode closes the overflow menu and does not swallow the next Escape.
+  shell.handleHostMessage({ t: 'native_mode', mode: 'launcher' });
+  assert.equal(document.querySelector('.map-context'), null);
+  assert.equal(more.getAttribute('aria-expanded'), 'false');
+  const launcherEsc = new window.KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true });
+  document.body.dispatchEvent(launcherEsc);
+  assert.equal(launcherEsc.defaultPrevented, false, 'Escape in launcher mode must not be swallowed after overflow menu closed');
+  shell.handleHostMessage({ t: 'native_mode', mode: 'ingame' });
 
   // Session reset clears #skin-actions.
   shell.handleHostMessage({ t: 'native_session_reset' });

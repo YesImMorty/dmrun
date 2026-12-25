@@ -1,16 +1,31 @@
 import { ContextMenu } from './context-menu.js';
 
-export function skinActionRow(bar: HTMLElement, more: HTMLElement, focusMap: () => void): () => void {
+export interface SkinActionRowHandle {
+  fit(): void;
+  close(refocus?: boolean): void;
+  dispose(): void;
+}
+
+export function skinActionRow(bar: HTMLElement, more: HTMLElement, focusMap: () => void): SkinActionRowHandle {
+  const doc = bar.ownerDocument ?? document;
+  const win = doc.defaultView ?? window;
   const row = bar.parentElement!;
   const buttons = () => [...bar.children] as HTMLButtonElement[];
+  const AbortCtor = (win as typeof window & { AbortController?: typeof AbortController }).AbortController ?? AbortController;
+  const listeners = new AbortCtor();
+  const { signal } = listeners;
+  let disposed = false;
+
   const menu = new ContextMenu(more, (_id, _proc, index) => {
+    more.setAttribute('aria-expanded', 'false');
     const button = buttons()[index];
     // Give the focus back first, the command may open something that takes it
     focusMap();
     button?.click();
-  });
+  }, false);
 
   const fit = () => {
+    if (disposed) return;
     const all = buttons();
     for (const button of all) button.hidden = false;
     // Hiding the button for the measurement would take its focus away
@@ -18,14 +33,19 @@ export function skinActionRow(bar: HTMLElement, more: HTMLElement, focusMap: () 
     if (!more.hidden) {
       const end = bar.getBoundingClientRect().right + .5;
       const first = all.findIndex(button => button.getBoundingClientRect().right > end);
-      all.forEach((button, i) => { button.hidden = i >= first; });
+      if (first < 0) {
+        more.hidden = true;
+      } else {
+        all.forEach((button, i) => { button.hidden = i >= first; });
+      }
     }
     if (!menu.root) return;
     if (more.hidden) close();
-    else open(Math.max(0, rows().indexOf(document.activeElement as HTMLElement)));
+    else open(Math.max(0, rows().indexOf(doc.activeElement as HTMLElement)));
   };
 
   const open = (focused = 0) => {
+    if (disposed) return;
     const { left, bottom } = more.getBoundingClientRect();
     menu.show(menu.begin(), left, bottom + 4, [{ id: 0, name: '', verbs: buttons().flatMap((button, holder) => button.hidden ? [{
       name: button.textContent!, proc: '', holder, title: button.title, pressed: button.getAttribute('aria-pressed') === 'true',
@@ -47,18 +67,28 @@ export function skinActionRow(bar: HTMLElement, more: HTMLElement, focusMap: () 
     if (!menu.root) more.setAttribute('aria-expanded', 'false');
   };
 
-  more.addEventListener('click', () => menu.root ? close(true) : open());
-  document.addEventListener('pointerdown', outside, true);
-  document.addEventListener('focusin', outside);
-  document.addEventListener('keydown', event => {
+  more.addEventListener('click', () => menu.root ? close(true) : open(), { signal });
+  doc.addEventListener('pointerdown', outside, { capture: true, signal });
+  doc.addEventListener('focusin', outside, { signal });
+  doc.addEventListener('keydown', event => {
     if (!menu.root || event.isComposing || event.key !== 'Escape' && event.key !== 'Tab') return;
     close(true);
     if (event.key === 'Tab') return;
     event.preventDefault();
     event.stopPropagation();
-  }, true);
-  window.addEventListener('blur', () => close(!!menu.root?.contains(document.activeElement)));
-  if (typeof ResizeObserver === 'function') new ResizeObserver(fit).observe(row);
-  void document.fonts?.ready.then(fit);
-  return fit;
+  }, { capture: true, signal });
+  win.addEventListener('blur', () => close(!!menu.root?.contains(doc.activeElement)), { signal });
+  const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(fit) : undefined;
+  ro?.observe(row);
+  void doc.fonts?.ready.then(() => { if (!disposed) fit(); });
+
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    close(false);
+    listeners.abort();
+    ro?.disconnect();
+  };
+
+  return { fit, close, dispose };
 }
