@@ -235,6 +235,80 @@ fn a_glide_size_change_alone_reaches_the_client() {
     assert!(frames.iter().any(|(kind, _)| *kind == T_OBJ_POSITION));
 }
 
+// DreamDaemon 516.1689 with world.fps = 20: the value set, the type 55 body and what fps reads back.
+#[test]
+fn client_fps_reaches_the_client_as_whole_milliseconds() {
+    let (_root, mut vm) = room_from(r#"
+/client/authenticate = 0
+/client/proc/frames(v)
+    fps = v
+/client/proc/lag(v)
+    tick_lag = v
+/world
+    fps = 20
+    maxx = 5
+    maxy = 5
+/mob/Login()
+    ..()
+    loc = locate(3,3,1)
+"#);
+    let (client, rx) = connect(&mut vm, "owner");
+    let ticks = |vm: &mut Vm| -> Vec<String> {
+        view(vm, client, &rx).iter().filter(|f| f.0 == 55).map(|f| f.1.iter().map(|b| format!("{b:02x}")).collect()).collect()
+    };
+    assert_eq!(ticks(&mut vm), ["3200000032000000"]);
+    let read = |vm: &mut Vm, name: &str| vm.get_var(&Value::Ref(client), name).unwrap().as_num().unwrap();
+    assert_eq!((read(&mut vm, "fps"), read(&mut vm, "tick_lag")), (0., 0.));
+
+    let null = || Value::Null;
+    for (setter, value, body, fps, lag) in [
+        ("frames", Value::Num(100.), "320000000a000000", 100., 0.1),
+        ("frames", Value::Num(60.), "3200000010000000", 63., 0.16),
+        ("frames", Value::Num(30.), "3200000021000000", 30., 0.33),
+        ("frames", Value::Num(144.), "3200000006000000", 167., 0.06),
+        ("frames", Value::Num(501.), "3200000001000000", 1000., 0.01),
+        ("frames", Value::Num(1001.), "3200000032000000", 0., 0.),
+        ("frames", Value::Num(7.), "320000008e000000", 7., 1.42),
+        ("frames", Value::Num(0.5), "32000000d0070000", 1., 20.),
+        ("frames", Value::Num(-5.), "3200000032000000", 0., 0.),
+        ("frames", Value::Num(59.9), "3200000010000000", 63., 0.16),
+        ("frames", Value::str("abc"), "3200000032000000", 0., 0.),
+        ("lag", Value::Num(0.25), "3200000019000000", 40., 0.25),
+        ("lag", null(), "3200000032000000", 0., 0.),
+        ("lag", Value::Num(0.29), "320000001d000000", 34., 0.29),
+        ("lag", Value::Num(0.259), "3200000019000000", 40., 0.25),
+        ("lag", Value::Num(0.001), "3200000032000000", 0., 0.),
+        ("lag", Value::Num(1000.), "32000000a0860100", 0., 1000.),
+        ("frames", Value::Num(0.0000001), "3200000032000000", 0., 0.),
+        ("frames", Value::Num(100.), "320000000a000000", 100., 0.1),
+    ] {
+        vm.call_proc(Value::Ref(client), setter, vec![(None, value.clone())], Value::Null).unwrap();
+        assert_eq!(ticks(&mut vm), [body], "{setter} {value:?}");
+        assert_eq!((read(&mut vm, "fps"), read(&mut vm, "tick_lag")), (fps, lag), "{setter} {value:?}");
+        assert!(ticks(&mut vm).is_empty());
+    }
+
+    let world = vm.world;
+    let world_fps = |vm: &mut Vm, fps: f32| {
+        vm.set_var(&Value::Ref(world), "fps", Value::Num(fps)).unwrap();
+        ticks(vm)
+    };
+    assert_eq!(world_fps(&mut vm, 10.), ["640000000a000000"]);
+    vm.set_var(&Value::Ref(client), "fps", Value::Num(0.)).unwrap();
+    assert_eq!(world_fps(&mut vm, 60.), ["1000000010000000"]);
+}
+
+#[test]
+fn a_frame_rate_declared_on_the_client_type_applies_from_the_first_view() {
+    for (declared, body, fps) in [("fps = 60", [50, 0, 0, 0, 16, 0, 0, 0], 63.), ("tick_lag = 0.255", [50, 0, 0, 0, 25, 0, 0, 0], 40.)] {
+        let (_root, mut vm) = room_from(&format!("/client/authenticate = 0\n/client/{declared}\n/world/fps = 20\n/world/maxx = 3\n/world/maxy = 3\n"));
+        let (client, rx) = connect(&mut vm, "owner");
+        let sent = view(&mut vm, client, &rx);
+        assert_eq!(sent.iter().filter(|f| f.0 == 55).map(|f| f.1.clone()).collect::<Vec<_>>(), [body]);
+        assert_eq!(vm.get_var(&Value::Ref(client), "fps").unwrap().as_num(), Some(fps));
+    }
+}
+
 #[test]
 fn visual_graph_keeps_atom_identity_and_private_image_membership() {
     let (_root, mut vm) = room();

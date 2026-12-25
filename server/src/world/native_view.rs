@@ -92,7 +92,8 @@ pub struct NativeView {
     pub(super) mob_verb_ids: Vec<u16>,
     pub(super) client_verb_ids: Vec<u16>,
     client_app_id: Option<u32>,
-    tick_ms: Option<u32>,
+    /// None until the first view, the world may have changed its tick since the login record was made.
+    tick_ms: Option<[u32; 2]>,
     pub(super) hover: Option<NativeHover>,
     pub(crate) last_native_stat: Vec<u8>,
     sent_anims: animation::Sent,
@@ -1507,7 +1508,7 @@ impl Vm {
         let client_mouse = self.obj(client)
             .map(|o| self.type_mouse_tracking(o.ty, &mut mouse_cache))
             .unwrap_or((false, 0));
-        let tick_ms = (self.tick_lag() * 100.0).round().clamp(1.0, u32::MAX as f32) as u32;
+        let tick_ms = self.tick_ms(client);
         let mut h = foldhash::fast::FixedState::default().build_hasher();
         images.hash(&mut h);
         scene.hash(&mut h);
@@ -1617,9 +1618,8 @@ impl Vm {
                              crate::byond_native::client_settings(resource_count, perspective, caps)));
             }
         }
-        if prev_tick_ms.is_some_and(|t| t != tick_ms) {
-            let lag = u64::from(tick_ms) | (u64::from(tick_ms) << 32);
-            frames.push((55, lag.to_le_bytes().to_vec()));
+        if prev_tick_ms != Some(tick_ms) {
+            frames.push((55, tick_ms.map(u32::to_le_bytes).concat()));
         }
         if prev_mob != Some(mob) {
             frames.push((T_SINGLE_ID, encode_single_id(mob_wire)));

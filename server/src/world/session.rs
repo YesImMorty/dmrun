@@ -222,6 +222,24 @@ impl Vm {
         })
     }
 
+    /// DreamDaemon keeps client.fps as whole milliseconds per frame. Zero means the client follows the world.
+    pub(crate) fn set_client_tick(&mut self, client: ObjId, name: Sym, value: &Value) {
+        let n = value.as_num().unwrap_or(0.0);
+        let ms = if n > 0.0 { if name == sym::FPS { 1000.0 / n } else { n * 100.0 } } else { 0.0 };
+        let ms = if ms < i32::MAX as f32 { ms.trunc() } else { 0.0 };
+        let fps = if ms > 0.0 { (1000.0 / ms).round() } else { 0.0 };
+        let Some(o) = self.obj_mut(client) else { return };
+        o.vars.insert_sym(sym::FPS, Value::Num(fps));
+        o.vars.insert_sym(sym::TICK_LAG, Value::Num(ms / 100.0));
+    }
+
+    /// World tick and client frame in milliseconds.
+    pub(crate) fn tick_ms(&self, client: ObjId) -> [u32; 2] {
+        let world = (self.tick_lag() * 100.0).round().clamp(1.0, u32::MAX as f32) as u32;
+        let lag = self.obj(client).and_then(|o| o.vars.get_sym(sym::TICK_LAG)).and_then(Value::as_num).unwrap_or(0.0);
+        [world, Some((lag * 100.0).round() as u32).filter(|&ms| ms != 0).unwrap_or(world)]
+    }
+
     fn connect_with_version(&mut self, login: &Login, out: WsOut, version: ByondVersion) -> ObjId {
         let cty = self.find_type("/client").unwrap();
         let client = self.instantiate(cty).expect("client");
@@ -241,6 +259,9 @@ impl Vm {
             o.vars.insert_sym(sym::BYOND_BUILD, Value::Num(f32::from(version.build)));
             o.vars.insert_sym(sym::GENDER, Value::str("neuter"));
         }
+        let declared = [sym::FPS, sym::TICK_LAG].map(|s| (s, self.obj(client).and_then(|o| o.vars.get_sym(s)).cloned().unwrap_or(Value::Null)));
+        let (name, value) = declared.iter().find(|(_, v)| v.as_num().is_some_and(|n| n > 0.0)).unwrap_or(&declared[0]);
+        self.set_client_tick(client, *name, value);
         // client.view starts as world.view; perspective defaults to MOB_PERSPECTIVE.
         let wview = self.obj(self.world).and_then(|w| w.vars.get_sym(sym::VIEW)).cloned().unwrap_or(Value::Num(5.0));
         {
