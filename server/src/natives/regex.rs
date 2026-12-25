@@ -187,10 +187,8 @@ impl Vm {
                             return err(format!("undefined proc {}.{}()", self.type_path(owner), pr.name));
                         }
                     }
-                    let silent = self.try_depth > 0;
                     let cb_usr = usr.clone();
-                    let result = self.run_task(move |vm| {
-                        vm.try_depth = usize::from(silent);
+                    let result = self.outside_try(|vm| vm.run_task(move |vm| {
                         vm.export_dot_next = true;
                         let mut f = Frame::new(Value::Null, cb_usr.clone());
                         if pr.global {
@@ -203,7 +201,7 @@ impl Vm {
                         } else {
                             vm.call_global_pub(&mut f, &pr.name, args)
                         }
-                    });
+                    }));
                     self.export_dot_next = false;
                     let r = match result {
                         Some(res) => res?,
@@ -583,6 +581,72 @@ mod tests {
         assert_eq!(first("[^a]+", false, "ab\ncd").as_deref(), Some("b\ncd"));
         assert_eq!(first("[^a]+", true, "ab\ncd").as_deref(), Some("b"));
         assert_eq!(first(r"b[\n]c", true, "ab\ncd").as_deref(), Some("b\nc"));
+    }
+
+    #[test]
+    fn errors_in_procs_that_natives_call_do_not_reach_the_try_around_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("callback_errors.dme");
+        std::fs::write(
+            &dme,
+            r#"
+/world
+	maxx = 3
+	maxy = 1
+/proc/fails(m)
+	. = "<[m]>"
+	CRASH("bang")
+/proc/goes_on(m)
+	fails(m)
+	return "+"
+/obj/mover/Move()
+	. = ..()
+	fails()
+/obj/crossed/Cross()
+	. = 1
+	fails()
+/datum/saved/New()
+	fails()
+/datum/saved/Write()
+	fails()
+/datum/saved/Read()
+	fails()
+/world/New()
+	var/turf/T = locate(2, 1, 1)
+	var/datum/saved/D = new
+	try
+		var/regex/R = regex("a", "g")
+		world.log << "[replacetext("aba", "a", /proc/fails)] [R.Replace("aba", /proc/goes_on)]"
+		var/obj/mover/M = new(locate(1, 1, 1))
+		new /obj/crossed(T)
+		world.log << "[step(M, EAST)] [M.x] [T.Enter(M)]"
+		var/savefile/F = new
+		F["x"] << D
+		F["x"] >> D
+		world.log << D.type
+		M.Move(locate(3, 1, 1))
+		world.log << "not here"
+	catch(var/exception/e)
+		world.log << "caught [e.name]"
+	del(world)
+"#,
+        )
+        .unwrap();
+        for vm_enabled in [true, false] {
+            let res = crate::run_headless_case(
+                &dme,
+                &crate::HeadlessConfig {
+                    vm_enabled,
+                    gc_verify: true,
+                    max_ticks: 10,
+                    trusted: true,
+                    ..crate::HeadlessConfig::default()
+                },
+            )
+            .unwrap();
+            let log: Vec<_> = res.world_log.iter().skip_while(|l| !l.starts_with('<')).collect();
+            assert_eq!(log, ["<a>b<a> +b+", "1 2 1", "/datum/saved", "caught bang"], "vm={vm_enabled}");
+        }
     }
 
     #[test]

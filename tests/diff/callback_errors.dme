@@ -1,0 +1,211 @@
+// A proc that a native calls runs outside of the `try` around that call: its errors go to world/Error() and not to the catch
+/world
+	maxx = 5
+	maxy = 1
+
+/world/Error(exception/e)
+	world.log << "handler [istype(e) ? e.name : e]"
+
+/var/bad = ""
+
+/proc/fail(name)
+	if(bad == name)
+		CRASH("bang [name]")
+
+/proc/hook(name)
+	fail(name)
+	return 1
+
+/proc/plain(m)
+	. = "<[m]>"
+	CRASH("plain [m]")
+
+/proc/no_dot(m)
+	CRASH("no dot [m]")
+
+/proc/throws(m)
+	. = "T"
+	throw m
+
+/proc/goes_on(m)
+	. = "N"
+	plain(m)
+	world.log << "goes on"
+	return "n"
+
+/proc/second(m)
+	if(m == "b")
+		CRASH("second [m]")
+	return uppertext(m)
+
+/proc/sleeps(m)
+	. = "S"
+	sleep(1)
+	CRASH("sleeps [m]")
+
+/proc/catches(m)
+	try
+		plain(m)
+	catch(var/exception/e)
+		return "([e.name])"
+
+/proc/bad_default(m, x = plain("default"))
+	return "P"
+
+/proc/nested(m)
+	. = "D"
+	world.log << replacetext("zz", "z", /proc/plain)
+	CRASH("nested [m]")
+
+/datum/x/proc/method(m)
+	. = "M"
+	CRASH("method [m]")
+
+/proc/replace(which)
+	var/regex/G = regex("\[abc]", "g")
+	var/regex/R = regex("\[abc]")
+	switch(which)
+		if("text") return replacetext("xaybxA", "a", /proc/plain)
+		if("exact") return replacetextEx("xaybxA", "a", /proc/plain)
+		if("char") return replacetext_char("xaybxa", "a", /proc/no_dot)
+		if("regex text") return replacetext("abc", G, /proc/second)
+		if("one")
+			. = R.Replace("xabc", /proc/plain)
+			world.log << "[R.index] [R.next] [R.text]"
+		if("Replace_char") return G.Replace_char("abc", /proc/plain)
+		if("no dot") return G.Replace("abc", /proc/no_dot)
+		if("throws") return G.Replace("abc", /proc/throws)
+		if("goes on") return G.Replace("ab", /proc/goes_on)
+		if("sleeps") return G.Replace("ab", /proc/sleeps)
+		if("catches") return G.Replace("ab", /proc/catches)
+		if("default") return G.Replace("ab", /proc/bad_default)
+		if("nested") return G.Replace("ab", /proc/nested)
+		if("method") return G.Replace("ab", /datum/x/proc/method)
+		if("after")
+			G.Replace("a", /proc/plain)
+			plain("after")
+
+/turf/t/Enter()
+	. = ..()
+	fail("Enter")
+
+/turf/t/Entered()
+	hook("Entered")
+	if(bad == "Entered")
+		CRASH("own Entered")
+
+/turf/t/Exit()
+	. = 1
+	fail("Exit")
+
+/turf/t/Exited()
+	if(bad == "Exited")
+		throw 7
+
+/obj/crossed/Cross()
+	. = 1
+	fail("Cross")
+
+/obj/crossed/Crossed()
+	fail("Crossed")
+
+/obj/crossed/Uncross()
+	. = 1
+	fail("Uncross")
+
+/obj/crossed/Uncrossed()
+	fail("Uncrossed")
+
+/obj/wall/density = 1
+
+/obj/mover/density = 1
+
+/obj/mover/Bump()
+	fail("Bump")
+
+/obj/mover/Move()
+	. = ..()
+	fail("Move")
+
+/proc/move(how, obj/mover/M)
+	var/turf/T = locate(3, 1, 1)
+	switch(how)
+		if("Move") . = M.Move(T) ? 1 : 0
+		if("step") . = step(M, EAST)
+		if("step_to") . = step_to(M, locate(5, 1, 1))
+		if("step_towards") . = step_towards(M, locate(5, 1, 1))
+		if("step_away") . = step_away(M, locate(1, 1, 1))
+		if("Enter") . = T.Enter(M)
+	. = "[.] at [M.x]"
+
+/proc/setup(which)
+	bad = ""
+	for(var/obj/O in world)
+		del(O)
+	for(var/i in 1 to 5)
+		new /turf/t(locate(i, 1, 1))
+	var/obj/mover/M = new(locate(2, 1, 1))
+	new /obj/crossed(locate(2, 1, 1))
+	if(which == "Bump")
+		new /obj/wall(locate(3, 1, 1))
+	else
+		new /obj/crossed(locate(3, 1, 1))
+	bad = which
+	return M
+
+/datum/saved/var/a = 1
+
+/datum/saved/New()
+	fail("New")
+
+/datum/saved/Write(savefile/F)
+	. = ..()
+	fail("Write")
+
+/datum/saved/Read(savefile/F)
+	. = ..()
+	fail("Read")
+
+/proc/save(which, listed)
+	bad = ""
+	var/savefile/F = new
+	var/datum/saved/D = new
+	D.a = 5
+	if(which == "Write")
+		bad = which
+	F["x"] << (listed ? list(D, 3) : D)
+	bad = which
+	var/loaded
+	F["x"] >> loaded
+	D = listed ? loaded[1] : loaded
+	return D.a
+
+/proc/attempt(kind, which, how)
+	try
+		switch(kind)
+			if("replace") world.log << "gave [replace(which)]"
+			if("move") world.log << "gave [move(how, setup(which))]"
+			if("save") world.log << "gave [save(which, how)]"
+	catch(var/exception/e)
+		world.log << "caught [istype(e) ? e.name : e]"
+
+/world/New()
+	for(var/which in list("text", "exact", "char", "regex text", "one", "Replace_char", "no dot", "throws", "goes on", "sleeps", "catches", "default", "nested", "method", "after"))
+		world.log << "== [which]"
+		attempt("replace", which)
+		sleep(2)
+	for(var/which in list("Enter", "Entered", "Exit", "Exited", "Cross", "Crossed", "Uncross", "Uncrossed", "Bump", "Move"))
+		world.log << "== Move, [which]"
+		attempt("move", which, "Move")
+	for(var/how in list("step", "step_to", "step_towards", "step_away"))
+		world.log << "== [how]"
+		attempt("move", "Move", how)
+		attempt("move", "Enter", how)
+	world.log << "== direct Enter"
+	attempt("move", "Enter", "Enter")
+	attempt("move", "Cross", "Enter")
+	for(var/which in list("Write", "Read", "New"))
+		world.log << "== saved, [which]"
+		attempt("save", which, 0)
+		attempt("save", which, 1)
+	del world

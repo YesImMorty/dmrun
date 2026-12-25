@@ -1232,7 +1232,7 @@ impl Vm {
                 );
                 let args = [Value::Ref(location), Value::Num(step.dir as f32), sx, sy]
                     .into_iter().map(|v| (None, v)).collect();
-                Value::bool(self.call_proc(Value::Ref(id), "Move", args, f.usr.clone())?.truthy())
+                self.step_to_move(id, args, f.usr.clone())?
             }
             "step" => {
                 let Some(id) = arg(&a, 0).as_ref() else { return Ok(Some(Value::bool(false))) };
@@ -1242,7 +1242,7 @@ impl Vm {
                 }
                 let Some(p) = self.coords(id) else { return Ok(Some(Value::bool(false))) };
                 let Some(t) = self.step_turf(p, dir) else { return Ok(Some(Value::bool(false))) };
-                Value::bool(self.call_proc(Value::Ref(id), "Move", vec![(None, Value::Ref(t)), (None, Value::Num(dir as f32))], f.usr.clone())?.truthy())
+                self.step_to_move(id, vec![(None, Value::Ref(t)), (None, Value::Num(dir as f32))], f.usr.clone())?
             }
             "view" | "oview" | "range" | "orange" | "viewers" | "oviewers" | "hearers" | "ohearers" => {
                 let (mut dist, center_val) = self.parse_spatial_args(a, &f.usr)?;
@@ -1385,7 +1385,7 @@ impl Vm {
                     turf.map(Value::Ref).unwrap_or(Value::Null)
                 } else {
                     let Some(t) = turf else { return Ok(Some(Value::bool(false))) };
-                    Value::bool(self.call_proc(Value::Ref(id), "Move", vec![(None, Value::Ref(t)), (None, Value::Num(dir.unwrap() as f32))], f.usr.clone())?.truthy())
+                    self.step_to_move(id, vec![(None, Value::Ref(t)), (None, Value::Num(dir.unwrap() as f32))], f.usr.clone())?
                 }
             }
             // get_steps_to(Ref, Trg, Min=0): the directions of a shortest open
@@ -1407,6 +1407,11 @@ impl Vm {
             }
             _ => return Ok(None),
         }))
+    }
+
+    fn step_to_move(&mut self, id: ObjId, args: Vec<(Option<String>, Value)>, usr: Value) -> RtResult<Value> {
+        let moved = self.outside_try(|vm| vm.call_proc(Value::Ref(id), "Move", args, usr))?;
+        Ok(Value::bool(moved.truthy()))
     }
 
     pub(crate) fn ext_bounds(&mut self, f: &Frame, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
