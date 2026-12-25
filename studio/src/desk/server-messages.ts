@@ -13,6 +13,8 @@ srv_do_remove|删除服务器|Delete server|刪除伺服器|サーバーを削�
 srv_since|自 {time} 起运行|Running since {time}|自 {time} 起執行|{time} から稼働中|{time}부터 실행 중|Работает с {time}|En marcha desde {time}
 srv_players|玩家：{n}|players: {n}|玩家：{n}|プレイヤー: {n}|플레이어: {n}|игроков: {n}|jugadores: {n}
 srv_target|目标 tick {n} ms|target tick {n} ms|目標 tick {n} ms|目標 tick {n} ms|목표 틱 {n} ms|целевой тик {n} мс|tick objetivo {n} ms
+srv_ms|{n} ms|{n} ms|{n} ms|{n} ms|{n} ms|{n} мс|{n} ms
+srv_prTitle|标题（可选）|Title (optional)|標題（可選）|タイトル（任意）|제목(선택)|Название (необяз.)|Título (opcional)
 srv_external|由 systemd 管理（{unit}）|run by systemd ({unit})|由 systemd 管理（{unit}）|systemd が管理（{unit}）|systemd가 관리({unit})|управляется systemd ({unit})|gestionado por systemd ({unit})
 srv_sampled|采样于 {time}|Sampled {time}|取樣於 {time}|取得時刻 {time}|수집 시각 {time}|Данные на {time}|Datos de las {time}
 srv_version|版本|Version|版本|版|버전|Версия|Versión
