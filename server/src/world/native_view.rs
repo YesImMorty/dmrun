@@ -73,6 +73,8 @@ pub(super) struct NativeHover {
 pub struct NativeView {
     perspective: u8,
     senses: Senses,
+    /// None until a view resends the settings record, so the login record's value stands.
+    popup_menus_hidden: Option<bool>,
     geometry: Option<(u16, u16, u16, u16)>,
     pub(super) mob: Option<ObjId>,
     camera: Option<Camera>,
@@ -1211,21 +1213,35 @@ impl Vm {
     pub(crate) fn native_client_caps(&self) -> crate::byond_native::ClientCapabilities {
         let mut caps = crate::byond_native::ClientCapabilities::default();
         let Some(client_root) = self.find_type("/client") else { return caps };
-        let mouse_procs = [
-            "Click", "DblClick", "MouseDown", "MouseUp", "MouseDrag",
-            "MouseDrop", "MouseEntered", "MouseExited", "MouseMove", "MouseWheel",
-        ];
+        let atom_root = self.find_type("/atom");
         for ty in self.tree.iter_types() {
-            if ty.path != "/client" && !ty.is_subtype_of(&self.tree[client_root]) {
+            let client = ty.index() == client_root || ty.is_subtype_of(&self.tree[client_root]);
+            let atom = atom_root.is_some_and(|root| ty.index() == root || ty.is_subtype_of(&self.tree[root]));
+            if !client && !atom {
                 continue;
             }
-            if ty.get().procs.get("Command").is_some_and(|p| p.value.iter().any(|v| self.active_proc(v).code.is_some())) {
-                caps.command = true;
-            }
-            if mouse_procs.iter().any(|name| ty.get().procs.get(*name).is_some_and(|p| p.value.iter().any(|v| self.active_proc(v).code.is_some()))) {
-                caps.extended_mouse = true;
+            // DD counts an empty-bodied override too.
+            let defined = |name: &str| {
+                ty.get().procs.get(name).is_some_and(|p| p.value.iter().map(|v| self.active_proc(v))
+                    .any(|v| v.code.is_some() || !v.location.is_builtins()))
+            };
+            caps.click |= defined("Click");
+            caps.dbl_click |= defined("DblClick");
+            caps.mouse_up |= defined("MouseUp");
+            caps.mouse_down |= defined("MouseDown");
+            caps.mouse_drop |= defined("MouseDrop");
+            caps.mouse_drag |= defined("MouseDrag");
+            // Atoms report hover, move and wheel through their appearance mouse flags instead.
+            if client {
+                caps.command |= defined("Command");
+                caps.mouse_over |= defined("MouseEntered") || defined("MouseExited") || defined("MouseMove");
+                caps.mouse_move |= defined("MouseMove");
+                caps.mouse_wheel |= defined("MouseWheel");
             }
         }
+        caps.hide_popup_menus = self.tree.find("/client").and_then(|t| t.get_value("show_popup_menus"))
+            .and_then(|v| v.constant.as_ref())
+            .is_some_and(|c| matches!(c, dm::constants::Constant::Float(n) if *n == 0.0) || matches!(c, dm::constants::Constant::Null(_)));
         caps
     }
 
@@ -1396,6 +1412,7 @@ impl Vm {
         };
         let look = Look { mode, flags: native_flags(self, eye), movement };
         let camera = Camera { body, center, reference, glide: glide.to_bits(), look };
+        let popup_menus_hidden = !self.popup_menus_enabled(client);
         let mob_verbs = self.build_native_verbs(mob);
         let client_verbs = self.build_native_verbs(client);
         let client_mouse = self.obj(client)
@@ -1410,7 +1427,7 @@ impl Vm {
         }
         omitted.hash(&mut h);
         let senses = Senses::of(self, mob);
-        (perspective, senses).hash(&mut h);
+        (perspective, senses, popup_menus_hidden).hash(&mut h);
         (&mob_verbs, &client_verbs, client_mouse, tick_ms).hash(&mut h);
         (geometry, camera, &window, mob.0, rows.len()).hash(&mut h);
         let icon_size = self.world_icon_size();
@@ -1475,10 +1492,16 @@ impl Vm {
         };
         let mob_verb_ids: Vec<u16> = mob_verbs.into_iter().filter_map(|v| intern_verb(v, &mut frames)).collect();
         let client_verb_ids: Vec<u16> = client_verbs.into_iter().filter_map(|v| intern_verb(v, &mut frames)).collect();
-        if perspective != prev.map_or(0, |v| v.perspective) {
-            let resource_count = self.ext.native_resources.as_ref().map_or(0, |resources| resources.len());
-            frames.push((crate::byond_native::T_CLIENT_SETTINGS,
-                         crate::byond_native::client_settings(resource_count, perspective, self.native_client_caps())));
+        let sent_popup_menus_hidden = prev.and_then(|v| v.popup_menus_hidden);
+        let perspective_changed = perspective != prev.map_or(0, |v| v.perspective);
+        if perspective_changed || sent_popup_menus_hidden != Some(popup_menus_hidden) {
+            let mut caps = self.native_client_caps();
+            if perspective_changed || sent_popup_menus_hidden.unwrap_or(caps.hide_popup_menus) != popup_menus_hidden {
+                caps.hide_popup_menus = popup_menus_hidden;
+                let resource_count = self.ext.native_resources.as_ref().map_or(0, |resources| resources.len());
+                frames.push((crate::byond_native::T_CLIENT_SETTINGS,
+                             crate::byond_native::client_settings(resource_count, perspective, caps)));
+            }
         }
         if prev_tick_ms.is_some_and(|t| t != tick_ms) {
             let lag = u64::from(tick_ms) | (u64::from(tick_ms) << 32);
@@ -1763,6 +1786,7 @@ impl Vm {
             nv.particles = attachments;
             nv.perspective = perspective;
             nv.senses = senses;
+            nv.popup_menus_hidden = Some(popup_menus_hidden);
             nv.geometry = Some(geometry);
             nv.mob = Some(mob);
             nv.camera = Some(camera);
