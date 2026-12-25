@@ -479,6 +479,103 @@ impl Dependencies {
     }
 }
 
+/// Serialized appearances native views reuse between passes while their inputs stand.
+#[derive(Default)]
+pub(crate) struct AppearanceCache {
+    entries: crate::fast::HashMap<ObjId, CachedAppearance>,
+    scratch: Vec<Input>,
+    settled: usize,
+}
+
+struct CachedAppearance {
+    proof: Proof,
+    json: Option<Rc<str>>,
+    used: u64,
+}
+
+impl AppearanceCache {
+    const SLACK: usize = 8192;
+    const IDLE_TICKS: u64 = 200;
+    const MAX_ENTRIES: usize = 65_536;
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.scratch.clear();
+        self.scratch.shrink_to_fit();
+        self.settled = 0;
+    }
+
+    pub(in crate::world) fn get(&mut self, vm: &Vm, id: ObjId) -> Option<Option<Rc<str>>> {
+        if !vm.ext.animations.is_empty() && vm.ext.animations.contains_key(&id) {
+            return None;
+        }
+        let hit = self.entries.get_mut(&id)?;
+        let stamp = Stamp::of(vm, vm.obj(id)?);
+        if hit.proof.matches_revision_with_stamp(vm, id, stamp, &mut self.scratch) != Some(true) {
+            return None;
+        }
+        hit.used = vm.tick_count;
+        Some(hit.json.clone())
+    }
+
+    /// False when the look cannot outlive this pass.
+    pub(in crate::world) fn store(&mut self, vm: &mut Vm, id: ObjId, json: &Option<Rc<str>>) -> bool {
+        self.sweep_with_cap(vm, Self::MAX_ENTRIES, Self::SLACK);
+        let Some(proof) = Proof::capture(vm, id, &mut self.scratch).filter(Proof::is_timeless) else {
+            self.entries.remove(&id);
+            return false;
+        };
+        self.entries.insert(id, CachedAppearance { proof, json: json.clone(), used: vm.tick_count });
+        true
+    }
+
+    fn sweep_with_cap(&mut self, vm: &Vm, max_entries: usize, slack: usize) {
+        let over_cap = self.entries.len() >= max_entries;
+        if !over_cap && self.entries.len() <= self.settled.saturating_mul(2).saturating_add(slack) {
+            return;
+        }
+        if max_entries == 0 {
+            self.clear();
+            return;
+        }
+        let now = vm.tick_count;
+        self.entries.retain(|id, entry| {
+            vm.obj(*id).is_some() && now.saturating_sub(entry.used) < Self::IDLE_TICKS
+        });
+        if self.entries.len() >= max_entries {
+            let target = max_entries / 2;
+            let drop_count = self.entries.len().saturating_sub(target);
+            if drop_count > 0 {
+                let mut by_age: Vec<(u64, ObjId)> = self.entries.iter().map(|(&id, e)| (e.used, id)).collect();
+                by_age.select_nth_unstable(drop_count - 1);
+                for &(_, id) in &by_age[..drop_count] {
+                    self.entries.remove(&id);
+                }
+            }
+        }
+        if self.entries.capacity() > self.entries.len().saturating_mul(4).max(slack) {
+            self.entries.shrink_to_fit();
+        }
+        self.settled = self.entries.len();
+    }
+
+    #[cfg(test)]
+    pub(in crate::world) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(in crate::world) fn contains(&self, id: ObjId) -> bool {
+        self.entries.contains_key(&id)
+    }
+
+    #[cfg(test)]
+    pub(in crate::world) fn sweep_for_test(&mut self, vm: &Vm, max_entries: usize, slack: usize) {
+        self.sweep_with_cap(vm, max_entries, slack);
+    }
+}
+
 pub(super) enum Proof {
     Revision(Stamp, Option<Box<Dependencies>>),
     Graph(Box<[Input]>),
@@ -611,6 +708,12 @@ impl Proof {
             }
             Self::Graph(_) => false,
         }
+    }
+
+    /// Running animations also depend on the clock, and a graph has to be walked in full.
+    fn is_timeless(&self) -> bool {
+        matches!(self, Self::Revision(_, deps) if deps.as_ref()
+            .is_none_or(|d| d.animation.is_none() && d.child_animations.is_empty()))
     }
 
     /// Return the root `Stamp` if this proof is a simple dependency-free
