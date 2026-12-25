@@ -1,0 +1,162 @@
+// An object only the running expression holds stays alive while DM code runs in the middle of it.
+/datum/coin/var/v = 7
+/datum/coin/proc/operator""()
+	work()
+	return "coin[v]"
+/datum/coin/proc/operator+(x)
+	work()
+	return v + worth(x)
+/datum/coin/proc/operator<=(x)
+	work()
+	return v <= worth(x)
+/datum/coin/proc/operator<=>(x)
+	work()
+	return v - worth(x)
+/datum/coin/proc/operator~=(x)
+	work()
+	return v == worth(x)
+/datum/coin/proc/operator<<(x)
+	work()
+	return "[v] << [worth(x)]"
+/datum/coin/proc/operator++()
+	work()
+	var/datum/coin/C = new
+	C.v = v + 1
+	return C
+/datum/coin/proc/operator[](i)
+	work()
+	return i
+/datum/coin/proc/operator[]=(i, x)
+	work()
+	world.log << "\[[worth(i)]] = [worth(x)] on [v]"
+/datum/coin/proc/pay(x, y)
+	work()
+	return "[v] [worth(x)] [worth(y)]"
+
+/datum/purse/var/datum/coin/coin = new
+/datum/purse/var/v = 3
+/datum/purse/Del()
+	world.log << "purse gone with [worth(coin)]"
+	..()
+
+/datum/w
+	var/v
+	New(n)
+		v = n
+	proc/operator""()
+		work()
+		return "w[v]"
+	Del()
+		world.log << "del w[v]"
+		..()
+
+/datum/clobber
+	var/v = 7
+	proc/operator[](i)
+		i = null
+		work()
+		return 10
+	proc/operator[]=(i, x)
+		work()
+		world.log << "clobber \[[worth(i)]] = [worth(x)] on [v]"
+
+/proc/make_w(n)
+	return new /datum/w(n)
+
+/proc/work(r = 1)
+	for(var/i in 1 to 20)
+		new /datum/coin
+	return r
+/proc/nap(r = 1)
+	sleep(1)
+	return r
+/proc/worth(x)
+	if(isnull(x)) return "null"
+	return isnum(x) || istext(x) ? x : x:v
+/proc/purse()
+	return new /datum/purse
+/proc/coins()
+	return list(new /datum/coin, new /datum/coin)
+
+/proc/texts()
+	world.log << "[new /datum/coin] [new /datum/coin]"
+	world.log << "[new /datum/coin] [new /datum/coin] [5]"
+	world.log << text("[] []", new /datum/coin, new /datum/coin)
+	world.log << length("[new /datum/coin] [new /datum/coin]")
+	world.log << "[new /datum/coin] ["[new /datum/coin] [new /datum/coin]"] [new /datum/coin]"
+	var/T = "sum "
+	T += "[new /datum/coin] [new /datum/coin]"
+	world.log << T
+	switch("[new /datum/coin] [new /datum/coin]")
+		if("coin7 coin7") world.log << "switch"
+	switch("[make_w(1)] [make_w(2)]")
+		if("w1 w2") world.log << "switch w"
+	for(var/k in 1 to 2)
+		switch("[make_w(k * 10 + 1)] [make_w(k * 10 + 2)]")
+			if("w11 w12") world.log << "loop w 1"
+			if("w21 w22") world.log << "loop w 2"
+
+/proc/operators()
+	world.log << (new /datum/coin) + ((new /datum/coin) + 1)
+	world.log << (new /datum/coin) + nap(2)
+	world.log << ((new /datum/coin) <= work(8))
+	world.log << ((new /datum/coin) <=> work(8))
+	world.log << ((new /datum/coin) ~= work(7))
+	world.log << ((new /datum/coin) << work(8))
+	world.log << ((new /datum/coin) << ((new /datum/coin) + 1))
+	world.log << ((new /datum/coin) in (new /datum/coin) to (new /datum/coin))
+	switch((new /datum/coin) + work(1))
+		if(8) world.log << "switch"
+
+/proc/places()
+	world.log << worth((new /datum/coin)[work(4)])
+	world.log << (new /datum/coin)[(new /datum/coin) + 1]
+	world.log << (new /datum/coin).pay(work(1), new /datum/coin)
+	world.log << (new /datum/coin).vars["[work("v")]"]
+	(new /datum/coin)[new /datum/coin] = nap(2)
+	(new /datum/coin)[(new /datum/coin) + 1] = new /datum/coin
+	(new /datum/coin)[new /datum/coin] += 2
+	world.log << worth((new /datum/coin)[new /datum/coin]++)
+	(new /datum/clobber)[new /datum/coin] += 2
+	world.log << worth((new /datum/clobber)[new /datum/coin]++)
+	(new /datum/coin)[new /datum/coin] &&= work(3)
+	purse().vars[work("v")] = "[new /datum/coin]"
+	purse().coin += work(2)
+	purse().coin += (new /datum/coin) + 1
+	var/datum/coin/C = ++purse().coin
+	world.log << C.v
+	purse().coin &&= work(3)
+	var/n = 5
+	n += (new /datum/coin) + work(1)
+	world.log << n
+	var/list/L = coins()
+	L[work()] += new /datum/coin
+	world.log << worth(L[1])
+
+/proc/deref_places()
+	*(&purse().coin) += work(2)
+	*(&purse().coin) &&= work(2)
+
+/proc/lists()
+	var/list/L = list((new /datum/coin) = work(5), "x" = "[new /datum/coin] [new /datum/coin]")
+	for(var/k in L) world.log << "[worth(k)] = [L[k]]"
+	var/alist/A = alist((new /datum/coin) = nap(6))
+	for(var/k in A) world.log << "[worth(k)] = [A[k]]"
+	L = list()
+	L["[new /datum/coin]"] = new /datum/coin
+	for(var/k in L) world.log << "[k] = [worth(L[k])]"
+
+/proc/count_loop()
+	var/n = 0
+	while((new /datum/coin) <= ((new /datum/coin) + n))
+		if(++n > 2) break
+	return n
+
+/world/New()
+	texts()
+	operators()
+	places()
+	deref_places()
+	lists()
+	world.log << count_loop()
+	del world

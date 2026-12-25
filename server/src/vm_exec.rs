@@ -1201,8 +1201,17 @@ impl Vm {
                             }
                             _ => vtry!(err("cannot write to indexed value in this type of list")),
                         };
+                        let _idx_roots = match &place {
+                            Place::OverloadIdx(_, key) if key.is_gc() => {
+                                let roots = crate::gc::TemporaryRoots::new(self);
+                                self.gc_push_expression_root(key.clone());
+                                Some(roots)
+                            }
+                            _ => None,
+                        };
                         let cur = vtry!(self.read(f, &place));
                         let out = vtry!(self.apply_compound_place(f, &place, aop, cur, rhs));
+                        drop(_idx_roots);
                         stack.push(out);
                     }
 
@@ -1382,7 +1391,10 @@ impl Vm {
                         stack.push(Value::bool(self.saved_place(&extra.places.pop().unwrap())));
                     }
                     Op::PlaceDeref => match stack.pop().unwrap() {
-                        Value::Pointer(target) => lease.get().places.push(Place::Deref(target)),
+                        Value::Pointer(target) => {
+                            self.gc_push_expression_root(Value::Pointer(target.clone()));
+                            lease.get().places.push(Place::Deref(target));
+                        }
                         value => break 'step err(format!("cannot dereference {}", value.type_name())),
                     },
                     Op::ImpliedType(ty) => {
@@ -1455,13 +1467,22 @@ impl Vm {
                     Op::IncrIndex(delta) => {
                         let key = stack.pop().unwrap();
                         let base = stack.pop().unwrap();
+                        let _key_roots = if key.is_gc() && !matches!(base, Value::List(_)) && self.takes_index(&base) {
+                            let roots = crate::gc::TemporaryRoots::new(self);
+                            self.gc_push_expression_root(key.clone());
+                            Some(roots)
+                        } else {
+                            None
+                        };
                         let value = vtry!(self.index_value(&base, &key));
                         let place = match base {
                             Value::List(list) => Some(Place::ListIdx(list, key)),
                             obj if self.takes_index(&obj) => Some(Place::OverloadIdx(obj, key)),
                             _ => None,
                         };
-                        stack.push(vtry!(self.unary(f, increment_op(delta), value, place)));
+                        let out = vtry!(self.unary(f, increment_op(delta), value, place));
+                        drop(_key_roots);
+                        stack.push(out);
                     }
 
                     Op::BindProcStatic(idx) => {
@@ -2181,6 +2202,11 @@ impl Vm {
                                 Value::bool(0.0 >= *a && 0.0 <= *b)
                             }
                             _ => {
+                                let _roots = hi.is_gc().then(|| {
+                                    let roots = crate::gc::TemporaryRoots::new(self);
+                                    self.gc_push_expression_root(hi.clone());
+                                    roots
+                                });
                                 let ok = vtry!(self.binop(BinaryOp::LessEq, lo, val.clone())).truthy()
                                     && vtry!(self.binop(BinaryOp::LessEq, val, hi)).truthy();
                                 Value::bool(ok)
@@ -2781,12 +2807,22 @@ impl Vm {
                     Op::SwitchPush => {
                         let extra = lease.get();
                         let v = stack.pop().unwrap();
-                        let mark = self.gc_root_lens(task);
+                        let mark = stmt_base;
+                        if v.is_gc() {
+                            self.gc_retain(&v);
+                        }
+                        if self.gc_root_lens(task) != stmt_base {
+                            self.gc_truncate_roots(task, stmt_base.0, stmt_base.1, stmt_base.2);
+                        }
                         if v.is_gc() {
                             self.gc_push_root(v.clone());
+                            self.gc_release(&v);
                         }
                         extra.switch_vals.push((mark, v));
                         stmt_base = self.gc_root_lens(task);
+                        if self.has_runnable_gc() {
+                            vtry!(self.collect_garbage_for_tick());
+                        }
                     }
                     Op::SwitchMatchExact(target) => {
                         let extra = lease.get();
@@ -3070,9 +3106,14 @@ impl Vm {
                             }
                         }
                         let base = stack.len() - spec.count;
+                        let (overloaded, _roots) = if self.any_op_stringify && spec.count > 1 {
+                            self.root_stringified(&stack[base..], &spec.template)
+                        } else {
+                            (self.any_op_stringify, None)
+                        };
                         let mut args = Vec::with_capacity(spec.count);
                         for (i, v) in stack.drain(base..).enumerate() {
-                            if self.any_op_stringify && spec.template.shows_text(i) {
+                            if overloaded && spec.template.shows_text(i) {
                                 if let Value::Ref(id) = v {
                                     if let Some(ty) = self.obj(id).map(|o| o.ty) {
                                         if let Some((pt, pidx)) = self.find_proc(ty, "operator\"\"") {
@@ -3087,6 +3128,7 @@ impl Vm {
                             }
                             args.push(self.interpolated_arg(&spec.template, &v, None));
                         }
+                        drop(_roots);
                         if spec.pop_scope {
                             if let Some(m) = extra.interp_marks.pop() {
                                 self.gc_truncate_roots(task, m.0, m.1, m.2);
@@ -3342,6 +3384,25 @@ impl Vm {
                 }
             }
         }
+    }
+
+    /// Whether any value has `operator""`. Temporarily roots waiting GC values while earlier ones run.
+    #[inline(never)]
+    fn root_stringified(&mut self, values: &[Value], template: &crate::text::Template) -> (bool, Option<crate::gc::TemporaryRoots>) {
+        let Some(first) = values.iter().enumerate().position(|(i, v)| template.shows_text(i) && self.overload(v, "operator\"\"")) else {
+            return (false, None);
+        };
+        let tail = &values[first + 1..];
+        if !tail.iter().any(Value::is_gc) {
+            return (true, None);
+        }
+        let roots = crate::gc::TemporaryRoots::new(self);
+        for v in tail {
+            if v.is_gc() {
+                self.gc_push_expression_root(v.clone());
+            }
+        }
+        (true, Some(roots))
     }
 
     #[inline]

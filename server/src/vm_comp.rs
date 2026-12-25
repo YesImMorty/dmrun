@@ -2916,9 +2916,10 @@ impl<'a> CompProc<'a> {
             }
             Term::InterpString(lead, parts) => {
                 let tpl = self.add_template(lead, parts);
-                let pop_scope = parts
-                    .iter()
-                    .any(|(e, _)| e.as_ref().is_some_and(|ex| self.interp_field_parts(ex).is_some()));
+                let pop_scope = parts.len() > 1
+                    || parts
+                        .iter()
+                        .any(|(e, _)| e.as_ref().is_some_and(|ex| self.interp_field_parts(ex).is_some()));
                 if pop_scope {
                     bctx.emit(Op::PushInterpScope);
                 }
@@ -3373,6 +3374,10 @@ impl<'a> CompProc<'a> {
             ("text", n) if n > 1 => {
                 if let Some(Term::InterpString(lead, parts)) = args[0].as_term() {
                     let tpl = self.add_template(lead, parts);
+                    let pop_scope = parts.len() > 1;
+                    if pop_scope {
+                        bctx.emit(Op::PushInterpScope);
+                    }
                     let mut extra = args[1..].iter();
                     for (i, (e, _)) in parts.iter().enumerate() {
                         if let Some(arg_e) = e.as_ref().or_else(|| extra.next()) {
@@ -3387,7 +3392,7 @@ impl<'a> CompProc<'a> {
                         }
                     }
                     let spec_idx = self.interps.len() as u32;
-                    self.interps.push(InterpSpec::new(tpl, parts.len(), false));
+                    self.interps.push(InterpSpec::new(tpl, parts.len(), pop_scope));
                     bctx.emit(Op::PlainText(spec_idx));
                     return Ok(());
                 }
