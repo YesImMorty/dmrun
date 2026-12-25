@@ -2395,7 +2395,11 @@ test('SettingsOverlay search looks through all sections and survives a rebuild',
   assert.ok(document.querySelector('.dm-settings-none'), 'a card of developer mode stays hidden');
   overlay.applySettingsState({ developerMode: true });
   assert.equal(document.querySelector('.dm-settings-none'), null);
+  const telemetryCard = document.querySelector('[data-section="telemetry"]');
+  assert.equal(telemetryCard.hidden, false);
+  assert.equal(telemetryCard.getAttribute('aria-hidden'), 'false');
   overlay.applySettingsState({ developerMode: false });
+  assert.equal(document.querySelector('[data-section="telemetry"]').getAttribute('aria-hidden'), 'true');
 
   type('check for updates');
   overlay.applyUpdaterState({ t: 'updater_state', status: 'up_to_date', currentVersion: '1.0.0' });
