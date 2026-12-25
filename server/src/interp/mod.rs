@@ -2172,6 +2172,7 @@ pub(crate) struct PromptState {
     pub client: ObjId,
     pub choices: Vec<String>,
     pub cancelable: bool,
+    pub is_color: bool,
     pub upload_token: Option<String>,
     /// None while waiting, Some(Null) after an explicit cancellation.
     pub answer: Option<Value>,
@@ -2809,6 +2810,8 @@ pub struct Vm {
     /// Optional in-memory sink for `[world.log]` lines (in-process headless runner).
     pub(crate) log_sink: Option<std::cell::RefCell<Vec<String>>>,
     /// Optional per-VM GC verification `(stride, fatal)` override.
+    /// Monotonic per-VM identifier used to isolate thread-local caches across VM lifetimes.
+    pub(crate) vm_id: u64,
     pub(crate) gc_verify_override: Option<(usize, bool)>,
     pub(crate) gc_verify_seq: usize,
     pub(crate) gc_last_clean: Option<String>,
@@ -2854,6 +2857,7 @@ impl Drop for Vm {
         let same_tick_tasks = std::mem::take(&mut self.same_tick_tasks);
         drop(tasks);
         drop(same_tick_tasks);
+        self.clear_vm_vars_caches();
         self.ext.sf.io_flush_all_on_drop();
         release_text_refs_on_vm_drop();
     }

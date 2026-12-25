@@ -175,7 +175,29 @@ pub(crate) fn sanitize_filename(raw: &str, kind: &str) -> String {
     }
 }
 
-fn cleanup_unconsumed_file(disk_path: &Path) {
+/// Returns true if `rel` is a traversal-free relative path strictly inside
+/// `PROMPT_UPLOAD_PREFIX` (`tmp/dmrun-prompt/<...>`).
+pub(crate) fn is_safe_prompt_rel_path(rel: &str) -> bool {
+    if !rel.starts_with(PROMPT_UPLOAD_PREFIX) || rel.contains('\\') {
+        return false;
+    }
+    let mut count = 0usize;
+    for c in Path::new(rel).components() {
+        if !matches!(c, std::path::Component::Normal(_)) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 3
+}
+
+/// Returns true if `rel` targets `PROMPT_UPLOAD_PREFIX` while attempting path
+/// traversal (`..`, `.`, root/prefix, or backslashes).
+pub(crate) fn is_prompt_traversal(rel: &str) -> bool {
+    rel.starts_with(PROMPT_UPLOAD_PREFIX) && !is_safe_prompt_rel_path(rel)
+}
+
+pub(crate) fn cleanup_unconsumed_file(disk_path: &Path) {
     let _ = std::fs::remove_file(disk_path);
     if let Some(parent) = disk_path.parent() {
         let _ = std::fs::remove_dir(parent);

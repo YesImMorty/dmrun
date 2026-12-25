@@ -267,7 +267,11 @@ fn serve_prompt_upload(mut req: tiny_http::Request, rsc_root: &Path) {
                     prompt_upload_json(
                         req,
                         413,
-                        serde_json::json!({"ok": false, "error": "file exceeds maximum allowed size"}),
+                        serde_json::json!({
+                            "ok": false,
+                            "error": "file exceeds maximum allowed size",
+                            "max_bytes": max_bytes,
+                        }),
                         None,
                     );
                     return;
@@ -306,7 +310,11 @@ fn serve_prompt_upload(mut req: tiny_http::Request, rsc_root: &Path) {
                 prompt_upload_json(
                     req,
                     413,
-                    serde_json::json!({"ok": false, "error": "file exceeds maximum allowed size"}),
+                    serde_json::json!({
+                        "ok": false,
+                        "error": "file exceeds maximum allowed size",
+                        "max_bytes": max_bytes,
+                    }),
                     None,
                 );
                 return;
@@ -337,10 +345,14 @@ fn serve_prompt_upload(mut req: tiny_http::Request, rsc_root: &Path) {
                     serde_json::json!({"ok": false, "error": "empty upload"}),
                     None,
                 ),
-                Err(crate::prompt_upload::UploadError::TooLarge(_)) => prompt_upload_json(
+                Err(crate::prompt_upload::UploadError::TooLarge(limit)) => prompt_upload_json(
                     req,
                     413,
-                    serde_json::json!({"ok": false, "error": "file exceeds maximum allowed size"}),
+                    serde_json::json!({
+                        "ok": false,
+                        "error": "file exceeds maximum allowed size",
+                        "max_bytes": limit,
+                    }),
                     None,
                 ),
                 Err(crate::prompt_upload::UploadError::Io(err)) => prompt_upload_json(
@@ -957,14 +969,17 @@ mod tests {
             panic!("expected 400 for empty upload");
         };
 
-        // 5. Oversized body (> max_bytes) is rejected with 413 without consuming the slot.
+        // 5. Oversized body (> max_bytes) is rejected with 413 (including max_bytes) without consuming the slot.
         let oversized = vec![0x55u8; crate::prompt_upload::MIN_MAX_BYTES + 1];
-        let Err(ureq::Error::Status(413, _)) = agent
+        let Err(ureq::Error::Status(413, oversized_resp)) = agent
             .post(&format!("{base}/api/prompt-upload?id={prompt_id}&token={tok}&name=big.flac"))
             .send_bytes(&oversized)
         else {
             panic!("expected 413 for oversized upload");
         };
+        let oversized_json: serde_json::Value = serde_json::from_reader(oversized_resp.into_reader()).unwrap();
+        assert_eq!(oversized_json["ok"], false);
+        assert_eq!(oversized_json["max_bytes"], crate::prompt_upload::MIN_MAX_BYTES);
 
         // 6. Valid FLAC upload returns 200 JSON with sanitized name and size.
         let flac_bytes = b"fLaC\x00\x00\x00\x22test-flac-audio";

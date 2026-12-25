@@ -2188,6 +2188,85 @@ impl WorkspaceState {
                             .max_height(240.0)
                             .show(ui, draw_choices);
                     }
+                } else if matches!(prompt.kind.as_str(), "file" | "sound" | "icon") {
+                    ui.label(
+                        egui::RichText::new(self.locale.tr(
+                            "当前回退界面暂不支持文件上传，请取消或使用完整 WebView / 网页客户端。",
+                            "File uploads are not supported in the fallback UI. Cancel or use the WebView / web client.",
+                        ))
+                        .color(colors.text_secondary),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let label = if prompt.cancelable {
+                            self.locale.tr("取消", "Cancel")
+                        } else {
+                            self.locale.tr("关闭", "Close")
+                        };
+                        if ui.button(label).clicked() {
+                            if prompt.cancelable {
+                                actions.push(WorkspaceAction::SendPacket(
+                                    ClientPacket::PromptReply {
+                                        id: prompt.id,
+                                        value: None,
+                                    },
+                                ));
+                            }
+                            finished = true;
+                        }
+                    });
+                } else if prompt.kind == "color" {
+                    let parsed_rgb = parse_prompt_hex_color(&self.prompt_text_input);
+                    let mut rgb = parsed_rgb.unwrap_or([255, 255, 255]);
+                    ui.horizontal(|ui| {
+                        if ui.color_edit_button_srgb(&mut rgb).changed() {
+                            self.prompt_text_input =
+                                format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
+                        }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.prompt_text_input)
+                                .hint_text("#rrggbb")
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
+                    let normalized = normalize_prompt_hex_color(&self.prompt_text_input);
+                    if normalized.is_none() {
+                        ui.label(
+                            egui::RichText::new(self.locale.tr(
+                                "请输入有效的十六进制颜色（例如 #ff8800 或 #f80）。",
+                                "Enter a valid hex color (e.g. #ff8800 or #f80).",
+                            ))
+                            .small()
+                            .color(colors.text_secondary),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let submit = ui.add_enabled(
+                            normalized.is_some(),
+                            egui::Button::new(self.locale.tr("提交", "Submit")),
+                        );
+                        if submit.clicked() {
+                            if let Some(hex) = normalized {
+                                actions.push(WorkspaceAction::SendPacket(
+                                    ClientPacket::PromptReply {
+                                        id: prompt.id,
+                                        value: Some(hex),
+                                    },
+                                ));
+                                finished = true;
+                            }
+                        }
+                        if prompt.cancelable
+                            && ui.button(self.locale.tr("取消", "Cancel")).clicked()
+                        {
+                            actions.push(WorkspaceAction::SendPacket(ClientPacket::PromptReply {
+                                id: prompt.id,
+                                value: None,
+                            }));
+                            finished = true;
+                        }
+                    });
                 } else {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.prompt_text_input)
@@ -2219,6 +2298,31 @@ impl WorkspaceState {
             self.prompt_text_input.clear();
         }
     }
+}
+
+fn parse_prompt_hex_color(raw: &str) -> Option<[u8; 3]> {
+    let hex = raw.trim().strip_prefix('#')?;
+    match hex.as_bytes() {
+        [r, g, b] if hex.bytes().all(|c| c.is_ascii_hexdigit()) => {
+            let dup = |c: u8| -> u8 {
+                let n = (c as char).to_digit(16).unwrap_or(0) as u8;
+                (n << 4) | n
+            };
+            Some([dup(*r), dup(*g), dup(*b)])
+        }
+        bytes if bytes.len() == 6 && bytes.iter().all(|c| c.is_ascii_hexdigit()) => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some([r, g, b])
+        }
+        _ => None,
+    }
+}
+
+fn normalize_prompt_hex_color(raw: &str) -> Option<String> {
+    let [r, g, b] = parse_prompt_hex_color(raw)?;
+    Some(format!("#{r:02x}{g:02x}{b:02x}"))
 }
 
 fn browse_document(win: &BrowseWindow, lobby: bool) -> Vec<ChatSegment> {
@@ -5115,6 +5219,108 @@ mod workspace_tests {
         assert!(
             matches!(&actions[..], [WorkspaceAction::SendPacket(ClientPacket::PromptReply{id:42,value:Some(value)})] if value == "stay")
         );
+        assert!(ws.pending_prompt.is_none());
+    }
+
+    #[test]
+    fn fallback_prompt_modal_shows_cancel_only_for_uploads_and_normalizes_colors() {
+        for kind in ["file", "sound", "icon"] {
+            let ctx = egui::Context::default();
+            let mut ws = WorkspaceState::new();
+            ws.locale = UiLocale::En;
+            ws.pending_prompt = Some(PromptMsg {
+                id: 77,
+                kind: kind.into(),
+                message: "Pick file".into(),
+                title: "Upload".into(),
+                choices: vec![],
+                labels: vec![],
+                cancelable: true,
+                default: None,
+                upload_token: Some("tok".into()),
+                max_bytes: Some(1024),
+            });
+            let mut actions = vec![];
+            let mut frame = |events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| ws.show_prompt_modal(ctx, &mut actions),
+                )
+            };
+            for _ in 0..3 {
+                frame(vec![]);
+            }
+            let output = frame(vec![]);
+            assert!(
+                text_rect(&output, "Submit").is_none(),
+                "egui fallback must not show Submit button for kind={kind}"
+            );
+            let cancel = text_rect(&output, "Cancel")
+                .expect("egui fallback must show Cancel button for upload prompts")
+                .center();
+            for pressed in [true, false] {
+                frame(click_events(cancel, pressed));
+            }
+            assert!(matches!(
+                &actions[..],
+                [WorkspaceAction::SendPacket(ClientPacket::PromptReply { id: 77, value: None })]
+            ));
+            assert!(ws.pending_prompt.is_none());
+        }
+
+        // Color prompt rejects invalid input and normalizes #AbC -> #aabbcc on Submit.
+        let ctx = egui::Context::default();
+        let mut ws = WorkspaceState::new();
+        ws.locale = UiLocale::En;
+        ws.prompt_text_input = "<script>".into();
+        ws.pending_prompt = Some(PromptMsg {
+            id: 88,
+            kind: "color".into(),
+            message: "Pick color".into(),
+            title: "Color".into(),
+            choices: vec![],
+            labels: vec![],
+            cancelable: true,
+            default: Some("#ffffff".into()),
+            upload_token: None,
+            max_bytes: None,
+        });
+        let mut actions = vec![];
+        let run_frame = |ws: &mut WorkspaceState, actions: &mut Vec<WorkspaceAction>, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| ws.show_prompt_modal(ctx, actions),
+            )
+        };
+        for _ in 0..3 {
+            run_frame(&mut ws, &mut actions, vec![]);
+        }
+        let invalid_out = run_frame(&mut ws, &mut actions, vec![]);
+        let submit_pos = text_rect(&invalid_out, "Submit").unwrap().center();
+        for pressed in [true, false] {
+            run_frame(&mut ws, &mut actions, click_events(submit_pos, pressed));
+        }
+        assert!(actions.is_empty(), "invalid hex color must not submit");
+        assert!(ws.pending_prompt.is_some());
+
+        ws.prompt_text_input = "#AbC".into();
+        let valid_out = run_frame(&mut ws, &mut actions, vec![]);
+        let submit_pos = text_rect(&valid_out, "Submit").unwrap().center();
+        for pressed in [true, false] {
+            run_frame(&mut ws, &mut actions, click_events(submit_pos, pressed));
+        }
+        assert!(matches!(
+            &actions[..],
+            [WorkspaceAction::SendPacket(ClientPacket::PromptReply { id: 88, value: Some(v) })] if v == "#aabbcc"
+        ));
         assert!(ws.pending_prompt.is_none());
     }
 

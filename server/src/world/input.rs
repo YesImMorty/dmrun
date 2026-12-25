@@ -1138,6 +1138,20 @@ impl Vm {
                             }
                             _ => {}
                         }
+                    } else if prompt.is_color {
+                        match msg.get("value") {
+                            Some(serde_json::Value::Null) if prompt.cancelable => {
+                                prompt.answer = Some(Value::Null);
+                            }
+                            Some(serde_json::Value::String(value)) => {
+                                prompt.answer = Some(
+                                    crate::natives::normalize_prompt_hex_color(value)
+                                        .map(|hex| Value::str(&hex))
+                                        .unwrap_or(Value::Null),
+                                );
+                            }
+                            _ => {}
+                        }
                     } else {
                         match msg.get("value") {
                             Some(serde_json::Value::Null) if prompt.cancelable => prompt.answer = Some(Value::Null),
@@ -2324,7 +2338,7 @@ world/maxz = 1
         let owner = vm.connect(&Login { key: "Tester".into(), locale: "en".into(), token: String::new(), cid: String::new(), address: "127.0.0.1".into(), view_delta: false }, crate::net::WsOut::from_native_channel(tx.clone()));
         let other = vm.connect(&Login { key: "Other".into(), locale: "en".into(), token: String::new(), cid: String::new(), address: "127.0.0.1".into(), view_delta: false }, crate::net::WsOut::from_native_channel(tx));
         for (id, cancelable) in [(42, true), (43, false)] {
-            vm.prompts.insert(id, PromptState { client: owner, choices: vec!["".into(), "One".into()], cancelable, upload_token: None, answer: None });
+            vm.prompts.insert(id, PromptState { client: owner, choices: vec!["".into(), "One".into()], cancelable, is_color: false, upload_token: None, answer: None });
         }
         let reply = |vm: &mut Vm, client, id, value| {
             vm.handle_input(client, &json!({"t":"prompt_reply","id":id,"value":value}).to_string());
@@ -3758,31 +3772,78 @@ world/maxz = 1
             assert!(icon_report_str.starts_with("isicon=1|istype=1|w=32|h=32|states="), "{icon_report_str}");
             assert!(!icon_report_str.ends_with("states=0"), "{icon_report_str}");
 
-            // 5. input() as icon|null with corrupt bytes safely returns null instead of crashing.
+            // 5. input() as icon|null with corrupt bytes safely returns null AND cleans up
+            //    the orphaned uploaded file and its empty slot directory.
             let _ = vm.run_task(move |vm| vm.call_proc(Value::Ref(mob), "ask_bad_icon", vec![], Value::Ref(mob)));
             let prompt_msg = drain_json().into_iter().find(|m| m["t"] == "prompt").unwrap();
             let bad_id = prompt_msg["id"].as_u64().unwrap();
             let bad_tok = prompt_msg["upload_token"].as_str().unwrap().to_string();
+            let bad_slot_dir_suffix = format!("{bad_id}-{}", &bad_tok[..8]);
             crate::prompt_upload::store_upload(root.path(), bad_id, &bad_tok, "broken.png", b"not-a-png").unwrap();
+            let before_bad_icon_files = walk_file_count(&prompt_dir);
+            assert!(
+                find_dir_named(&prompt_dir, &bad_slot_dir_suffix).is_some(),
+                "corrupt icon upload slot dir should exist before prompt_reply"
+            );
             vm.handle_input(client, &json!({"t": "prompt_reply", "id": bad_id, "value": bad_tok}).to_string());
             vm.tick();
             vm.tick();
             let bad_report = vm.get_var(&Value::Ref(mob), "bad_icon_report").unwrap();
             assert_eq!(vm.flat(&bad_report).as_ref(), "null");
+            assert_eq!(
+                walk_file_count(&prompt_dir),
+                before_bad_icon_files - 1,
+                "corrupt icon upload file must be deleted on decode failure"
+            );
+            assert!(
+                find_dir_named(&prompt_dir, &bad_slot_dir_suffix).is_none(),
+                "empty parent slot dir for corrupt icon upload must be removed"
+            );
 
-            // 6. input() as color|null emits kind="color" with no upload_token and returns the hex string.
-            let _ = vm.run_task(move |vm| vm.call_proc(Value::Ref(mob), "ask_color", vec![], Value::Ref(mob)));
-            let prompt_msg = drain_json().into_iter().find(|m| m["t"] == "prompt").unwrap();
-            assert_eq!(prompt_msg["kind"], "color");
-            assert_eq!(prompt_msg["default"], "#112233");
-            assert!(prompt_msg.get("upload_token").is_none());
-            let color_id = prompt_msg["id"].as_u64().unwrap();
-            vm.handle_input(client, &json!({"t": "prompt_reply", "id": color_id, "value": "#44aa88"}).to_string());
-            vm.tick();
-            vm.tick();
-            let color_report = vm.get_var(&Value::Ref(mob), "color_report").unwrap();
-            assert_eq!(vm.flat(&color_report).as_ref(), "#44aa88");
+            // 6. input() as color|null emits kind="color" with no upload_token, normalizes valid hex,
+            //    and rejects malformed/hostile replies to Value::Null.
+            for (reply, expected) in [
+                ("#44aa88", "#44aa88"),
+                ("#AbC", "#aabbcc"),
+                ("#12ABef", "#12abef"),
+                ("<script>", "null"),
+                ("red", "null"),
+                ("#12345", "null"),
+                ("", "null"),
+            ] {
+                let _ = vm.run_task(move |vm| vm.call_proc(Value::Ref(mob), "ask_color", vec![], Value::Ref(mob)));
+                let prompt_msg = drain_json().into_iter().find(|m| m["t"] == "prompt").unwrap();
+                assert_eq!(prompt_msg["kind"], "color");
+                assert_eq!(prompt_msg["default"], "#112233");
+                assert!(prompt_msg.get("upload_token").is_none());
+                let color_id = prompt_msg["id"].as_u64().unwrap();
+                vm.handle_input(client, &json!({"t": "prompt_reply", "id": color_id, "value": reply}).to_string());
+                vm.tick();
+                vm.tick();
+                let color_report = vm.get_var(&Value::Ref(mob), "color_report").unwrap();
+                assert_eq!(
+                    vm.flat(&color_report).as_ref(),
+                    expected,
+                    "color reply {reply:?} should resolve to {expected:?}"
+                );
+            }
         }
+    }
+
+    fn find_dir_named(dir: &std::path::Path, target_name: &str) -> Option<std::path::PathBuf> {
+        let entries = std::fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path.file_name().and_then(|n| n.to_str()) == Some(target_name) {
+                    return Some(path);
+                }
+                if let Some(found) = find_dir_named(&path, target_name) {
+                    return Some(found);
+                }
+            }
+        }
+        None
     }
 
     fn walk_file_count(dir: &std::path::Path) -> usize {

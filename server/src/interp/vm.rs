@@ -1,5 +1,7 @@
 use super::*;
 
+static NEXT_VM_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 impl Vm {
     pub fn new(ctx: &'static dm::Context, tree: &'static ObjectTree, rsc_root: PathBuf, catalogs: HashMap<String, Catalog>) -> Vm {
         Self::from_context(VmContext::Boot(ctx),tree,rsc_root,catalogs)
@@ -209,6 +211,7 @@ impl Vm {
             atom_app_cache: HashMap::default(),
             tags: HashMap::default(),
             log_sink: None,
+            vm_id: NEXT_VM_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             gc_verify_override: None,
             gc_verify_seq: 0,
             gc_last_clean: None,

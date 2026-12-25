@@ -73,19 +73,24 @@ impl Vm {
             },
             "fdel" => {
                 let p = path_of(self, &arg(a, 0));
+                if crate::prompt_upload::is_prompt_traversal(&p) {
+                    return Ok(Some(Value::bool(false)));
+                }
+                let resolved = self.resolve_prompt_fs_path(&p);
                 if self.standby_mode && crate::standby::overlay_active() {
                     self.snapshot_file_icons(&p);
-                    let removed = crate::standby::overlay_delete(std::path::Path::new(&p))
+                    let removed = crate::standby::overlay_delete(resolved.as_path())
                         .unwrap_or_else(|| crate::standby::abort_standby(&format!("fdel outside sandbox: {p}")));
                     if removed { crate::icons::invalidate(&p); }
                     return Ok(Some(Value::bool(removed)));
                 }
                 // A trailing slash makes symlink_metadata follow directory links.
-                let trimmed = std::path::Path::new(p.trim_end_matches('/'));
+                let trimmed_str = p.trim_end_matches('/');
+                let trimmed = self.resolve_prompt_fs_path(trimmed_str);
                 let path = if p.ends_with('/') && trimmed.is_symlink() {
-                    trimmed
+                    trimmed.as_path()
                 } else {
-                    std::path::Path::new(&p)
+                    resolved.as_path()
                 };
                 self.snapshot_file_icons(&p);
                 let removed = self.ext.sf.io_delete(path);
@@ -208,8 +213,13 @@ impl Vm {
             }
             "ftime" => {
                 let p = path_of(self, &arg(a, 0));
-                self.ext.sf.io_flush_path(std::path::Path::new(&p));
-                std::fs::metadata(&p)
+                if crate::prompt_upload::is_prompt_traversal(&p) {
+                    return Ok(Some(Value::Null));
+                }
+                let resolved = self.resolve_prompt_fs_path(&p);
+                let path = resolved.as_path();
+                self.ext.sf.io_flush_path(path);
+                std::fs::metadata(path)
                     .and_then(|m| m.modified())
                     .ok()
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
@@ -237,7 +247,11 @@ impl Vm {
             }
             v @ (Value::Resource(_) | Value::Text(_)) => {
                 let from = path_of(self, &v);
-                let from_path = std::path::Path::new(&from);
+                if crate::prompt_upload::is_prompt_traversal(&from) {
+                    return Value::Null;
+                }
+                let from_resolved = self.resolve_prompt_fs_path(&from);
+                let from_path = from_resolved.as_path();
                 crate::standby::opened(from_path);
                 let bytes_res = if self.standby_mode && crate::standby::overlay_active() {
                     match crate::standby::overlay_read_path(from_path) {
@@ -527,5 +541,57 @@ mod tests {
             drive,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn prompt_upload_resolves_for_fcopy_rsc_ftime_fdel_when_cwd_differs_and_blocks_traversal() {
+        let root = tempfile::tempdir().unwrap();
+        let mut vm = test_vm(root.path());
+
+        let prompt_id = 888_421u64;
+        let tok = crate::prompt_upload::register(prompt_id, "sound", crate::prompt_upload::MIN_MAX_BYTES);
+        let payload = b"OggS-fcopy-rsc-test-payload";
+        crate::prompt_upload::store_upload(root.path(), prompt_id, &tok, "track.ogg", payload).unwrap();
+        let rel = crate::prompt_upload::take_uploaded(prompt_id, &tok).unwrap();
+        crate::prompt_upload::unregister_token(prompt_id, &tok);
+
+        // Ensure CWD does NOT contain `rel` while `rsc_root` does.
+        assert!(!std::path::Path::new(&rel).exists());
+        assert!(root.path().join(&rel).is_file());
+
+        // ftime resolves against rsc_root for prompt-uploaded files.
+        let rsc_val = Value::Resource(ResourceFile::Filesystem(rel.clone().into()));
+        let mtime = vm.ext_io("ftime", std::slice::from_ref(&rsc_val)).unwrap().unwrap();
+        assert!(matches!(mtime, Value::Num(n) if n.is_finite()), "expected ftime Num, got {mtime:?}");
+
+        // fcopy_rsc resolves against rsc_root and caches the uploaded file bytes.
+        let copied = vm.copy_resource(rsc_val.clone());
+        let Value::Resource(ref cached @ ResourceFile::Cached(_)) = copied else {
+            panic!("expected Cached resource from fcopy_rsc(prompt upload), got {copied:?}");
+        };
+        let cached_path = std::path::PathBuf::from(cached.as_ref());
+        let read_back = vm.read_resource(cached).expect("cached copy readable");
+        assert_eq!(read_back, payload);
+        // Clean up the CWD cache file created by copy_resource.
+        let _ = std::fs::remove_file(&cached_path);
+        if let Some(parent) = cached_path.parent() {
+            let _ = std::fs::remove_dir(parent);
+            if let Some(grandparent) = parent.parent() {
+                let _ = std::fs::remove_dir(grandparent);
+            }
+        }
+
+        // Path traversal under tmp/dmrun-prompt/ must NOT read, stat, or delete outside prompt root.
+        let secret = root.path().join("secret.txt");
+        std::fs::write(&secret, b"do-not-touch").unwrap();
+        let traversal = Value::str("tmp/dmrun-prompt/../../secret.txt");
+        assert!(matches!(vm.ext_io("ftime", std::slice::from_ref(&traversal)).unwrap().unwrap(), Value::Null));
+        assert!(!vm.ext_io("fdel", std::slice::from_ref(&traversal)).unwrap().unwrap().truthy());
+        assert!(matches!(vm.copy_resource(traversal), Value::Null));
+        assert!(secret.is_file(), "secret.txt outside prompt root must survive traversal attempt");
+
+        // fdel on the legitimate prompt upload deletes the file inside rsc_root.
+        assert!(vm.ext_io("fdel", std::slice::from_ref(&rsc_val)).unwrap().unwrap().truthy());
+        assert!(!root.path().join(&rel).exists());
     }
 }

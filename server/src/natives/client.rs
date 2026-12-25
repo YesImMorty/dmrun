@@ -19,6 +19,26 @@ pub(crate) fn input_prompt_kind(input_type: Option<dm::ast::InputType>) -> &'sta
     }
 }
 
+/// Strictly validate and normalize an `input() as color` reply on the server.
+/// Accepts `#rrggbb` (6 hex digits) or `#rgb` (3 hex digits, expanded to `#rrggbb`)
+/// and returns lowercase `#rrggbb`. Rejects all other inputs with `None`.
+pub(crate) fn normalize_prompt_hex_color(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let hex = s.strip_prefix('#')?;
+    match hex.as_bytes() {
+        [r, g, b] if hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            let r = r.to_ascii_lowercase() as char;
+            let g = g.to_ascii_lowercase() as char;
+            let b = b.to_ascii_lowercase() as char;
+            Some(format!("#{r}{r}{g}{g}{b}{b}"))
+        }
+        bytes if bytes.len() == 6 && bytes.iter().all(|b| b.is_ascii_hexdigit()) => {
+            Some(format!("#{}", hex.to_ascii_lowercase()))
+        }
+        _ => None,
+    }
+}
+
 impl Vm {
     pub(crate) fn client_pending_prompts(&self, client: ObjId) -> usize {
         self.prompts.values().filter(|prompt| prompt.client == client).count()
@@ -55,6 +75,9 @@ impl Vm {
             return Ok(None);
         }
         let native = self.clients.get(&client).is_some_and(|conn| conn.native.is_some());
+        if native && matches!(kind, "file" | "sound" | "icon" | "color") {
+            return Ok(None);
+        }
         if kind == "list" && native
             && (choices.is_empty() || choices.len() > u16::MAX as usize || choices.iter().any(|choice| choice.contains('\0'))
                 || choices.iter().map(|choice| choice.len() + 1).sum::<usize>() > (16 << 20) - 3) {
@@ -90,6 +113,7 @@ impl Vm {
                 client,
                 choices: choices.to_vec(),
                 cancelable,
+                is_color: kind == "color",
                 upload_token: upload_token.clone(),
                 answer: None,
             },
@@ -137,10 +161,21 @@ impl Vm {
                         .filter(|n| n.is_finite())
                         .map(Value::Num)
                         .unwrap_or(Value::Null),
+                    ("color", Value::Text(text)) => normalize_prompt_hex_color(&text.flat())
+                        .map(|hex| Value::str(&hex))
+                        .unwrap_or(Value::Null),
+                    ("color", _) => Value::Null,
                     ("icon", Value::Resource(res)) => {
                         if self.can_decode_icon_file(&res) {
                             self.native_icon(&[Value::Resource(res)]).unwrap_or(Value::Null)
                         } else {
+                            let rel = res.as_ref();
+                            if crate::prompt_upload::is_safe_prompt_rel_path(rel)
+                                && std::path::Path::new(rel).components().count() >= 5
+                            {
+                                let disk_path = self.resolve_prompt_fs_path(rel);
+                                crate::prompt_upload::cleanup_unconsumed_file(&disk_path);
+                            }
                             Value::Null
                         }
                     }
@@ -1020,5 +1055,36 @@ window "panel_tpl"
         vm.tick();
         assert_eq!(outcomes.borrow().len(), MAX_CLIENT_PROMPTS);
         assert!(outcomes.borrow().iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn prompt_optional_returns_none_immediately_for_native_unsupported_kinds() {
+        let (_dir, mut vm) = test_world();
+        let (client, _rx) = connect(&mut vm);
+        vm.clients.get_mut(&client).unwrap().native = Some(Default::default());
+
+        for kind in ["file", "sound", "icon", "color"] {
+            let outcome = vm
+                .run_task(move |vm| {
+                    let res = vm.prompt_optional(
+                        &Value::Ref(client),
+                        kind,
+                        &Value::str("msg"),
+                        &Value::str("title"),
+                        &[],
+                        None,
+                        true,
+                    )?;
+                    Ok(match res {
+                        None => Value::Num(1.0),
+                        Some(_) => Value::Num(0.0),
+                    })
+                })
+                .expect("native unsupported prompt must complete immediately without suspending")
+                .unwrap();
+            assert_eq!(outcome.as_num(), Some(1.0), "expected None for native kind={kind}");
+            assert!(vm.prompts.is_empty(), "must not register PromptState for native kind={kind}");
+            assert_eq!(vm.prompt_seq, 0, "must not allocate prompt id / upload slot for native kind={kind}");
+        }
     }
 }

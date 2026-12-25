@@ -286,11 +286,12 @@ impl Vm {
 
     /// Resolve a runtime filesystem resource path, falling back to `self.rsc_root`
     /// for uploaded prompt files when the process CWD differs from `rsc_root` (e.g. tests).
+    /// Rejects path traversal so prompt-prefix resolution can never escape `<rsc_root>/tmp/dmrun-prompt/`.
     pub(crate) fn resolve_prompt_fs_path(&self, rel: &str) -> PathBuf {
         let p = Path::new(rel);
         if p.exists()
             || p.is_absolute()
-            || !rel.starts_with(crate::prompt_upload::PROMPT_UPLOAD_PREFIX)
+            || !crate::prompt_upload::is_safe_prompt_rel_path(rel)
             || self.rsc_root.as_os_str().is_empty()
         {
             p.to_path_buf()

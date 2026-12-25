@@ -40,7 +40,7 @@ mod types;
 mod util;
 mod vector;
 
-pub(crate) use client::input_prompt_kind;
+pub(crate) use client::{input_prompt_kind, normalize_prompt_hex_color};
 pub use encoding::*;
 pub use rand::*;
 pub use state::*;

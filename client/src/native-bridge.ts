@@ -683,11 +683,17 @@ const MAX_QUEUE = 256;
 export function readBridgeToken(
   search = typeof location !== 'undefined' ? location.search : '',
   cookie = typeof document !== 'undefined' ? document.cookie : '',
+  port = typeof location !== 'undefined' ? location.port : '',
 ): string {
-  const fromQuery = new URLSearchParams(search).get('token');
+  const sp = new URLSearchParams(search);
+  const fromQuery = (sp.get('dmrun_tok') || sp.get('token') || '').trim();
   if (fromQuery) return fromQuery;
-  const match = /(?:^|;\s*)dmrun_tok=([^;]+)/.exec(cookie);
-  return match ? decodeURIComponent(match[1]) : '';
+  const names = port ? [`dmrun_tok_${port}`, 'dmrun_tok'] : ['dmrun_tok'];
+  for (const name of names) {
+    const match = new RegExp(`(?:^|;\\s*)${name}=([^;]+)`).exec(cookie);
+    if (match?.[1]) return decodeURIComponent(match[1].trim());
+  }
+  return '';
 }
 
 /** Build the loopback WebSocket URL (`ws://127.0.0.1:<port>/ws?token=<tok>`). */

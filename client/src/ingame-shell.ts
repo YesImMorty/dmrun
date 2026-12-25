@@ -13,7 +13,7 @@ import { compositionGuard, isCompositionKey } from './input.js';
 import { orderGroupedDrawOps, sortDrawOps } from './layer.js';
 import { MapCursor } from './map-cursor.js';
 import { decodeInlineImages, loadFonts, maptextStyle, setMaptextCss, skinFontFaces, tooltipFontFaces } from './maptext.js';
-import { type ShellToHostMsg, type SubmapBatch, type SubmapMouseMsg } from './native-bridge.js';
+import { readBridgeToken, type ShellToHostMsg, type SubmapBatch, type SubmapMouseMsg } from './native-bridge.js';
 import { MAX_STEP_INTERVAL_MS, trajectoryGlide, type StepGlide } from './movement-glide.js';
 import { buildPromptList } from './prompt-list.js';
 import type { App, Atom, ServerMsg } from './protocol.js';
@@ -2856,9 +2856,26 @@ export abstract class InGameShellController {
             + '&token=' + encodeURIComponent(m.upload_token ?? '')
             + '&name=' + encodeURIComponent(file.name),
           );
+          const headers: Record<string, string> = {};
+          if (this.host.native) {
+            let search = '';
+            let port = '';
+            let cookie = '';
+            try {
+              const win = this.doc.defaultView;
+              search = win?.location?.search ?? '';
+              port = win?.location?.port ?? '';
+            } catch { /* ignore opaque/invalid location */ }
+            try {
+              cookie = this.doc.cookie ?? '';
+            } catch { /* ignore cookie access failure */ }
+            const bridgeTok = readBridgeToken(search, cookie, port);
+            if (bridgeTok) headers['X-DMRun-Token'] = bridgeTok;
+          }
           const res = await fetch(uploadUrl, {
             method: 'POST',
             credentials: 'same-origin',
+            ...(Object.keys(headers).length ? { headers } : {}),
             body: file,
           });
           let payload: { ok?: boolean; error?: string } | null = null;

@@ -494,7 +494,15 @@ pub fn answer_winget_with_skin(
                 let leaf = ctrl.to_ascii_lowercase();
                 let leaf = leaf.rsplit('.').next().unwrap_or("");
                 if matches!(prop_lower.as_str(), "size" | "inner-size" | "outer-size")
-                    && matches!(leaf, "map" | "mapwindow" | "mainwindow")
+                    && matches!(
+                        leaf,
+                        "map"
+                            | "mapwindow"
+                            | "mainwindow"
+                            | "split"
+                            | "mainvsplit"
+                            | "mainwindow_split"
+                    )
                     && (from_skin.is_empty() || from_skin == "0x0")
                 {
                     answer_winget_single(control, prop, viewport)
@@ -552,7 +560,10 @@ pub fn answer_winget_single(control: &str, prop: &str, viewport: ViewportMetrics
         ("map" | "mapwindow", "size" | "inner-size" | "outer-size") => {
             format!("{}x{}", viewport.map_width, viewport.map_height)
         }
-        ("mainwindow" | "", "size" | "inner-size" | "outer-size") => {
+        (
+            "mainwindow" | "split" | "mainvsplit" | "mainwindow_split" | "",
+            "size" | "inner-size" | "outer-size",
+        ) => {
             format!("{}x{}", viewport.window_width, viewport.window_height)
         }
         ("map" | "mapwindow", "right-click") => "false".to_string(),
@@ -1144,6 +1155,63 @@ async fn publish_view_edges(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn winget_split_controls_return_live_window_size_with_and_without_skin() {
+        let viewport = ViewportMetrics {
+            map_width: 820,
+            map_height: 640,
+            window_width: 1440,
+            window_height: 900,
+        };
+        for ctrl in [
+            "mainwindow.split",
+            "split",
+            "mainwindow.mainvsplit",
+            "mainvsplit",
+            "mainwindow.mainwindow_split",
+            "mainwindow_split",
+        ] {
+            for prop in ["size", "inner-size", "outer-size"] {
+                assert_eq!(
+                    answer_winget_single(ctrl, prop, viewport),
+                    "1440x900",
+                    "ctrl={ctrl} prop={prop}"
+                );
+            }
+        }
+
+        let req = WingetMsg {
+            id: 7,
+            controls: vec![
+                "mainwindow.split".into(),
+                "split".into(),
+                "mainwindow.mainvsplit".into(),
+                "mainwindow_split".into(),
+                "mapwindow".into(),
+            ],
+            props: vec!["size".into()],
+        };
+        let mut skin = ClientSkinTree::new();
+        skin.load_skin_json(&serde_json::json!({
+            "windows": {
+                "mainwindow": {
+                    "type": "MAIN",
+                    "controls": [
+                        { "id": "split", "type": "CHILD", "size": "0x0" },
+                        { "id": "mainvsplit", "type": "CHILD" }
+                    ]
+                },
+                "mapwindow": { "type": "MAIN" }
+            }
+        }));
+        let vals = answer_winget_with_skin(&req, viewport, &skin);
+        assert_eq!(vals.get("mainwindow.split.size").and_then(Value::as_str), Some("1440x900"));
+        assert_eq!(vals.get("split.size").and_then(Value::as_str), Some("1440x900"));
+        assert_eq!(vals.get("mainwindow.mainvsplit.size").and_then(Value::as_str), Some("1440x900"));
+        assert_eq!(vals.get("mainwindow_split.size").and_then(Value::as_str), Some("1440x900"));
+        assert_eq!(vals.get("mapwindow.size").and_then(Value::as_str), Some("820x640"));
+    }
 
     #[test]
     fn reboot_legacy_cold_and_warm_query() {

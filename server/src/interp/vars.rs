@@ -2,7 +2,7 @@ use super::*;
 
 type ProcContext = (NodeIndex, usize, &'static str);
 type StaticVar = &'static VarStatement;
-type VmCacheKey = (usize, usize);
+type VmCacheKey = u64;
 
 /// Exact 67 built-in global constants exposed by stock BYOND 516.1689 in `global.vars`.
 const GLOBAL_VARS_BUILTINS: &[&str] = &[
@@ -49,8 +49,8 @@ const VARS_MRU_CAP: usize = 16;
 
 thread_local! {
     static VARS_CACHE: std::cell::RefCell<VarsProxyCache> = std::cell::RefCell::new(VarsProxyCache::default());
-    /// Fast 1-entry Cell cache: `(l1_ptr, has_any_const_members)` so `set_var_sym` pays 1 compare when empty.
-    static CONST_EMPTY_FAST: std::cell::Cell<(usize, bool)> = const { std::cell::Cell::new((0, true)) };
+    /// Fast 1-entry Cell cache: `(vm_id, has_any_const_members)` so `set_var_sym` pays 1 compare when empty.
+    static CONST_EMPTY_FAST: std::cell::Cell<(u64, bool)> = const { std::cell::Cell::new((0, true)) };
     static LIST_VARS_INDEX: Rc<VarsKeyIndex> = Rc::new(VarsKeyIndex::new(vec![
         Value::str("len"),
         Value::str("tag"),
@@ -1004,12 +1004,14 @@ impl Vm {
 
     #[inline]
     fn vm_cache_key(&self) -> VmCacheKey {
-        (self.proc_dispatch_l1.as_ptr() as usize, self.tree as *const ObjectTree as usize)
+        self.vm_id
     }
 
-    fn clear_vm_vars_caches(&self) {
+    pub(crate) fn clear_vm_vars_caches(&self) {
         let key = self.vm_cache_key();
-        CONST_EMPTY_FAST.set((0, true));
+        if CONST_EMPTY_FAST.get().0 == key {
+            CONST_EMPTY_FAST.set((0, true));
+        }
         VARS_CACHE.with_borrow_mut(|cache| {
             if cache.last.as_ref().is_some_and(|(k, ..)| *k == key) {
                 cache.last = None;
@@ -1258,9 +1260,8 @@ impl Vm {
 
     #[inline]
     pub(crate) fn is_const_member_sym(&mut self, sym: Sym) -> bool {
-        let l1 = self.proc_dispatch_l1.as_ptr() as usize;
-        let (cached_l1, has_any) = CONST_EMPTY_FAST.get();
-        if cached_l1 == l1 && !has_any {
+        let (cached_vm_id, has_any) = CONST_EMPTY_FAST.get();
+        if cached_vm_id == self.vm_id && !has_any {
             return false;
         }
         self.is_const_member_sym_slow(sym)
@@ -1275,7 +1276,7 @@ impl Vm {
                 (has_any, has_any && set.contains(&sym))
             })
         }) {
-            CONST_EMPTY_FAST.set((vm_key.0, has_any));
+            CONST_EMPTY_FAST.set((vm_key, has_any));
             return hit;
         }
         let root = self.tree.root().index();
@@ -1295,7 +1296,7 @@ impl Vm {
         }
         let has_any = !set.is_empty();
         let found = has_any && set.contains(&sym);
-        CONST_EMPTY_FAST.set((vm_key.0, has_any));
+        CONST_EMPTY_FAST.set((vm_key, has_any));
         VARS_CACHE.with_borrow_mut(|c| {
             c.const_members.insert(vm_key, Rc::new(set));
         });
@@ -3581,5 +3582,78 @@ var/const/G_TXT = "keep"
             src,
             &["Cannot modify G_CONST.|Cannot modify G_CONST.|Cannot modify G_TXT.|vals=7,keep"],
         );
+    }
+
+    #[test]
+    fn vm_drop_and_clear_evict_tls_vars_cache_and_prevent_const_fast_collision() {
+        use super::{CONST_EMPTY_FAST, VARS_CACHE};
+        use crate::interp::Vm;
+        use crate::value::{DmList, ListCell, Value};
+
+        let dir = tempfile::tempdir().unwrap();
+        let dme_no_const = dir.path().join("no_const.dme");
+        std::fs::write(&dme_no_const, "/datum/thing\n\tvar/val = 1\n").unwrap();
+        let (ctx1, tree1, _) = crate::load(&dme_no_const, false, None).unwrap();
+
+        let dme_with_const = dir.path().join("with_const.dme");
+        std::fs::write(&dme_with_const, "/datum/thing\n\tvar/const/LOCKED = 42\n").unwrap();
+        let (ctx2, tree2, _) = crate::load(&dme_with_const, false, None).unwrap();
+
+        let vm1_id;
+        {
+            let mut vm1 = Vm::new(ctx1, tree1, dir.path().to_path_buf(), Default::default());
+            vm1_id = vm1.vm_id;
+            let ty1 = vm1.find_type("/datum/thing").unwrap();
+            let obj1 = vm1.instantiate(ty1).unwrap();
+            let _ = vm1.vars_list_for_type(obj1, ty1).unwrap();
+            let _ = vm1.global_vars_list().unwrap();
+            let sym_locked = vm1.intern("LOCKED");
+            assert!(!vm1.is_const_member_sym(sym_locked));
+            let sym_true = vm1.intern("TRUE");
+            let _ = vm1.is_global_const(sym_true);
+            let tagged = ListCell::new_rc(DmList::default());
+            vm1.set_list_tag(&tagged, Value::str("vm1_tag")).unwrap();
+            assert!(vm1.locate_tagged_list("vm1_tag").is_some());
+
+            // Verify TLS caches were populated for vm1.
+            assert_eq!(CONST_EMPTY_FAST.get(), (vm1_id, false));
+            VARS_CACHE.with_borrow(|c| {
+                assert!(c.last.as_ref().is_some_and(|(k, ..)| *k == vm1_id));
+                assert!(c.global_proxy.contains_key(&vm1_id));
+                assert!(c.const_members.contains_key(&vm1_id));
+                assert!(c.global_consts.contains_key(&vm1_id));
+                assert!(c.list_tags.contains_key(&(vm1_id, "vm1_tag".to_string())));
+            });
+        }
+
+        // Dropping vm1 must clear all of vm1's TLS cache entries and reset CONST_EMPTY_FAST.
+        assert_ne!(CONST_EMPTY_FAST.get().0, vm1_id);
+        VARS_CACHE.with_borrow(|c| {
+            assert!(!c.last.as_ref().is_some_and(|(k, ..)| *k == vm1_id));
+            assert!(!c.mru.iter().any(|(k, ..)| *k == vm1_id));
+            assert!(!c.weak.keys().any(|(k, _)| *k == vm1_id));
+            assert!(!c.global_proxy.contains_key(&vm1_id));
+            assert!(!c.const_members.contains_key(&vm1_id));
+            assert!(!c.global_consts.contains_key(&vm1_id));
+            assert!(!c.list_tags.keys().any(|(k, _)| *k == vm1_id));
+        });
+
+        // A freshly created VM gets a distinct monotonic vm_id and sees its own var/const members
+        // (never observing a stale CONST_EMPTY_FAST false or stale VARS_CACHE entries).
+        let mut vm2 = Vm::new(ctx2, tree2, dir.path().to_path_buf(), Default::default());
+        assert_ne!(vm2.vm_id, vm1_id);
+        assert!(vm2.locate_tagged_list("vm1_tag").is_none());
+        let sym_locked2 = vm2.intern("LOCKED");
+        assert!(vm2.is_const_member_sym(sym_locked2));
+        assert_eq!(CONST_EMPTY_FAST.get(), (vm2.vm_id, true));
+
+        // Explicit cache invalidation (used on snapshot restore) also clears this VM's entries.
+        let vm2_id = vm2.vm_id;
+        vm2.clear_vm_vars_caches();
+        assert_ne!(CONST_EMPTY_FAST.get().0, vm2_id);
+        VARS_CACHE.with_borrow(|c| {
+            assert!(!c.const_members.contains_key(&vm2_id));
+            assert!(!c.global_proxy.contains_key(&vm2_id));
+        });
     }
 }

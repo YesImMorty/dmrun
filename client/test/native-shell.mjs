@@ -2589,6 +2589,7 @@ test('native shell sound/file/icon upload prompts and color prompt work end-to-e
   await confirmBtn.onclick();
   assert.equal(calls.length, 1);
   assert.match(calls[0].url, /\/api\/prompt-upload\?id=301&token=native-tok-301&name=theme\.ogg/);
+  assert.equal(calls[0].init?.headers?.['X-DMRun-Token'], 'testtok123');
   assert.equal(confirmBtn.disabled, false);
   assert.equal(cancelBtn.disabled, false);
   assert.equal(modal.querySelector('.modal-file-status').dataset.state, 'error');
