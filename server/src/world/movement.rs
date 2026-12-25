@@ -68,6 +68,7 @@ impl Vm {
         self.gc_assign_own_sym(id, sym::STEP_Y, Value::Num(y));
         self.invalidate_appearance_json_cache(id);
         self.sync_bounds_locs(id);
+        self.note_early_view_atom_moved(id);
     }
 
     pub fn step_turf(&self, p: (i32, i32, i32), dir: i32) -> Option<ObjId> {

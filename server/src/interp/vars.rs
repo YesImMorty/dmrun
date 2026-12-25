@@ -2221,10 +2221,14 @@ impl Vm {
         if anchored_truthy {
             self.clear_player_step(id);
         }
+        if k == Kind::Client && sym == sym::EYE {
+            self.note_early_view_client_eye_changed(id);
+        }
         if k.is_movable() && matches!(sym, sym::STEP_X | sym::STEP_Y | sym::BOUND_X | sym::BOUND_Y | sym::BOUND_WIDTH | sym::BOUND_HEIGHT) {
             if matches!(sym, sym::STEP_X | sym::STEP_Y) {
                 self.obj_mut(id).unwrap().cell_step = false;
                 self.invalidate_appearance_json_cache(id);
+                self.note_early_view_atom_moved(id);
             }
             self.sync_bounds_locs(id);
         }

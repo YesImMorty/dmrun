@@ -575,6 +575,7 @@ impl Vm {
         let Some(mob) = self.client_mob(client) else { return };
         let usr = Value::Ref(mob);
         let mut resolve_cmd: Option<(Vec<String>, bool)> = None;
+        let mut track_early_view = false;
         // (target, owner, proc, args): the call runs as its own task.
         let call: (Value, Option<dm::objtree::NodeIndex>, String, Vec<(Option<String>, Value)>) = match msg["t"].as_str() {
             Some("move") => {
@@ -582,12 +583,14 @@ impl Vm {
                 if ![1, 2, 4, 8, 5, 6, 9, 10].contains(&dir) {
                     return;
                 }
+                let pre_pose = self.early_view_snapshot_pose(client);
                 if self.coords(mob).is_some() {
                     if let Some(seq)=msg["seq"].as_u64().and_then(|n|u32::try_from(n).ok()) {
                         if let Some(c)=self.clients.get_mut(&client){c.last_input_seq=Some(seq);}
                     }
                 }
                 self.direction_input(client, mob, dir);
+                self.maybe_flush_early_client_view(client, pre_pose);
                 return;
             }
             Some("native_verb") => {
@@ -673,6 +676,7 @@ impl Vm {
                 (target, Some(verb.owner), verb.proc, args)
             }
             Some(kind @ ("cmd" | "command")) => 'arm: {
+                track_early_view = true;
                 // "cmd": a verb from the verb panel; "command": a raw command
                 // line as a skin or browser window sends it (`uiclose "id"`).
                 let (verb, text_arg): (String, String) = if kind == "cmd" {
@@ -692,7 +696,9 @@ impl Vm {
                 let raw_verb_cmd = verb.clone();
                 if found.is_none() {
                     if let Some(dir) = direction_command(&verb) {
+                        let pre_pose = self.early_view_snapshot_pose(client);
                         self.direction_input(client, mob, dir);
+                        self.maybe_flush_early_client_view(client, pre_pose);
                         return;
                     }
                     // A command no verb understands goes to client.Command() when the game defines it.
@@ -1268,6 +1274,9 @@ impl Vm {
             _ => return,
         };
         let (target, owner, proc_name, mut args) = call;
+        let early_pre_pose = track_early_view
+            .then(|| self.early_view_snapshot_pose(client))
+            .flatten();
         self.top_level(move |vm| {
             let _roots = resolve_cmd.is_some().then(|| crate::gc::TemporaryRoots::new(vm));
             if let (Some((raw_args, needs_prompt)), Some(holder), Some(owner)) =
@@ -1290,6 +1299,9 @@ impl Vm {
                 vm.call_proc(target, &proc_name, args, usr)
             }
         });
+        if early_pre_pose.is_some() {
+            self.maybe_flush_early_client_view(client, early_pre_pose);
+        }
     }
 
     /// A direction key or skin command: the game's client.North() and the like
@@ -3844,6 +3856,152 @@ world/maxz = 1
             }
         }
         None
+    }
+
+    #[test]
+    fn early_input_view_flushes_living_mob_on_move_and_keydown_without_dm_hooks() {
+        let mut vm = test_vm(r#"
+/world
+    maxx = 20
+    maxy = 20
+    maxz = 1
+    view = 4
+    tick_lag = 0.5
+    turf = /turf/floor
+/turf/floor
+    icon = 't.dmi'
+    icon_state = "floor"
+/turf/wall
+    icon = 't.dmi'
+    icon_state = "wall"
+    opacity = 1
+    density = 1
+/mob/crew
+    icon = 't.dmi'
+    icon_state = "crew"
+/mob/crew/Login()
+    ..()
+    loc = locate(5, 5, 1)
+/client/verb/keyDown(key as text)
+    if(key == "W")
+        Move(get_step(mob, NORTH), NORTH)
+"#);
+        // Place an opaque wall right beside the walkway (at (8,6), adjacent to (7,5) and (7,6)
+        // without blocking (7,5)->(7,6)) so ray-FOW (`sight_shade`) exercises `prev_eye_delta`
+        // carry-over across early flush and end-of-tick.
+        let wall_turf = *vm.grid.get(&(8, 6, 1)).unwrap();
+        vm.set_var(&Value::Ref(wall_turf), "opacity", Value::Num(1.0)).unwrap();
+        vm.set_var(&Value::Ref(wall_turf), "density", Value::Num(1.0)).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = vm.connect(
+            &Login {
+                key: "LivingText".into(),
+                locale: "en".into(),
+                token: String::new(),
+                cid: "lt1".into(),
+                address: "127.0.0.1".into(),
+                view_delta: true,
+            },
+            crate::net::WsOut::from_channel(tx),
+        );
+        let ray_client = vm.connect(
+            &Login {
+                key: "LivingRay".into(),
+                locale: "en".into(),
+                token: String::new(),
+                cid: "lr1".into(),
+                address: "127.0.0.1".into(),
+                view_delta: true,
+            },
+            crate::net::WsOut::test_browser_full(),
+        );
+        let mob = vm.client_mob(client).unwrap();
+        let ray_mob = vm.client_mob(ray_client).unwrap();
+        vm.relocate(mob, Some(*vm.grid.get(&(5, 5, 1)).unwrap()));
+        vm.relocate(ray_mob, Some(*vm.grid.get(&(5, 5, 1)).unwrap()));
+
+        let drain_views = |rx: &std::sync::mpsc::Receiver<String>| -> Vec<serde_json::Value> {
+            rx.try_iter()
+                .filter_map(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .filter(|m| matches!(m["t"].as_str(), Some("view" | "view_delta")))
+                .collect()
+        };
+
+        // 1. Pre-initial-view safety: moving before initial `send_views()` (`last_snapshot.is_none()`)
+        //    must NEVER flush early.
+        drain_views(&rx);
+        vm.handle_input(client, r#"{"t":"move","dir":4,"seq":1}"#);
+        assert!(drain_views(&rx).is_empty(), "must not emit early view before initial snapshot");
+        assert_eq!(vm.coords(mob), Some((6, 5, 1)));
+
+        // Tick 1: initial full view establishes `last_snapshot` for both clients.
+        vm.tick_start = std::time::Instant::now();
+        vm.tick();
+        let initial = drain_views(&rx);
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0]["t"], "view");
+        assert_eq!((initial[0]["cx"].as_i64(), initial[0]["cy"].as_i64()), (Some(6), Some(5)));
+        vm.clients[&ray_client].out.clear_test_views();
+        let ray_seq_1 = vm.clients[&ray_client].binary_seq;
+
+        // 2. Direct `t:"move"` for living mobs flushes IMMEDIATELY during `handle_input`
+        //    (before `vm.tick()` runs), with zero DM hooks!
+        vm.tick_start = std::time::Instant::now();
+        vm.handle_input(client, r#"{"t":"move","dir":4,"seq":2}"#);
+        let early = drain_views(&rx);
+        assert_eq!(early.len(), 1, "t:\"move\" must flush an early view frame immediately");
+        assert_eq!((early[0]["cx"].as_i64(), early[0]["cy"].as_i64()), (Some(7), Some(5)));
+
+        vm.handle_input(ray_client, r#"{"t":"move","dir":4,"seq":2}"#);
+        let ray_seq_early = vm.clients[&ray_client].binary_seq;
+        assert_eq!(
+            ray_seq_early,
+            ray_seq_1 + 1,
+            "ray-FOW binary client must also flush early on t:\"move\""
+        );
+        vm.clients[&ray_client].out.clear_test_views();
+
+        // End-of-tick `vm.tick()` with no further scene changes must emit ZERO duplicate frames
+        // for BOTH the text-delta client AND the ray-FOW client walking past an opaque wall!
+        vm.tick();
+        assert!(
+            drain_views(&rx).is_empty(),
+            "end-of-tick must emit zero redundant duplicate frames when scene is unchanged"
+        );
+        assert_eq!(
+            vm.clients[&ray_client].binary_seq, ray_seq_early,
+            "ray-FOW client near an opaque wall must not emit a duplicate same-tick frame"
+        );
+
+        // 3. `t:"command"` (`keyDown "W"`) flushes immediately during `handle_input` too!
+        vm.tick_start = std::time::Instant::now();
+        vm.handle_input(client, r#"{"t":"command","text":"keyDown \"W\""}"#);
+        let early_kd = drain_views(&rx);
+        assert_eq!(early_kd.len(), 1, "keyDown command must flush an early view frame immediately");
+        assert_eq!((early_kd[0]["cx"].as_i64(), early_kd[0]["cy"].as_i64()), (Some(7), Some(6)));
+        vm.tick();
+        assert!(drain_views(&rx).is_empty(), "zero duplicate frame after keyDown early flush");
+
+        // 4. `t:"cmd"` (`verb: "keyDown"`) flushes immediately, and a second move in the SAME tick
+        //    respects the 1-early-flush-per-client-per-tick cap while end-of-tick delivers the 2nd move!
+        vm.tick_start = std::time::Instant::now();
+        vm.handle_input(client, r#"{"t":"cmd","verb":"keyDown","arg":"W"}"#);
+        let first_early = drain_views(&rx);
+        assert_eq!(first_early.len(), 1);
+        assert_eq!((first_early[0]["cx"].as_i64(), first_early[0]["cy"].as_i64()), (Some(7), Some(7)));
+
+        vm.handle_input(client, r#"{"t":"move","dir":4,"seq":3}"#);
+        assert!(
+            drain_views(&rx).is_empty(),
+            "second move in the same tick must respect the 1 early flush per client per tick cap"
+        );
+        assert_eq!(vm.coords(mob), Some((8, 7, 1)));
+
+        vm.tick();
+        let eot = drain_views(&rx);
+        assert_eq!(eot.len(), 1, "end-of-tick must deliver the second move from the same tick");
+        assert_eq!((eot[0]["cx"].as_i64(), eot[0]["cy"].as_i64()), (Some(8), Some(7)));
     }
 
     fn walk_file_count(dir: &std::path::Path) -> usize {

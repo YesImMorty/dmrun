@@ -127,6 +127,139 @@ pub(crate) struct InputObserverSteps {
     steps: Vec<(ObjId, Eye, (i32, i32))>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_EARLY_INPUT_VIEWS_ENABLED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_early_input_views_enabled(enabled: Option<bool>) {
+    TEST_EARLY_INPUT_VIEWS_ENABLED.with(|c| c.set(enabled));
+}
+
+#[inline]
+pub(crate) fn early_input_views_active() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_EARLY_INPUT_VIEWS_ENABLED.with(std::cell::Cell::get) {
+        return v;
+    }
+    crate::settings::early_input_views_enabled()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct EyePose {
+    pub(crate) eye: ObjId,
+    pub(crate) mob: ObjId,
+    pub(crate) center: (i32, i32, i32),
+    pub(crate) step: [i32; 2],
+}
+
+#[derive(Clone, Copy)]
+struct EarlyClientRecord {
+    attempted_tick: u64,
+    sent_tick: Option<u64>,
+    pose: EyePose,
+    prev_delta: [i32; 2],
+}
+
+/// Engine-level per-tick state for generic input-driven early view flushes.
+/// Lives inside `Vm::caches` so it adds zero fields to `ClientConn`.
+#[derive(Default)]
+pub(crate) struct EarlyInputViews {
+    /// True while `run_scheduler()` is executing due tasks so `relocate` /
+    /// `step_x` / `step_y` / `client.eye` writes record moved web clients in O(1).
+    pub(crate) capturing_task_moves: bool,
+    /// Deduplicated list of connected web clients moved during the current task.
+    moved_clients: smallvec::SmallVec<[ObjId; 8]>,
+    /// Connected web clients whose `client.eye != client.mob` (e.g. AI cameras),
+    /// stored as `(eye_id, client_id)`. Usually empty.
+    custom_eye_clients: smallvec::SmallVec<[(ObjId, ObjId); 4]>,
+    /// Per-client last early-view attempt/send record, shared between generic
+    /// early input views and legacy observer early views so neither path ever
+    /// emits duplicate frames on the same frame tick.
+    records: HashMap<ObjId, EarlyClientRecord>,
+    last_prune_tick: u64,
+}
+
+impl EarlyInputViews {
+    #[inline]
+    pub(crate) fn has_pending_task_moves(&self) -> bool {
+        !self.moved_clients.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn mark_moved(&mut self, client: ObjId) {
+        if !self.moved_clients.contains(&client) {
+            self.moved_clients.push(client);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_moved_clients(&mut self) -> smallvec::SmallVec<[ObjId; 8]> {
+        std::mem::take(&mut self.moved_clients)
+    }
+
+    #[inline]
+    pub(crate) fn clear_moved_clients(&mut self) {
+        self.moved_clients.clear();
+    }
+
+    #[inline]
+    pub(crate) fn clear_custom_eyes(&mut self) {
+        self.custom_eye_clients.clear();
+    }
+
+    #[inline]
+    fn already_attempted(&self, client: ObjId, frame_tick: u64) -> bool {
+        self.records.get(&client).is_some_and(|r| r.attempted_tick == frame_tick)
+    }
+
+    #[inline]
+    fn record_attempted(&mut self, client: ObjId, frame_tick: u64) {
+        if let Some(rec) = self.records.get_mut(&client) {
+            rec.attempted_tick = frame_tick;
+        } else {
+            self.records.insert(
+                client,
+                EarlyClientRecord {
+                    attempted_tick: frame_tick,
+                    sent_tick: None,
+                    pose: EyePose { eye: ObjId(0), mob: ObjId(0), center: (0, 0, 0), step: [0, 0] },
+                    prev_delta: [0, 0],
+                },
+            );
+        }
+    }
+
+    #[inline]
+    fn record_sent(&mut self, client: ObjId, frame_tick: u64, pose: EyePose, prev_delta: [i32; 2]) {
+        self.records.insert(
+            client,
+            EarlyClientRecord {
+                attempted_tick: frame_tick,
+                sent_tick: Some(frame_tick),
+                pose,
+                prev_delta,
+            },
+        );
+    }
+
+    #[inline]
+    fn carried_prev_delta(&self, client: ObjId, frame_tick: u64, pose: EyePose) -> [i32; 2] {
+        self.records
+            .get(&client)
+            .filter(|r| r.sent_tick == Some(frame_tick) && r.pose == pose)
+            .map_or([0, 0], |r| r.prev_delta)
+    }
+
+    fn prune_disconnected(&mut self, live_clients: &HashMap<ObjId, ClientConn>, frame_tick: u64) {
+        if self.records.len() > live_clients.len() + 16 && self.last_prune_tick != frame_tick {
+            self.last_prune_tick = frame_tick;
+            self.records.retain(|id, _| live_clients.contains_key(id));
+        }
+    }
+}
+
 /// Optional early presentations draw from one world budget. The ordinary
 /// end-of-tick view still runs for every connection, including those denied here.
 #[derive(Default)]
@@ -2447,14 +2580,9 @@ impl Vm {
                         oy + los_ry,
                         self.opacity_rev,
                     );
-                    let prev_delta = conn.last_snapshot.as_ref()
-                        .and_then(|snap| snap.eye.map(|old| (snap.header, old)))
-                        .filter(|&(h, old)| old.id == eye && old.mob == mob && old.z == z
-                            && (h.cx - cx).abs() <= 4 && (h.cy - cy).abs() <= 4)
-                        .map_or([0, 0], |(h, old)| [
-                            (h.cx - cx) * 32 + old.step[0] - eye_step[0],
-                            (h.cy - cy) * 32 + old.step[1] - eye_step[1],
-                        ]);
+                    let prev_delta = conn.last_snapshot.as_ref().map_or([0, 0], |snap| {
+                        self.effective_prev_eye_delta(client, snap, eye, mob, (cx, cy, z), eye_step)
+                    });
                     let key = (ox, oy, oz, los_rx, los_ry, eye_step[0], eye_step[1], prev_delta[0], prev_delta[1]);
                     if let Some(entry) = cache.ray_results.get(&key) {
                         if entry.rev == rev {
@@ -2921,7 +3049,284 @@ impl Vm {
     }
 
     pub(super) fn send_views(&mut self) {
-        self.send_views_for(None);
+        let _ = self.send_views_for(None);
+    }
+
+    /// Unified logical frame-tick key shared across pre-tick `handle_input`,
+    /// mid-tick `run_scheduler`, and end-of-tick `send_views()`.
+    ///
+    /// During a real tick `k` (`clock_tick` advances just before end-of-tick
+    /// `send_views()` with `view_time = Some(frame_time)`), `clock_tick - view_time.is_some()`
+    /// stays constant across all three phases of tick `k` and advances immediately
+    /// before tick `k+1`'s input arrives. In unit tests that manually bump
+    /// `tick_count` without running `vm.tick()` (`clock_tick == 0`), falls back
+    /// to `tick_count`.
+    #[inline]
+    fn early_view_frame_tick(&self) -> u64 {
+        if self.clock_tick > 0 {
+            self.clock_tick.saturating_sub(u64::from(self.caches.view_time.is_some()))
+        } else {
+            self.tick_count
+        }
+    }
+
+    #[inline]
+    fn effective_prev_eye_delta(
+        &self,
+        client: ObjId,
+        snap: &ViewSnapshot,
+        eye: ObjId,
+        mob: ObjId,
+        center: (i32, i32, i32),
+        eye_step: [i32; 2],
+    ) -> [i32; 2] {
+        let (cx, cy, z) = center;
+        let delta = snap.eye
+            .filter(|old| {
+                old.id == eye
+                    && old.mob == mob
+                    && old.z == z
+                    && (snap.header.cx - cx).abs() <= 4
+                    && (snap.header.cy - cy).abs() <= 4
+            })
+            .map_or([0, 0], |old| [
+                (snap.header.cx - cx) * 32 + old.step[0] - eye_step[0],
+                (snap.header.cy - cy) * 32 + old.step[1] - eye_step[1],
+            ]);
+        if delta != [0, 0] {
+            return delta;
+        }
+        self.caches.early_input_views.carried_prev_delta(
+            client,
+            self.early_view_frame_tick(),
+            EyePose { eye, mob, center, step: eye_step },
+        )
+    }
+
+    #[inline]
+    pub(crate) fn early_view_pose(&self, client: ObjId) -> Option<EyePose> {
+        let (mob, eye, center, _) = self.view_window(client)?;
+        Some(EyePose { eye, mob, center, step: self.eye_step(eye) })
+    }
+
+    /// Snapshot a connected web client's current eye pose prior to direct input
+    /// dispatch (`t:"move"`, `"cmd"`, `"command"`), returning `None` in O(1) when
+    /// early flush is disabled, native, not yet past initial view, congested, or
+    /// already attempted on this frame tick.
+    #[inline]
+    pub(crate) fn early_view_snapshot_pose(&self, client: ObjId) -> Option<EyePose> {
+        if !early_input_views_active() {
+            return None;
+        }
+        let conn = self.clients.get(&client)?;
+        if conn.native.is_none()
+            && conn.last_snapshot.is_some()
+            && !conn.force_full
+            && !conn.out.waiting_for_full()
+            && conn.out.pending_views() < 2
+            && conn.early_observer_sent_tick != Some(self.tick_count)
+            && !self.caches.early_input_views.already_attempted(client, self.early_view_frame_tick())
+        {
+            self.early_view_pose(client)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn maybe_flush_early_client_view(&mut self, client: ObjId, before: Option<EyePose>) -> bool {
+        let Some(before) = before else { return false };
+        let Some(after) = self.early_view_pose(client) else { return false };
+        if after == before {
+            return false;
+        }
+        self.publish_early_client_view(client)
+    }
+
+    pub(crate) fn refresh_early_view_custom_eyes(&mut self) {
+        let mut custom = std::mem::take(&mut self.caches.early_input_views.custom_eye_clients);
+        custom.clear();
+        for (&client, conn) in &self.clients {
+            if conn.native.is_some() || conn.last_snapshot.is_none() {
+                continue;
+            }
+            let Some(mob) = self.client_mob(client) else { continue };
+            if let Some(eye) = self.obj(client).and_then(|o| o.vars.get_sym(sym::EYE)).and_then(Value::as_ref) {
+                if eye != mob {
+                    custom.push((eye, client));
+                }
+            }
+        }
+        self.caches.early_input_views.custom_eye_clients = custom;
+    }
+
+    #[inline]
+    pub(crate) fn note_early_view_client(&mut self, client: ObjId) {
+        if !self.caches.early_input_views.capturing_task_moves {
+            return;
+        }
+        if self.clients.get(&client).is_some_and(|c| c.native.is_none() && c.last_snapshot.is_some()) {
+            self.caches.early_input_views.mark_moved(client);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn note_early_view_client_eye_changed(&mut self, client: ObjId) {
+        if !self.caches.early_input_views.capturing_task_moves {
+            return;
+        }
+        if !self.clients.get(&client).is_some_and(|c| c.native.is_none() && c.last_snapshot.is_some()) {
+            return;
+        }
+        self.caches.early_input_views.mark_moved(client);
+        let mob = self.client_mob(client);
+        let eye = self.obj(client).and_then(|o| o.vars.get_sym(sym::EYE)).and_then(Value::as_ref);
+        let custom = &mut self.caches.early_input_views.custom_eye_clients;
+        custom.retain(|(_, c)| *c != client);
+        if let (Some(eye), Some(mob)) = (eye, mob) {
+            if eye != mob {
+                custom.push((eye, client));
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn note_early_view_atom_moved(&mut self, id: ObjId) {
+        if !self.caches.early_input_views.capturing_task_moves {
+            return;
+        }
+        if !self.caches.early_input_views.custom_eye_clients.is_empty() {
+            let mut eye_clients: smallvec::SmallVec<[ObjId; 2]> = smallvec::SmallVec::new();
+            for &(eye, client) in &self.caches.early_input_views.custom_eye_clients {
+                if eye == id {
+                    eye_clients.push(client);
+                }
+            }
+            for client in eye_clients {
+                self.note_early_view_client(client);
+            }
+        }
+        let Some(o) = self.obj(id) else { return };
+        if o.kind == Kind::Mob {
+            if let Some(client) = o.vars.get_sym(sym::CLIENT).and_then(Value::as_ref) {
+                self.note_early_view_client(client);
+            }
+            return;
+        }
+        // Vehicle / mech / pod carrying a connected player mob.
+        if o.kind == Kind::Obj && !o.contents.is_empty() && o.contents.len() <= 16 {
+            let mut clients: smallvec::SmallVec<[ObjId; 2]> = smallvec::SmallVec::new();
+            for child in o.contents.iter() {
+                if let Some(co) = self.obj(child).filter(|co| co.kind == Kind::Mob) {
+                    if let Some(client) = co.vars.get_sym(sym::CLIENT).and_then(Value::as_ref) {
+                        clients.push(client);
+                    }
+                }
+            }
+            for client in clients {
+                self.note_early_view_client(client);
+            }
+        }
+    }
+
+    pub(crate) fn flush_task_early_views(&mut self) {
+        if !self.caches.early_input_views.has_pending_task_moves() {
+            return;
+        }
+        let moved = self.caches.early_input_views.take_moved_clients();
+        for client in moved {
+            self.publish_early_client_view(client);
+        }
+    }
+
+    /// Generic, zero-DM-hook early view flush for any connected web client
+    /// (living mob, observer, vehicle, or custom eye) whose eye pose changed
+    /// during input handling or an early scheduled task (e.g. `SSinput`).
+    ///
+    /// Uses the real visibility and wire snapshot pipeline, preserves server
+    /// chunk/tile caches for all other clients, never fires before the client's
+    /// initial snapshot, and never suppresses later same-tick scene deltas.
+    pub(crate) fn publish_early_client_view(&mut self, client: ObjId) -> bool {
+        if !early_input_views_active() {
+            return false;
+        }
+        let frame_tick = self.early_view_frame_tick();
+        if self.caches.early_input_views.already_attempted(client, frame_tick) {
+            return false;
+        }
+        let Some(conn) = self.clients.get(&client).filter(|c| {
+            c.native.is_none()
+                && !c.force_full
+                && !c.out.waiting_for_full()
+                && c.out.pending_views() < 2
+                && c.early_observer_sent_tick != Some(self.tick_count)
+        }) else {
+            return false;
+        };
+        let Some(snap) = conn.last_snapshot.as_ref() else {
+            return false;
+        };
+        let Some(current_pose) = self.early_view_pose(client) else {
+            return false;
+        };
+        let snap_pose = snap.eye.map(|old| EyePose {
+            eye: old.id,
+            mob: old.mob,
+            center: (snap.header.cx, snap.header.cy, old.z),
+            step: old.step,
+        });
+        if snap_pose == Some(current_pose) {
+            return false;
+        }
+        let target_ms = self.tick_lag() * 100.0;
+        if target_ms.is_finite()
+            && target_ms > 0.0
+            && self.last_tick_ms > 0.0
+            && (self.last_tick_ms > target_ms * 0.85 || self.avg_tick_ms > target_ms * 0.75)
+        {
+            return false;
+        }
+        let early_prev_delta = snap.eye
+            .filter(|old| {
+                old.id == current_pose.eye
+                    && old.mob == current_pose.mob
+                    && old.z == current_pose.center.2
+                    && (snap.header.cx - current_pose.center.0).abs() <= 4
+                    && (snap.header.cy - current_pose.center.1).abs() <= 4
+            })
+            .map_or([0, 0], |old| [
+                (snap.header.cx - current_pose.center.0) * 32 + old.step[0] - current_pose.step[0],
+                (snap.header.cy - current_pose.center.1) * 32 + old.step[1] - current_pose.step[1],
+            ]);
+        let now = Instant::now();
+        // Per-tick early-view cap: at most 4% of tick_lag (clamped to [50us, 2ms])
+        // and at most 8 grants per tick with round-robin fairness so large crowds
+        // cannot stall the tick or starve individual players.
+        let allowance = Duration::from_secs_f32((self.tick_lag() * 0.004).clamp(0.000_05, 0.002));
+        let last_grant = conn.early_observer_view_order;
+        self.caches.early_input_views.record_attempted(client, frame_tick);
+        let Some(order) = self.caches.early_observer_budget.admit(
+            frame_tick,
+            last_grant,
+            now,
+            allowance,
+            Duration::ZERO,
+        ) else {
+            return false;
+        };
+        self.clients.get_mut(&client).unwrap().early_observer_view_order = Some(order);
+        let sent = self.send_views_for(Some(client));
+        let spent = now.elapsed();
+        self.caches.early_observer_budget.spent += spent;
+        if sent {
+            self.caches
+                .early_input_views
+                .record_sent(client, frame_tick, current_pose, early_prev_delta);
+            self.caches
+                .early_input_views
+                .prune_disconnected(&self.clients, frame_tick);
+        }
+        sent
     }
 
     fn input_observer_allowance(&self) -> Duration {
@@ -3002,6 +3407,10 @@ impl Vm {
     }
 
     fn publish_observer_view(&mut self, client: ObjId, observer: ObjId, direction: Option<i32>) -> bool {
+        let frame_tick = self.early_view_frame_tick();
+        if self.caches.early_input_views.already_attempted(client, frame_tick) {
+            return false;
+        }
         let Some(conn) = self.clients.get(&client).filter(|c| c.native.is_none() && c.out.edge_guard()
             && c.early_observer_view_tick != Some(self.tick_count)) else { return false };
         let Some(snap) = conn.last_snapshot.as_ref() else { return false };
@@ -3026,6 +3435,11 @@ impl Vm {
             || direction.is_some_and(|dir| (dx.signum(), dy.signum()) != super::dir_offset(dir)) {
             return false;
         }
+        let pose = EyePose { eye, mob, center: (x, y, z), step: [step_x, step_y] };
+        let early_prev_delta = [
+            (snap.header.cx - x) * 32 + old.step[0] - step_x,
+            (snap.header.cy - y) * 32 + old.step[1] - step_y,
+        ];
 
         let now = Instant::now();
         // The original first-step path retains its own admission allowance.
@@ -3047,13 +3461,23 @@ impl Vm {
         };
         let conn = self.clients.get_mut(&client).unwrap();
         conn.early_observer_view_tick = Some(self.tick_count);
-        let Some(order) = self.caches.early_observer_budget.admit(self.tick_count, conn.early_observer_view_order, now, allowance, estimate) else {
+        self.caches.early_input_views.record_attempted(client, frame_tick);
+        let Some(order) = self.caches.early_observer_budget.admit(frame_tick, conn.early_observer_view_order, now, allowance, estimate) else {
             return false;
         };
         conn.early_observer_view_order = Some(order);
-        self.send_views_for(Some(client));
+        let sent = self.send_views_for(Some(client));
         let spent = now.elapsed();
         self.caches.early_observer_budget.spent += spent;
+        if sent {
+            self.clients.get_mut(&client).unwrap().early_observer_sent_tick = Some(self.tick_count);
+            self.caches
+                .early_input_views
+                .record_sent(client, frame_tick, pose, early_prev_delta);
+            self.caches
+                .early_input_views
+                .prune_disconnected(&self.clients, frame_tick);
+        }
         if direction.is_none() {
             self.clients.get_mut(&client).unwrap().input_observer_view_cost = Some(spent);
             if crate::settings::trace_input_observer_views() {
@@ -3063,13 +3487,14 @@ impl Vm {
         true
     }
 
-    fn send_views_for(&mut self, selected: Option<ObjId>) {
+    fn send_views_for(&mut self, selected: Option<ObjId>) -> bool {
         let measure = selected.is_none() && crate::settings::input_observer_views_enabled();
         if self.clients.is_empty() {
             self.caches.view_pass = None;
             self.caches.input_observer_steps.regular_view_cost = Duration::ZERO;
-            return;
+            return false;
         }
+        let mut any_sent = false;
         let regular_start = measure.then(Instant::now);
         let prof_phases = selected.is_none() && profile_view_phases_enabled();
         let prof_t0 = prof_phases.then(Instant::now);
@@ -3507,8 +3932,8 @@ impl Vm {
                     } else {
                         let start = measure.then(Instant::now);
                         let sent = self.send_view(client, pass.cameras[i], pass, &budget, syms, icon_size);
-                        if selected.is_some() && sent {
-                            self.clients.get_mut(&client).unwrap().early_observer_sent_tick = Some(self.tick_count);
+                        if sent {
+                            any_sent = true;
                         }
                         self.send_map_cursor(client, syms.mouse_pointer_icon);
                         if let Some(start) = start {
@@ -3570,6 +3995,7 @@ impl Vm {
         if reuse_opacity {
             LOS_CACHE.with(|cell| cell.borrow_mut().opacity_pass = false);
         }
+        any_sent
     }
 
     fn send_map_cursor(&mut self, client: ObjId, cursor_sym: Option<Sym>) {
@@ -5629,13 +6055,7 @@ impl Vm {
             snap.last_cursor = cursor;
         }
         let pipeline = crate::appearance::render_pipeline();
-        let prev_eye_delta = snap.eye
-            .filter(|old| old.id == eye_state.id && old.mob == eye_state.mob && old.z == z
-                && (snap.header.cx - cx).abs() <= 4 && (snap.header.cy - cy).abs() <= 4)
-            .map_or([0, 0], |old| [
-                (snap.header.cx - cx) * 32 + old.step[0] - eye_state.step[0],
-                (snap.header.cy - cy) * 32 + old.step[1] - eye_state.step[1],
-            ]);
+        let prev_eye_delta = self.effective_prev_eye_delta(client, &snap, eye_state.id, eye_state.mob, center, eye_state.step);
         let ray_fow = self.eye_uses_ray_fow(mob, eye, self.client_perspective(client));
         let prof = profile_view_phases_enabled();
         let t_sight0 = prof.then(Instant::now);
@@ -5928,13 +6348,7 @@ impl Vm {
             return t.wire.is_some();
         }
         let pipeline = crate::appearance::render_pipeline();
-        let prev_eye_delta = snap.eye
-            .filter(|old| old.id == eye_state.id && old.mob == eye_state.mob && old.z == z
-                && (snap.header.cx - cx).abs() <= 4 && (snap.header.cy - cy).abs() <= 4)
-            .map_or([0, 0], |old| [
-                (snap.header.cx - cx) * 32 + old.step[0] - eye_state.step[0],
-                (snap.header.cy - cy) * 32 + old.step[1] - eye_state.step[1],
-            ]);
+        let prev_eye_delta = self.effective_prev_eye_delta(client, &snap, eye_state.id, eye_state.mob, center, eye_state.step);
         let ray_fow = self.eye_uses_ray_fow(mob, eye, self.client_perspective(client));
         let prof = profile_view_phases_enabled();
         let t_sight0 = prof.then(Instant::now);
@@ -10299,4 +10713,544 @@ fn chunk_fanout_idle_retention_reuses_reentered_chunks_and_evicts_by_ttl_and_bud
     );
 
     chunk_fanout::set_test_chunk_fanout(None);
+}
+
+#[cfg(test)]
+struct TestEarlyInputViewsGuard;
+
+#[cfg(test)]
+impl TestEarlyInputViewsGuard {
+    fn set(enabled: bool) -> Self {
+        set_test_early_input_views_enabled(Some(enabled));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestEarlyInputViewsGuard {
+    fn drop(&mut self) {
+        set_test_early_input_views_enabled(None);
+    }
+}
+
+#[test]
+fn early_input_view_flushes_observer_in_scheduled_task_before_slow_task_and_delivers_later_delta() {
+    let src = r#"
+/world
+	maxx = 20
+	maxy = 20
+	maxz = 1
+	view = 4
+	tick_lag = 0.5
+	turf = /turf/floor
+	mob = /mob/dead/observer
+/turf/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+/obj/prop
+	icon = 't.dmi'
+	icon_state = "prop_a"
+/mob/dead/observer
+	icon = 't.dmi'
+	icon_state = "ghost"
+	sight = 28
+	see_invisible = 100
+/mob/dead/observer/Login()
+	..()
+	loc = locate(5, 5, 1)
+/proc/schedule_move_then_slow(client/C, obj/prop/P, mutate_prop, run_slow)
+	// Task 1 (e.g. SSinput keyLoop): moves the observer on the next tick.
+	spawn(0)
+		C.mob.Move(get_step(C.mob, EAST), EAST)
+		if(!run_slow)
+			C << "solo_task_done"
+	// Task 2 (e.g. slower SSair/SSmachinery): runs AFTER Task 1 in the SAME tick.
+	if(run_slow)
+		spawn(0)
+			C << (mutate_prop ? "slow_task_mutated" : "slow_task_unchanged")
+			if(mutate_prop)
+				P.icon_state = "prop_b"
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("early_sched_obs.dme");
+    std::fs::write(&dme, src).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+    vm.headless = true;
+    vm.boot(&[]).unwrap();
+
+    let prop = vm.instantiate(vm.find_type("/obj/prop").unwrap()).unwrap();
+    vm.relocate(prop, Some(*vm.grid.get(&(7, 5, 1)).unwrap()));
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let login = crate::net::Login {
+        key: "SchedGhost".into(),
+        locale: "en".into(),
+        token: String::new(),
+        cid: "sg_sched".into(),
+        address: "127.0.0.1".into(),
+        view_delta: true,
+    };
+    let client = vm.connect(&login, crate::net::WsOut::from_channel(tx));
+
+    let drain_events = |rx: &std::sync::mpsc::Receiver<String>| -> Vec<serde_json::Value> {
+        rx.try_iter()
+            .filter_map(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .filter(|m| matches!(m["t"].as_str(), Some("view" | "view_delta" | "msg")))
+            .collect()
+    };
+
+    // Tick 1: establish initial snapshot at (5, 5).
+    vm.tick_start = Instant::now();
+    vm.tick();
+    let init = drain_events(&rx);
+    assert_eq!(init.iter().filter(|m| m["t"] == "view").count(), 1);
+
+    // Tick 2: Task 1 moves observer (5,5)->(6,5), then Task 2 runs in the SAME tick,
+    // emits "slow_task_mutated", and mutates `prop` to "prop_b".
+    // Early view MUST arrive BEFORE "slow_task_mutated", AND end-of-tick `send_views()`
+    // MUST emit a clean delta containing "prop_b" AFTER "slow_task_mutated"!
+    vm.call_proc(
+        Value::Global,
+        "schedule_move_then_slow",
+        vec![
+            (None, Value::Ref(client)),
+            (None, Value::Ref(prop)),
+            (None, Value::Num(1.0)),
+            (None, Value::Num(1.0)),
+        ],
+        Value::Null,
+    )
+    .unwrap();
+    vm.tick_start = Instant::now();
+    vm.tick();
+    let evs = drain_events(&rx);
+    assert_eq!(
+        evs.len(),
+        3,
+        "expected [early_view, slow_task_mutated_msg, eot_prop_delta], got: {evs:?}"
+    );
+    assert!(matches!(evs[0]["t"].as_str(), Some("view" | "view_delta")));
+    assert_eq!((evs[0]["cx"].as_i64(), evs[0]["cy"].as_i64()), (Some(6), Some(5)));
+    assert_eq!(evs[1]["t"], "msg");
+    assert!(evs[1]["text"].as_str().unwrap_or("").contains("slow_task_mutated"));
+    assert_eq!(evs[2]["t"], "view_delta");
+    assert!(
+        evs[2].to_string().contains("prop_b"),
+        "end-of-tick delta must contain the mid-tick prop mutation: {}",
+        evs[2]
+    );
+
+    // Tick 3: Task 1 moves observer (6,5)->(7,5), then Task 2 runs WITHOUT changing the scene.
+    // Early view MUST arrive BEFORE "slow_task_unchanged", and end-of-tick MUST emit ZERO duplicates!
+    vm.call_proc(
+        Value::Global,
+        "schedule_move_then_slow",
+        vec![
+            (None, Value::Ref(client)),
+            (None, Value::Ref(prop)),
+            (None, Value::Num(0.0)),
+            (None, Value::Num(1.0)),
+        ],
+        Value::Null,
+    )
+    .unwrap();
+    vm.tick_start = Instant::now();
+    vm.tick();
+    let evs = drain_events(&rx);
+    assert_eq!(
+        evs.len(),
+        2,
+        "expected [early_view, slow_task_unchanged_msg] with ZERO trailing duplicate view, got: {evs:?}"
+    );
+    assert!(matches!(evs[0]["t"].as_str(), Some("view" | "view_delta")));
+    assert_eq!((evs[0]["cx"].as_i64(), evs[0]["cy"].as_i64()), (Some(7), Some(5)));
+    assert_eq!(evs[1]["t"], "msg");
+    assert!(evs[1]["text"].as_str().unwrap_or("").contains("slow_task_unchanged"));
+
+    // Tick 4: Task 1 is the ONLY due task (no subsequent slow task queued).
+    // Early flush must be skipped (zero wasted work) and regular end-of-tick sends the view!
+    vm.call_proc(
+        Value::Global,
+        "schedule_move_then_slow",
+        vec![
+            (None, Value::Ref(client)),
+            (None, Value::Ref(prop)),
+            (None, Value::Num(0.0)),
+            (None, Value::Num(0.0)),
+        ],
+        Value::Null,
+    )
+    .unwrap();
+    vm.tick_start = Instant::now();
+    vm.tick();
+    let evs = drain_events(&rx);
+    assert_eq!(
+        evs.len(),
+        2,
+        "expected [solo_task_done_msg, eot_view] when no other task follows, got: {evs:?}"
+    );
+    assert_eq!(evs[0]["t"], "msg");
+    assert!(evs[0]["text"].as_str().unwrap_or("").contains("solo_task_done"));
+    assert!(matches!(evs[1]["t"].as_str(), Some("view" | "view_delta")));
+    assert_eq!((evs[1]["cx"].as_i64(), evs[1]["cy"].as_i64()), (Some(8), Some(5)));
+}
+
+#[test]
+fn early_input_view_flushes_master_waitfor_false_ssinput_before_ssair() {
+    let src = r#"
+/world
+	maxx = 20
+	maxy = 20
+	maxz = 1
+	view = 4
+	tick_lag = 0.5
+	turf = /turf/floor
+	mob = /mob/crew
+/turf/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+/obj/prop
+	icon = 't.dmi'
+	icon_state = "prop_a"
+/mob/crew
+	icon = 't.dmi'
+	icon_state = "crew"
+/mob/crew/Login()
+	..()
+	loc = locate(5, 5, 1)
+/proc/ss_input_ignite(client/C)
+	set waitfor = FALSE
+	C.mob.Move(get_step(C.mob, EAST), EAST)
+/proc/ss_air_ignite(client/C, obj/prop/P)
+	set waitfor = FALSE
+	C << "ssair_ran"
+	P.icon_state = "prop_b"
+/proc/start_master_tick(client/C, obj/prop/P)
+	spawn(0)
+		ss_input_ignite(C)
+		ss_air_ignite(C, P)
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("early_master_waitfor.dme");
+    std::fs::write(&dme, src).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+    vm.headless = true;
+    vm.boot(&[]).unwrap();
+
+    let prop = vm.instantiate(vm.find_type("/obj/prop").unwrap()).unwrap();
+    vm.relocate(prop, Some(*vm.grid.get(&(7, 5, 1)).unwrap()));
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let login = crate::net::Login {
+        key: "MasterCrew".into(),
+        locale: "en".into(),
+        token: String::new(),
+        cid: "mc1".into(),
+        address: "127.0.0.1".into(),
+        view_delta: true,
+    };
+    let client = vm.connect(&login, crate::net::WsOut::from_channel(tx));
+
+    let drain_events = |rx: &std::sync::mpsc::Receiver<String>| -> Vec<serde_json::Value> {
+        rx.try_iter()
+            .filter_map(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .filter(|m| matches!(m["t"].as_str(), Some("view" | "view_delta" | "msg")))
+            .collect()
+    };
+
+    vm.tick_start = Instant::now();
+    vm.tick();
+    drain_events(&rx);
+
+    vm.call_proc(
+        Value::Global,
+        "start_master_tick",
+        vec![(None, Value::Ref(client)), (None, Value::Ref(prop))],
+        Value::Null,
+    )
+    .unwrap();
+    vm.tick_start = Instant::now();
+    vm.tick();
+    let evs = drain_events(&rx);
+    assert_eq!(
+        evs.len(),
+        3,
+        "Master waitfor=FALSE SSinput must flush BEFORE SSair runs and end-of-tick must send SSair's delta: {evs:?}"
+    );
+    assert!(matches!(evs[0]["t"].as_str(), Some("view" | "view_delta")));
+    assert_eq!((evs[0]["cx"].as_i64(), evs[0]["cy"].as_i64()), (Some(6), Some(5)));
+    assert_eq!(evs[1]["t"], "msg");
+    assert!(evs[1]["text"].as_str().unwrap_or("").contains("ssair_ran"));
+    assert_eq!(evs[2]["t"], "view_delta");
+    assert!(evs[2].to_string().contains("prop_b"));
+}
+
+#[test]
+fn early_input_view_deduplicates_with_legacy_observer_hooks() {
+    let src = r#"
+/world
+	maxx = 20
+	maxy = 20
+	maxz = 1
+	view = 4
+	tick_lag = 0.5
+	turf = /turf/floor
+	mob = /mob/dead/observer
+/turf/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+/mob/dead/observer
+	icon = 't.dmi'
+	icon_state = "ghost"
+	sight = 28
+/mob/dead/observer/Login()
+	..()
+	loc = locate(5, 5, 1)
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("early_dedup.dme");
+    std::fs::write(&dme, src).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+    vm.headless = true;
+    vm.boot(&[]).unwrap();
+
+    let login = crate::net::Login {
+        key: "DedupGhost".into(),
+        locale: "en".into(),
+        token: String::new(),
+        cid: "dg1".into(),
+        address: "127.0.0.1".into(),
+        view_delta: true,
+    };
+    let client = vm.connect(&login, crate::net::WsOut::test_browser_full());
+    let mob = vm.client_mob(client).unwrap();
+
+    // Tick 1: warm snapshot.
+    vm.tick_start = Instant::now();
+    vm.tick();
+    vm.clients[&client].out.clear_test_views();
+    vm.clients.get_mut(&client).unwrap().input_observer_view_cost = Some(Duration::from_micros(50));
+
+    // Tick 2: Legacy `publish_observer_view` runs FIRST -> generic `publish_early_client_view`
+    // must deduplicate cleanly and emit ZERO extra packets!
+    let seq_before_t2 = vm.clients[&client].binary_seq;
+    vm.relocate(mob, Some(*vm.grid.get(&(6, 5, 1)).unwrap()));
+    assert!(vm.publish_observer_view(client, mob, Some(4)));
+    assert_eq!(vm.clients[&client].binary_seq, seq_before_t2 + 1);
+    vm.clients[&client].out.clear_test_views();
+    // Even if eye moves again on the same tick, generic early flush is deduplicated.
+    vm.relocate(mob, Some(*vm.grid.get(&(7, 5, 1)).unwrap()));
+    assert!(!vm.publish_early_client_view(client));
+    assert_eq!(vm.clients[&client].binary_seq, seq_before_t2 + 1);
+    // Regular tick finishes Tick 2 and publishes the second move at (7, 5).
+    vm.tick_start = Instant::now();
+    vm.tick();
+    vm.clients[&client].out.clear_test_views();
+    assert_eq!(vm.clients[&client].binary_seq, seq_before_t2 + 2);
+
+    // Tick 3: Generic Path A (`handle_input` `t:"move"`) runs FIRST -> legacy
+    // `publish_observer_view` (both `Some(dir)` step and `None` input-observer pass)
+    // must deduplicate cleanly and end-of-tick must emit ZERO duplicates!
+    let seq_before_t3 = vm.clients[&client].binary_seq;
+    vm.tick_start = Instant::now();
+    vm.handle_input(client, r#"{"t":"move","dir":4}"#);
+    assert_eq!(vm.coords(mob), Some((8, 5, 1)));
+    assert_eq!(
+        vm.clients[&client].binary_seq,
+        seq_before_t3 + 1,
+        "generic Path A must flush once"
+    );
+    vm.clients[&client].out.clear_test_views();
+    assert!(!vm.publish_observer_view(client, mob, Some(4)));
+    assert!(!vm.publish_observer_view(client, mob, None));
+    assert_eq!(vm.clients[&client].binary_seq, seq_before_t3 + 1);
+    vm.tick();
+    assert_eq!(
+        vm.clients[&client].binary_seq,
+        seq_before_t3 + 1,
+        "end-of-tick must emit zero duplicate frames after generic flush"
+    );
+}
+
+#[test]
+fn early_input_view_opt_out_disables_generic_flush() {
+    assert!(!crate::settings::parse_early_input_views_enabled(Some("0")));
+    let _guard = TestEarlyInputViewsGuard::set(false);
+
+    let src = r#"
+/world
+	maxx = 20
+	maxy = 20
+	maxz = 1
+	view = 4
+	tick_lag = 0.5
+	turf = /turf/floor
+/turf/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+/mob
+	icon = 't.dmi'
+	icon_state = "crew"
+/mob/Login()
+	..()
+	loc = locate(5, 5, 1)
+/proc/schedule_move_and_slow(client/C)
+	spawn(0)
+		C.mob.Move(get_step(C.mob, EAST), EAST)
+	spawn(0)
+		C << "slow_task_marker"
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("early_opt_out.dme");
+    std::fs::write(&dme, src).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+    vm.headless = true;
+    vm.boot(&[]).unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let login = crate::net::Login {
+        key: "OptOut".into(),
+        locale: "en".into(),
+        token: String::new(),
+        cid: "oo1".into(),
+        address: "127.0.0.1".into(),
+        view_delta: true,
+    };
+    let client = vm.connect(&login, crate::net::WsOut::from_channel(tx));
+
+    let drain_events = |rx: &std::sync::mpsc::Receiver<String>| -> Vec<serde_json::Value> {
+        rx.try_iter()
+            .filter_map(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .filter(|m| matches!(m["t"].as_str(), Some("view" | "view_delta" | "msg")))
+            .collect()
+    };
+
+    // Tick 1: initial view.
+    vm.tick_start = Instant::now();
+    vm.tick();
+    drain_events(&rx);
+
+    // Path A disabled: `handle_input` `t:"move"` emits ZERO early view packets.
+    vm.tick_start = Instant::now();
+    vm.handle_input(client, r#"{"t":"move","dir":4}"#);
+    assert!(
+        drain_events(&rx).is_empty(),
+        "DMRUN_EARLY_INPUT_VIEW=0 must disable direct input early flush"
+    );
+    vm.tick();
+    let eot = drain_events(&rx);
+    assert_eq!(eot.len(), 1);
+    assert_eq!((eot[0]["cx"].as_i64(), eot[0]["cy"].as_i64()), (Some(6), Some(5)));
+
+    // Path B disabled: slow task message arrives BEFORE the regular end-of-tick view.
+    vm.call_proc(
+        Value::Global,
+        "schedule_move_and_slow",
+        vec![(None, Value::Ref(client))],
+        Value::Null,
+    )
+    .unwrap();
+    vm.tick_start = Instant::now();
+    vm.tick();
+    let evs = drain_events(&rx);
+    assert_eq!(evs.len(), 2, "expected [slow_task_marker, eot_view], got: {evs:?}");
+    assert_eq!(evs[0]["t"], "msg");
+    assert!(evs[0]["text"].as_str().unwrap_or("").contains("slow_task_marker"));
+    assert!(matches!(evs[1]["t"].as_str(), Some("view" | "view_delta")));
+    assert_eq!((evs[1]["cx"].as_i64(), evs[1]["cy"].as_i64()), (Some(7), Some(5)));
+}
+
+#[test]
+fn early_input_view_sheds_load_caps_crowd_and_preserves_peer_caches() {
+    let src = r#"
+/world
+	maxx = 40
+	maxy = 40
+	maxz = 1
+	view = 3
+	tick_lag = 0.5
+	turf = /turf/floor
+/turf/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+/mob
+	icon = 't.dmi'
+	icon_state = "crew"
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("early_crowd.dme");
+    std::fs::write(&dme, src).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+    vm.headless = true;
+    vm.boot(&[]).unwrap();
+
+    let mut clients = Vec::new();
+    for i in 0..12 {
+        let login = crate::net::Login {
+            key: format!("Crowd{i}"),
+            locale: "en".into(),
+            token: String::new(),
+            cid: format!("c{i}"),
+            address: "127.0.0.1".into(),
+            view_delta: true,
+        };
+        let c = vm.connect(&login, crate::net::WsOut::test_browser_full());
+        let m = vm.client_mob(c).unwrap();
+        vm.relocate(m, Some(*vm.grid.get(&(6 + (i % 4) * 8, 6 + (i / 4) * 8, 1)).unwrap()));
+        clients.push((c, m));
+    }
+
+    // Warm caches for all 12 clients.
+    vm.tick_count = 1;
+    vm.send_views();
+    for (c, _) in &clients {
+        vm.clients[c].out.clear_test_views();
+    }
+    let chunks_warm = vm.caches.view_pass.as_ref().unwrap().chunks.len();
+    assert!(chunks_warm >= 2);
+
+    // Saturated tick load sheds early flush completely.
+    vm.tick_count = 2;
+    vm.last_tick_ms = 45.0; // > 85% of 50ms
+    vm.avg_tick_ms = 20.0;
+    let (c0, m0) = clients[0];
+    vm.relocate(m0, Some(*vm.grid.get(&(7, 6, 1)).unwrap()));
+    assert!(!vm.publish_early_client_view(c0));
+
+    // Recovered load: move all 12 clients on the same tick; at most 8 may flush early,
+    // peer chunk caches must stay intact, and end-of-tick delivers every remaining client.
+    vm.tick_count = 3;
+    vm.last_tick_ms = 10.0;
+    vm.avg_tick_ms = 10.0;
+    let mut early_grants = 0usize;
+    let mut seqs_before = Vec::with_capacity(clients.len());
+    for &(c, m) in &clients {
+        seqs_before.push(vm.clients[&c].binary_seq);
+        let (x, y, z) = vm.coords(m).unwrap();
+        vm.relocate(m, Some(*vm.grid.get(&(x + 1, y, z)).unwrap()));
+        if vm.publish_early_client_view(c) {
+            early_grants += 1;
+        }
+    }
+    assert!(early_grants >= 1 && early_grants <= 8, "expected 1..=8 early grants, got {early_grants}");
+    assert!(
+        vm.caches.view_pass.as_ref().unwrap().chunks.len() >= chunks_warm,
+        "early subpasses must preserve peer chunk caches"
+    );
+    for (c, _) in &clients {
+        vm.clients[c].out.clear_test_views();
+    }
+    vm.send_views();
+    for (&(c, _), seq_before) in clients.iter().zip(seqs_before) {
+        assert_eq!(
+            vm.clients[&c].binary_seq,
+            seq_before + 1,
+            "every moved client must receive exactly 1 total update across early + end-of-tick"
+        );
+    }
 }

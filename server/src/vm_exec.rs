@@ -300,7 +300,7 @@ pub(crate) fn is_special_field_sym(sym: Sym) -> bool {
 #[inline]
 pub(crate) fn is_plain_writable_field_sym(sym: Sym) -> bool {
     !is_special_field_sym(sym)
-        && !matches!(sym, sym::DIR | sym::ICON | sym::ALPHA | sym::COLOR | sym::TAG | sym::OPACITY | sym::GENDER)
+        && !matches!(sym, sym::DIR | sym::ICON | sym::ALPHA | sym::COLOR | sym::TAG | sym::OPACITY | sym::GENDER | sym::EYE)
 }
 
 impl Vm {

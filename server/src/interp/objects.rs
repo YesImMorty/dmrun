@@ -3015,6 +3015,9 @@ impl Vm {
                 }
             }
         }
+        if old != new {
+            self.note_early_view_atom_moved(id);
+        }
     }
 
     /// BYOND contents rank: 0 = owned Turf, 1 = owned Obj/Movable, 2 = owned Mob,

@@ -275,6 +275,38 @@ impl Drop for SameTickGuard {
     }
 }
 
+/// RAII guard enabling O(1) eye-move capture during `run_scheduler()` so early
+/// tasks (e.g. `SSinput` / `keyLoop`) can flush moved web clients' views before
+/// slower tasks (e.g. `SSair` / `SSmobs` / `SSmachinery`) run in the same tick.
+struct EarlyTaskMoveGuard {
+    vm: *mut Vm,
+    prev: bool,
+}
+
+impl EarlyTaskMoveGuard {
+    fn enter(vm: &mut Vm) -> Self {
+        let enable = crate::world::view::early_input_views_active()
+            && vm.clients.values().any(|c| c.native.is_none() && c.last_snapshot.is_some());
+        let prev = std::mem::replace(&mut vm.caches.early_input_views.capturing_task_moves, enable);
+        if enable {
+            vm.caches.early_input_views.clear_moved_clients();
+            vm.refresh_early_view_custom_eyes();
+        }
+        Self { vm, prev }
+    }
+}
+
+impl Drop for EarlyTaskMoveGuard {
+    fn drop(&mut self) {
+        let vm = unsafe { &mut *self.vm };
+        vm.caches.early_input_views.capturing_task_moves = self.prev;
+        if !self.prev {
+            vm.caches.early_input_views.clear_moved_clients();
+            vm.caches.early_input_views.clear_custom_eyes();
+        }
+    }
+}
+
 #[inline(never)]
 fn park(vm: &mut Vm, y: *const Yielder<TaskTurn, TaskDelay>, delay: TaskDelay) -> TaskTurn {
     let _ = &vm; // the caller must assume `vm` changed across this call
@@ -750,6 +782,7 @@ impl Vm {
     /// Return false if the last runnable turn still needs another host slice.
     pub fn run_scheduler(&mut self) -> bool {
         let _active = SameTickGuard::enter(self);
+        let _early_moves = EarlyTaskMoveGuard::enter(self);
         let finished = self.run_due_work();
         if !finished {
             return false;
@@ -776,7 +809,7 @@ impl Vm {
         let track_slow = crate::flight_recorder::enabled();
         let mut extra_ready = 0usize;
 
-        for _ in 0..max_passes {
+        for pass_idx in 0..max_passes {
             if self.same_tick_spawns.is_empty() && self.same_tick_tasks.is_empty() {
                 break;
             }
@@ -857,6 +890,7 @@ impl Vm {
                     }
                 }
                 if self.continuing_pass() {
+                    self.caches.early_input_views.clear_moved_clients();
                     self.caches.timer_sample.ready += extra_ready;
                     return false;
                 }
@@ -866,7 +900,18 @@ impl Vm {
                     && self.tick_start.elapsed() >= slice_budget
                     && (entry_completed || pass_start.elapsed() >= slice_budget)
                 {
+                    self.caches.early_input_views.clear_moved_clients();
                     break;
+                }
+                if self.caches.early_input_views.has_pending_task_moves() {
+                    let has_more_same_tick = still_in_pass
+                        || (pass_idx + 1 < max_passes
+                            && (!self.same_tick_spawns.is_empty() || !self.same_tick_tasks.is_empty()));
+                    if has_more_same_tick && self.tick_start.elapsed() < slice_budget {
+                        self.flush_task_early_views();
+                    } else {
+                        self.caches.early_input_views.clear_moved_clients();
+                    }
                 }
             }
         }
@@ -897,6 +942,18 @@ impl Vm {
                 if elapsed >= crate::flight_recorder::SLOW_SPAN_THRESHOLD {
                     let label = self.format_task_proc_label(task_proc, "task:sleeper");
                     crate::flight_recorder::record_slow_span(label, elapsed);
+                }
+            }
+            if self.caches.early_input_views.has_pending_task_moves() {
+                let has_more_same_tick =
+                    !self.same_tick_spawns.is_empty() || !self.same_tick_tasks.is_empty();
+                if !self.continuing_pass()
+                    && has_more_same_tick
+                    && self.tick_start.elapsed() < self.scheduler_slice_budget()
+                {
+                    self.flush_task_early_views();
+                } else {
+                    self.caches.early_input_views.clear_moved_clients();
                 }
             }
             return !self.continuing_pass();
@@ -1008,6 +1065,7 @@ impl Vm {
                 && self.tick_start.elapsed() >= slice_budget
                 && (entry_completed || scheduler_start.elapsed() >= slice_budget)
             {
+                self.caches.early_input_views.clear_moved_clients();
                 let scratch = guard.scratch_mut();
                 for (_, _, rem) in scratch.due.drain(..) {
                     match rem {
@@ -1022,6 +1080,19 @@ impl Vm {
                 self.caches.sleeping_tasks = SleepingPrefix::default();
                 self.caches.sleeping_spawns = SleepingPrefix::default();
                 break;
+            }
+            if self.caches.early_input_views.has_pending_task_moves() {
+                let has_more_due = !guard.scratch_mut().due.is_empty()
+                    || !self.same_tick_spawns.is_empty()
+                    || !self.same_tick_tasks.is_empty();
+                if has_more_due
+                    && !self.continuing_pass()
+                    && self.tick_start.elapsed() < slice_budget
+                {
+                    self.flush_task_early_views();
+                } else {
+                    self.caches.early_input_views.clear_moved_clients();
+                }
             }
         }
         guard.finish();

@@ -867,17 +867,11 @@ impl Vm {
             if !cp_ptr.is_null() && self.vm_enabled {
                 let cp = self.proc_entries[proc_id as usize].compiled.clone().unwrap();
                 let owned = pos.to_vec();
-                return Ok(match self.run_task(move |vm| {
+                let res = self.run_task(move |vm| {
                     vm.export_dot_next = true;
                     vm.invoke_compiled_pos(proc_id, ty, idx, pname, cp, src, usr, &owned)
-                }) {
-                    Some(r) => r?,
-                    None => {
-                        let dot = self.suspend_dot.take().unwrap_or(Value::Null);
-                        self.gc_release(&dot);
-                        dot
-                    }
                 });
+                return self.finish_no_wait_task(res);
             }
             return self.invoke_args(ty, idx, pname, src, usr, CallArgs::Pos(pos));
         }
@@ -928,17 +922,11 @@ impl Vm {
             if let Some(cp) = compiled {
                 if self.vm_enabled {
                     let named = args.into_named();
-                    return Ok(match self.run_task(move |vm| {
+                    let res = self.run_task(move |vm| {
                         vm.export_dot_next = true;
                         vm.invoke_compiled_args(proc_id, ty, idx, pname, cp, src, usr, CallArgs::Named(named))
-                    }) {
-                        Some(r) => r?,
-                        None => {
-                            let dot = self.suspend_dot.take().unwrap_or(Value::Null);
-                            self.gc_release(&dot);
-                            dot
-                        }
                     });
+                    return self.finish_no_wait_task(res);
                 }
             }
             return self.invoke_args(ty, idx, pname, src, usr, args);
@@ -1032,16 +1020,30 @@ impl Vm {
             let named = args.into_named();
             // `set waitfor = FALSE`: if the callee sleeps, the caller resumes now.
             // If it sleeps, the caller gets its `.` as of that moment.
-            return Ok(match self.run_task(move |vm| vm.invoke_body_exporting_dot(ty, idx, pname, src, usr, named)) {
-                Some(r) => r?,
-                None => {
-                    let dot = self.suspend_dot.take().unwrap_or(Value::Null);
-                    self.gc_release(&dot);
-                    dot
-                }
-            });
+            let res = self.run_task(move |vm| vm.invoke_body_exporting_dot(ty, idx, pname, src, usr, named));
+            return self.finish_no_wait_task(res);
         }
         self.invoke_body_args(ty, idx, pname, src, usr, args)
+    }
+
+    #[inline]
+    fn finish_no_wait_task(&mut self, result: Option<RtResult<Value>>) -> RtResult<Value> {
+        let res = match result {
+            Some(r) => r?,
+            None => {
+                let dot = self.suspend_dot.take().unwrap_or(Value::Null);
+                self.gc_release(&dot);
+                dot
+            }
+        };
+        if self.caches.early_input_views.has_pending_task_moves()
+            && self.yielders.len() == 1
+            && !self.continuing_pass()
+            && self.tick_start.elapsed() < self.scheduler_slice_budget()
+        {
+            self.flush_task_early_views();
+        }
+        Ok(res)
     }
 
     /// The closest explicit waitfor setting applies through proc overrides.
