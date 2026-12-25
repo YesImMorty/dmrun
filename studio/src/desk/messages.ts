@@ -147,6 +147,8 @@ dk_moveUp|上移|Move up|上移|上へ移動|위로|Выше|Subir
 dk_moveDown|下移|Move down|下移|下へ移動|아래로|Ниже|Bajar
 dk_findAll|在此地图中查找全部|Find all on this map|在此地圖中尋找全部|このマップで全て探す|이 지도에서 모두 찾기|Найти все на карте|Buscar todos en el mapa
 dk_replaceAll|全部换成笔刷|Replace all with brush|全部換成筆刷|全てブラシに置換|모두 브러시로 교체|Заменить все на кисть|Reemplazar todos por el pincel
+dk_replaceAllAsk|将此楼层的 {from} 全部换成 {to}？数量：{n}|Replace all {from} on this level with {to}? Objects: {n}|將此樓層的 {from} 全部換成 {to}？數量：{n}|この階層の {from} をすべて {to} に置換しますか？個数: {n}|이 층의 {from}을(를) 모두 {to}(으)로 바꿀까요? 개수: {n}|Заменить все {from} на этом уровне на {to}? Объектов: {n}|¿Reemplazar todos los {from} de este nivel por {to}? Objetos: {n}
+dk_replace|替换|Replace|取代|置換|교체|Заменить|Reemplazar
 dk_replaced|已替换 {n} 个|{n} replaced|已取代 {n} 個|{n} 個を置換しました|{n}개 교체됨|Заменено: {n}|{n} reemplazados
 dk_openIcon|打开图标|Open icon|開啟圖示|アイコンを開く|아이콘 열기|Открыть иконку|Abrir icono
 dk_saveTile|将整格存为蓝图|Save tile as prefab|將整格存為藍圖|タイルをプレハブとして保存|칸을 프리팹으로 저장|Сохранить клетку как префаб|Guardar casilla como prefab
