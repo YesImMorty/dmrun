@@ -106,14 +106,20 @@ impl NativeView {
         self.geometry.is_some()
     }
 
+    /// Kind, id, serial and appearance of a movable in the current view.
     pub(crate) fn movable_stat_info(&self, id: ObjId) -> Option<(u8, u32, u16, u32)> {
         let placed = self.movables.get(&id)?;
-        let kind = if placed.kind == T_MOB_POSITION { 1 } else { 2 };
-        Some((kind, self.wire.get(id)?, u16::from(placed.dir), placed.appearance))
+        let kind = if placed.kind == T_MOB_POSITION { 3 } else { 2 };
+        let wire = self.wire.get(id)?;
+        Some((kind, wire, self.wire.serial(wire), placed.appearance))
     }
 
     pub(crate) fn wire_id(&self, id: ObjId) -> Option<u32> {
         self.wire.get(id)
+    }
+
+    pub(crate) fn wire_ref(&self, id: ObjId) -> Option<(u32, u16)> {
+        self.wire.get(id).map(|wire| (wire, self.wire.serial(wire)))
     }
 
     pub(crate) fn wire_object(&self, wire: u32) -> Option<ObjId> {
@@ -1726,16 +1732,12 @@ impl Vm {
                     _ => None,
                 };
                 if let (Some(target), Some(tracks)) = (target, self.ext.animations.get(&row.id)) {
-                    let dir = if row.kind.is_movable() {
-                        u16::from(app.dir)
-                    } else {
-                        0
-                    };
+                    let serial = if row.kind.is_movable() { wire.serial(target.1) } else { 0 };
                     animations.track(
                         &mut encoder,
                         row.id,
                         target,
-                        dir,
+                        serial,
                         tracks,
                         &app,
                         &name,

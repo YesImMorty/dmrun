@@ -18,7 +18,7 @@ impl Updates<'_> {
         encoder: &mut LayerEncoder<'_>,
         id: ObjId,
         target: Target,
-        dir: u16,
+        serial: u16,
         tracks: &[AnimTrack],
         app: &NativeAppearance,
         name: &str,
@@ -82,13 +82,13 @@ impl Updates<'_> {
                 });
             }
         }
-        let state = (id, fingerprint.finish(), dir);
+        let state = (id, fingerprint.finish(), serial);
         self.current.insert(target, state);
         if self.previous.get(&target) != Some(&state) {
             self.bodies.push(encode_animate(&AnimatePacket {
                 atom_kind: target.0,
                 atom_id: target.1,
-                dir,
+                serial,
                 elapsed_ds: first.start - self.now,
                 active: 1,
                 steps,
@@ -98,12 +98,12 @@ impl Updates<'_> {
     }
 
     pub(super) fn finish(&mut self) {
-        for (&(atom_kind, atom_id), &(_, _, dir)) in self.previous {
+        for (&(atom_kind, atom_id), &(_, _, serial)) in self.previous {
             if !self.current.contains_key(&(atom_kind, atom_id)) {
                 self.bodies.push(encode_animate(&AnimatePacket {
                     atom_kind,
                     atom_id,
-                    dir,
+                    serial,
                     elapsed_ds: 0.,
                     active: 1,
                     steps: Vec::new(),

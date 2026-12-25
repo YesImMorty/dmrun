@@ -1010,7 +1010,7 @@ impl MapView {
 
     pub(super) fn entity_browser_id(&self, wire_atom_kind: u8, reference: u32) -> Option<u64> {
         let actor = match wire_atom_kind {
-            1 => 2,
+            0 => 2,
             2 => 1,
             _ => return None,
         };
@@ -1383,7 +1383,7 @@ impl MapView {
             return None;
         }
         snap.tick_ms = self.tick_ms;
-        snap.mob_id = self.controlled_mob.and_then(|reference| self.entity_browser_id(1, reference));
+        snap.mob_id = self.controlled_mob.and_then(|reference| self.entity_browser_id(0, reference));
         self.watched_layers = layers.watched;
         for issue in layers.omissions {
             if self.reported_layers.insert(issue) {

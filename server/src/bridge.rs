@@ -1847,7 +1847,7 @@ mod tests {
         };
         let row = crate::byond_media::StatRow {
             label: "Item:".into(),
-            value: crate::byond_media::StatValue::Atom { kind: 2, id: 17, dir: 2, app_id: 6 },
+            value: crate::byond_media::StatValue::Atom { kind: 2, id: 17, serial: 2, app_id: 6 },
             index: 0,
         };
         let frame = crate::byond_media::encode_statpanels(&["Gear".into()], 0, &[row]);
@@ -1869,11 +1869,11 @@ mod tests {
         let now = Instant::now();
         let browser_id = state.map.entity_browser_id(2, 2).unwrap();
         state.cues.push(Cue::Sound(SoundPacket { slot: 0, channel: 5, environment: 3, ..SoundPacket::default() }), now);
-        let flick = FlickTarget::Icon { icon_slot: 1, atom_kind: 2, atom_id: 2, dir: 2 };
+        let flick = FlickTarget::Icon { icon_slot: 1, atom_kind: 2, atom_id: 2, serial: 2 };
         state.cues.push(Cue::Flick { target: flick, browser_id }, now);
         let other_id = state.map.entity_browser_id(2, 0).unwrap();
         state.cues.push(Cue::Flick {
-            target: FlickTarget::State { state: "body".into(), atom_kind: 2, atom_id: 0, icon_slot: 1, dir: 2 },
+            target: FlickTarget::State { state: "body".into(), atom_kind: 2, atom_id: 0, icon_slot: 1, serial: 2 },
             browser_id: other_id,
         }, now);
         flush_cues(&mut state, &out);
@@ -1911,7 +1911,7 @@ mod tests {
             slot, channel, wait, ..SoundPacket::default()
         });
         let state_flick = || Cue::Flick {
-            target: FlickTarget::State { state: "body".into(), atom_kind: 2, atom_id: 2, icon_slot: 3, dir: 2 },
+            target: FlickTarget::State { state: "body".into(), atom_kind: 2, atom_id: 2, icon_slot: 3, serial: 2 },
             browser_id: 77,
         };
         for slot in 0..=MAX_PENDING_CUES {

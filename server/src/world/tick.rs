@@ -85,11 +85,11 @@ impl Vm {
                     let label = line.get(0).and_then(|v| v.as_str()).unwrap_or("").to_owned();
                     let text = line.get(1).and_then(|v| v.as_str()).unwrap_or("").to_owned();
                     let value = if let Some(obj) = line.get(2).and_then(|v| v.as_u64()) {
-                        if let Some((kind, id, dir, app_id)) = nv.movable_stat_info(ObjId(obj as u32)) {
+                        if let Some((kind, id, serial, app_id)) = nv.movable_stat_info(ObjId(obj as u32)) {
                             crate::byond_media::StatValue::Atom {
                                 kind,
                                 id,
-                                dir,
+                                serial,
                                 app_id,
                             }
                         } else {
@@ -390,9 +390,7 @@ impl Vm {
             let mut ws_msg: Option<std::sync::Arc<str>> = None;
             let obj = self.obj(id);
             let is_movable = obj.is_some_and(|o| o.kind.is_movable());
-            let atom_kind = if obj.is_some_and(|o| o.kind == Kind::Mob) { 1 } else { 2 };
-            let dir = obj.and_then(|o| o.vars.get_sym(sym::DIR))
-                .and_then(Value::as_num).unwrap_or(2.0) as u16;
+            let atom_kind = if obj.is_some_and(|o| o.kind == Kind::Mob) { 0 } else { 2 };
             for client in self.clients.values() {
                 if !client.view_contains(id) {
                     continue;
@@ -401,7 +399,7 @@ impl Vm {
                     if !is_movable {
                         continue;
                     }
-                    let Some(atom_id) = native.wire_id(id) else {
+                    let Some((atom_id, serial)) = native.wire_ref(id) else {
                         continue;
                     };
                     let slot = |path| native_flick_icon_slot(
@@ -413,11 +411,11 @@ impl Vm {
                             atom_kind,
                             atom_id,
                             icon_slot: icon.as_deref().and_then(slot).unwrap_or(NULL_SLOT),
-                            dir,
+                            serial,
                         },
                         Flick::Icon(path) => {
                             let Some(icon_slot) = slot(path) else { continue };
-                            FlickTarget::Icon { icon_slot, atom_kind, atom_id, dir }
+                            FlickTarget::Icon { icon_slot, atom_kind, atom_id, serial }
                         }
                     };
                     client.out.send_native(FLICK, encode_flick(&target));
@@ -568,7 +566,7 @@ mod tests {
                     icon_slot: slot,
                     atom_kind: 2,
                     atom_id: wire,
-                    dir: 2,
+                    serial: 1,
                 }));
             }
             assert!(messages.next().is_none());

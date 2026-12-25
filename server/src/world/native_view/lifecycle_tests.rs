@@ -221,6 +221,67 @@ fn a_reused_wire_id_comes_with_a_new_serial() {
     assert!(section(&frames, T_OBJ_POSITION, 1).iter().any(|r| (r.0, r.1) == (reused, 2)));
 }
 
+// DreamSeeker deletes an object named with a serial other than the one it was placed with.
+#[test]
+fn messages_about_a_movable_carry_its_serial_whichever_way_it_faces() {
+    use crate::byond_media::{decode_flick, FlickTarget, FLICK};
+    let (_root, mut vm) = room();
+    let (client, rx) = connect(&mut vm, "owner");
+    let mob = vm.client_mob(client).unwrap();
+    let near = *vm.grid.get(&(3, 1, 1)).unwrap();
+    let alt = *vm.grid.get(&(4, 1, 1)).unwrap();
+    let old = create(&mut vm, "/obj/token");
+    vm.relocate(old, Some(near));
+    view(&mut vm, client, &rx);
+    let reused = wire(&vm, client, old);
+    vm.relocate(old, None);
+    for step in 0..=wire_ids::COOLDOWN_VIEWS + 1 {
+        vm.relocate(mob, Some(if step % 2 == 0 { near } else { alt }));
+        view(&mut vm, client, &rx);
+    }
+    let token = create(&mut vm, "/obj/token");
+    vm.relocate(token, Some(near));
+    view(&mut vm, client, &rx);
+    assert_eq!(wire(&vm, client, token), reused);
+
+    let expected = [(token, 2, reused, 2), (mob, 3, wire(&vm, client, mob), 1)];
+    for dir in [2., 4., 8., 1.] {
+        for (id, kind, reference, serial) in expected {
+            vm.set_var(&Value::Ref(id), "dir", Value::Num(dir)).unwrap();
+            vm.ext.animations.insert(id, vec![pulse(vm.time)]);
+            vm.set_var(&Value::Ref(id), "name", Value::str("moving")).unwrap();
+            let started = packets(&view(&mut vm, client, &rx));
+            assert_eq!(started.iter().map(|p| (p.atom_kind, p.atom_id, p.serial)).collect::<Vec<_>>(), [(kind, reference, serial)]);
+            vm.ext.animations.remove(&id);
+            vm.set_var(&Value::Ref(id), "name", Value::str("still")).unwrap();
+            let cleared = packets(&view(&mut vm, client, &rx));
+            assert_eq!(cleared.iter().map(|p| (p.atom_kind, p.atom_id, p.serial, p.steps.len())).collect::<Vec<_>>(), [(kind, reference, serial, 0)]);
+
+            let mut frame = Frame::new(Value::Null, Value::Null);
+            vm.call_global_pub(&mut frame, "flick", vec![(None, Value::str("body")), (None, Value::Ref(id))]).unwrap();
+            vm.tick();
+            let flick = rx.try_iter().find_map(|p| match p {
+                WsPayload::Native(FLICK, body) => decode_flick(&body),
+                _ => None,
+            });
+            let FlickTarget::State { atom_kind, atom_id, serial: sent, .. } = flick.unwrap() else { panic!() };
+            assert_eq!((atom_kind, atom_id, sent), (if kind == 3 { 0 } else { 2 }, reference, serial));
+            let native = vm.clients[&client].native.as_ref().unwrap();
+            let (stat_kind, stat_id, stat_serial, _) = native.movable_stat_info(id).unwrap();
+            assert_eq!((stat_kind, stat_id, stat_serial), (kind, reference, serial));
+        }
+    }
+}
+
+fn pulse(start: f32) -> AnimTrack {
+    AnimTrack {
+        parallel: false,
+        start,
+        loops: -1,
+        steps: vec![AnimStep { time: 5., easing: 0, vars: vec![("y", json!(0), json!(8))] }],
+    }
+}
+
 #[test]
 fn a_glide_size_change_alone_reaches_the_client() {
     let (_root, mut vm) = room();
@@ -562,7 +623,7 @@ fn generated_flick_is_announced_in_each_recipients_slot_space() {
                     icon_slot: slot,
                     atom_kind: 2,
                     atom_id: 50,
-                    dir: 2,
+                    serial: 2,
                 }),
             );
         }
@@ -581,7 +642,7 @@ fn generated_flick_is_announced_in_each_recipients_slot_space() {
                     icon_slot: first,
                     atom_kind: 2,
                     atom_id: 50,
-                    dir: 2
+                    serial: 2
                 })
             );
         }
@@ -1157,7 +1218,7 @@ fn native_flick_uses_compact_wire_ids_for_movables_and_skips_turfs_and_areas() {
     ));
     assert!(matches!(
         &movable_flicks[1],
-        FlickTarget::State { state, atom_kind: 1, atom_id, .. }
+        FlickTarget::State { state, atom_kind: 0, atom_id, .. }
             if state == "body" && *atom_id == mob_wire
     ));
 }
@@ -1411,7 +1472,7 @@ fn native_statpanels_and_missile_emit_compact_wire_ids() {
     assert!(mob_wire < 16 && token_wire < 16);
 
     // 1. Native STATPANELS StatValue::Atom must carry compact wire ID.
-    let (kind, stat_wire, dir, app_id) = vm.clients[&client]
+    let (kind, stat_wire, serial, app_id) = vm.clients[&client]
         .native
         .as_ref()
         .unwrap()
@@ -1436,7 +1497,7 @@ fn native_statpanels_and_missile_emit_compact_wire_ids() {
                 value: StatValue::Atom {
                     kind: 2,
                     id: token_wire,
-                    dir,
+                    serial,
                     app_id,
                 },
                 index: 0,

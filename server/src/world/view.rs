@@ -1658,7 +1658,7 @@ impl Vm {
                     };
                     let start_atom = nv
                         .movable_stat_info(spec.start_id)
-                        .map(|(kind, id, _, _)| (kind, id));
+                        .map(|(kind, id, _, _)| (if kind == 3 { 1 } else { 2 }, id));
                     let turf_idx = u32::from(sy) * (self.maxx.max(1) as u32) + u32::from(sx);
                     let pkt = crate::byond_media::MissilePacket {
                         app_id,
