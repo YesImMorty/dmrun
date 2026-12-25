@@ -1,6 +1,10 @@
 use super::*;
 
-const MAX_DEPTH: usize = 400;
+const MAX_DEPTH: usize = 399;
+/// Extra levels for world/Error() on top of a full stack
+const ERROR_HANDLER_DEPTH: usize = 49;
+/// Nested `waitfor = 0` calls have a native stack each, so `loop_checks = 0` needs a limit too
+const UNCHECKED_DEPTH: usize = 1000;
 
 pub(crate) enum CallArgs<'a> {
     Pos(&'a [Value]),
@@ -853,7 +857,10 @@ impl Vm {
                 return self.invoke_args(ty, idx, pname, src, usr, CallArgs::Pos(pos));
             }
             if is_user_empty {
-                return Ok(Value::Null);
+                if self.recursion_too_deep() {
+                    return self.fail_recursion(ty, pname, src, usr);
+                }
+                return self.end_proc(Value::Null);
             }
             if is_mob_new {
                 return self.invoke_pos(ty, idx, pname, src, usr, pos);
@@ -880,7 +887,7 @@ impl Vm {
             // SAFETY: `self.proc_entries[proc_id].compiled` is immutable during the frameless
             // fast paths (none of them re-enter DM code, allocate procs, or mutate `proc_entries`).
             let cp_ref = unsafe { &*cp_ptr };
-            if let Some(res) = self.try_invoke_compiled_pos_frameless(pname, cp_ref, &src, &usr, pos)? {
+            if let Some(res) = self.try_invoke_compiled_pos_frameless(ty, pname, cp_ref, &src, &usr, pos)? {
                 return Ok(res);
             }
             let cp = self.proc_entries[proc_id as usize].compiled.clone().unwrap();
@@ -906,7 +913,10 @@ impl Vm {
                 return self.invoke_args(ty, idx, pname, src, usr, args);
             }
             if is_user_empty {
-                return Ok(Value::Null);
+                if self.recursion_too_deep() {
+                    return self.fail_recursion(ty, pname, src, usr);
+                }
+                return self.end_proc(Value::Null);
             }
             if is_mob_new {
                 return self.invoke_args(ty, idx, pname, src, usr, args);
@@ -1004,7 +1014,10 @@ impl Vm {
         let pv = self.active_proc_at(ty, idx, pname).unwrap();
         if pv.code.is_none() {
             if !pv.location.is_builtins() {
-                return Ok(Value::Null);
+                if self.recursion_too_deep() {
+                    return self.fail_recursion(ty, pname, src, usr);
+                }
+                return self.end_proc(Value::Null);
             }
             // BYOND's built-in /mob/New continues to /atom/New. Without this,
             // a user-defined /mob/New calling ..() stops at the native stub.
@@ -1092,14 +1105,15 @@ impl Vm {
     #[inline]
     fn try_invoke_compiled_pos_frameless(
         &mut self,
+        ty: NodeIndex,
         pname: &'static str,
         cp: &crate::vm_code::CProc,
         src: &Value,
         usr: &Value,
         pos: &[Value],
     ) -> RtResult<Option<Value>> {
-        if self.depth >= MAX_DEPTH {
-            return err_stack_overflow();
+        if self.recursion_too_deep() {
+            return self.fail_recursion(ty, pname, src.clone(), usr.clone()).map(Some);
         }
         if (cp.field_getter.is_some() || cp.numeric_leaf) && pos.is_empty() && !self.export_dot_next
             && !operator_defaults_dot_to_src(pname)
@@ -1130,7 +1144,7 @@ impl Vm {
                     if keep_src { self.gc_release(src); }
                     if keep_usr { self.gc_release(usr); }
                     self.gc_release(&value);
-                    return Ok(Some(value));
+                    return self.end_proc(value).map(Some);
                 }
             }
         }
@@ -1152,7 +1166,7 @@ impl Vm {
                     self.gc_retain(&value);
                     self.gc_release(&value);
                 }
-                return Ok(Some(value));
+                return self.end_proc(value).map(Some);
             }
         }
         #[cfg(feature = "jit")]
@@ -1163,7 +1177,7 @@ impl Vm {
             && !self.has_gc_pending()
         {
             if let Some(value) = self.try_exec_jit_frameless(cp, src, usr, pos) {
-                return Ok(Some(value));
+                return self.end_proc(value).map(Some);
             }
         }
         Ok(None)
@@ -1180,7 +1194,7 @@ impl Vm {
         usr: Value,
         pos: &[Value],
     ) -> RtResult<Value> {
-        if let Some(res) = self.try_invoke_compiled_pos_frameless(pname, &cp, &src, &usr, pos)? {
+        if let Some(res) = self.try_invoke_compiled_pos_frameless(ty, pname, &cp, &src, &usr, pos)? {
             return Ok(res);
         }
         self.invoke_compiled_pos_framed(proc_id, ty, idx, pname, cp, src, usr, pos)
@@ -1233,7 +1247,7 @@ impl Vm {
             self.recycle_value_vec(std::mem::take(&mut f.slot_locals));
             self.gc_release(&f.dot);
             return match r {
-                Ok(_) => Ok(f.dot),
+                Ok(_) => self.end_proc(f.dot),
                 Err(error) => self.end_failed_proc(&mut f, ty, pname, error),
             };
         }
@@ -1292,8 +1306,8 @@ impl Vm {
         match args {
             CallArgs::Pos(pos) => self.invoke_compiled_pos(proc_id, ty, idx, pname, cp, src, usr, pos),
             CallArgs::Named(named_args) => {
-                if self.depth >= MAX_DEPTH {
-                    return err_stack_overflow();
+                if self.recursion_too_deep() {
+                    return self.fail_recursion(ty, pname, src, usr);
                 }
                 let mut f = Frame::new(src, usr);
                 f.proc = Some((ty, idx, pname));
@@ -1351,6 +1365,8 @@ impl Vm {
                 ctx.set_dot(ptr);
             }
         }
+        self.depth += 1;
+        self.call_stack.push((ty, pname));
         let fixed_count = cp.fixed_params;
         let frame_guard = if f.arg_params == fixed_count {
             LiveFrameGuard::register(self, &mut f)
@@ -1386,6 +1402,8 @@ impl Vm {
                             }
                             Err(error) => {
                                 guard.unregister();
+                                self.call_stack.pop();
+                                self.depth -= 1;
                                 self.recycle_value_vec(std::mem::take(&mut f.slot_locals));
                                 self.recycle_value_vec(std::mem::take(&mut f.args));
                                 return self.end_failed_proc(&mut f, ty, pname, error);
@@ -1401,8 +1419,6 @@ impl Vm {
             }
             guard
         };
-        self.depth += 1;
-        self.call_stack.push((ty, pname));
         let r = if self.profile.enabled || proc_stats_enabled() {
             self.measure_proc_id(proc_id, ty, pname, |vm| vm.exec_cproc(&mut f, &cp))
         } else {
@@ -1414,7 +1430,7 @@ impl Vm {
         self.recycle_value_vec(std::mem::take(&mut f.slot_locals));
         self.recycle_value_vec(std::mem::take(&mut f.args));
         match r {
-            Ok(_) => Ok(f.dot),
+            Ok(_) => self.end_proc(f.dot),
             Err(e) => self.end_failed_proc(&mut f, ty, pname, e),
         }
     }
@@ -1431,8 +1447,8 @@ impl Vm {
         let name = pname;
         let pv = self.active_proc_at(ty, idx, name).unwrap();
         let code = pv.code.as_ref().unwrap();
-        if self.depth >= MAX_DEPTH {
-            return err_stack_overflow();
+        if self.recursion_too_deep() {
+            return self.fail_recursion(ty, pname, src, usr);
         }
         let compiled = if self.vm_enabled {
             self.get_or_compile_proc(ty, idx, pname)
@@ -1538,6 +1554,8 @@ impl Vm {
         // Default expressions execute in the new frame and may call or sleep.
         // Register it before evaluating them so pointers to earlier arguments
         // and suspended-frame scans can find it.
+        self.depth += 1;
+        self.call_stack.push((ty, pname));
         let frame_guard = LiveFrameGuard::register(self, &mut f);
         for (i, p) in parameters.enumerate() {
             let sym = self.intern(p.name.as_str());
@@ -1555,6 +1573,8 @@ impl Vm {
                         Ok(value) => value,
                         Err(error) => {
                             frame_guard.unregister();
+                            self.call_stack.pop();
+                            self.depth -= 1;
                             return self.end_failed_proc(&mut f, ty, pname, error);
                         }
                     }
@@ -1571,8 +1591,6 @@ impl Vm {
             self.gc_retain(&v);
             f.arg_params = i + 1;
         }
-        self.depth += 1;
-        self.call_stack.push((ty, pname));
         let r = if self.profile.enabled || proc_stats_enabled() {
             self.measure_proc(ty, pname, |vm| vm.exec_block(&mut f, code))
         } else {
@@ -1582,9 +1600,14 @@ impl Vm {
         self.call_stack.pop();
         self.depth -= 1;
         match r {
-            Ok(_) => Ok(f.dot),
+            Ok(_) => self.end_proc(f.dot),
             Err(e) => self.end_failed_proc(&mut f, ty, pname, e),
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn end_proc(&mut self, dot: Value) -> RtResult<Value> {
+        if self.depth < self.ended_callers.below { self.end_next_caller(dot) } else { Ok(dot) }
     }
 
     /// An error in a spawned block is reported in the name of its proc
@@ -1597,9 +1620,45 @@ impl Vm {
         self.end_failed_proc(f, ty, pname, e)
     }
 
+    #[inline(always)]
+    pub(crate) fn recursion_too_deep(&self) -> bool {
+        (self.depth >= MAX_DEPTH || self.stack_is_low()) && self.recursion_is_limited()
+    }
+
+    #[inline(always)]
+    pub(crate) fn stack_is_low(&self) -> bool {
+        crate::tasks::stack_position() < self.stack_floor
+    }
+
+    #[inline(always)]
+    pub(crate) fn native_stack_low(&self) -> bool {
+        self.stack_is_low()
+            && (!self.in_error_handler
+                || crate::tasks::stack_position() < self.stack_floor.saturating_sub(crate::tasks::stack_reserve() / 2))
+    }
+
+    #[cold]
+    fn recursion_is_limited(&self) -> bool {
+        if self.native_stack_low() {
+            return true;
+        }
+        let limit = if self.in_error_handler { MAX_DEPTH + ERROR_HANDLER_DEPTH } else { MAX_DEPTH };
+        self.depth >= limit && (self.depth >= UNCHECKED_DEPTH || self.loop_checks())
+    }
+
+    fn loop_checks(&self) -> bool {
+        self.obj(self.world).and_then(|w| w.vars.get(&self.syms, "loop_checks")).is_none_or(Value::truthy)
+    }
+
+    #[cold]
+    fn fail_recursion(&mut self, ty: NodeIndex, pname: &'static str, src: Value, usr: Value) -> RtResult<Value> {
+        self.export_dot_next = false;
+        err_stack_overflow().or_else(|e| self.end_failed_proc(&mut Frame::new(src, usr), ty, pname, e))
+    }
+
     /// A runtime error ends only the failing proc, and the caller receives its `.`.
-    /// An `abort_fiber` error (stack overflow) unwinds all intermediate frames up to
-    /// the fiber/task boundary before reporting once so recursion loops never hang.
+    /// An `abort_fiber` error (stack overflow) ends all callers too, through nested
+    /// tasks as well, so recursion loops never hang
     fn end_failed_proc(&mut self, f: &mut Frame, ty: NodeIndex, pname: &'static str, mut e: Box<RtError>) -> RtResult<Value> {
         if e.deleted_src_return {
             return Ok(std::mem::replace(&mut f.dot, Value::Null));
@@ -1611,28 +1670,78 @@ impl Vm {
             e.trace = frames.iter().rev().take(40).map(|(t, n)| stack_frame(self.type_path(*t), &self.proc_shown_name(*t, n))).collect();
             e.origin = self.error_origin(ty, pname, &f.src, &f.usr);
         }
-        if self.in_try() {
+        if !e.reported && (self.in_try() || e.abort_fiber && self.outer_try) {
             return Err(e);
         }
-        if e.abort_fiber {
-            let base_depth = self.yielders.last().map_or(0, |ctx| ctx.base_depth());
-            if self.depth > base_depth {
-                return Err(e);
-            }
+        self.report_failed_frame(&mut e, f, ty, pname);
+        if !e.abort_fiber {
+            return self.end_proc(std::mem::replace(&mut f.dot, Value::Null));
         }
-        if !e.reported {
-            e.reported = true;
-            let _roots = crate::gc::TemporaryRoots::new(self);
-            self.gc_push_expression_root(f.dot.clone());
-            self.gc_push_expression_root(f.src.clone());
-            self.gc_push_expression_root(f.usr.clone());
-            if let Some(thrown) = &e.thrown {
-                self.gc_push_expression_root(thrown.clone());
-            }
-            self.runtime_error(&e, ty, pname, &f.src, &f.usr);
-            drop(_roots);
+        if self.depth + 1 < self.ended_callers.below {
+            self.ended_callers.below = 0;
         }
-        Ok(std::mem::replace(&mut f.dot, Value::Null))
+        // The outermost proc goes on when world/Error() took the report
+        if self.calls_below() > usize::from(e.handled) { Err(e) } else { Ok(std::mem::replace(&mut f.dot, Value::Null)) }
+    }
+
+    #[cold]
+    fn end_next_caller(&mut self, dot: Value) -> RtResult<Value> {
+        let ended = self.ended_callers;
+        if self.depth + 1 < ended.below {
+            self.ended_callers.below = 0;
+        }
+        if self.calls_below() <= usize::from(ended.handled) {
+            return Ok(dot);
+        }
+        err_stack_overflow().map_err(|mut e| {
+            (e.reported, e.handled) = (true, ended.handled);
+            e
+        })
+    }
+
+    /// The caller of an operator goes on with null when the recursion limit ended the callee
+    pub(crate) fn callback_value(&mut self, result: RtResult<Value>) -> RtResult<Value> {
+        match result {
+            Err(mut e) if e.abort_fiber => {
+                self.report_failed_frame(&mut e, &Frame::new(Value::Null, Value::Null), self.tree.root().index(), "");
+                self.end_callers(e)?;
+                Ok(Value::Null)
+            }
+            result => result,
+        }
+    }
+
+    /// Too deep a recursion ended an operator, a Del() or a `spawn(-1)` block. As on BYOND the proc
+    /// that started it runs on until its next call returns, then it ends with all its callers
+    pub(crate) fn end_callers(&mut self, e: Box<RtError>) -> RtResult<()> {
+        // Only one proc at a time may run on, or a double recursion never ends
+        if self.ended_callers.below != 0 {
+            return Err(e);
+        }
+        if self.calls_below() > 0 {
+            self.ended_callers = EndedCallers { below: self.depth + 1, handled: e.handled };
+        }
+        Ok(())
+    }
+
+    pub(super) fn report_failed_frame(&mut self, e: &mut RtError, f: &Frame, ty: NodeIndex, pname: &str) {
+        if e.reported {
+            return;
+        }
+        let _roots = crate::gc::TemporaryRoots::new(self);
+        self.gc_push_expression_root(f.dot.clone());
+        self.gc_push_expression_root(f.src.clone());
+        self.gc_push_expression_root(f.usr.clone());
+        if let Some(thrown) = &e.thrown {
+            self.gc_push_expression_root(thrown.clone());
+        }
+        let reach = self.error_reach;
+        if e.abort_fiber && (self.try_depth > 0 || self.outer_try) {
+            self.error_reach = reach.max(ErrorReach::Handler);
+        }
+        e.handled = self.runtime_error(e, ty, pname, &f.src, &f.usr);
+        self.error_reach = reach;
+        e.reported = true;
     }
 
     pub fn call_global_pub(&mut self, f: &mut Frame, name: &str, args: Vec<(Option<String>, Value)>) -> RtResult<Value> {

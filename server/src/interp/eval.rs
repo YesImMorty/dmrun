@@ -258,15 +258,17 @@ impl Vm {
     }
 
     pub(crate) fn call_overload(&mut self, v: &Value, name: &str, args: Vec<Value>) -> RtResult<Value> {
-        self.outside_try(|vm| vm.call_proc(v.clone(), name, args.into_iter().map(|a| (None, a)).collect(), Value::Null))
+        let result = self.outside_try(|vm| vm.call_proc(v.clone(), name, args.into_iter().map(|a| (None, a)).collect(), Value::Null));
+        self.callback_value(result)
     }
 
     /// BYOND never prints an error in here, not even outside of any `try`
     pub(crate) fn call_operator_text(&mut self, ty: NodeIndex, idx: usize, src: Value, usr: Value) -> RtResult<Value> {
-        self.outside_try(|vm| {
+        let result = self.outside_try(|vm| {
             vm.error_reach = ErrorReach::BareHandler;
             vm.invoke(ty, idx, "operator\"\"", src, usr, Vec::new())
-        })
+        });
+        self.callback_value(result)
     }
 
     pub fn binop(&mut self, op: BinaryOp, l: Value, r: Value) -> RtResult<Value> {

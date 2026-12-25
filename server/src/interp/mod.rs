@@ -47,10 +47,12 @@ pub struct RtError {
     /// Internal expression unwind, consumed by the owning frame before DM catch.
     pub(crate) deleted_src_return: bool,
     /// Unrecoverable fiber abort (e.g. stack overflow): unwinds through non-catching
-    /// frames all the way to the fiber/task boundary without resuming callers.
+    /// frames and the tasks they started without resuming callers
     pub(crate) abort_fiber: bool,
     /// True once `runtime_error()` has already reported this error.
     pub(crate) reported: bool,
+    /// A user-defined world/Error() took that report
+    pub(crate) handled: bool,
     /// Prevents double-counting an error that already triggered rollback tracking.
     pub(crate) hot_reload_recorded: bool,
     pub msg: String,
@@ -70,7 +72,7 @@ pub fn err<T>(msg: impl Into<String>) -> RtResult<T> {
 pub(crate) fn err_stack_overflow<T>() -> RtResult<T> {
     Err(Box::new(RtError {
         abort_fiber: true,
-        msg: "Maximum recursion level reached".to_owned(),
+        msg: "Maximum recursion level reached (perhaps there is an infinite loop)\nTo avoid this safety check, set world.loop_checks=0.".to_owned(),
         ..RtError::default()
     }))
 }
@@ -1803,6 +1805,14 @@ pub struct Frame {
     pub(crate) cold: Option<Box<FrameCold>>,
 }
 
+/// Set while a proc runs on although too deep a recursion ended its callers
+#[derive(Copy, Clone, Default)]
+pub(crate) struct EndedCallers {
+    /// A proc that returns to a depth below this one ends its caller too, 0 when unset
+    pub(crate) below: usize,
+    pub(crate) handled: bool,
+}
+
 /// A frame's address remains valid while its coroutine is alive. The task
 /// identity also lets the scheduler remove frames if that coroutine unwinds.
 #[derive(Clone)]
@@ -2763,6 +2773,9 @@ pub struct Vm {
     in_error_handler: bool,
     /// A `try` of whoever resumed this task is active
     pub(crate) outer_try: bool,
+    pub(crate) ended_callers: EndedCallers,
+    /// Lowest native stack address a DM call may start at, 0 when unknown
+    pub(crate) stack_floor: usize,
     slow_mark: (std::time::Instant, u64),
     pub(crate) yielders: Vec<crate::tasks::YieldCtx>,
     /// Dedicated same-tick immediate FIFO queues for DM `spawn(0)` and `sleep(0)`.

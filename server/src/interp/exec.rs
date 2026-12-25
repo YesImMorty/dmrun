@@ -107,7 +107,7 @@ impl Vm {
         self.depth -= 1;
         frame_guard.unregister();
         match result {
-            Ok(_) => Ok(Value::Null),
+            Ok(_) => self.end_proc(Value::Null),
             Err(e) => self.end_failed_spawn(frame, e),
         }
     }
@@ -546,7 +546,7 @@ impl Vm {
                         vm.rebase_spawn_frame(source_frame, frame.id);
                         vm.exec_spawned(&mut frame, block)
                     })) {
-                        self.report(&e);
+                        if e.abort_fiber { self.end_callers(e)?; } else { self.report(&e); }
                     }
                     if self.frame_src_deleted(f) { return Ok(Flow::Return); }
                 } else {
@@ -617,6 +617,7 @@ impl Vm {
                 self.try_depth -= 1;
                 match r {
                     Ok(fl) => return Ok(fl),
+                    Err(e) if e.reported => return Err(e),
                     Err(e) => {
                         self.enter_frame_catch(f);
                         if let Some(p) = catch_params.first() {

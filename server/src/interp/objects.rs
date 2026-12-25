@@ -554,22 +554,27 @@ impl Vm {
 
     /// The caller's `try` does not catch errors in `body`, it only keeps them out of the log
     pub(crate) fn outside_try<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
-        struct OutsideTryGuard(*mut Vm, usize, bool, ErrorReach);
+        struct OutsideTryGuard(*mut Vm, usize, bool, ErrorReach, EndedCallers);
         impl Drop for OutsideTryGuard {
             fn drop(&mut self) {
                 unsafe {
                     (*self.0).try_depth = self.1;
                     (*self.0).outer_try = self.2;
                     (*self.0).error_reach = self.3;
+                    if self.4.below != 0 {
+                        (*self.0).ended_callers = self.4;
+                    }
                 }
             }
         }
-        let guard = OutsideTryGuard(self, self.try_depth, self.outer_try, self.error_reach);
+        let guard = OutsideTryGuard(self, self.try_depth, self.outer_try, self.error_reach, self.ended_callers);
         if self.try_depth > 0 || self.outer_try {
             self.error_reach = self.error_reach.max(ErrorReach::Handler);
         }
         self.try_depth = 0;
         self.outer_try = false;
+        // The return of `body` itself does not end the caller
+        self.ended_callers.below = self.ended_callers.below.min(self.depth);
         let result = body(self);
         drop(guard);
         result
@@ -1184,6 +1189,9 @@ impl Vm {
         let kind = self.kind_of_type(ty);
         let (inits, defaults) = self.var_inits(ty);
         let fast_atom = kind.is_atom() && inits.is_empty();
+        if !inits.is_empty() && self.recursion_too_deep() {
+            return err_stack_overflow();
+        }
         let initial_name = if fast_atom {
             defaults.initial_name.clone().unwrap_or_else(|| self.empty_name.clone())
         } else {
@@ -1206,27 +1214,73 @@ impl Vm {
             return Ok(id);
         }
         if !inits.is_empty() {
-            let mut frame = Frame::new(Value::Ref(id), Value::Null);
-            for vi in inits.iter() {
-                // After a dynamic initializer, install the marker at its
-                // original position, just as an eager assignment would.
-                if vi.lazy_empty_list {
-                    self.gc_assign_own_sym(id, vi.name, Value::LazyEmptyList);
-                    continue;
+            let init_res = self.outside_try(|vm| {
+                vm.depth += 1;
+                vm.call_stack.push((ty, "(init)"));
+                let mut frame = Frame::new(Value::Ref(id), Value::Null);
+                let mut res = Ok(());
+                for vi in inits.iter() {
+                    // After a dynamic initializer, install the marker at its
+                    // original position, just as an eager assignment would.
+                    if vi.lazy_empty_list {
+                        vm.gc_assign_own_sym(id, vi.name, Value::LazyEmptyList);
+                        continue;
+                    }
+                    frame.implied = vi.decl_ty;
+                    let mut v = match vm.eval_var_value(&mut frame, vi.value) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            res = Err(e);
+                            break;
+                        }
+                    };
+                    if converts_on_write(vi.name) {
+                        v = vm.stored_var(id, vi.name, v);
+                    } else if vi.name == sym::TRANSFORM && (kind.is_atom() || vm.has_type_flag(ty, tflags::IMAGE)) {
+                        v = match vm.stored_transform(v) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                res = Err(e);
+                                break;
+                            }
+                        };
+                    } else if vi.name == sym::DIR && (kind.is_atom() || vm.has_type_flag(ty, tflags::IMAGE)) {
+                        v = compile_time_dir(&v);
+                    }
+                    if kind == Kind::World && vm.sym_str(vi.name) == "hub_password" {
+                        vm.hub_password_written = true;
+                    }
+                    vm.gc_assign_own_sym(id, vi.name, v);
                 }
-                frame.implied = vi.decl_ty;
-                let mut v = self.eval_var_value(&mut frame, vi.value)?;
-                if converts_on_write(vi.name) {
-                    v = self.stored_var(id, vi.name, v);
-                } else if vi.name == sym::TRANSFORM && (kind.is_atom() || self.has_type_flag(ty, tflags::IMAGE)) {
-                    v = self.stored_transform(v)?;
-                } else if vi.name == sym::DIR && (kind.is_atom() || self.has_type_flag(ty, tflags::IMAGE)) {
-                    v = compile_time_dir(&v);
+                vm.call_stack.pop();
+                vm.depth -= 1;
+                match res {
+                    Ok(()) => Ok(()),
+                    Err(mut e) if e.abort_fiber => {
+                        if e.trace.is_empty() {
+                            let mut frames: Vec<(NodeIndex, &str)> = vm.call_stack.clone();
+                            frames.push((ty, "(init)"));
+                            e.trace = frames
+                                .iter()
+                                .rev()
+                                .take(40)
+                                .map(|(t, n)| stack_frame(vm.type_path(*t), &vm.proc_shown_name(*t, n)))
+                                .collect();
+                            e.origin = vm.error_origin(ty, "(init)", &frame.src, &frame.usr);
+                        }
+                        vm.report_failed_frame(&mut e, &frame, ty, "(init)");
+                        if vm.calls_below() > usize::from(e.handled) {
+                            Err(e)
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    Err(e) => Err(e),
                 }
-                if kind == Kind::World && self.sym_str(vi.name) == "hub_password" {
-                    self.hub_password_written = true;
-                }
-                self.gc_assign_own_sym(id, vi.name, v);
+            });
+            if let Err(e) = init_res {
+                self.gc_queue_candidate(id);
+                return Err(e);
             }
         }
         if kind.is_atom() || self.has_type_flag(ty, tflags::IMAGE) {
@@ -1496,7 +1550,7 @@ impl Vm {
                     }
                 }
                 let del_usr = self.live(usr.clone());
-                self.run_hook(old, sym::DEL_PROC, "Del", None, del_usr);
+                self.run_hook(old, sym::DEL_PROC, "Del", None, del_usr)?;
             }
         }
         let fresh = self.instantiate(ty)?;
@@ -1528,7 +1582,15 @@ impl Vm {
         drop(_arg_roots);
         drop(_prefab_roots);
         if !self.map_preinit {
-            self.call_proc_args(Value::Ref(id), sym::NEW, "New", args, usr)?;
+            let result = self.call_proc_args(Value::Ref(id), sym::NEW, "New", args, usr);
+            // A built-in New() is a call too
+            if let Err(e) = result.and_then(|dot| self.end_proc(dot)) {
+                if self.ended_callers.below != 0 {
+                    // Its Del() could start the same recursion again, without end
+                    self.gc_keep_survivor(id);
+                }
+                return Err(e);
+            }
         }
         self.gc_queue_candidate(id);
         Ok(id)
@@ -1799,7 +1861,7 @@ impl Vm {
         self.gc_push_expression_root(usr.clone());
         if !self.map_preinit {
             if run_del {
-                self.run_hook(id, sym::DEL_PROC, "Del", None, self.live(usr.clone()));
+                self.run_hook(id, sym::DEL_PROC, "Del", None, self.live(usr.clone()))?;
             } else {
                 self.task_count += 1;
             }
@@ -1814,15 +1876,15 @@ impl Vm {
             if self.is_noop_turf_lifecycle(ty, sym::NEW, "New") {
                 self.task_count += 1;
             } else {
-                self.run_hook(id, sym::NEW, "New", Some(Value::Ref(id)), self.live(usr));
+                self.run_hook(id, sym::NEW, "New", Some(Value::Ref(id)), self.live(usr))?;
             }
         }
         Ok(())
     }
 
     /// Runs `Del()` or `New()` as its own task, a sleep in it does not hold up the caller
-    pub(crate) fn run_hook(&mut self, id: ObjId, sym: Sym, name: &'static str, arg: Option<Value>, usr: Value) {
-        let Some(ty) = self.obj(id).map(|o| o.ty) else { return };
+    pub(crate) fn run_hook(&mut self, id: ObjId, sym: Sym, name: &'static str, arg: Option<Value>, usr: Value) -> RtResult<()> {
+        let Some(ty) = self.obj(id).map(|o| o.ty) else { return Ok(()) };
         self.outside_try(|vm| {
             let task_usr = usr.clone();
             let result = vm.run_task(move |vm| match arg {
@@ -1830,15 +1892,13 @@ impl Vm {
                 None => vm.call_proc_pos(Value::Ref(id), sym, name, &[], task_usr),
             });
             if let Some(Err(e)) = result {
-                if !e.reported {
-                    vm.runtime_error(&e, ty, name, &Value::Ref(id), &usr);
-                }
+                return vm.end_failed_hook(e, id, ty, name, &usr);
             }
-        });
+            Ok(())
+        })
     }
 
-    /// An error in Del() ends only Del(), also inside a `try`, while still invoking
-    /// `world.Error()`. Unrecoverable fiber aborts (`abort_fiber`) propagate.
+    /// An error in Del() ends only Del(), also inside a `try`, while still invoking `world.Error()`
     fn call_del(&mut self, id: ObjId, usr: Value) -> RtResult<()> {
         let Some(object) = self.obj(id) else { return Ok(()) };
         let (ty, is_client) = (object.ty, object.kind == Kind::Client);
@@ -1848,42 +1908,45 @@ impl Vm {
             } else {
                 vm.call_proc(Value::Ref(id), "Del", Vec::new(), usr.clone())
             };
-            if let Err(e) = result {
-                if e.abort_fiber {
-                    return Err(e);
-                }
-                if !e.reported {
-                    vm.runtime_error(&e, ty, "Del", &Value::Ref(id), &usr);
-                }
+            match result {
+                Ok(_) => Ok(()),
+                Err(e) if is_client && e.abort_fiber => Err(e),
+                Err(e) => vm.end_failed_hook(e, id, ty, "Del", &usr),
             }
-            Ok(())
         })
     }
 
+    fn end_failed_hook(&mut self, mut e: Box<RtError>, id: ObjId, ty: NodeIndex, name: &str, usr: &Value) -> RtResult<()> {
+        e.handled = self.runtime_error(&e, ty, name, &Value::Ref(id), usr);
+        e.reported = true;
+        if e.abort_fiber { self.end_callers(e) } else { Ok(()) }
+    }
+
     /// The built-in Del(): the contents go first, one by one, then the object
-    pub(crate) fn destroy_with_contents(&mut self, id: ObjId) {
+    pub(crate) fn destroy_with_contents(&mut self, id: ObjId) -> RtResult<()> {
         if self.del_in_progress.contains(&id) {
-            return;
+            return Ok(());
         }
         match self.obj(id) {
-            None => return,
+            None => return Ok(()),
             Some(o) if o.contents.is_empty() => {
                 self.destroy_without_del(id);
-                return;
+                return Ok(());
             }
             Some(_) => {}
         }
-        if let Some(_guard) = DelGuard::enter(self, id) {
-            self.delete_contents(id, false);
-            self.destroy_without_del(id);
-        }
+        let Some(_guard) = DelGuard::enter(self, id) else { return Ok(()) };
+        let result = self.delete_contents(id, false);
+        self.destroy_without_del(id);
+        result
     }
 
     /// Runs Del() for everything inside `owner`. When `isolated`, a sleeping Del() does not hold up the rest
-    pub(crate) fn delete_contents(&mut self, owner: ObjId, isolated: bool) {
+    pub(crate) fn delete_contents(&mut self, owner: ObjId, isolated: bool) -> RtResult<()> {
         if self.obj(owner).is_none_or(|o| o.contents.is_empty()) {
-            return;
+            return Ok(());
         }
+        let mut result = Ok(());
         let mut survivors = Vec::new();
         let roots = crate::gc::TemporaryRoots::new(self);
         self.gc_push_id_root(owner);
@@ -1923,16 +1986,12 @@ impl Vm {
             let collected = self.gc_unreferenced(child);
             self.gc_push_id_root(child);
             if isolated {
-                self.run_hook(child, sym::DEL_PROC, "Del", None, Value::Null);
-            } else if let Err(e) = self.call_del(child, Value::Null) {
-                if !e.reported {
-                    if let Some(ty) = self.obj(child).map(|o| o.ty) {
-                        self.outside_try(|vm| vm.runtime_error(&e, ty, "Del", &Value::Ref(child), &Value::Null));
-                    } else {
-                        self.report(&e);
-                    }
+                let _ = self.run_hook(child, sym::DEL_PROC, "Del", None, Value::Null);
+            } else {
+                result = self.call_del(child, Value::Null);
+                if result.is_err() {
+                    break;
                 }
-                break;
             }
             if self.obj(child).is_some() {
                 attempted.insert(child);
@@ -1945,6 +2004,7 @@ impl Vm {
                 self.gc_keep_survivor(id);
             }
         }
+        result
     }
 
     /// The turfs of a deleted area fall back to `world.area`
@@ -4628,7 +4688,7 @@ mod tests {
     // Recursive Del() abort_fiber must unwind cleanly without hanging.
     var/obj/rec/R = new
     del(R)
-    world.log << "not_reached_after_abort"
+    world.log << "goes_on_after_abort"
 "#).unwrap();
         for compiled in [false, true] {
             let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
@@ -4657,7 +4717,9 @@ mod tests {
                     "after_shrink:1",
                     "datum_usr:null",
                     "obj_usr:Hero",
-                    "WORLD_ERROR:Maximum recursion level reached",
+                    "WORLD_ERROR:Maximum recursion level reached (perhaps there is an infinite loop)",
+                    "To avoid this safety check, set world.loop_checks=0.",
+                    "goes_on_after_abort",
                 ],
                 "compiled={compiled}"
             );
