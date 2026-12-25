@@ -139,7 +139,7 @@ pub struct Task {
 }
 
 pub struct YieldCtx {
-    id: u64,
+    pub(crate) id: u64,
     y: *const Yielder<TaskTurn, TaskDelay>,
     turn: TaskTurn,
     rebases: Option<FrameRebase>,

@@ -1879,9 +1879,18 @@ impl Vm {
     fn collect_garbage_inner(&mut self, budget: Option<Duration>) -> RtResult<()> {
         self.verify_gc_snapshot();
         let task = self.gc_task_key();
-        if !self.has_gc_pending() || !self.gc_collecting.insert(task) {
+        // A Del() started by a collection leaves the rest to it, a long chain must not recurse
+        if !self.has_gc_pending() || self.gc_collection_running() || !self.gc_collecting.insert(task) {
             return Ok(());
         }
+        struct GcCollectingGuard(*mut Vm, u64);
+        impl Drop for GcCollectingGuard {
+            fn drop(&mut self) {
+                // SAFETY: Vm outlives the guard (created on stack inside collect_garbage_inner).
+                unsafe { (*self.0).gc_collecting.remove(&self.1); }
+            }
+        }
+        let _collecting = GcCollectingGuard(self, task);
         let _gc_prof = (!self.standby_mode).then(crate::profiler::enter_gc);
         let mut deferred = DeferredCensus::new(self);
         let start = budget.map(|_| Instant::now());
@@ -1939,8 +1948,13 @@ impl Vm {
         // or a deferred `gc_invalidate()` during Del() triggers invalidation.
         deferred.invalidate = false;
         drop(deferred);
-        self.gc_collecting.remove(&task);
+        drop(_collecting);
         result
+    }
+
+    fn gc_collection_running(&self) -> bool {
+        !self.gc_collecting.is_empty()
+            && (self.gc_collecting.contains(&0) || self.yielders.iter().any(|ctx| self.gc_collecting.contains(&ctx.id)))
     }
 
     /// The collector runs Del() only once, an object that outlives it stays for good
@@ -2177,5 +2191,50 @@ mod count_tests {
         );
         // Strict fatal GC snapshot check must confirm zero drift after Del() error unwind.
         vm.verify_gc_snapshot();
+    }
+
+    #[test]
+    fn gc_collecting_guard_clears_on_world_reboot_unwind() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("reboot_del.dme");
+        std::fs::write(
+            &dme,
+            r#"
+/datum/rebooter/Del()
+    ..()
+/datum/normal/Del()
+    world.log << "normal collected"
+    ..()
+"#,
+        )
+        .unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+        vm.log_sink = Some(Default::default());
+        vm.boot(&[]).unwrap();
+
+        let rebooter_ty = vm.find_type("/datum/rebooter").unwrap();
+        vm.overrides.insert((rebooter_ty, crate::sym::sym::DEL_PROC), |_vm, _args| {
+            std::panic::resume_unwind(Box::new(crate::standby::WorldReboot))
+        });
+
+        let r_id = vm.create(rebooter_ty, Vec::new(), Value::Null).unwrap();
+        vm.gc_queue_candidate(r_id);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vm.collect_garbage()));
+        assert!(
+            matches!(unwound, Err(p) if p.is::<crate::standby::WorldReboot>()),
+            "expected WorldReboot unwind"
+        );
+        assert!(vm.gc_collecting.is_empty(), "GcCollectingGuard must remove task key on unwind");
+        assert!(!vm.gc_collection_running());
+
+        vm.destroy_without_del(r_id);
+        vm.overrides.clear();
+        let normal_ty = vm.find_type("/datum/normal").unwrap();
+        let n_id = vm.create(normal_ty, Vec::new(), Value::Null).unwrap();
+        vm.gc_queue_candidate(n_id);
+        vm.collect_garbage().unwrap();
+        assert!(vm.obj(n_id).is_none(), "GC must remain functional after reboot unwind");
+        assert_eq!(vm.log_sink.take().unwrap().into_inner(), ["normal collected"]);
     }
 }

@@ -1828,8 +1828,13 @@ fn handle_vv_delete(vm: &mut Vm, id: u32) -> MappingReply {
     }
 
     let xyz = vm.coords(oid);
-    let result = vm.run_task(move |vm| vm.delete(oid).map(|()| Value::Null));
-    if result.is_some() && vm.obj(oid).is_some() {
+    let result = vm.run_task(move |vm| vm.delete_with_usr(oid, Value::Null).map(Value::bool));
+    let detached = match &result {
+        None => true,
+        Some(Ok(v)) => v.truthy(),
+        Some(Err(_)) => false,
+    };
+    if !detached && vm.obj(oid).is_some() {
         let reason = match result {
             Some(Err(err)) => format!("delete #{id} failed in Del(): {}", err.msg),
             _ => format!("#{id} is still there after its Del()"),
@@ -3441,6 +3446,10 @@ mod tests {
 /obj/kept/Del()
     return
 
+/obj/sleeping_del/Del()
+    sleep(1)
+    ..()
+
 /mob/Login()
     ..()
     loc = locate(2, 2, 1)
@@ -3634,6 +3643,22 @@ mod tests {
         let (st, del_resp) = fx.call(MappingCmd::VvDelete { id: kept.0 });
         assert_eq!(st, 400, "{del_resp}");
         assert!(fx.vm.obj(kept).is_some());
+
+        // Sleeping Del() detaches and still returns 200 + marks its tile dirty.
+        let sleep_ty = fx.vm.find_type("/obj/sleeping_del").unwrap();
+        let turf_22 = *fx.vm.grid.get(&(2, 2, 1)).unwrap();
+        let sleeper = fx.vm.create(sleep_ty, vec![(None, Value::Ref(turf_22))], Value::Null).unwrap();
+        let rev_before = fx.vm.opacity_rev;
+        let (st, del_resp) = fx.call(MappingCmd::VvDelete { id: sleeper.0 });
+        assert_eq!(st, 200, "{del_resp}");
+        assert_eq!(del_resp["deleted"], true);
+        assert!(fx.vm.obj(sleeper).is_some(), "sleeping Del() has not woken yet");
+        assert!(fx.vm.opacity_rev > rev_before, "tile must be marked dirty for sleeping Del()");
+        for _ in 0..3 {
+            fx.vm.tick_start = std::time::Instant::now();
+            fx.vm.tick();
+        }
+        assert!(fx.vm.obj(sleeper).is_none(), "sleeping Del() should delete once it wakes");
     }
 
     #[test]

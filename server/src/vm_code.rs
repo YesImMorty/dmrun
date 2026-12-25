@@ -764,6 +764,14 @@ pub const JIT_STATE_READY: u8 = 1;
 #[cfg(feature = "jit")]
 pub const JIT_STATE_REJECTED: u8 = 2;
 
+/// Static non-sleeping analysis bitflags on `CProc::may_sleep`.
+/// `0` means this proc body (excluding `..()` / operators / list methods) cannot suspend the fiber.
+pub const MAY_SLEEP_DIRECT: u8 = 1 << 0;
+pub const MAY_SLEEP_OPERATOR: u8 = 1 << 1;
+pub const MAY_SLEEP_STRINGIFY: u8 = 1 << 2;
+pub const MAY_SLEEP_PARENT: u8 = 1 << 3;
+pub const MAY_SLEEP_LIST_METHOD: u8 = 1 << 4;
+
 /// Number of proc calls or backedges before in-place bytecode quickening engages.
 pub const QUICKEN_HEAT_THRESHOLD: u32 = 2;
 
@@ -925,6 +933,8 @@ pub struct CProc {
     pub pure_leaf: bool,
     pub field_getter: Option<Sym>,
     pub numeric_leaf: bool,
+    /// Bitmask of `MAY_SLEEP_*` flags computed statically from bytecode.
+    pub may_sleep: u8,
     pub param_defaults: Box<[Option<ParamDefault>]>,
     pub main: CBlock,
     pub spawns: Box<[CBlock]>,

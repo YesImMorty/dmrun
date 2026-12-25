@@ -4577,6 +4577,20 @@ fn compile_proc(
                 | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Ret | Op::RetVoid => true,
             _ => false,
         });
+    let mut may_sleep = analyze_block_may_sleep(
+        &bctx.code,
+        &comp.field_ics,
+        &comp.syms,
+        &comp.call_ics,
+        &comp.named_calls,
+    );
+    for default in &param_defaults {
+        if let Some(ParamDefault::Code(blk)) = default {
+            may_sleep |= blk.code.read_slice(|ops| {
+                analyze_block_may_sleep(ops, &comp.field_ics, &comp.syms, &comp.call_ics, &comp.named_calls)
+            });
+        }
+    }
     Ok(CProc {
         version: pv,
         ty,
@@ -4590,6 +4604,7 @@ fn compile_proc(
         pure_leaf,
         field_getter,
         numeric_leaf,
+        may_sleep,
         param_defaults: param_defaults.into_boxed_slice(),
         main: CBlock { code: CodeBuf::from_boxed(bctx.code.into_boxed_slice()), locs: bctx.locs.into_boxed_slice() },
         spawns,
@@ -4625,6 +4640,348 @@ fn compile_proc(
         jit_bailouts: std::cell::Cell::new(0),
         jit_code_ptr: std::cell::Cell::new(0),
     })
+}
+
+/// Pure list methods that cannot sleep when not shadowed by a user proc of the same name.
+#[inline]
+pub(crate) fn is_pure_list_method_sym(sym: Sym) -> bool {
+    matches!(
+        sym,
+        sym::ADD
+            | sym::REMOVE
+            | sym::REMOVE_ALL
+            | sym::CUT
+            | sym::COPY
+            | sym::FIND
+            | sym::INSERT
+            | sym::SWAP
+            | sym::SPLICE
+    )
+}
+
+#[inline]
+fn is_hook_write_sym(sym: Sym) -> bool {
+    matches!(
+        sym,
+        sym::LOC
+            | sym::CONTENTS
+            | sym::MOB
+            | sym::KEY
+            | sym::CKEY
+            | sym::CLIENT
+            | sym::MAXX
+            | sym::MAXY
+            | sym::MAXZ
+    )
+}
+
+/// Conservatively classify whether a compiled bytecode block may suspend the current fiber.
+fn analyze_block_may_sleep(
+    ops: &[Op],
+    field_ics: &[FieldIC],
+    syms: &[(Sym, &'static str)],
+    call_ics: &[CallIC],
+    named_calls: &[NamedCallSpec],
+) -> u8 {
+    let mut flags = 0u8;
+    for &op in ops {
+        match op {
+            Op::LoadNull
+            | Op::LoadNum(_)
+            | Op::LoadConst(_)
+            | Op::LoadSlot(_)
+            | Op::StoreSlot(_)
+            | Op::StoreSlotKeep(_)
+            | Op::InitSlot(_)
+            | Op::RebindSlot(_)
+            | Op::PlaceSlot(_)
+            | Op::PlaceGlobal(_)
+            | Op::PlaceStaticField(_)
+            | Op::PrepareVarsPlace
+            | Op::IsSavedPlace
+            | Op::AddressPlace
+            | Op::ReadMember(_, _)
+            | Op::ReadMemberSafe(_, _)
+            | Op::WritePlace
+            | Op::ProcRef(_)
+            | Op::Swap
+            | Op::ImpliedForLhs(_)
+            | Op::ImpliedForPlace
+            | Op::RestoreImplied
+            | Op::LoadImplied(_)
+            | Op::StoreProcStatic(_)
+            | Op::StoreProcStaticKeep(_)
+            | Op::LoadSrc
+            | Op::LoadUsr
+            | Op::LoadWorld
+            | Op::LoadGlobalObj
+            | Op::LoadArgs
+            | Op::LoadDot
+            | Op::StoreDot
+            | Op::StoreDotPop
+            | Op::LoadCallee
+            | Op::LoadCaller
+            | Op::StoreSrc
+            | Op::StoreSrcPop
+            | Op::StoreUsr
+            | Op::StoreUsrPop
+            | Op::LoadIdent(_)
+            | Op::LoadInstanceVar(_)
+            | Op::LoadGlobal(_)
+            | Op::StoreGlobal(_)
+            | Op::StoreGlobalKeep(_)
+            | Op::LoadTypeStatic(_)
+            | Op::Pop
+            | Op::KeepExprRoot
+            | Op::KeepRoot
+            | Op::PushInterpScope
+            | Op::GetField(_)
+            | Op::LoadSlotField(_, _)
+            | Op::SlotJumpIfFalse(_, _)
+            | Op::NotJumpIfFalse(_)
+            | Op::GetFieldRoot(_)
+            | Op::LoadSelfField(_)
+            | Op::LoadSlotRoot(_)
+            | Op::JumpIfNullKeep(_)
+            | Op::Eq
+            | Op::NotEq
+            | Op::Not
+            | Op::Deref
+            | Op::Jump(_)
+            | Op::JumpIfFalse(_)
+            | Op::JumpIfFalseKeep(_)
+            | Op::JumpIfTrueKeep(_)
+            | Op::JumpIfEq(_)
+            | Op::JumpIfNotEq(_)
+            | Op::JumpIfNotLess(_)
+            | Op::JumpIfNotLessEq(_)
+            | Op::JumpIfNotGreater(_)
+            | Op::JumpIfNotGreaterEq(_)
+            | Op::Stmt(_)
+            | Op::StmtEnd
+            | Op::NextStmt(_)
+            | Op::PopStmtEnd
+            | Op::PopNextStmt(_)
+            | Op::EnterTry(_)
+            | Op::LeaveTry
+            | Op::Throw
+            | Op::CatchBindSlot(_)
+            | Op::IterStart(_)
+            | Op::IterStartRangeTurfs(_)
+            | Op::IterStartKv(_)
+            | Op::IterNext(_)
+            | Op::IterNextSlot(_, _)
+            | Op::IterPop(_)
+            | Op::RangeInit
+            | Op::RangeNext(_)
+            | Op::RangeNextSlot(_, _)
+            | Op::RangePop(_)
+            | Op::SwitchPush
+            | Op::SwitchMatchExact(_)
+            | Op::SwitchMatchRange(_)
+            | Op::SwitchTable(_)
+            | Op::SwitchPop
+            | Op::Spawn(_)
+            | Op::Del
+            | Op::DelSrc
+            | Op::Crash(_)
+            | Op::BeginArgs
+            | Op::AppendArg(_)
+            | Op::SpreadArgs
+            | Op::SaveArgs(_)
+            | Op::CopyLiteralList(_)
+            | Op::MakeListPos(_)
+            | Op::MakeListSpec(_)
+            | Op::InterpIcon
+            | Op::LocateCoords
+            | Op::Locate(_)
+            | Op::LocateArgs(_)
+            | Op::LocateArgsIn(_)
+            | Op::PickOne
+            | Op::PickBranch(_)
+            | Op::PickWeighted(_)
+            | Op::ImpliedType(_)
+            | Op::InitialField(_)
+            | Op::InitialIdent(_)
+            | Op::InitialIndex
+            | Op::AstIssaved(_)
+            | Op::IsTypeDeclared(_)
+            | Op::AddNum
+            | Op::SubNum
+            | Op::MulNum
+            | Op::DivNum
+            | Op::ModNum
+            | Op::BitAndNum
+            | Op::BitOrNum
+            | Op::BitXorNum
+            | Op::SlotAddNumFast(_)
+            | Op::SlotSubNumFast(_)
+            | Op::SlotAddConstNum(_, _)
+            | Op::IncrSlotPopNum(_, _)
+            | Op::LtNumJump(_)
+            | Op::LeNumJump(_)
+            | Op::GtNumJump(_)
+            | Op::GeNumJump(_)
+            | Op::EqNumJump(_)
+            | Op::NeNumJump(_)
+            | Op::GetFieldNumIC(_)
+            | Op::LoadSlotFieldNumIC(_, _)
+            | Op::AddSlotFieldNumIC(_, _)
+            | Op::LoadSelfFieldNumIC(_)
+            | Op::ReturnDefault
+            | Op::Ret
+            | Op::RetVoid => {}
+
+            Op::SetField(ic) | Op::SetFieldPop(ic) | Op::StoreSelfField(ic) => {
+                if is_hook_write_sym(field_ics[ic as usize].sym) {
+                    flags |= MAY_SLEEP_DIRECT;
+                }
+            }
+            Op::StoreIdent(idx) | Op::StoreIdentKeep(idx) | Op::PlaceIdent(idx) | Op::PlaceField(idx) => {
+                if is_hook_write_sym(syms[idx as usize].0) {
+                    flags |= MAY_SLEEP_DIRECT;
+                }
+            }
+            Op::PlaceMember(_, idx) | Op::PlaceMemberSafe(_, idx) => {
+                if is_hook_write_sym(syms[idx as usize].0) {
+                    flags |= MAY_SLEEP_DIRECT;
+                }
+            }
+            Op::IdentCompound(packed) => {
+                let (si, _) = unpack_slot_op(packed);
+                if is_hook_write_sym(syms[si].0) {
+                    flags |= MAY_SLEEP_DIRECT;
+                } else {
+                    flags |= MAY_SLEEP_OPERATOR;
+                }
+            }
+            Op::FieldCompound(packed) => {
+                let (ic_idx, _) = unpack_slot_op(packed);
+                if is_hook_write_sym(field_ics[ic_idx].sym) {
+                    flags |= MAY_SLEEP_DIRECT;
+                } else {
+                    flags |= MAY_SLEEP_OPERATOR;
+                }
+            }
+            Op::IncrSlot(_, _)
+            | Op::IncrSlotPop(_, _)
+            | Op::SlotAddNum(_)
+            | Op::SlotSubNum(_)
+            | Op::SlotAddConst(_, _)
+            | Op::SlotCompound(_)
+            | Op::GlobalCompound(_)
+            | Op::IndexCompound(_)
+            | Op::PlaceIndex
+            | Op::ApplyPlace(_)
+            | Op::PlaceAnd(_)
+            | Op::PlaceOr(_)
+            | Op::IncrPlace(_)
+            | Op::IncrIndex(_)
+            | Op::AddSlotField(_, _)
+            | Op::GetIndex
+            | Op::SetIndex
+            | Op::SetIndexPop
+            | Op::GetVarsIndex
+            | Op::GetSrcVarsIndex
+            | Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::Div
+            | Op::Pow
+            | Op::Mod
+            | Op::FloatMod
+            | Op::BitAnd
+            | Op::BitXor
+            | Op::BitOr
+            | Op::LShiftIndexPrep
+            | Op::RShift
+            | Op::Less
+            | Op::Greater
+            | Op::LessEq
+            | Op::GreaterEq
+            | Op::LessOrGreater
+            | Op::Equiv
+            | Op::NotEquiv
+            | Op::InList
+            | Op::InRange
+            | Op::Neg
+            | Op::BitNot => {
+                flags |= MAY_SLEEP_OPERATOR;
+            }
+            Op::LShift | Op::LShiftIndexFinish => {
+                flags |= MAY_SLEEP_OPERATOR | MAY_SLEEP_STRINGIFY;
+            }
+            Op::InterpStr(_) | Op::PlainText(_) => {
+                flags |= MAY_SLEEP_STRINGIFY;
+            }
+            Op::CallNative(NativeOp::ReplaceText | NativeOp::ReplaceTextEx, _) => {
+                flags |= MAY_SLEEP_DIRECT;
+            }
+            Op::CallNative(NativeOp::JoinText, _) => {
+                flags |= MAY_SLEEP_STRINGIFY;
+            }
+            Op::CallNative(_, _) => {}
+            Op::CallParentPos(_) | Op::CallParentNamed(_) => {
+                flags |= MAY_SLEEP_PARENT;
+            }
+            Op::CallProcPos(packed) => {
+                let (ic_idx, _) = unpack_u24_u8(packed);
+                if is_pure_list_method_sym(call_ics[ic_idx].sym) {
+                    flags |= MAY_SLEEP_LIST_METHOD;
+                } else {
+                    flags |= MAY_SLEEP_DIRECT;
+                }
+            }
+            Op::SelfMethod0(ic_idx) | Op::SlotMethod0(_, ic_idx) => {
+                if is_pure_list_method_sym(call_ics[ic_idx as usize].sym) {
+                    flags |= MAY_SLEEP_LIST_METHOD;
+                } else {
+                    flags |= MAY_SLEEP_DIRECT;
+                }
+            }
+            Op::CallProcNamed(idx) => {
+                if is_pure_list_method_sym(named_calls[idx as usize].sym) {
+                    flags |= MAY_SLEEP_LIST_METHOD;
+                } else {
+                    flags |= MAY_SLEEP_DIRECT;
+                }
+            }
+            Op::PlaceDeref
+            | Op::VarsPlace
+            | Op::SrcVarsPlace
+            | Op::BindProcStatic(_)
+            | Op::LoadProcStatic(_)
+            | Op::SetVarsIndex
+            | Op::SetVarsIndexPop
+            | Op::SetSrcVarsIndex
+            | Op::SetSrcVarsIndexPop
+            | Op::SavefileCheck(_)
+            | Op::SavefileRead
+            | Op::SavefileReadKey
+            | Op::SavefileRShift(_)
+            | Op::CallBuiltinSlice(_)
+            | Op::CallGlobalPos(_)
+            | Op::CallUnscopedPos(_)
+            | Op::CallSelfPos(_)
+            | Op::CallUnscopedNamed(_)
+            | Op::CallGlobalNamed(_)
+            | Op::CallSelfNamed(_)
+            | Op::DynamicCall(_)
+            | Op::ExternalLibrary
+            | Op::ExternalTarget(_)
+            | Op::ExternalCall(_)
+            | Op::NewPrefab(_)
+            | Op::NewImplicit(_)
+            | Op::NewMiniExpr(_)
+            | Op::NewMiniNamed(_)
+            | Op::Input(_)
+            | Op::EvalExpr(_)
+            | Op::ExecAssign(_) => {
+                flags |= MAY_SLEEP_DIRECT;
+            }
+        }
+    }
+    flags
 }
 
 impl Vm {

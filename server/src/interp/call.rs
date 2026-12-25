@@ -566,6 +566,10 @@ impl Vm {
         if name == "operator\"\"" && value.code.is_some() {
             self.any_op_stringify = true;
         }
+        if name.starts_with("operator") && value.code.is_some() {
+            self.any_op_overload = true;
+        }
+        self.del_may_sleep_cache.clear();
         let sym = self.intern(name);
         if let Some(original) = self.tree[ty].procs.get(name).and_then(|p| p.value.get(idx)) {
             let prev = self.active_proc(original);
@@ -645,7 +649,11 @@ impl Vm {
             if pname == "operator\"\"" {
                 self.any_op_stringify = true;
             }
+            if pname.starts_with("operator") {
+                self.any_op_overload = true;
+            }
         }
+        self.del_may_sleep_cache.clear();
         self.hot_proc_chains.insert((ty, sym), (pname, chain));
         self.hot_proc_types.insert(ty);
         self.compiled_procs.retain(|&(t, _, n), _| !(t == ty && n == pname));
@@ -731,6 +739,7 @@ impl Vm {
 
     pub(crate) fn invalidate_proc_settings(&mut self, names: &HashSet<&'static str>) {
         self.no_wait_cache.clear();
+        self.del_may_sleep_cache.clear();
         // Inline caches, including ones in sleeping callers, retain stable
         // entry IDs. Descendants may inherit a patched waitfor setting.
         for entry in &mut self.proc_entries {

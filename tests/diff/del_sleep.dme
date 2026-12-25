@@ -1,0 +1,161 @@
+// del() never waits for a Del() that sleeps, the object goes away once Del() reaches ..()
+/world
+	maxx = 3
+	maxy = 1
+/datum/sleeper
+	var/name = "datum"
+	var/mode
+	Del()
+		world.log << "Del [name]"
+		if(mode == "skip")
+			sleep(1)
+			world.log << "woke [name] and stay"
+			return
+		if(mode == "error")
+			sleep(1)
+			CRASH("after")
+		if(mode == "zero")
+			sleep(0)
+		else
+			sleep(2)
+		world.log << "woke [name] [isnull(src)]"
+		..()
+		world.log << "not reached"
+/obj/sleeper
+	var/mode
+	Del()
+		world.log << "Del [name] in [isnull(loc) ? "null" : loc.name], [length(contents)]"
+		sleep(2)
+		world.log << "woke [name] in [isnull(loc) ? "null" : loc.name], [length(contents)]"
+		..()
+/obj/plain/Del()
+	world.log << "Del plain [name]"
+	..()
+/var/list/saved_box = list()
+/datum/survivor_save
+	var/mode = "save"
+	Del()
+		world.log << "survivor [mode]"
+		if(mode == "save")
+			mode = "allow"
+			sleep(1)
+			saved_box += src
+			world.log << "survivor saved"
+			return
+		..()
+/datum/chain_node
+	var/datum/chain_node/next
+	Del()
+		chain_count++
+		if(next)
+			del(next)
+		..()
+/var/chain_count = 0
+/datum/inline_crash/Del()
+	CRASH("inline_boom")
+/world/Error(exception/e)
+	world.log << "Error [e.name]"
+/datum/sleeper/proc/me()
+	del(src)
+	world.log << "not reached"
+/proc/one(mode)
+	var/datum/sleeper/D = new
+	D.mode = mode
+	var/list/L = list(D)
+	del(D)
+	world.log << "[mode]: returned [isnull(D)] [isnull(L[1])]"
+	sleep(1)
+	world.log << "t1 [isnull(L[1])]"
+	sleep(3)
+	world.log << "t4 [isnull(L[1])]"
+	L.Cut()
+/world/New()
+	for(var/m in list("two", "skip", "error", "zero"))
+		one(m)
+	world.log << "== twice"
+	var/datum/sleeper/D = new
+	var/list/L = list(D, D)
+	del(D)
+	D = L[1]
+	del(D)
+	world.log << "returned [isnull(L[1])]"
+	sleep(3)
+	world.log << "[isnull(L[1])]"
+	world.log << "== src"
+	D = new
+	L = list(D)
+	D.me()
+	world.log << "returned [isnull(L[1])]"
+	sleep(3)
+	world.log << "== unreferenced"
+	D = new
+	del(D)
+	world.log << "returned"
+	sleep(3)
+	new /datum/sleeper
+	world.log << "collected"
+	sleep(3)
+	D = new /datum/sleeper{mode = "skip"}
+	del(D)
+	sleep(3)
+	world.log << "== released early"
+	D = new /datum/sleeper{mode = "skip"}
+	L = list(D)
+	del(D)
+	L.Cut()
+	sleep(4)
+	world.log << "== contents"
+	var/obj/B = new /obj/plain(locate(1,1,1))
+	B.name = "box"
+	var/obj/sleeper/I = new(B)
+	I.name = "sleeper"
+	var/obj/plain/P = new(B)
+	P.name = "second"
+	L = list(B, I, P)
+	del(B)
+	world.log << "returned [isnull(L[1])] [isnull(L[2])] [isnull(L[3])]"
+	sleep(3)
+	world.log << "later [isnull(L[1])] [isnull(L[2])] [isnull(L[3])]"
+	world.log << "== container sleeps"
+	var/obj/sleeper/C = new(locate(1,1,1))
+	C.name = "outer"
+	P = new(C)
+	P.name = "in outer"
+	L = list(C, P)
+	del(C)
+	world.log << "returned [isnull(L[1])] [isnull(L[2])]"
+	sleep(3)
+	world.log << "later [isnull(L[1])] [isnull(L[2])]"
+	world.log << "== time"
+	var/t = world.time
+	D = new
+	del(D)
+	world.log << "waited [world.time - t]"
+	world.log << "== survivor reroot"
+	var/datum/survivor_save/S = new
+	L = list(S)
+	del(S)
+	sleep(2)
+	world.log << "saved [length(L)] [length(saved_box)]"
+	L.Cut()
+	saved_box.Cut()
+	sleep(2)
+	world.log << "reroot done"
+	world.log << "== sync chain"
+	var/datum/chain_node/head
+	for(var/i in 1 to 250)
+		var/datum/chain_node/node = new
+		node.next = head
+		head = node
+	del(head)
+	world.log << "chain [chain_count]"
+	world.log << "== inline crash in try"
+	try
+		var/datum/inline_crash/IC = new
+		L = list(IC)
+		del(IC)
+		world.log << "after inline crash [isnull(L[1])]"
+	catch(var/exception/e)
+		world.log << "caught [e.name]"
+	L.Cut()
+	del(world)
