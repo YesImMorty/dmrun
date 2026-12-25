@@ -37,6 +37,10 @@ for (const theme of ['dark', 'light']) {
     for (const surface of ['accent-2', 'accent-hover']) atLeast(4.5, '#ffffff', surface);
     atLeast(4.5, 'accent-ink', 'accent');
     atLeast(4.5, 'bg-2', 'bad');
+    const dangerMatch = /:root\[data-style="flat"\]\s+\.dm-btn-danger\s*\{([^}]*)\}/.exec(css);
+    assert.ok(dangerMatch, 'flat sheet must style resting .dm-btn-danger');
+    const dangerBg = /background:\s*var\(--([\w-]+)\)/.exec(dangerMatch[1])?.[1] ?? 'sel';
+    atLeast(4.5, 'bad', dangerBg);
     for (const surface of ['bg', 'bg-2', 'panel']) for (const control of ['edge', 'accent']) atLeast(3, control, surface);
   });
 }

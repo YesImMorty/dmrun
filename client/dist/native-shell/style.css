@@ -6166,7 +6166,7 @@ button.dm-cselect-option[aria-selected="true"] .dm-cselect-check {
 :root[data-style="flat"] #who { flex: 0 1 auto; font-size: 13px; font-weight: 500; }
 :root[data-style="flat"] :is(#conn-text, #player-metrics, #player-rtt, #input-mode) { font: 500 12px/1.4 var(--font); }
 :root[data-style="flat"] :is(#player-metrics, #player-rtt, #input-mode) { padding: 0 6px; border: 0; border-radius: 0; background: none; }
-:root[data-style="flat"] #input-mode { flex: 0 0 7em; color: var(--muted); text-align: center; }
+:root[data-style="flat"] #input-mode { color: var(--muted); text-align: center; }
 :root[data-style="flat"] #conn.ok ~ #conn-text { position: absolute; clip-path: inset(50%); }
 :root[data-style="flat"] #quick-mute[aria-pressed="true"] { background: transparent; color: var(--bad); }
 :root[data-style="flat"] #side-head :is(#walk-toggle, #auth-account, #player-settings summary) { min-width: 0; min-height: 24px; padding: 0 6px; background: transparent; color: var(--muted); font: 500 12px/1.4 var(--font); }
@@ -6214,8 +6214,12 @@ button.dm-cselect-option[aria-selected="true"] .dm-cselect-check {
 @media (max-width: 900px) {
   :root[data-style="flat"] :is(#cmd, #cmd-send) { height: 40px; }
   :root[data-style="flat"] #cmd-send { width: 42px; }
+  :root[data-style="flat"] #verbs .verb-search { height: 38px; font-size: max(16px, 1em); }
   :root[data-style="flat"] #verbs button { height: 36px; }
   :root[data-style="flat"] #side-head .icon-btn { width: 32px; height: 30px; }
+}
+@media (pointer: coarse) {
+  :root[data-style="flat"] .dm-settings-search input { font-size: 16px; }
 }
 
 :root[data-style="flat"] #performance-hud { border: 0; border-radius: 4px; background: rgb(24 24 24 / .92); color: #fff; font: 500 12px/1.45 var(--mono); }
@@ -6245,7 +6249,7 @@ button.dm-cselect-option[aria-selected="true"] .dm-cselect-check {
 :root[data-style="flat"] .win-bar button:hover { background: var(--sel); }
 :root[data-style="flat"] .win button[data-skin-control]:hover { filter: none; background: var(--sel); }
 
-:root[data-style="flat"] :is(.modal, .modal-closing) { background: rgb(0 0 0 / .5); backdrop-filter: none; }
+:root[data-style="flat"] :is(.modal, .modal-closing) { background: rgb(0 0 0 / .5); backdrop-filter: none; -webkit-backdrop-filter: none; }
 :root[data-style="flat"] .modal-box { padding: 0 16px 16px; border-color: var(--win-edge); border-radius: 8px; font-size: 13px; }
 :root[data-style="flat"] .modal-box p { margin: 0; }
 :root[data-style="flat"] :is(.modal-box > .muted:first-child, #confirm-exit-title) { flex: none; height: 34px; margin: 0 -16px; padding: 0 16px; overflow: hidden; border-radius: 7px 7px 0 0; background: var(--win-bar); color: var(--fg);
@@ -6253,6 +6257,8 @@ button.dm-cselect-option[aria-selected="true"] .dm-cselect-check {
 :root[data-style="flat"] .modal-box :is(input, select, textarea) { height: 32px; border: 1px solid transparent; border-radius: 4px; }
 :root[data-style="flat"] .modal-box textarea { height: auto; min-height: 96px; }
 :root[data-style="flat"] .modal-box .modal-list { height: auto; }
+:root[data-style="flat"] .modal-box input.modal-file { height: auto; }
+:root[data-style="flat"] .modal-file-status[data-state="error"] { color: var(--bad); }
 :root[data-style="flat"] .modal-box :is(input, select, textarea):focus { border-color: var(--accent); outline: none; }
 :root[data-style="flat"] .modal-list option { border-radius: 3px; }
 :root[data-style="flat"] .modal-buttons button { height: auto; min-height: 28px; padding: 4px 14px; border: 0; border-radius: 4px; background: var(--sel); color: var(--fg); font-weight: 500; }
@@ -6269,7 +6275,7 @@ button.dm-cselect-option[aria-selected="true"] .dm-cselect-check {
 :root[data-style="flat"] .modal-buttons:not(.modal-pagination) button.modal-btn-danger:first-child:hover:not(:disabled) { background: var(--bad); filter: brightness(1.08); }
 
 :root[data-style="flat"] #controls-help { border-color: var(--win-edge); border-radius: 8px; }
-:root[data-style="flat"] #controls-help::backdrop { background: rgb(0 0 0 / .5); backdrop-filter: none; }
+:root[data-style="flat"] #controls-help::backdrop { background: rgb(0 0 0 / .5); backdrop-filter: none; -webkit-backdrop-filter: none; }
 :root[data-style="flat"] .controls-card { padding: 0 16px 16px; }
 :root[data-style="flat"] .controls-head { position: sticky; top: 0; z-index: 1; flex: none; height: 34px; margin: 0 -16px; padding: 0 4px; background: var(--win-bar); }
 :root[data-style="flat"] .controls-head::before { content: ""; flex: 0 1000 28px; }
@@ -6288,7 +6294,11 @@ button.dm-cselect-option[aria-selected="true"] .dm-cselect-check {
 :root[data-style="flat"] .controls-list :is(dt, dd) { padding: 4px 0; border: 0; }
 :root[data-style="flat"] :is(.controls-list, .controls-head) kbd { padding: 0 6px; border: 0; font: 500 12px/1.6 var(--font); }
 
-:root[data-style="flat"] #toast { border: 1px solid var(--win-edge); border-radius: 4px; background: var(--bg-2); backdrop-filter: none; }
+:root[data-style="flat"] #toast { border-color: var(--win-edge); border-radius: 4px; background: var(--bg-2); backdrop-filter: none; -webkit-backdrop-filter: none; }
+:root[data-style="flat"] #toast[data-severity="success"] { border-left-color: var(--ok); }
+:root[data-style="flat"] #toast[data-severity="warning"] { border-left-color: var(--warn); }
+:root[data-style="flat"] #toast[data-severity="error"] { border-left-color: var(--bad); }
+:root[data-style="flat"] #toast.on { backdrop-filter: none; -webkit-backdrop-filter: none; }
 :root[data-style="flat"] .gpu-fallback-toast { border-color: var(--win-edge); border-radius: 4px; background: var(--bg-2); }
 :root[data-style="flat"] .toast-close { border: 0; border-radius: 4px; }
 :root[data-style="flat"].dm-last-frame #stage::after { background: rgb(0 0 0 / .55); }
@@ -6298,6 +6308,7 @@ button.dm-cselect-option[aria-selected="true"] .dm-cselect-check {
 :root[data-style="flat"].dm-last-frame #toast-action:hover { background: var(--accent-hover); box-shadow: none; }
 :root[data-style="flat"] .map-context { border-color: var(--win-edge); border-radius: 4px; background: var(--bg-2); }
 :root[data-style="flat"] .map-context button { border-radius: 3px; font-weight: 500; }
+:root[data-style="flat"] .map-context button[aria-pressed="true"] { font-weight: 600; }
 :root[data-style="flat"] .map-context-category { color: var(--faint); font-size: 12px; font-weight: 500; letter-spacing: 0; }
 
 /* ---------- Launcher ---------- */
@@ -6342,7 +6353,7 @@ button.dm-cselect-option[aria-selected="true"] .dm-cselect-check {
 :root[data-style="flat"] .dm-btn-primary .dm-download-os-ico { color: #fff; }
 :root[data-style="flat"] :is(.dm-station-btns, .dm-atelier-card, .dm-direct-row) .dm-btn-primary { background: var(--sel); color: var(--fg); }
 :root[data-style="flat"] :is(.dm-station-btns, .dm-atelier-card, .dm-direct-row) .dm-btn-primary:hover:not(:disabled) { background: var(--sel-hover); color: var(--fg); }
-:root[data-style="flat"] .dm-btn-danger { color: var(--bad); }
+:root[data-style="flat"] .dm-btn-danger { background: var(--panel); color: var(--bad); }
 :root[data-style="flat"] .dm-btn-danger:hover:not(:disabled) { background: var(--bad); color: var(--bg-2); }
 :root[data-style="flat"] :is(.dm-input, .dm-select, .dm-field textarea) { border: 1px solid transparent; border-radius: 4px; background: var(--bg-2); font-size: 13px; }
 :root[data-style="flat"] :is(.dm-input, .dm-select, .dm-field textarea):focus { border-color: var(--accent); box-shadow: none; }
@@ -6361,14 +6372,14 @@ button.dm-cselect-option[aria-selected="true"] .dm-cselect-check {
 :root[data-style="flat"] .dm-hero-stage { background: var(--panel); }
 :root[data-style="flat"] .dm-hero-stage::before, :root[data-style="flat"] .dm-hero-stage-media::after { content: none; }
 :root[data-style="flat"] :is(.dm-hero-stage-scrim, .dm-hero-viewfinder, .dm-hero-eyebrow-bar) { display: none; }
-:root[data-style="flat"] .dm-hero-stage-media { left: 44%; mask-image: none; }
+:root[data-style="flat"] .dm-hero-stage-media { left: 44%; mask-image: none; -webkit-mask-image: none; }
 :root[data-style="flat"] .dm-hero-stage-img { filter: none; }
 :root[data-style="flat"] .dm-hero-content { width: 44%; }
 :root[data-style="flat"] .dm-hero-eyebrow-text { color: var(--muted); font-weight: 500; letter-spacing: 0; }
 :root[data-style="flat"] .dm-hero-endpoint { font-family: var(--font); }
 :root[data-style="flat"] .dm-hero-headline { font-size: clamp(26px, 2.8vw, 40px); font-weight: 600; line-height: 1.2; letter-spacing: 0; }
 :root[data-style="flat"] :is(.dm-hero-cta, .dm-hero-btn-outline) { height: 36px; min-width: 0; padding: 0 18px; border: 0; border-radius: 4px; font-size: 14px; font-weight: 500; }
-:root[data-style="flat"] .dm-hero-btn-outline { background: var(--sel); backdrop-filter: none; }
+:root[data-style="flat"] .dm-hero-btn-outline { background: var(--sel); backdrop-filter: none; -webkit-backdrop-filter: none; }
 :root[data-style="flat"] .dm-hero-btn-outline:hover { background: var(--sel-hover); }
 :root[data-style="flat"] :is(.dm-hero-auth-pill, .dm-hero-auth-pill.signed-in) { height: 36px; border: 0; border-radius: 4px; background: transparent; color: var(--muted); font-weight: 500; }
 :root[data-style="flat"] .dm-hero-auth-pill:hover { background: var(--sel); color: var(--fg); }
@@ -6451,7 +6462,7 @@ button.dm-cselect-option[aria-selected="true"] .dm-cselect-check {
 :root[data-style="flat"] .dm-studio-embed-back { border: 0; border-radius: 4px; font-weight: 500; }
 :root[data-style="flat"] .dm-studio-embed-back:hover { background: var(--sel); }
 
-:root[data-style="flat"] .dm-modal-back { background: rgb(0 0 0 / .5); backdrop-filter: none; }
+:root[data-style="flat"] .dm-modal-back { background: rgb(0 0 0 / .5); backdrop-filter: none; -webkit-backdrop-filter: none; }
 :root[data-style="flat"] .dm-modal-card { border-color: var(--win-edge); border-radius: 8px; }
 :root[data-style="flat"] :is(.dm-modal-card, #dm-auth-modal) .dm-modal-head { height: 34px; padding: 0 4px; border: 0; background: var(--win-bar); }
 :root[data-style="flat"] .dm-modal-head::before { content: ""; flex: 0 1000 28px; }
