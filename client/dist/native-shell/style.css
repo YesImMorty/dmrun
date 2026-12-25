@@ -581,7 +581,9 @@ body[data-launcher-mode="web"] .dm-launcher-root {
 }
 
 /* ---------- Main Scroll Viewport ---------- */
+/* Positioned, so hidden selects scroll with the page instead of overflowing the shell */
 .dm-lbody {
+  position: relative;
   flex: 1;
   min-height: 0;
   overflow-y: auto;

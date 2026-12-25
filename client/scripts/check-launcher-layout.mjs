@@ -395,6 +395,13 @@ try {
     await page.locator('#dm-lbar-theme').click();
     await page.locator('#dm-theme-menu [data-theme-option="dark"]').click();
     if (!native) {
+      await page.locator('#dm-ribbon-dir-link').click();
+      assert.deepEqual(await page.evaluate(() => {
+        const list = document.querySelector('.dm-lbody'), bar = document.querySelector('.dm-lbar').getBoundingClientRect();
+        const jump = { scrolled: list.scrollTop > 0, bar: bar.top, covered: document.querySelector('.dm-sites-toolbar').getBoundingClientRect().top < bar.bottom - 1 };
+        list.scrollTop = 0;
+        return jump;
+      }), { scrolled: true, bar: 0, covered: false }, 'the jump to the directory must scroll only the page below the bar');
       await page.locator('#dm-lbar-account').click();
       await page.locator('.dm-modal-card').waitFor();
       await capture(page, host + '-account');
