@@ -7,6 +7,7 @@ mod images;
 #[cfg(test)]
 mod lifecycle_tests;
 mod particles;
+mod streams;
 mod visual;
 mod wire_ids;
 
@@ -79,7 +80,7 @@ pub struct NativeView {
     turfs: Option<grid_window::Cells>,
     palette: AppearanceTable,
     cached_rows: HashMap<(ObjId, bool), CachedNativeRow>,
-    movables: HashMap<ObjId, (u16, [u16; 3], u8, bool, u32)>,
+    movables: HashMap<ObjId, streams::Placed>,
     screen: Vec<hud::Member>,
     images: images::Membership,
     reported: u32,
@@ -103,9 +104,9 @@ impl NativeView {
     }
 
     pub(crate) fn movable_stat_info(&self, id: ObjId) -> Option<(u8, u32, u16, u32)> {
-        let &(wire_kind, _, dir, _, app_id) = self.movables.get(&id)?;
-        let kind = if wire_kind == T_MOB_POSITION { 1 } else { 2 };
-        Some((kind, self.wire.get(id)?, u16::from(dir), app_id))
+        let placed = self.movables.get(&id)?;
+        let kind = if placed.kind == T_MOB_POSITION { 1 } else { 2 };
+        Some((kind, self.wire.get(id)?, u16::from(placed.dir), placed.appearance))
     }
 
     pub(crate) fn wire_id(&self, id: ObjId) -> Option<u32> {
@@ -1018,21 +1019,24 @@ fn encode_object_scroll(offsets: [Option<u16>; 2]) -> Option<Vec<u8>> {
             push_u16(&mut b, value);
         }
     }
-    b.extend([0; 11]); // no movable fields
     Some(b)
 }
 
 // Type 7 carries the two X coordinates, then the two Y coordinates. Moving
 // the body can change the first member of each pair while the eye stays put.
-fn encode_camera(camera: Camera, previous: Option<Camera>, world: [u16; 2], offsets: [Option<u16>; 2]) -> Option<Vec<u8>> {
-    if previous == Some(camera) { return None; }
+fn encode_camera(
+    camera: Camera, previous: Option<Camera>, world: [u16; 2], offsets: [Option<u16>; 2], see_invisible: Option<u8>,
+) -> Option<Vec<u8>> {
+    if previous == Some(camera) {
+        return see_invisible.map(|see| vec![0x81, 2, see]);
+    }
     let [x, y, _] = camera.center.map(|n| n.saturating_sub(1));
     let [mx, my] = camera.body.map(|n| n.saturating_sub(1));
     // A fresh 516 cache starts with zero scroll offsets. DD omits both
     // offset words (0xe7) when the first eye is near the lower-left corner.
     let mut flags = 0xe7;
     if let Some(old) = previous {
-        flags = 1;
+        flags = 1 | u8::from(see_invisible.is_some()) << 7;
         let new_eye = camera.reference != old.reference || camera.center[2] != old.center[2];
         for axis in 0..2 {
             if new_eye || camera.body[axis] != old.body[axis] || camera.center[axis] != old.center[axis] {
@@ -1072,33 +1076,14 @@ fn encode_camera(camera: Camera, previous: Option<Camera>, world: [u16; 2], offs
         b.extend([0, 4]);
         push_u32(&mut b, 0);
         push_u32(&mut b, 1);
-        b.extend([0x73, 2, 0]);
+        b.extend([0x73, 2, see_invisible.unwrap_or(0)]);
         for word in [0, 0, 0, 0, 0, 0, 0, 0, world[0].saturating_sub(1), world[1].saturating_sub(1)] {
             push_u16(&mut b, word);
         }
+    } else if let Some(see) = see_invisible {
+        b.extend([2, see]);
     }
-    b.extend([0; 11]); // empty movable update sections
     Some(b)
-}
-
-// Position fields in the client grid are zero based.
-fn encode_position(id: u32, serial: u16, appearance: u32, pos: [u16; 3], dir: u8) -> Vec<u8> {
-    let [x, y, z] = pos.map(|n| n.saturating_sub(1));
-    let mut b = vec![1];
-    b.push(0); // no removals
-    for field in 0..4 {
-        b.push(1);
-        push_u32(&mut b, id);
-        push_u16(&mut b, serial);
-        match field {
-            0 => for v in [x,y,z] { push_u16(&mut b, v); },
-            1 => push_u32(&mut b, 0xffff), // on the map
-            2 => b.push(dir),
-            _ => push_u32(&mut b, appearance),
-        }
-    }
-    b.extend([0; 6]);
-    b
 }
 
 fn push_u16(b: &mut Vec<u8>, v: u16) {
@@ -1278,7 +1263,7 @@ impl Vm {
             let app_json = match visual::appearance(self, id, appearances) {
                 Some(json) => json,
                 None if matches!(kind, Kind::Area | Kind::Turf) || image_hosts.contains(&id) ||
-                    self.ext.animations.contains_key(&id) => visual::blank(self, id),
+                    id == mob || self.ext.animations.contains_key(&id) => visual::blank(self, id),
                 None => continue,
             };
             let opacity = self.obj(id).and_then(|o| o.vars.get_sym(sym::OPACITY)).is_some_and(Value::truthy);
@@ -1441,7 +1426,6 @@ impl Vm {
         if prev_geometry.is_none() {
             encoder.frames.push((T_APPEARANCE, encode_appearance("", None, 0, &parse_appearance_with_defaults("{}", false, icon_size), &[], &Default::default())));
         }
-        let mut current_movables = HashMap::default();
         let mut cells = grid_window::Cells::new(window);
         let empty_anims = HashMap::default();
         let mut animations = animation::Updates {
@@ -1623,79 +1607,67 @@ impl Vm {
             eprintln!("[native-grid] center={cx},{cy},{cz} origin={:?} size={:?} ring={ring_atoms} areas={} frames={kinds:?} bytes={}",
                       cells.window.origin, cells.window.size, cells.area_apps.len(), frames[grid_start..].iter().map(|f| f.1.len()).sum::<usize>());
         }
-        let image_start = frames.len();
+        let images_changed = !image_edits.is_empty();
         frames.append(&mut image_edits);
-        let positions_start = frames.len();
         let previous_camera = prev.filter(|v| v.geometry == Some(geometry) && v.mob == Some(mob)).and_then(|v| v.camera);
         // A transferred mob or resized view may reuse an already scrolled client.
         let rebind = previous_camera.is_none() && prev_geometry.is_some();
         let offsets = scroll_delta(camera, previous_camera, [geometry.2, geometry.3], rebind);
-        if let Some(update) = encode_object_scroll(offsets) {
-            frames.push((T_OBJ_POSITION, update));
-        }
         // A remote eye is a wire reference even when the eye has no sprite
         // or the player's perspective excludes its turf. Keep its position
         // bound to the blank appearance without adding a visible/clickable row.
         let anchor = match camera.reference {
             Some((kind @ (2 | 3), _)) if !rows.iter().any(|r| r.id == eye) => {
-                let frame = if kind == 3 { T_MOB_POSITION } else { T_OBJ_POSITION };
-                Some((eye, frame, center, 2, 0))
+                let kind = if kind == 3 { T_MOB_POSITION } else { T_OBJ_POSITION };
+                Some((eye, streams::Placed { kind, on_map: true, position: center, dir: 2, appearance: 0 }))
             }
             _ => None,
         };
-        let movables = rows.iter().filter(|r| r.kind.is_movable()).map(|row| {
+        let see = (previous_camera.is_none() || prev.is_some_and(|v| v.see_invisible != see_invisible)).then_some(see_invisible);
+        let mut objects = streams::Stream::new(T_OBJ_POSITION, encode_object_scroll(offsets));
+        let mut mobs = streams::Stream::new(T_MOB_POSITION,
+            encode_camera(camera, previous_camera, [geometry.0, geometry.1], offsets, see));
+        let mut current_movables: HashMap<ObjId, streams::Placed> = rows.iter().filter(|r| r.kind.is_movable()).map(|row| {
             let kind = if row.kind == Kind::Mob { T_MOB_POSITION } else { T_OBJ_POSITION };
-            let screen_only = row.x == 0 || row.hud.as_ref().is_some_and(|hud| hud.screen_only);
-            let position = if screen_only {
-                [0; 3]
-            } else { [word(row.x), word(row.y), word(row.z)] };
-            ((row.id, kind, position, row.dir, row.appearance), screen_only)
-        });
-        for ((id, kind, position, dir, appearance), screen_only) in movables.chain(anchor.map(|row| (row, false))) {
-            let state = (kind, position, dir, id == mob, appearance);
-            current_movables.insert(id, state);
+            let on_map = row.x != 0 && !row.hud.as_ref().is_some_and(|hud| hud.screen_only);
+            let position = if on_map { [word(row.x), word(row.y), word(row.z)] } else { [0; 3] };
+            (row.id, streams::Placed { kind, on_map, position, dir: row.dir, appearance: row.appearance })
+        }).collect();
+        current_movables.extend(anchor);
+        for (&id, old) in prev.into_iter().flat_map(|v| &v.movables) {
+            if current_movables.get(&id).is_none_or(|new| new.kind != old.kind) {
+                let id_on_wire = wire.wire(id);
+                let stream = if old.kind == T_MOB_POSITION { &mut mobs } else { &mut objects };
+                stream.remove(id_on_wire, wire.serial(id_on_wire));
+            }
+        }
+        let own = current_movables.get_key_value(&mob);
+        for (&id, new) in own.into_iter().chain(rows.iter().filter(|r| r.id != mob).filter_map(|r| current_movables.get_key_value(&r.id)))
+            .chain(anchor.as_ref().map(|(id, new)| (id, new)))
+        {
+            let old = prev.and_then(|v| v.movables.get(&id)).filter(|old| old.kind == new.kind);
             let id_on_wire = wire.wire(id);
-            if prev.and_then(|v| v.movables.get(&id)) == Some(&state) { continue; }
-            let serial = wire.serial(id_on_wire);
-            let body = if screen_only { hud::position(id_on_wire, serial, appearance, dir) }
-                else { encode_position(id_on_wire, serial, appearance, position, dir) };
-            frames.push((kind, body));
-            if kind == T_MOB_POSITION {
-                let mut binding = id_on_wire.to_le_bytes().to_vec();
-                binding.extend(appearance.to_le_bytes());
-                binding.push(0);
-                frames.push((9, binding));
-            }
+            let stream = if new.kind == T_MOB_POSITION { &mut mobs } else { &mut objects };
+            stream.place(id_on_wire, wire.serial(id_on_wire), old, new);
         }
-        if let Some(update) = encode_camera(camera, previous_camera, [geometry.0, geometry.1], offsets) {
-            frames.push((T_MOB_POSITION, update));
+        if let Some((_, own)) = own.filter(|_| prev_mob.is_none()) {
+            let mut binding = mob_wire.to_le_bytes().to_vec();
+            push_u32(&mut binding, own.appearance);
+            binding.push(0);
+            frames.push((9, binding));
         }
-
-        if see_invisible != prev.map_or(0, |v| v.see_invisible) || previous_camera.is_none() && see_invisible != 0 {
-            let mut body = vec![0x81, 2, see_invisible];
-            body.extend([0; 11]);
-            frames.push((T_MOB_POSITION, body));
-        }
-
         let visual = scene.membership(&rows, &mut wire);
+        let mut turf_visuals = visual::TurfVisuals::default();
         if let Some(previous) = prev {
-            visual::update(&previous.visual, &visual, &mut frames);
-            particles::update(&previous.particles, &attachments, &mut wire, &mut frames);
-            for (id, (kind, _, _, _, _)) in &previous.movables {
-                if !current_movables.contains_key(id) {
-                    // Section one removes the id/serial pair from this client's view.
-                    let mut removal = vec![1, 1];
-                    let id_on_wire = wire.wire(*id);
-                    push_u32(&mut removal, id_on_wire);
-                    push_u16(&mut removal, wire.serial(id_on_wire));
-                    removal.extend([0; 10]);
-                    frames.push((*kind, removal));
-                }
-            }
+            let placed = |id| current_movables.contains_key(&id);
+            let placed_wire = |id| wire.obj(id).is_some_and(placed);
+            visual::update(&previous.visual, &visual, placed_wire, &mut objects, &mut mobs, &mut turf_visuals);
+            particles::update(&previous.particles, &attachments, placed, &wire, &mut objects, &mut mobs);
         }
-        if image_start != positions_start {
-            images::finish_positions(&mut frames, positions_start);
-        }
+        // DD completes private image changes with both messages, empty or not.
+        objects.finish(images_changed, &mut frames);
+        mobs.finish(images_changed, &mut frames);
+        turf_visuals.finish(&mut frames);
         for body in animations.bodies {
             frames.push((crate::byond_media::ANIMATE, body));
         }
@@ -1774,19 +1746,19 @@ mod tests {
         let away = Camera { center: [18, 6, 1], reference: Some((3, 1)), ..home };
         let step = Camera { center: [17, 7, 1], ..away };
         let scroll = |new, old| encode_object_scroll(scroll_delta(new, old, [4, 4], false));
-        assert_eq!(encode_camera(home, None, [23, 11], [None, None]).unwrap()[0], 0xe7);
+        assert_eq!(encode_camera(home, None, [23, 11], [None, None], None).unwrap()[0], 0xe7);
         assert_eq!(scroll_delta(home, None, [4, 4], true), [Some(0), Some(0)]);
         assert_eq!(scroll(home, None), None);
         assert_eq!(scroll(away, Some(home)).unwrap()[..3], [3, 11, 0]);
-        // Complete type-8 frame at CAM 4 on DreamDaemon 516.
-        assert_eq!(scroll(step, Some(away)).unwrap(), [3, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // Type-8 header at CAM 4 on DreamDaemon 516.
+        assert_eq!(scroll(step, Some(away)).unwrap(), [3, 10, 0]);
         assert_eq!(scroll(home, Some(step)).unwrap()[..3], [3, 0, 0]);
     }
 
     #[test]
     fn camera_update_separates_body_position_and_remote_eye() {
         let camera = Camera { body: [5, 6], center: [18, 6, 1], reference: Some((3, 41)) };
-        let frame = |camera, prev| encode_camera(camera, prev, [23, 11], scroll_delta(camera, prev, [4, 4], false));
+        let frame = |camera, prev| encode_camera(camera, prev, [23, 11], scroll_delta(camera, prev, [4, 4], false), None);
         let initial = frame(camera, None).unwrap();
         assert_eq!(&initial[..15], &[0xef, 4,0, 17,0, 5,0, 5,0, 0,3, 41,0,0,0]);
         assert_eq!(&initial[32..40], &[17,0, 5,0, 11,0, 0,4]);

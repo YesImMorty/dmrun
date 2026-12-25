@@ -130,22 +130,6 @@ impl Membership {
     }
 }
 
-/// Stock completes private membership changes with type 8 followed by type 7,
-/// including the twelve-byte empty update when a stream has no changed fields.
-pub(super) fn finish_positions(frames: &mut Vec<(u16, Vec<u8>)>, start: usize) {
-    let mut from = start;
-    for kind in [T_OBJ_POSITION, T_MOB_POSITION] {
-        if let Some(i) = frames[from..].iter().rposition(|f| f.0 == kind) {
-            from += i + 1;
-        } else {
-            let mut body = vec![0; 12];
-            body[0] = 1;
-            frames.push((kind, body));
-            from = frames.len();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,25 +169,6 @@ mod tests {
         frames.clear();
         owner.update(&[(ObjId(90000), b.clone()), (ObjId(100000), a.clone())], &mut frames);
         assert_eq!(frames, [(52,vec![0;4]),(53,b.body(1)),(51,a.body(0))]);
-    }
-
-    #[test]
-    fn image_update_finishes_with_the_stock_position_streams() {
-        let empty = vec![1,0,0,0,0,0,0,0,0,0,0,0];
-        let cases: &[(&[u16], &[u16])] = &[
-            (&[], &[8,7]), (&[8], &[7]), (&[7], &[8,7]),
-            (&[8,7], &[]), (&[7,8], &[7]), (&[8,7,8], &[7]),
-        ];
-        for &(kinds, missing) in cases {
-            let mut frames = vec![(53, Binding { members: vec![], appearance: 8, host_kind: 7, host: 42 }.body(0))];
-            frames.extend(kinds.iter().map(|&kind| (kind, vec![99])));
-            finish_positions(&mut frames, 1);
-            let last_object = frames.iter().rposition(|f| f.0 == 8).unwrap();
-            assert!(frames[last_object+1..].iter().any(|f| f.0 == 7));
-            let added = &frames[1+kinds.len()..];
-            assert_eq!(added.iter().map(|f| f.0).collect::<Vec<_>>(), missing);
-            assert!(added.iter().all(|f| f.1 == empty));
-        }
     }
 
     #[test]

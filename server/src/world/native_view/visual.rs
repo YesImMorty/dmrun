@@ -292,7 +292,34 @@ pub(super) fn wire_members(members: &[Member], wire: &mut wire_ids::WireIds) -> 
     }).collect()
 }
 
-pub(super) fn update(old: &Membership, current: &Membership, frames: &mut Vec<(u16, Vec<u8>)>) {
+const MAX_TURF_BYTES: usize = 32 * 1024;
+
+/// Type 216, the vis_contents of any number of turfs in one message.
+#[derive(Default)]
+pub(super) struct TurfVisuals {
+    count: u16,
+    entries: Vec<u8>,
+    frames: Vec<(u16, Vec<u8>)>,
+}
+
+impl TurfVisuals {
+    pub(super) fn finish(mut self, frames: &mut Vec<(u16, Vec<u8>)>) {
+        self.flush();
+        frames.append(&mut self.frames);
+    }
+
+    fn flush(&mut self) {
+        if self.count == 0 { return; }
+        let mut body = std::mem::take(&mut self.count).to_le_bytes().to_vec();
+        body.append(&mut self.entries);
+        self.frames.push((216, body));
+    }
+}
+
+pub(super) fn update(
+    old: &Membership, current: &Membership, placed: impl Fn(u32) -> bool, objects: &mut streams::Stream, mobs: &mut streams::Stream,
+    turfs: &mut TurfVisuals,
+) {
     for (&owner, entry) in current
         .iter()
         .filter(|(k, v)| old.get(k) != Some(*v))
@@ -302,28 +329,22 @@ pub(super) fn update(old: &Membership, current: &Membership, frames: &mut Vec<(u
         let members = if removed { &[][..] } else { &entry.1 };
         match owner {
             Owner::Turf(pos) => {
-                let mut body = vec![1, 0, 1];
+                turfs.count += 1;
+                let body = &mut turfs.entries;
+                body.push(1);
                 for v in pos {
-                    push_u16(&mut body, v);
+                    push_u16(body, v);
                 }
-                push_u32(&mut body, if removed { 0xffff } else { entry.0 });
-                write_members(&mut body, members);
-                frames.push((216, body));
+                push_u32(body, if removed { 0xffff } else { entry.0 });
+                write_members(body, members);
+                if turfs.entries.len() > MAX_TURF_BYTES || turfs.count == u16::MAX { turfs.flush(); }
             }
+            Owner::Entity(_, id, _) if !placed(id) => {}
             Owner::Entity(kind, id, serial) => {
-                let mut body = vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-                push_u32(&mut body, id);
-                push_u16(&mut body, serial);
+                let mut body = Vec::new();
                 write_members(&mut body, members);
-                body.extend([0, 0]);
-                frames.push((
-                    if kind == 3 {
-                        T_MOB_POSITION
-                    } else {
-                        T_OBJ_POSITION
-                    },
-                    body,
-                ));
+                let stream = if kind == 3 { &mut *mobs } else { &mut *objects };
+                stream.vis_contents(id, serial, &body);
             }
         }
     }

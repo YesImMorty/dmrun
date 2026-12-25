@@ -279,8 +279,10 @@ pub(super) fn definition(p: &Json, slot: impl Fn(&str) -> Option<u32>) -> Option
 pub(super) fn update(
     previous: &Attachments,
     current: &Attachments,
-    wire: &mut wire_ids::WireIds,
-    frames: &mut Vec<(u16, Vec<u8>)>,
+    placed: impl Fn(ObjId) -> bool,
+    wire: &wire_ids::WireIds,
+    objects: &mut streams::Stream,
+    mobs: &mut streams::Stream,
 ) {
     let detach = 0xffffu32.to_le_bytes();
     for (&(kind, id), data) in current
@@ -290,24 +292,28 @@ pub(super) fn update(
         .chain(
             previous
                 .keys()
-                .filter(|k| !current.contains_key(k))
+                .filter(|k| !current.contains_key(k) && placed(k.1))
                 .map(|k| (k, &detach[..])),
         )
     {
-        let mut body = vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-        let id = wire.wire(id);
-        push_u32(&mut body, id);
-        push_u16(&mut body, wire.serial(id));
-        body.extend(data);
-        body.push(0);
-        frames.push((kind, body));
+        let Some(id) = wire.get(id) else { continue };
+        let stream = if kind == T_MOB_POSITION { &mut *mobs } else { &mut *objects };
+        stream.particles(id, wire.serial(id), data);
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Length of the definition at the start of `data`: fixed fields, then tagged records up to a zero tag.
+    pub(in super::super) fn definition_len(data: &[u8]) -> usize {
+        let word = |at: usize| usize::from(u16::from_le_bytes([data[at], data[at + 1]]));
+        let mut at = 6 + word(4);
+        while word(at) != 0 { at += 5 + word(at + 3); }
+        at + 2
+    }
 
     fn hex(s: &str) -> Vec<u8> {
         s.as_bytes()
@@ -335,32 +341,37 @@ mod tests {
         for id in [7, 9] {
             attached.insert((8, ObjId(id)), def.clone());
         }
-        let mut frames = Vec::new();
-        let mut wire = wire_ids::WireIds::default();
-        update(&empty, &attached, &mut wire, &mut frames);
-        assert_eq!(frames.len(), 2);
         // Objects 7 and 9 go on the wire as connection ids 1 and 2.
-        for ((kind, bytes), id) in frames.iter().zip([1u32, 2]) {
-            assert_eq!(*kind, 8);
-            assert_eq!(&bytes[..11], &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
-            assert_eq!(bytes[11..15], id.to_le_bytes());
-            assert_eq!(&bytes[17..bytes.len() - 1], def);
+        let mut wire = wire_ids::WireIds::default();
+        for id in [7, 9] { wire.wire(ObjId(id)); }
+        let sent = |old: &Attachments, new: &Attachments| {
+            let mut objects = streams::Stream::new(T_OBJ_POSITION, None);
+            let mut mobs = streams::Stream::new(T_MOB_POSITION, None);
+            update(old, new, |_| true, &wire, &mut objects, &mut mobs);
+            let mut frames = Vec::new();
+            objects.finish(false, &mut frames);
+            mobs.finish(false, &mut frames);
+            frames
+        };
+        let frames = sent(&empty, &attached);
+        assert_eq!(frames.len(), 1);
+        let mut both = vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        for id in [1u8, 2] {
+            both.extend([id, 0, 0, 0, 1, 0]);
+            both.extend(&def);
         }
-        frames.clear();
-        update(&attached, &attached, &mut wire, &mut frames);
-        assert!(frames.is_empty());
+        both.push(0);
+        assert_eq!(frames[0], (8, both));
+        assert!(sent(&attached, &attached).is_empty());
         let mut changed = p;
         changed["spawning"] = json!(2.);
         let mut after = attached.clone();
         after.insert((8, ObjId(7)), definition(&changed, |_| Some(1)).unwrap().0);
         after.remove(&(8, ObjId(9)));
-        update(&attached, &after, &mut wire, &mut frames);
-        assert_eq!(frames.len(), 2);
+        let frames = sent(&attached, &after);
+        assert_eq!(frames.len(), 1);
         assert_eq!(&frames[0].1[17 + 12..17 + 16], 2f32.to_le_bytes());
-        assert_eq!(
-            frames[1].1,
-            hex("0100000000000000000001020000000100ffff000000")
-        );
+        assert!(frames[0].1.ends_with(&hex("020000000100ffff000000")));
     }
 
     #[test]
