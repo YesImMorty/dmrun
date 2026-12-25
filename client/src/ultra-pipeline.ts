@@ -50,7 +50,8 @@ export class UltraWorld {
   rapidMotion = false;
   lighting?: import('./gpu-types.js').LightingFrame;
   plane?: number;
-  private prior?: { x:number; y:number; key:string; frame:number; field:GPUSurface };
+  private priors = new Map<number, { x:number; y:number; key:string; frame:number; field:GPUSurface; owned:boolean }>();
+  private deferredDestroy: GPUSurface[] = [];
   private lamps?: GPUSurface;
   private sdfCache = new Map<string, SdfCacheEntry>();
   private giCache = new Map<string, GiFieldCacheEntry>();
@@ -108,6 +109,30 @@ export class UltraWorld {
   beginFrame(elapsedSeconds = performance.now() / 1000): void {
     this.elapsedSeconds = elapsedSeconds;
     this.frame++;
+    if (this.deferredDestroy.length) {
+      for (const surface of this.deferredDestroy) this.gpu.destroy(surface);
+      this.deferredDestroy.length = 0;
+    }
+    for (const [planeId, entry] of this.priors) {
+      if (entry.frame < this.frame - 8) {
+        if (entry.owned) this.gpu.destroy(entry.field);
+        this.priors.delete(planeId);
+      }
+    }
+    while (this.priors.size > 8) {
+      let oldestId: number | undefined;
+      let oldestFrame = Infinity;
+      for (const [planeId, entry] of this.priors) {
+        if (entry.frame < this.frame - 1 && entry.frame < oldestFrame) {
+          oldestFrame = entry.frame;
+          oldestId = planeId;
+        }
+      }
+      if (oldestId === undefined) break;
+      const entry = this.priors.get(oldestId)!;
+      if (entry.owned) this.gpu.destroy(entry.field);
+      this.priors.delete(oldestId);
+    }
     // Keep last frame's materials and one generation of spare targets for a moving world.
     for (let i = this.shaded.length - 1; i >= 0; i--) {
       if (this.shaded[i].frame < this.frame - 2) {
@@ -189,7 +214,9 @@ export class UltraWorld {
     const transform = this.lighting?.transform ?? this.walls?.transform ?? [world.width,world.height,0,0] as const;
     const l = this.lighting;
     const lightsSig = l?.lightsKey ?? (l?.lights?.length ? l.lights.map(e => e.join(',')).join(';') : '');
-    const giCacheKey = sizeKey;
+    const planeKey = this.plane ?? 0x7fffffff;
+    const giShadedName = `giShaded:${planeKey}`;
+    const giCacheKey = `${planeKey}:${sizeKey}`;
     const structuralKey = [
       this.plane ?? '', width, height, fast, this.adaptiveFast, quality.giQuality, quality.giIntensity,
       this.packedLight, !!light, this.walls?.version ?? '',
@@ -202,7 +229,7 @@ export class UltraWorld {
     // only the single full-res PostPass.Material pass against fresh world pixels.
     if (cache && quality.gi2d && this.lighting) {
       const cachedGi = this.giCache.get(giCacheKey);
-      const giAlive = !!(cachedGi && this.buffers.get(`giShaded:${sizeKey}`) === cachedGi.surface);
+      const giAlive = !!(cachedGi && this.buffers.get(`${giShadedName}:${sizeKey}`) === cachedGi.surface);
       const beamsAlive = !beams || !!(cachedGi?.hasBeams && cachedGi.beams
         && this.buffers.get(`giBeams:${sizeKey}`) === cachedGi.beams
         && this.giBeamsKeys.get(sizeKey) === cachedGi.beamsKey);
@@ -213,7 +240,9 @@ export class UltraWorld {
         && this.elapsedSeconds >= cachedGi.time
         && this.elapsedSeconds - cachedGi.time < 0.033);
       if (exactHit || cadenceHit) {
-        const shaded = this.buffer('giShaded', width, height);
+        const shaded = this.buffer(giShadedName, width, height);
+        const existingPrior = this.priors.get(planeKey);
+        if (existingPrior) existingPrior.frame = this.frame;
         if (cache.shadows) {
           this.gpu.destroy(cache.shadows);
           cache.shadows = undefined;
@@ -263,8 +292,9 @@ export class UltraWorld {
     const tile = 32 * width / transform[0];
     const x = (this.lighting?.origin[0] ?? 0) - transform[2], y = (this.lighting?.origin[1] ?? 0) - transform[3];
     const key = [this.plane,width,height,this.lighting?.z,transform[0],transform[1]].join('|');
-    const prior = this.prior;
-    const shift = prior && prior.key === key && prior.frame < this.frame && Math.hypot(x-prior.x,y-prior.y) < 96
+    const prior = this.priors.get(planeKey);
+    const priorAlive = !!(prior && (prior.owned || this.buffers.get(`${giShadedName}:${sizeKey}`) === prior.field));
+    const shift = prior && priorAlive && prior.key === key && prior.frame < this.frame && Math.hypot(x-prior.x,y-prior.y) < 96
       ? [(x-prior.x)/transform[0],(y-prior.y)/transform[1]] : undefined;
     if (cache?.shadows) {
       this.gpu.destroy(cache.shadows);
@@ -307,17 +337,23 @@ export class UltraWorld {
     }
     const hasCarve = quality.gi2d && !!this.walls;
     const hasProtect = this.packedLight && !!light;
-    const giTarget = cache && quality.gi2d && this.lighting ? this.buffer('giShaded', width, height) : undefined;
+    const giTarget = cache && quality.gi2d && this.lighting ? this.buffer(giShadedName, width, height) : undefined;
     // The reconstruction is stride 1. Two additional à-trous passes work
     // on the sparse stochastic transport, before applying crisp visibility.
     const extraBilateral = quality.gi2d && (light || this.walls) && !this.gpu.cascades;
     const runB2 = extraBilateral && (!fast || !this.adaptiveFast);
     const runB4 = extraBilateral && !fast;
-    const finalBilateralTarget = giTarget && !hasCarve && !hasProtect ? giTarget : undefined;
+    const keepPrior = quality.gi2d && !!(light || this.walls);
+    const useGiTargetAsPrior = !!(giTarget && !hasCarve && !hasProtect);
+    const reusePrior = !!(keepPrior && !useGiTargetAsPrior && prior?.owned && prior.field.width === width && prior.field.height === height);
+    const priorField = keepPrior && !useGiTargetAsPrior
+      ? (reusePrior ? prior!.field : this.gpu.create(width, height, true))
+      : undefined;
+    const finalBilateralTarget = useGiTargetAsPrior ? giTarget : priorField;
     const b1Target = !runB2 && finalBilateralTarget ? finalBilateralTarget : smooth;
     this.gpu.post(b1Target, current, plate, PostPass.Bilateral, 1);
     let denoised = b1Target;
-    if (quality.gi2d && (light || this.walls)) {
+    if (keepPrior) {
       if (!this.gpu.cascades) {
         if (runB4) {
           this.gpu.post(field, b1Target, plate, PostPass.Bilateral, 2);
@@ -330,8 +366,18 @@ export class UltraWorld {
           denoised = b2Target;
         }
       }
-      this.prior = {x,y,key,frame:this.frame,field:denoised};
-    } else this.prior = undefined;
+      if (prior?.owned && prior.field !== denoised) {
+        if (shift) this.deferredDestroy.push(prior.field);
+        else this.gpu.destroy(prior.field);
+      }
+      this.priors.set(planeKey, { x, y, key, frame: this.frame, field: denoised, owned: denoised === priorField });
+    } else if (prior) {
+      if (prior.owned) {
+        if (shift) this.deferredDestroy.push(prior.field);
+        else this.gpu.destroy(prior.field);
+      }
+      this.priors.delete(planeKey);
+    }
     let shaded = denoised;
     if (hasCarve) {
       const carved = giTarget && !hasProtect ? giTarget : (denoised === field ? smooth : field);
@@ -387,7 +433,11 @@ export class UltraWorld {
     this.giCache.clear();
     this.giBeamsKeys.clear();
     if (this.lamps) this.gpu.destroy(this.lamps);
-    this.lamps = this.prior = undefined;
+    this.lamps = undefined;
+    for (const entry of this.priors.values()) if (entry.owned) this.gpu.destroy(entry.field);
+    this.priors.clear();
+    for (const surface of this.deferredDestroy) this.gpu.destroy(surface);
+    this.deferredDestroy.length = 0;
     for (const entry of this.shaded) {
       this.gpu.destroy(entry.surface);
       if (entry.shadows) this.gpu.destroy(entry.shadows);

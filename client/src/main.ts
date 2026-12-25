@@ -54,7 +54,7 @@ import { canvasGpuInfo, WebGPUUnavailable, type GpuInfo, type WebGPUStatus } fro
 import type {
   GPUBackend, GPUFallback, GPUFogSpec, GPUPlane, GPUPlaneFilter, GPUPlaneOperation, GPUSprite, GPUSurface, SurfaceClip,
 } from './gpu-types.js';
-import { compileGPUFilters, finiteVector, GLPlaneGraph, gpuBlendFallback } from './gl-graph.js';
+import { colorMatrixHasOffset, compileGPUFilters, filterCanMaterialize, finiteVector, GLPlaneGraph, gpuBlendFallback } from './gl-graph.js';
 import { GLTextures, type TexturePinToken } from './gl-textures.js';
 import { SoundPlayer } from './sound.js';
 import { CameraFollow, FrameClock, FramePacer, MapFeedback, PerformanceMeter, reducedMotion, wireBytes } from './game-feel.js';
@@ -693,6 +693,7 @@ class Game extends InGameShellController {
   private readonly gpuPlanesScratch = new Map<number, GPUPlane>();
   private readonly gpuDataInputsScratch = new Set<string>();
   private readonly gpuGameColorInputsScratch = new Set<string>();
+  private readonly gpuInactiveGameInputsScratch = new Set<string>();
   private readonly gpuMastersWithGameRelayScratch = new Set<number>();
   private readonly gpuSpriteImagesScratch = new Map<string, GPUSurface | null>();
   private readonly gpuSynthOffsetsScratch = new Map<string, [number, number]>();
@@ -4976,6 +4977,7 @@ class Game extends InGameShellController {
     compiled: Map<readonly AppearanceFilter[], GPUPlaneFilter[]>;
     sanitized: Map<readonly AppearanceFilter[], readonly AppearanceFilter[]>;
     reducedFilters: Map<readonly AppearanceFilter[], AppearanceFilter[]>;
+    maskedEmptyFilters: Set<readonly AppearanceFilter[]>;
     overscan?: { key:string; planes:Set<number> };
   };
 
@@ -5007,7 +5009,7 @@ class Game extends InGameShellController {
     const assets = assetRevision();
     if (this.gpuPlan?.scene !== scene || this.gpuPlan.assets !== assets || this.gpuPlan.reduced !== reduceFilters) {
       this.gpuPlan = {scene, assets, reduced:reduceFilters, synthIds:new Map(), iconMasks:new Map(),
-        compiled:new Map(), sanitized:new Map(), reducedFilters:new Map()};
+        compiled:new Map(), sanitized:new Map(), reducedFilters:new Map(), maskedEmptyFilters:new Set()};
     }
     const plan = this.gpuPlan;
     const {synthIds, iconMasks, sanitized: sanitizedFilters} = plan;
@@ -5080,7 +5082,7 @@ class Game extends InGameShellController {
       }
       return safe;
     };
-    const validate = (blend: number | undefined, filters?: readonly AppearanceFilter[], allowResilient = false) => {
+    const validate = (blend: number | undefined, filters?: readonly AppearanceFilter[], allowResilient = false, allowMissingRenderSource = false) => {
       const reason = gpuBlendFallback(blend);
       if (reason || !filters?.length || compiled.has(filters)) return reason;
       if (allowResilient) {
@@ -5091,7 +5093,42 @@ class Game extends InGameShellController {
         return null;
       }
       const result = compileGPUFilters(filters, synthFor, path => icon(path) ? iconMaskFor(path) : null);
-      if (!result.ok) return result.reason;
+      if (!result.ok) {
+        if (allowMissingRenderSource && result.reason.code === 'missing_resource') {
+          let maskedEmpty = false;
+          const kept: AppearanceFilter[] = [];
+          for (const f of filters) {
+            if ((f.type === 'alpha' || f.type === 'displace' || f.type === 'layer') &&
+                f.render_source && synthFor(f.render_source) === undefined) {
+              if (f.type === 'alpha' && !((f.flags ?? 0) & 1)) {
+                maskedEmpty = true;
+                kept.length = 0;
+              }
+              continue;
+            }
+            if (maskedEmpty) {
+              const single = compileGPUFilters([f], synthFor, path => icon(path) ? iconMaskFor(path) : null);
+              if (!single.ok) return single.reason;
+              if (single.value.some(filterCanMaterialize)) {
+                maskedEmpty = false;
+                kept.push(f);
+              }
+              continue;
+            }
+            kept.push(f);
+          }
+          if (maskedEmpty) {
+            compiled.set(filters, []);
+            plan.maskedEmptyFilters.add(filters);
+            return null;
+          }
+          const retry = compileGPUFilters(kept, synthFor, path => icon(path) ? iconMaskFor(path) : null);
+          if (!retry.ok) return retry.reason;
+          compiled.set(filters, retry.value);
+          return null;
+        }
+        return result.reason;
+      }
       compiled.set(filters, result.value);
       return null;
     };
@@ -5105,11 +5142,22 @@ class Game extends InGameShellController {
         }
         masterFilters = kept;
       }
-      const reason = validate(master.b, masterFilters);
+      const reason = validate(master.b, masterFilters, false, true);
       if (reason) return this.failedGPUFrame({ ...reason, plane: id });
       const plane = planeFor(id);
       plane.color = master.c ? colorMatrix(master.c) ?? undefined : undefined;
-      plane.filters = masterFilters?.length ? compiled.get(masterFilters) : undefined;
+      if (masterFilters?.length && plan.maskedEmptyFilters.has(masterFilters)) {
+        plane.empty = true;
+        plane.filters = undefined;
+      } else {
+        plane.filters = masterFilters?.length ? compiled.get(masterFilters) : undefined;
+        if (!plane.empty && (planeOps.get(id)?.length ?? 0) === 0 && !scene.planeTexts.has(id)
+            && !colorMatrixHasOffset(plane.color)
+            && !plane.filters?.some(filterCanMaterialize)
+            && !masterFilters?.some(f => (f.type === 'alpha' || f.type === 'displace') && !f.render_source && !!f.icon)) {
+          plane.empty = true;
+        }
+      }
       plane.alpha = (master.a ?? 255) / 255;
       plane.blend = master.b ?? 0;
       plane.target = master.rt;
@@ -5181,9 +5229,15 @@ class Game extends InGameShellController {
     dataInputs.clear();
     const gameColorInputs = this.gpuGameColorInputsScratch;
     gameColorInputs.clear();
+    const inactiveGameInputs = this.gpuInactiveGameInputsScratch;
+    inactiveGameInputs.clear();
     const mastersWithGameRelay = this.gpuMastersWithGameRelayScratch;
     mastersWithGameRelay.clear();
     let visibleGameRelay = false;
+    const isActiveGamePlate = (id: number, target: string | undefined) =>
+      isGameColorPlate(target, targets) && (activeGamePlateId === undefined || id === activeGamePlateId);
+    const isInactiveGamePlate = (id: number, target: string | undefined) =>
+      activeGamePlateId !== undefined && id !== activeGamePlateId && isGameColorPlate(target, targets);
     if (worldEffects(quality) || quality.smoothLighting || protectPresentation(quality) || quality.resolutionScale !== 'auto-integer') {
       // A full-plane relay inherits its source. Other screen objects, including
       // screen sprites using a named icon target, protect their destination.
@@ -5202,19 +5256,22 @@ class Game extends InGameShellController {
         const flags = contents.get(key) ?? 0;
         // tg's emissive mask and click catcher have screen inputs inside its
         // lit game target. HUD and chat are relayed through its sibling.
-        const gameColor = !!(flags & 1) && !textSurfaces.has(key) && isGameColorPlate(plane.target, targets) && !((localContents.get(key) ?? 0) & 2);
+        const gameColor = !!(flags & 1) && !textSurfaces.has(key) && isActiveGamePlate(id, plane.target) && !((localContents.get(key) ?? 0) & 2);
         if (gameColor) protectInput(key, gameColorInputs);
+        else if (isInactiveGamePlate(id, plane.target)) protectInput(key, inactiveGameInputs);
       }
       for (const [id, plane] of planes) {
         const key = `plane:${id}`;
         const flags = contents.get(key) ?? 0;
-        const gameColor = !!(flags & 1) && !textSurfaces.has(key) && isGameColorPlate(plane.target, targets) && !((localContents.get(key) ?? 0) & 2);
-        // Internal `*` render targets feeding only the game plate (e.g. space parallax,
+        const gameColor = !!(flags & 1) && !textSurfaces.has(key) && isActiveGamePlate(id, plane.target) && !((localContents.get(key) ?? 0) & 2);
+        const inactiveGame = isInactiveGamePlate(id, plane.target);
+        const inactiveOnly = inactiveGameInputs.has(key) && !gameColorInputs.has(key);
+        // Internal `*` render targets feeding only a game plate (e.g. space parallax,
         // lighting backdrop, clickcatcher) stay at logical world resolution instead of
         // rendering 900+ screen tiles at full display HiDPI only to be downsampled back.
-        const internalGameInput = !!plane.target?.startsWith('*') && gameColorInputs.has(key) && !textSurfaces.has(key);
-        plane.world = !textSurfaces.has(key) && (gameColor || flags === 1);
-        plane.overlay = textSurfaces.has(key) || (!gameColor && !internalGameInput && !!(flags & 2));
+        const internalGameInput = !!plane.target?.startsWith('*') && (gameColorInputs.has(key) || inactiveGameInputs.has(key)) && !textSurfaces.has(key);
+        plane.world = !textSurfaces.has(key) && !inactiveGame && !inactiveOnly && (gameColor || flags === 1);
+        plane.overlay = textSurfaces.has(key) || (!gameColor && !inactiveGame && !internalGameInput && !!(flags & 2));
         // Goon's ambient light is a screen object, and tg cuts emissives out
         // of its lighting plate with a screen-derived mask. Both are light
         // fields when multiplied over the game, irrespective of their inputs.
@@ -5227,9 +5284,12 @@ class Game extends InGameShellController {
       // explicitly consumes a completed game plate, grade that plate once.
       for (const op of checks) {
         if (!op.source || op.blend > 1 || !op.alpha || !planes.get(op.plane)?.overlay
-            || !isGameColorPlate(op.source, targets) || !planes.get(targets.get(op.source)!)?.world) continue;
+            || !isGameColorPlate(op.source, targets)) continue;
+        const srcId = targets.get(op.source);
+        if (srcId === undefined || (activeGamePlateId !== undefined && srcId !== activeGamePlateId)) continue;
+        const src = planes.get(srcId);
+        if (!src?.world) continue;
         const master = planes.get(op.plane)!;
-        const src = planes.get(targets.get(op.source)!)!;
         if (master.alpha === 0 || src.empty || src.alpha === 0 ||
             dataInputs.has(`plane:${op.plane}`) || gameColorInputs.has(`plane:${op.plane}`)) continue;
         mastersWithGameRelay.add(op.plane);
@@ -5323,11 +5383,14 @@ class Game extends InGameShellController {
       const beamsActive = quality.dustDensity > 0 && hasBeams(quality, frameLights.lights);
       const dustTick = beamsActive ? Math.floor(now / 66) : -1;
       for (const op of checks) {
-        if (!op.source) continue;
-        const srcPlane = planes.get(targets.get(op.source)!);
+        if (!op.source || op.alpha === 0) continue;
+        const srcId = targets.get(op.source);
+        if (srcId === undefined) continue;
+        const srcPlane = planes.get(srcId);
         const dstPlane = planes.get(op.plane);
-        if (!srcPlane || !dstPlane) continue;
+        if (!srcPlane || !dstPlane || srcPlane.empty || srcPlane.alpha === 0 || dstPlane.empty || dstPlane.alpha === 0) continue;
         if (dstPlane.overlay && (srcPlane.world || srcPlane.lighting)) {
+          if (activeGamePlateId !== undefined && !mastersWithGameRelay.has(op.plane) && !gameColorInputs.has(`plane:${srcId}`)) continue;
           worldOverlays.add(op.plane);
           const key = `plane:${op.plane}`;
           if (beamsActive && srcPlane.world && !dataInputs.has(key) && !gameColorInputs.has(key) &&
@@ -5337,11 +5400,15 @@ class Game extends InGameShellController {
         }
       }
       for (const [id, plane] of planes) {
-        const isSpecular = this.masters.get(id)?.filters?.some(f =>
+        if (plane.alpha === 0 || plane.empty) continue;
+        const key = `plane:${id}`;
+        const activeFloorInput = activeGamePlateId === undefined || gameColorInputs.has(key);
+        const isSpecular = activeFloorInput && this.masters.get(id)?.filters?.some(f =>
           f.type === 'alpha' && f.render_source?.includes('RENDER_PLANE_SPECULAR_MASK'));
+        const isActiveLighting = activeFloorInput && !!plane.lighting;
         const isWorldConsumer = worldOverlays.has(id) || mastersWithGameRelay.has(id);
-        if (!plane.lighting && !isSpecular && !isWorldConsumer) continue;
-        const node = nodes.get(`plane:${id}`);
+        if (!isActiveLighting && !isSpecular && !isWorldConsumer) continue;
+        const node = nodes.get(key);
         if (node && dustRelays.has(id)) node.local += `|dust=${dustTick}`;
         if (node) node.local += `|walls=${isWorldConsumer ? wallKey : solidWallKey}/${overscanPlanes.has(id) ? 'os' : cameraKey}`;
       }
@@ -5352,7 +5419,11 @@ class Game extends InGameShellController {
         if (!op.source) continue;
         const srcId = targets.get(op.source);
         if (srcId === undefined) continue;
-        const node = nodes.get(`plane:${op.plane}`);
+        const dstPlane = planes.get(op.plane);
+        if (dstPlane?.alpha === 0 || dstPlane?.empty) continue;
+        const dstKey = `plane:${op.plane}`;
+        if (inactiveGameInputs.has(dstKey) && !gameColorInputs.has(dstKey)) continue;
+        const node = nodes.get(dstKey);
         if (!node) continue;
         const srcPlane = planes.get(srcId);
         if (op.alpha !== 0 && !srcPlane?.empty && srcPlane?.alpha !== 0) {
@@ -5962,7 +6033,7 @@ class Game extends InGameShellController {
             const centerW = ic?.meta.w ?? srcPlane.width ?? w, centerH = ic?.meta.h ?? srcPlane.height ?? h;
             const enhance = (worldEffects(quality) || protectPresentation(quality)) && !!planeFor(op.plane).overlay
               && !!srcPlane.world && !srcPlane.empty && srcPlane.alpha !== 0 && op.alpha !== 0
-              && ((!visibleGameRelay && !mastersWithGameRelay.has(op.plane)) || isGameColorPlate(op.source, targets))
+              && ((!visibleGameRelay && !mastersWithGameRelay.has(op.plane)) || isActiveGamePlate(srcId, op.source))
               && op.blend <= 1 && !dataInputs.has(`plane:${op.plane}`) && !gameColorInputs.has(`plane:${op.plane}`);
             const light = enhance && (quality.gi2d || quality.bloom !== 'off')
               ? planeOps.get(srcId)?.find(input => input.blend === 4 && input.source && planes.get(targets.get(input.source)!)?.lighting)
@@ -6417,6 +6488,7 @@ class Game extends InGameShellController {
         };
         for (const [id, ops] of planeOps) {
           const plane = planeFor(id);
+          if (plane.empty || plane.alpha === 0) continue;
           const os = overscanPlanes.has(id);
           if (this.gpuGraph!.hasCached(id, plane.revision) && !(needSplitHud && plane.gameRelay)) continue;
           const outOps = plane.operations as GPUPlaneOperation[];
@@ -6785,6 +6857,7 @@ class Game extends InGameShellController {
       planes.clear();
       dataInputs.clear();
       gameColorInputs.clear();
+      inactiveGameInputs.clear();
       mastersWithGameRelay.clear();
     }
   }

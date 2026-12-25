@@ -2223,3 +2223,158 @@ test('WebGPUCompositor.ensureRecordCapacity flushes staged records into retiring
   assert.deepEqual(events[1].floats, [...m0, ...m1, ...m2]);
   assert.equal(oldBuf.destroyed, true);
 });
+
+test('GLPlaneGraph culls alpha=0 planes, empty planes, and non-inverse empty-mask planes while preserving MASK_INVERSE and direct root fast paths (#298)', async () => {
+  const { qualityPreset } = await import('../dist/graphics-quality.js');
+  const { PostPass } = await import('../dist/gpu-types.js');
+  const spriteImg = surface(32, 32);
+  const oneSprite = [{ type: 'sprites', sprites: [{ image: spriteImg, x: 0, y: 0, width: 32, height: 32, alpha: 1, blend: 0 }] }];
+
+  // 1) alpha=0, empty, relay-of-empty, and non-inverse empty-mask planes do zero GPU filter/sprite work,
+  //    while MASK_INVERSE with empty emissive still draws and runs smoothLighting, and offset color materializes.
+  {
+    const gpu = backend();
+    const calls = [];
+    gpu.sprites = (t, sp) => calls.push(['sprites', t.width, t.height, sp.length]);
+    gpu.blur = () => calls.push(['blur']);
+    gpu.bloom = () => calls.push(['bloom']);
+    gpu.shadow = () => calls.push(['shadow']);
+    gpu.mask = () => calls.push(['mask']);
+    gpu.color = () => calls.push(['color']);
+    gpu.post = (_o, _s, _a, pass) => calls.push(['post', pass]);
+    gpu.blendOpaque = () => calls.push(['blendOpaque']);
+    const graph = new GLPlaneGraph(gpu, 64, 64, undefined, undefined, { ...qualityPreset('original'), smoothLighting: true });
+    const res = graph.tryRender([
+      // alpha=0 plane with sprites and expensive filters must be skipped completely.
+      { id: 1, target: '*dead_alpha', alpha: 0, operations: oneSprite,
+        filters: [{ type: 'shadow', blur: 4, x: 1, y: 1, color: [0, 0, 0, 1] }, { type: 'blur', size: 4 }] },
+      // Empty mask plane.
+      { id: 2, target: '*empty_mask', empty: true, operations: [] },
+      // Non-inverse alpha mask referencing empty mask must skip sprites AND spatial filters.
+      { id: 3, target: '*masked_out', operations: oneSprite,
+        filters: [{ type: 'mask', source: 2, inverse: false }, { type: 'bloom', threshold: [100, 100, 100], size: 4, offset: 1, alpha: 128 }] },
+      // Relay-only plane whose inputs are all culled/empty stays empty and skips bloom.
+      { id: 4, target: '*dead_game', operations: [{ type: 'relay', source: 1, blend: 0 }, { type: 'relay', source: 3, blend: 0 }],
+        filters: [{ type: 'blur', size: 3 }] },
+      // Empty root relaying only dead_game must do zero work.
+      { id: 5, operations: [{ type: 'relay', source: 4, blend: 0 }] },
+      // Empty emissive + MASK_INVERSE lighting plane MUST still render sprites & run PostPass.Lighting.
+      { id: 6, target: '*RENDER_PLANE_EMISSIVE', empty: true, operations: [] },
+      { id: 7, lighting: true, operations: oneSprite, filters: [{ type: 'mask', source: 6, inverse: true }] },
+      // Relay-of-empty plane with a non-zero-offset color matrix MUST still materialize.
+      { id: 8, operations: [{ type: 'relay', source: 2, blend: 0 }],
+        color: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1, 0.2,0.2,0.2,1] },
+    ]);
+    assert.ok(res.ok);
+    assert.equal(calls.filter(([op]) => op === 'shadow' || op === 'blur' || op === 'bloom').length, 0,
+      'culled alpha=0 / empty / empty-mask planes must skip shadow, blur, and bloom filters');
+    assert.equal(calls.filter(([op]) => op === 'mask').length, 0,
+      'empty non-inverse mask culls and empty MASK_INVERSE skips redundant mask shader');
+    assert.equal(calls.filter(([op]) => op === 'post' && op !== undefined).some(([, pass]) => pass === PostPass.Lighting), true,
+      'MASK_INVERSE lighting plane with empty emissive still runs smoothLighting');
+    assert.equal(calls.filter(([op]) => op === 'sprites').length, 1,
+      'only the live MASK_INVERSE lighting plane draws sprites (not dead_alpha or masked_out)');
+    assert.equal(calls.filter(([op]) => op === 'color').length, 1,
+      'non-zero-offset color matrix still materializes pixels over culled relays');
+    graph.dispose();
+  }
+
+  // 2) An empty root plane BEFORE the active master must keep canDirectRoot (High without Guard)
+  //    and canSplitHud direct-to-output (Ultra with Guard) active without allocating an extra combined FBO.
+  for (const presetName of ['high', 'ultra']) {
+    const gpu = backend();
+    const blendCalls = [];
+    const blendOpaqueCalls = [];
+    const spriteCalls = [];
+    gpu.sprites = (t, sp) => { t.premultiplied = true; spriteCalls.push({ tw: t.width, th: t.height, n: sp.length }); };
+    gpu.blend = (t) => blendCalls.push([t.width, t.height]);
+    gpu.blendOpaque = (t, s) => blendOpaqueCalls.push([t.width, t.height, s.width, s.height]);
+    gpu.post = () => {};
+    gpu.color = () => {};
+    const q = presetName === 'high'
+      ? { ...qualityPreset('high'), antiAliasing: 'off', sharpening: 0, atmosphere: false }
+      : qualityPreset('ultra');
+    const graph = new GLPlaneGraph(gpu, 320, 240, undefined, undefined, q);
+    const display = { width: 640, height: 480 };
+    const res = graph.tryRender([
+      { id: -200, target: '*dead_game', empty: true, operations: [] },
+      // Empty root plane with lower ID than the active master!
+      { id: -100, overlay: true, operations: [{ type: 'relay', source: -200, blend: 0 }] },
+      { id: -57, world: true, target: '*active_game', operations: oneSprite },
+      { id: -52, overlay: true, target: '*active_hud', operations: oneSprite },
+      {
+        id: -50, overlay: true, gameRelay: true,
+        operations: [
+          { type: 'relay', source: -57, blend: 0, enhance: true },
+          { type: 'relay', source: -52, blend: 0 },
+        ],
+      },
+    ], undefined, display);
+    assert.ok(res.ok);
+    assert.equal(blendCalls.length, 0,
+      `${presetName}: empty root before active master must keep direct-to-output fast path (no intermediate blend FBO)`);
+    if (presetName === 'ultra') {
+      assert.equal(blendOpaqueCalls.length, 2, 'ultra: direct canSplitHud blends world + HUD straight to output');
+    } else {
+      assert.ok(spriteCalls.some(c => c.tw === 640 && c.th === 480), 'high: canDirectRoot draws directly onto display output');
+    }
+    graph.dispose();
+  }
+});
+
+test('UltraWorld keeps independent per-plane temporal GI priors without cross-plane thrashing (#298)', async () => {
+  const { UltraWorld } = await import('../dist/ultra-pipeline.js');
+  const { PostPass } = await import('../dist/gpu-types.js');
+  const { qualityPreset } = await import('../dist/graphics-quality.js');
+  const gpu = backend();
+  const reprojects = [];
+  gpu.post = (target, source, aux, pass, flags) => {
+    assert.notEqual(target, source);
+    assert.notEqual(target, aux);
+    if (pass === PostPass.Reproject) reprojects.push({ plane: ultra.plane, target, source, aux });
+  };
+  const ultra = new UltraWorld(gpu);
+  const q = qualityPreset('ultra');
+  const worldA = surface(128, 128), worldB = surface(128, 128);
+  const lightA = surface(128, 128), lightB = surface(128, 128);
+  const walls = { grid: surface(4, 4), transform: [128, 128, 0, 0], version: 'w1' };
+  ultra.walls = walls;
+
+  // Frame 1: seed both plane 1 and plane 2.
+  ultra.beginFrame(1.0);
+  ultra.plane = 1;
+  ultra.lighting = { origin: [0, 0], z: 1, transform: [128, 128, 0, 0] };
+  ultra.shade(surface(128, 128), worldA, lightA, q);
+  ultra.plane = 2;
+  ultra.lighting = { origin: [0, 0], z: 1, transform: [128, 128, 0, 0] };
+  ultra.shade(surface(128, 128), worldB, lightB, q);
+  assert.equal(reprojects.length, 0, 'first frame seeds priors with no reprojection');
+
+  // Frame 2: small camera move on BOTH planes must reproject from each plane's own prior surface.
+  ultra.beginFrame(1.016);
+  ultra.plane = 1;
+  ultra.lighting = { origin: [4, 0], z: 1, transform: [128, 128, 0, 0] };
+  ultra.shade(surface(128, 128), worldA, lightA, q);
+  ultra.plane = 2;
+  ultra.lighting = { origin: [4, 0], z: 1, transform: [128, 128, 0, 0] };
+  ultra.shade(surface(128, 128), worldB, lightB, q);
+  assert.equal(reprojects.length, 2, 'alternating two plane IDs must both hit temporal reprojection');
+  assert.equal(reprojects[0].plane, 1);
+  assert.equal(reprojects[1].plane, 2);
+  assert.notEqual(reprojects[0].aux, reprojects[1].aux, 'plane 1 and plane 2 must own distinct prior field surfaces');
+
+  // Advance >8 idle frames for plane 2 so its stale prior is pruned and destroyed.
+  const destroysBeforePrune = gpu.calls.filter(([op]) => op === 'destroy').length;
+  for (let i = 0; i < 10; i++) {
+    ultra.beginFrame(2.0 + i * 0.016);
+    ultra.plane = 1;
+    ultra.lighting = { origin: [4 + i, 0], z: 1, transform: [128, 128, 0, 0] };
+    ultra.shade(surface(128, 128), worldA, lightA, q);
+  }
+  assert.ok(gpu.calls.filter(([op]) => op === 'destroy').length > destroysBeforePrune,
+    'stale per-plane prior surface must be pruned and destroyed after idle frames');
+
+  ultra.dispose();
+  assert.equal(gpu.calls.filter(([op]) => op === 'create').length, gpu.calls.filter(([op]) => op === 'destroy').length,
+    'all UltraWorld surfaces including per-plane priors are destroyed on dispose');
+});
