@@ -289,6 +289,7 @@ export interface Instance {
   systemd_unit?: string | null;
   extra_args: string[];
   extra_env: Record<string, string>;
+  build_command?: string[];
   test_merges: Merge[];
   runtime: Runtime;
   resolved_worktree_dir: string;

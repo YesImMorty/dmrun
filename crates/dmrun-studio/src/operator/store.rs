@@ -161,6 +161,9 @@ pub struct InstanceConfig {
     pub extra_args: Vec<String>,
     #[serde(default)]
     pub extra_env: BTreeMap<String, String>,
+    /// Argv run in a checkout after Git sync and before prewarm or launch, empty for none.
+    #[serde(default)]
+    pub build_command: Vec<String>,
 }
 
 /// Pull request configured for test-merging on an instance.
@@ -281,6 +284,9 @@ pub struct InstanceRuntime {
     pub crash_count: u32,
     #[serde(default)]
     pub telemetry: Option<LiveTelemetry>,
+    /// Revision and command of the last successful build in the live checkout.
+    #[serde(default)]
+    pub build_stamp: Option<String>,
 }
 
 impl Default for InstanceRuntime {
@@ -300,6 +306,7 @@ impl Default for InstanceRuntime {
             pending_deploy: false,
             crash_count: 0,
             telemetry: None,
+            build_stamp: None,
         }
     }
 }
@@ -338,6 +345,10 @@ impl InstanceView {
             if crate::rbac::is_sensitive_env_key(k) {
                 *v = "<redacted>".to_string();
             }
+        }
+        if out.config.build_command.len() > 1 {
+            let program = out.config.build_command[0].clone();
+            out.config.build_command = vec![program, "<redacted>".to_string()];
         }
         out
     }
@@ -434,6 +445,8 @@ pub struct CreateInstanceRequest {
     #[serde(default)]
     pub extra_env: Option<BTreeMap<String, String>>,
     #[serde(default)]
+    pub build_command: Option<Vec<String>>,
+    #[serde(default)]
     pub test_merges: Option<Vec<TestMerge>>,
 }
 
@@ -483,6 +496,7 @@ pub struct UpdateInstanceRequest {
     pub systemd_unit: Option<Option<String>>,
     pub extra_args: Option<Vec<String>>,
     pub extra_env: Option<BTreeMap<String, String>>,
+    pub build_command: Option<Vec<String>>,
 }
 
 /// Top-level JSON structure persisted to `studio-state.json`.
@@ -870,6 +884,7 @@ impl Store {
                 .filter(|s| !s.is_empty()),
             extra_args: req.extra_args.unwrap_or_default(),
             extra_env: req.extra_env.unwrap_or_default(),
+            build_command: validate_build_command(req.build_command.unwrap_or_default())?,
         };
 
         let mut test_merges = req.test_merges.unwrap_or_default();
@@ -942,9 +957,13 @@ impl Store {
             rec.config.dme_path = trimmed.to_string();
         }
         if let Some(worktree_dir) = patch.worktree_dir {
-            rec.config.worktree_dir = worktree_dir
+            let next = worktree_dir
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
+            if next != rec.config.worktree_dir {
+                rec.config.worktree_dir = next;
+                rec.runtime.build_stamp = None;
+            }
         }
         if let Some(mins) = patch.auto_pull_interval_mins {
             rec.config.auto_pull_interval_mins = mins;
@@ -1070,6 +1089,9 @@ impl Store {
         }
         if let Some(v) = patch.extra_env {
             rec.config.extra_env = v;
+        }
+        if let Some(v) = patch.build_command {
+            rec.config.build_command = validate_build_command(v)?;
         }
 
         rec.runtime.next_pull_at_ms = None;
@@ -1208,6 +1230,21 @@ pub fn validate_deploy_mode(mode: &str) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// Validate a build command argument vector without dropping meaningful arguments.
+/// Pass an empty array to disable the build hook.
+pub fn validate_build_command(argv: Vec<String>) -> anyhow::Result<Vec<String>> {
+    if argv.is_empty() {
+        return Ok(argv);
+    }
+    if argv[0].trim().is_empty() {
+        bail!("build_command program (argv[0]) must not be empty");
+    }
+    if argv.iter().any(|a| a.contains('\0')) {
+        bail!("build_command must not contain NUL bytes");
+    }
+    Ok(argv)
 }
 
 pub fn validate_auth_mode(mode: &str) -> anyhow::Result<()> {
@@ -1364,5 +1401,55 @@ mod tests {
         assert!(validate_instance_id("good_inst-01").is_ok());
         assert!(validate_deploy_mode("bogus").is_err());
         assert!(validate_auth_mode("bogus").is_err());
+    }
+
+    #[test]
+    fn build_command_validation_redaction_and_worktree_stamp_reset() {
+        assert_eq!(validate_build_command(vec![]).unwrap(), Vec::<String>::new());
+        assert!(validate_build_command(vec!["".into()]).is_err());
+        assert!(validate_build_command(vec!["   ".into(), "--flag".into()]).is_err());
+        assert!(validate_build_command(vec!["sh".into(), "a\0b".into()]).is_err());
+        assert_eq!(
+            validate_build_command(vec!["./build.sh".into(), "".into(), "--opt".into()]).unwrap(),
+            vec!["./build.sh".to_string(), "".to_string(), "--opt".to_string()]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("studio")).unwrap();
+        let wt1 = dir.path().join("wt1");
+        let wt2 = dir.path().join("wt2");
+        let created = store
+            .create(CreateInstanceRequest {
+                id: Some("b".into()),
+                name: "B".into(),
+                worktree_dir: Some(wt1.display().to_string()),
+                build_command: Some(vec!["./build.sh".into(), "--secret".into(), "hunter2".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+        let op = crate::rbac::Principal {
+            token_id: "tok".into(),
+            label: "Op".into(),
+            role: crate::rbac::Role::Operator,
+            allowed_instances: vec![],
+            is_root: false,
+            permissions: crate::rbac::Role::Operator.permissions(),
+        };
+        let redacted = created.redact_for_principal(&op);
+        assert_eq!(redacted.config.build_command, vec!["./build.sh", "<redacted>"]);
+
+        store
+            .mutate_record("b", true, |r| r.runtime.build_stamp = Some("stamp1".into()))
+            .unwrap();
+        store
+            .update(
+                "b",
+                UpdateInstanceRequest {
+                    worktree_dir: Some(Some(wt2.display().to_string())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(store.get("b").unwrap().runtime.build_stamp, None);
     }
 }

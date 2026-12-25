@@ -312,9 +312,15 @@ function git(
   root: HTMLElement,
   command: (suffix: string, body?: object) => Promise<void>,
 ) {
+  const canManage = ctx.can("manage_instances"),
+    hasBuild = (i.build_command?.length ?? 0) > 0,
+    canEditBranch = canManage || !hasBuild,
+    canEditMerges = canManage || !hasBuild;
   const repo = input(i.repo_url),
     branch = input(i.branch),
     interval = numeric(i.auto_pull_interval_mins, 0);
+  repo.disabled = !canManage;
+  branch.disabled = !canEditBranch;
   interval.step = "1";
   const modeOptions = i.external_managed
     ? (["hot_reload", "manual"] as const)
@@ -358,12 +364,14 @@ function git(
     ),
   ], async () => {
     const body: Record<string, unknown> = {
-      repo_url: studioPath(repo.value),
-      branch: branch.value,
       auto_pull_interval_mins: Math.max(0, Math.round(Number(interval.value) || 0)),
       auto_deploy_mode: mode.value,
     };
-    if (ctx.can("manage_instances")) body.webhook_secret = secret.value;
+    if (canManage) {
+      body.repo_url = studioPath(repo.value);
+      body.webhook_secret = secret.value;
+    }
+    if (canEditBranch) body.branch = branch.value;
     try {
       await api.request(path, { method: "PUT", body });
     } catch (e) {
@@ -385,33 +393,38 @@ function git(
   pr.required = true;
   const title = input();
   const merges = i.test_merges ?? [];
-  const mergeItems: (Node | string)[] = [
-    form("addPr", [grid(field("pr", pr), field("prTitle", title))], async () => {
-      await api.request(path + "/test-merges", {
-        method: "POST",
-        body: { pr_number: pr.valueAsNumber, title: title.value, enabled: true },
-      });
-      await ctx.refresh();
-    }),
-  ];
+  const mergeItems: (Node | string)[] = canEditMerges
+    ? [
+      form("addPr", [grid(field("pr", pr), field("prTitle", title))], async () => {
+        await api.request(path + "/test-merges", {
+          method: "POST",
+          body: { pr_number: pr.valueAsNumber, title: title.value, enabled: true },
+        });
+        await ctx.refresh();
+      }),
+    ]
+    : [];
 
   for (const m of merges) {
     const endpoint = path + "/test-merges/" + m.pr_number;
     const enabled = toggle("enabled", m.enabled);
-    enabled.querySelector("input")!.onchange = () =>
-      run(async () => {
-        const check = enabled.querySelector("input")!;
-        check.disabled = true;
-        try {
-          await api.request(endpoint, { method: "PATCH", body: { enabled: check.checked } });
-          await ctx.refresh();
-        } catch (e) {
-          check.checked = m.enabled;
-          throw e;
-        } finally {
-          check.disabled = false;
-        }
-      });
+    const check = enabled.querySelector("input")!;
+    check.disabled = !canEditMerges;
+    if (canEditMerges) {
+      check.onchange = () =>
+        run(async () => {
+          check.disabled = true;
+          try {
+            await api.request(endpoint, { method: "PATCH", body: { enabled: check.checked } });
+            await ctx.refresh();
+          } catch (e) {
+            check.checked = m.enabled;
+            throw e;
+          } finally {
+            check.disabled = false;
+          }
+        });
+    }
     mergeItems.push(
       el(
         "div",
@@ -422,7 +435,7 @@ function git(
           badge(t(m.last_status), m.last_status === "conflict" ? "bad" : "ok"),
           mono(m.commit_sha?.slice(0, 7)),
           enabled,
-          btn("remove", async () => {
+          canEditMerges && btn("remove", async () => {
             await api.request(endpoint, { method: "DELETE" });
             await ctx.refresh();
           }, "text-btn"),

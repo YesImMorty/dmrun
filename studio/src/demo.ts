@@ -39,6 +39,7 @@ function instance(id: string, name: string): Instance {
     auto_restart: true,
     extra_args: [],
     extra_env: {},
+    build_command: [],
     test_merges: [],
     resolved_worktree_dir: "worktrees/" + id,
     webhook_path: "/api/v1/instances/" + id + "/webhook",

@@ -191,6 +191,7 @@ impl Supervisor {
     pub(crate) fn prewarm_checked(&self, id: &str) -> anyhow::Result<Option<PrewarmResult>> {
         let rec = self.store.get(id).context("missing instance")?;
         if self.dmrun_bin().is_none() { bail!("no managed executable for deployment preflight"); }
+        self.build_candidate(&rec)?;
         let attempted_sha = self.resolve_binary().ok().map(|b| b.sha256);
         let result = (|| {
             if rec.runtime.deployment.candidate_commit.is_some() {

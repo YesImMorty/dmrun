@@ -1580,8 +1580,14 @@ fn dispatch_instance_api(
         (Method::Post, ["start" | "stop" | "restart" | "prewarm" | "cancel-deploy" | "arm-upgrade" | "deploy" | "deploy-round-end" | "reboot" | "prewarm-next-round"])
         | (Method::Post, ["standby", "arm" | "cancel" | "swap"])
         | (Method::Post, ["snapshot", "save" | "restore"]) => Some(Permission::OperateInstance),
-        (Method::Post, ["git", "sync" | "rollback"] | ["sync"] | ["rollback"])
-        | (Method::Post | Method::Put | Method::Patch | Method::Delete, ["test-merges", ..]) => Some(Permission::ManageGit),
+        (Method::Post, ["git", "sync" | "rollback"] | ["sync"] | ["rollback"]) => Some(Permission::ManageGit),
+        (Method::Post | Method::Put | Method::Patch | Method::Delete, ["test-merges", ..]) => {
+            if existing_rec.config.build_command.is_empty() {
+                Some(Permission::ManageGit)
+            } else {
+                Some(Permission::ManageInstances)
+            }
+        }
         (Method::Get, ["configs"]) | (Method::Get, ["configs", "backups"]) | (Method::Get, ["configs", "backups", "read"]) | (Method::Get, ["configs", "file"] | ["config"]) => Some(Permission::ReadConfigs),
         (Method::Put | Method::Post, ["configs", "file"] | ["config"])
         | (Method::Post, ["configs", "backups", "restore"]) => Some(Permission::EditConfigs),
@@ -1826,10 +1832,18 @@ fn dispatch_instance_api(
                 Ok(v) => v,
                 Err(error) => return StudioResponse::error(400, format!("invalid configuration: {error}")),
             };
+            let Some(current_rec) = state.operator.store.get(id) else {
+                return StudioResponse::error(404, format!("instance '{id}' not found"));
+            };
+            let has_build_command = !current_rec.config.build_command.is_empty()
+                || patch.build_command.as_ref().is_some_and(|c| !c.is_empty());
             let touches_sensitive = patch.admin_token.is_some()
                 || patch.webhook_secret.is_some()
                 || patch.extra_env.is_some()
                 || patch.extra_args.is_some()
+                || patch.build_command.is_some()
+                || patch.repo_url.is_some()
+                || (patch.branch.is_some() && has_build_command)
                 || patch.worktree_dir.is_some()
                 || patch.external_managed.is_some()
                 || patch.systemd_unit.is_some();
@@ -1842,7 +1856,7 @@ fn dispatch_instance_api(
                 && (patch.worktree_dir.is_some() || patch.dme_path.is_some()
                     || patch.http_port.is_some() || patch.bind_addr.is_some())
             {
-                let current = existing_rec.config.clone();
+                let current = current_rec.config.clone();
                 if patch.worktree_dir.as_ref().is_some_and(|d| d != &current.worktree_dir)
                     || patch.dme_path.as_ref().is_some_and(|p| *p != current.dme_path)
                     || patch.http_port.is_some_and(|p| p != current.http_port)
@@ -1985,6 +1999,16 @@ fn dispatch_instance_api(
             StudioResponse::json(200, json!({ "ok": true, "test_merges": merges }))
         }
         (Method::Post, ["test-merges"]) => {
+            if state
+                .operator
+                .store
+                .get(id)
+                .is_some_and(|r| !r.config.build_command.is_empty())
+            {
+                if let Err(resp) = need(Permission::ManageInstances) {
+                    return resp;
+                }
+            }
             #[derive(Deserialize)]
             struct AddTmReq {
                 pr_number: u64,
@@ -2007,6 +2031,16 @@ fn dispatch_instance_api(
             }
         }
         (Method::Put | Method::Patch, ["test-merges", pr_str]) => {
+            if state
+                .operator
+                .store
+                .get(id)
+                .is_some_and(|r| !r.config.build_command.is_empty())
+            {
+                if let Err(resp) = need(Permission::ManageInstances) {
+                    return resp;
+                }
+            }
             let Ok(pr_number) = pr_str.parse::<u64>() else {
                 return StudioResponse::error(400, "invalid PR number");
             };
@@ -2031,6 +2065,16 @@ fn dispatch_instance_api(
             }
         }
         (Method::Delete, ["test-merges", pr_str]) => {
+            if state
+                .operator
+                .store
+                .get(id)
+                .is_some_and(|r| !r.config.build_command.is_empty())
+            {
+                if let Err(resp) = need(Permission::ManageInstances) {
+                    return resp;
+                }
+            }
             let Ok(pr_number) = pr_str.parse::<u64>() else {
                 return StudioResponse::error(400, "invalid PR number");
             };
