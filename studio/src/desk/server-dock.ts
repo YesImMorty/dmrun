@@ -100,7 +100,7 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
 
   showAll();
   open(desk.layout.rightOpen);
-  return { nodes: [bar, root], update, redraw };
+  return { nodes: [bar, root], update, redraw, sync: syncNow };
 
   function open(on: boolean) {
     if (desk.layout.rightOpen !== on) desk.saveLayout({ rightOpen: on });

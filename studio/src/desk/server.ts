@@ -20,10 +20,10 @@ export interface ServerDesk {
 }
 
 const POWER_ICONS: Record<PowerChoice, string> = {
-  restart: "refresh", stop: "power", prepare: "download", cancel: "close", armUpgrade: "upload", reboot: "rotate", remove: "trash",
+  start: "play", restart: "refresh", stop: "power", prepare: "download", cancel: "close", armUpgrade: "upload", reboot: "rotate", remove: "trash",
 };
 const clock = (ms?: number) => clockIn(document.documentElement.lang, ms);
-const MAIN_ICONS = { start: "play", deploy: "upload", cancel: "close" };
+const MAIN_ICONS = { sync: "refresh", start: "play", deploy: "upload", cancel: "close" };
 
 export function serverPage(outer: Context, desk: ServerDesk) {
   const { signal, can } = outer, { serverCommands, gameLink, removeServer } = host.services;
@@ -84,14 +84,14 @@ export function serverPage(outer: Context, desk: ServerDesk) {
     lamp.className = "dk-lamp " + (shown ? serverTone(shown, status) : "lost");
     if (shown) name.textContent = name.title = shown.name;
     line.replaceChildren(...(shown ? headline(shown, status) : [t("outdated")]));
-    const pick = shown && mainChoice(status);
+    const pick = shown && mainChoice(shown, status, can);
     if (main.dataset.pick !== (pick?.label ?? "")) {
       main.dataset.pick = pick?.label ?? "";
       main.replaceChildren(...(pick ? [mainButton(pick.action, pick.label)] : []));
     }
     game.hidden = !shown || !status.allowed.game;
     if (shown) game.href = gameLink(ctx, shown).href;
-    power.hidden = !shown || !powerChoices(status, can).length;
+    power.hidden = !shown || !powerChoices(shown, status, can).length;
     tables.hidden = !shown;
     bar.replaceChildren(...notes(shown));
     bar.hidden = !bar.childNodes.length;
@@ -105,6 +105,7 @@ export function serverPage(outer: Context, desk: ServerDesk) {
 
   function mainButton(name: keyof typeof MAIN_ICONS, label: string) {
     const act = action("", () => {
+      if (name === "sync") return dock ? dock.sync() : commands.command("git/sync");
       if (name === "deploy") return commands.command("deploy-round-end");
       if (name === "cancel") return commands.command("cancel-deploy");
       return status.review ? commands.ask("start") : commands.command("start");
@@ -115,6 +116,7 @@ export function serverPage(outer: Context, desk: ServerDesk) {
 
   function powerItems(): MenuItem[] {
     const orders: Record<PowerChoice, () => unknown> = {
+      start: () => commands.command("start"),
       restart: () => commands.ask("restart"),
       stop: () => commands.ask("stop"),
       prepare: () => commands.command("deploy", { mode: "manual" }),
@@ -123,8 +125,8 @@ export function serverPage(outer: Context, desk: ServerDesk) {
       reboot: roundOrder(path, signal, "reboot"),
       remove: () => removeServer(ctx, instance!.name, path),
     };
-    const items = powerChoices(status, can).map((key): MenuItem => ({
-      label: t("srv_do_" + key), icon: POWER_ICONS[key], run: () => run(orders[key]),
+    const items = (current ? powerChoices(current, status, can) : []).map((key): MenuItem => ({
+      label: t(key === "start" ? key : "srv_do_" + key), icon: POWER_ICONS[key], run: () => run(orders[key]),
     }));
     const at = items.length - 1;
     if (at > 0 && can("manage_instances") && !locked(status)) items.splice(at, 0, { line: true });
