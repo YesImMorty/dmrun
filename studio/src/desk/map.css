@@ -169,6 +169,7 @@
   .dk-problems { flex-direction: column; }
   .dk-list-bar { display: flex; align-items: center; gap: 6px; flex: none; padding: 6px 8px; }
   .dk-list-bar .dk-in { width: 280px; }
+  .dk-list-note { flex: none; margin: 0; padding: 0 10px 6px; color: var(--warn); }
   .dk-rows { flex: 1; min-height: 0; overflow: auto; background: var(--inset); }
   .dk-row-line { display: flex; justify-content: flex-start; gap: 9px; width: 100%; height: 26px; min-height: 26px; padding: 0 10px; border-radius: 0; background: transparent; color: var(--label); text-align: left; }
   .dk-row-line:hover { background: var(--gap); color: var(--fg); }

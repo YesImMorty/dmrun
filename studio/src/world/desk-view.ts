@@ -35,6 +35,7 @@ export interface EditorState {
   lint: LintIssue[];
   lintDone: boolean;
   lintBusy: boolean;
+  lintMissesEdits: boolean;
   canSwitchProject: boolean;
   draftFailed: boolean;
 }
@@ -371,6 +372,7 @@ export function createDeskView(ed: EditorHandle): DeskView {
     parts.pasteMode.hidden = tool !== "paste" || !clipboard;
     const busy = tool === "connect" || !parts.pasteMode.hidden;
     options.hidden = !busy;
+    problems.warn();
     slots.hidden = pages.hidden = busy;
     slotHint.hidden = busy || !key("slot");
     desk.changed();
