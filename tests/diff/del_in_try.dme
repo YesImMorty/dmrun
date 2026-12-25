@@ -73,7 +73,8 @@
 			L.Cut()
 		if("collected")
 			var/datum/fails/D = new
-			D = null
+			if(D)
+				D = null
 		if("direct call")
 			fails("direct")
 		if("deleted turf")

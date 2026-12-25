@@ -1070,7 +1070,7 @@ impl Vm {
         if self.obj(turf).is_none_or(|o| o.kind != Kind::Turf) {
             return;
         }
-        self.run_hook(turf, "Del", Vec::new(), Value::Null);
+        self.run_hook(turf, sym::DEL_PROC, "Del", None, Value::Null);
         self.delete_contents(turf, true);
     }
 
