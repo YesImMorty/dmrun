@@ -72,7 +72,7 @@ pub(super) struct NativeHover {
 #[derive(Default)]
 pub struct NativeView {
     perspective: u8,
-    see_invisible: u8,
+    senses: Senses,
     geometry: Option<(u16, u16, u16, u16)>,
     pub(super) mob: Option<ObjId>,
     camera: Option<Camera>,
@@ -1000,6 +1000,56 @@ struct Camera {
     reference: Option<(u8, u32)>,
 }
 
+/// What the mob can see. DreamSeeker hides tiles and objects by these.
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+struct Senses {
+    sight: u16,
+    infrared: u8,
+    see_in_dark: u8,
+    see_invisible: u8,
+}
+
+impl Senses {
+    fn of(vm: &Vm, mob: ObjId) -> Self {
+        let byte = |key, default: f32| {
+            vm.obj(mob).and_then(|o| o.vars.get_sym(key)).and_then(Value::as_num).unwrap_or(default) as u8
+        };
+        Self {
+            sight: vm.sight_flags(mob) as u16,
+            infrared: byte(sym::SEE_INFRARED, 0.),
+            see_in_dark: byte(sym::SEE_IN_DARK, 2.),
+            see_invisible: byte(sym::SEE_INVISIBLE, 0.),
+        }
+    }
+
+    /// Type 7 flags for what changed, the plain sight byte (0x20) and the masked record (0x80).
+    /// Sight above one byte and infrared travel in the masked record instead of the plain byte.
+    fn encode(self, previous: Option<Self>) -> (u8, Vec<u8>, Vec<u8>) {
+        let changed = |field: fn(Self) -> u8| previous.is_none_or(|p| field(p) != field(self));
+        let (mut sight, mut extended) = (Vec::new(), vec![0]);
+        if changed(|s| s.see_in_dark) {
+            extended[0] |= 1;
+            extended.push(self.see_in_dark);
+        }
+        if changed(|s| s.see_invisible) {
+            extended[0] |= 2;
+            extended.push(self.see_invisible);
+        }
+        if previous.is_none_or(|p| (p.sight, p.infrared) != (self.sight, self.infrared)) {
+            let [low, high] = self.sight.to_le_bytes();
+            if high != 0 || self.infrared != 0 {
+                extended[0] |= 4;
+                extended.extend([low, high, self.infrared, 0]);
+            } else {
+                sight.push(low);
+            }
+        }
+        if extended[0] == 0 { extended.clear(); }
+        let flags = if sight.is_empty() { 0 } else { 0x20 } | if extended.is_empty() { 0 } else { 0x80 };
+        (flags, sight, extended)
+    }
+}
+
 // The object stream (type 8, bits 1/2) and the mob stream (type 7, bits
 // 3/4) have separate scroll origins. Both use the inner two-cell margin.
 fn scroll_delta(camera: Camera, previous: Option<Camera>, radius: [u16; 2], rebind: bool) -> [Option<u16>; 2] {
@@ -1025,18 +1075,20 @@ fn encode_object_scroll(offsets: [Option<u16>; 2]) -> Option<Vec<u8>> {
 // Type 7 carries the two X coordinates, then the two Y coordinates. Moving
 // the body can change the first member of each pair while the eye stays put.
 fn encode_camera(
-    camera: Camera, previous: Option<Camera>, world: [u16; 2], offsets: [Option<u16>; 2], see_invisible: Option<u8>,
+    camera: Camera, previous: Option<Camera>, world: [u16; 2], offsets: [Option<u16>; 2],
+    senses: Senses, previous_senses: Option<Senses>,
 ) -> Option<Vec<u8>> {
+    let (sense_flags, sight, extended) = senses.encode(previous_senses);
     if previous == Some(camera) {
-        return see_invisible.map(|see| vec![0x81, 2, see]);
+        return (sense_flags != 0).then(|| [vec![1 | sense_flags], sight, extended].concat());
     }
     let [x, y, _] = camera.center.map(|n| n.saturating_sub(1));
     let [mx, my] = camera.body.map(|n| n.saturating_sub(1));
     // A fresh 516 cache starts with zero scroll offsets. DD omits both
     // offset words (0xe7) when the first eye is near the lower-left corner.
-    let mut flags = 0xe7;
+    let mut flags = 0x47 | sense_flags;
     if let Some(old) = previous {
-        flags = 1 | u8::from(see_invisible.is_some()) << 7;
+        flags = 1 | sense_flags;
         let new_eye = camera.reference != old.reference || camera.center[2] != old.center[2];
         for axis in 0..2 {
             if new_eye || camera.body[axis] != old.body[axis] || camera.center[axis] != old.center[axis] {
@@ -1072,16 +1124,18 @@ fn encode_camera(
     for value in offsets.into_iter().flatten() {
         push_u16(&mut b, value);
     }
+    b.extend(sight);
     if previous.is_none() {
-        b.extend([0, 4]);
+        b.push(4);
         push_u32(&mut b, 0);
         push_u32(&mut b, 1);
-        b.extend([0x73, 2, see_invisible.unwrap_or(0)]);
+        b.push(0x70 | extended[0]);
+        b.extend(&extended[1..]);
         for word in [0, 0, 0, 0, 0, 0, 0, 0, world[0].saturating_sub(1), world[1].saturating_sub(1)] {
             push_u16(&mut b, word);
         }
-    } else if let Some(see) = see_invisible {
-        b.extend([2, see]);
+    } else {
+        b.extend(extended);
     }
     Some(b)
 }
@@ -1097,6 +1151,15 @@ fn push_u32(b: &mut Vec<u8>, v: u32) {
 fn push_str(b: &mut Vec<u8>, text: &str) {
     b.extend(text.as_bytes().iter().copied().filter(|&c| c != 0));
     b.push(0);
+}
+
+/// The appearance flag byte: opacity, density, drawn, then luminosity.
+fn native_flags(vm: &Vm, id: ObjId) -> u8 {
+    let Some(obj) = vm.obj(id) else { return 4 };
+    let var = |key| obj.vars.get_sym(key);
+    let default = if obj.kind == Kind::Area { 1. } else { 0. };
+    let luminosity = var(sym::LUMINOSITY).and_then(Value::as_num).unwrap_or(default).clamp(0., 6.) as u8;
+    u8::from(var(sym::OPACITY).is_some_and(Value::truthy)) | u8::from(vm.is_dense(id)) << 1 | 4 | luminosity << 3
 }
 
 fn native_visibility(vm: &Vm, id: ObjId, key: crate::interp::Sym) -> u8 {
@@ -1221,7 +1284,7 @@ impl Vm {
                                                      self.client_view_shift(client));
         let in_view = atoms.len();
         if on_map {
-            self.client_map_margin(client, window.bounds(), (rx + 2, ry + 2), &mut atoms);
+            self.client_map_margin((cx, cy, cz), window.bounds(), (rx + 2, ry + 2), &mut atoms);
         }
 
         let mut rows: Vec<DrawRow> = Vec::with_capacity(atoms.len());
@@ -1260,14 +1323,14 @@ impl Vm {
             let (x,y,z) = if kind == Kind::Area { (0,0,0) } else {
                 let Some(coords) = self.coords(id) else { continue }; coords
             };
+            let flags = native_flags(self, id);
             let app_json = match visual::appearance(self, id, appearances) {
                 Some(json) => json,
+                // The client needs opaque and luminous objects to work out what is hidden or dark.
                 None if matches!(kind, Kind::Area | Kind::Turf) || image_hosts.contains(&id) ||
-                    id == mob || self.ext.animations.contains_key(&id) => visual::blank(self, id),
+                    id == mob || flags & !6 != 0 || self.ext.animations.contains_key(&id) => visual::blank(self, id),
                 None => continue,
             };
-            let opacity = self.obj(id).and_then(|o| o.vars.get_sym(sym::OPACITY)).is_some_and(Value::truthy);
-            let flags = 4 | (u8::from(self.is_dense(id)) << 1) | u8::from(opacity);
             let rank = match kind {
                 Kind::Turf => 0,
                 Kind::Obj => 1,
@@ -1279,7 +1342,6 @@ impl Vm {
         unsupported |= hud::collect(self, client, appearances, &mut rows);
         let scene = visual::collect(self, &images, appearances, &mut rows);
         if scene.truncated { unsupported |= TRUNCATED_LAYERS; }
-        let light = self.intern("luminosity");
         let cat = self.catalog_for(client);
         for row in &mut rows {
             row.invisibility = native_visibility(self, row.id, sym::INVISIBILITY);
@@ -1321,8 +1383,8 @@ impl Vm {
             if let Some(tracks) = self.ext.animations.get(&image.id) { animation_fingerprint(tracks).hash(&mut h); }
         }
         omitted.hash(&mut h);
-        let see_invisible = native_visibility(self, mob, sym::SEE_INVISIBLE);
-        (perspective, see_invisible).hash(&mut h);
+        let senses = Senses::of(self, mob);
+        (perspective, senses).hash(&mut h);
         (&mob_verbs, &client_verbs, client_mouse, tick_ms).hash(&mut h);
         (geometry, camera, &window, mob.0, rows.len()).hash(&mut h);
         let icon_size = self.world_icon_size();
@@ -1333,13 +1395,11 @@ impl Vm {
             }
             let obj = self.obj(row.id);
             let vis = obj.and_then(|o| o.vars.get_sym(sym::VIS_FLAGS)).and_then(Value::as_num).map(f32::to_bits);
-            let luminosity = obj.filter(|_| row.kind == Kind::Area)
-                .and_then(|o| o.vars.get_sym(light)).and_then(Value::as_num).map(f32::to_bits);
             let name = self.view_name(row.id, cat);
             let (glide, movement) = native_motion(self, row.id);
             row.revision = foldhash::fast::FixedState::default().hash_one((
                 row.app_json.as_bytes(), name.as_ref(), row.mouse_track, row.mouse_flags,
-                row.invisibility, row.flags, &row.hud, vis, luminosity, icon_size,
+                row.invisibility, row.flags, &row.hud, vis, icon_size,
                 row.kind == Kind::Area, (row.id == mob, glide.to_bits(), movement),
             ));
             (row.id.0, row.x, row.y, row.z, row.visual_only, row.ring, row.rank, row.revision).hash(&mut h);
@@ -1459,14 +1519,7 @@ impl Vm {
                     app.screen_loc.clone_from(&hud.screen_loc);
                     app.in_screen = true;
                 }
-                if row.kind == Kind::Area {
-                    row.flags = 12;
-                    app.luminosity = self
-                        .obj(row.id)
-                        .and_then(|o| o.vars.get_sym(light))
-                        .and_then(Value::as_num)
-                        .unwrap_or(1.0) as u8;
-                }
+                app.luminosity = row.flags >> 3;
                 if row.invisibility != 0 {
                     row.flags &= !4;
                 }
@@ -1623,10 +1676,10 @@ impl Vm {
             }
             _ => None,
         };
-        let see = (previous_camera.is_none() || prev.is_some_and(|v| v.see_invisible != see_invisible)).then_some(see_invisible);
+        let previous_senses = prev.filter(|_| previous_camera.is_some()).map(|v| v.senses);
         let mut objects = streams::Stream::new(T_OBJ_POSITION, encode_object_scroll(offsets));
         let mut mobs = streams::Stream::new(T_MOB_POSITION,
-            encode_camera(camera, previous_camera, [geometry.0, geometry.1], offsets, see));
+            encode_camera(camera, previous_camera, [geometry.0, geometry.1], offsets, senses, previous_senses));
         let mut current_movables: HashMap<ObjId, streams::Placed> = rows.iter().filter(|r| r.kind.is_movable()).map(|row| {
             let kind = if row.kind == Kind::Mob { T_MOB_POSITION } else { T_OBJ_POSITION };
             let on_map = row.x != 0 && !row.hud.as_ref().is_some_and(|hud| hud.screen_only);
@@ -1678,7 +1731,7 @@ impl Vm {
             nv.visual = visual;
             nv.particles = attachments;
             nv.perspective = perspective;
-            nv.see_invisible = see_invisible;
+            nv.senses = senses;
             nv.geometry = Some(geometry);
             nv.mob = Some(mob);
             nv.camera = Some(camera);
@@ -1707,7 +1760,7 @@ impl Vm {
             }
         }
         // Hidden HUD members keep their wire bindings, but cannot receive input.
-        c.view_ids = rows.iter().filter(|r| !r.ring && r.invisibility < 101 && r.invisibility <= see_invisible)
+        c.view_ids = rows.iter().filter(|r| !r.ring && r.invisibility < 101 && r.invisibility <= senses.see_invisible)
             .map(|r| r.id).collect();
         if let Some(started) = started {
             let definitions = frames.iter().filter(|f| f.0 == T_APPEARANCE).count();
@@ -1746,7 +1799,7 @@ mod tests {
         let away = Camera { center: [18, 6, 1], reference: Some((3, 1)), ..home };
         let step = Camera { center: [17, 7, 1], ..away };
         let scroll = |new, old| encode_object_scroll(scroll_delta(new, old, [4, 4], false));
-        assert_eq!(encode_camera(home, None, [23, 11], [None, None], None).unwrap()[0], 0xe7);
+        assert_eq!(encode_camera(home, None, [23, 11], [None, None], Senses::default(), None).unwrap()[0], 0xe7);
         assert_eq!(scroll_delta(home, None, [4, 4], true), [Some(0), Some(0)]);
         assert_eq!(scroll(home, None), None);
         assert_eq!(scroll(away, Some(home)).unwrap()[..3], [3, 11, 0]);
@@ -1758,7 +1811,7 @@ mod tests {
     #[test]
     fn camera_update_separates_body_position_and_remote_eye() {
         let camera = Camera { body: [5, 6], center: [18, 6, 1], reference: Some((3, 41)) };
-        let frame = |camera, prev| encode_camera(camera, prev, [23, 11], scroll_delta(camera, prev, [4, 4], false), None);
+        let frame = |camera, prev| encode_camera(camera, prev, [23, 11], scroll_delta(camera, prev, [4, 4], false), Senses::default(), prev.map(|_| Senses::default()));
         let initial = frame(camera, None).unwrap();
         assert_eq!(&initial[..15], &[0xef, 4,0, 17,0, 5,0, 5,0, 0,3, 41,0,0,0]);
         assert_eq!(&initial[32..40], &[17,0, 5,0, 11,0, 0,4]);
@@ -1771,6 +1824,41 @@ mod tests {
         assert_eq!(&same_tile[9..15], &[0,2, 42,0,0,0]);
         let home = frame(Camera { center: [5, 6, 1], reference: None, ..camera }, Some(camera)).unwrap();
         assert_eq!(&home[..10], &[0x0f, 4,0, 4,0, 5,0, 5,0, 1]);
+    }
+
+    // DreamDaemon 516.1689, rooms s1, lum and first.
+    #[test]
+    fn senses_use_the_stock_flags() {
+        let start = Senses { sight: 0, infrared: 0, see_in_dark: 2, see_invisible: 0 };
+        let sent = |new: Senses, old: Senses| {
+            let (flags, sight, extended) = new.encode(Some(old));
+            [vec![1 | flags], sight, extended].concat()
+        };
+        assert_eq!(sent(start, start), [1]);
+        assert_eq!(sent(Senses { sight: 60, ..start }, start), [0x21, 0x3c]);
+        assert_eq!(sent(start, Senses { sight: 60, ..start }), [0x21, 0]);
+        assert_eq!(sent(Senses { sight: 256, ..start }, start), [0x81, 4, 0, 1, 0, 0]);
+        assert_eq!(sent(Senses { sight: 64, ..start }, Senses { sight: 512, ..start }), [0x21, 0x40]);
+        assert_eq!(sent(Senses { infrared: 1, ..start }, start), [0x81, 4, 0, 0, 1, 0]);
+        assert_eq!(sent(Senses { see_in_dark: 8, ..start }, start), [0x81, 1, 8]);
+        assert_eq!(sent(Senses { see_invisible: 60, ..start }, start), [0x81, 2, 0x3c]);
+
+        let camera = Camera { body: [20, 20], center: [20, 20, 1], reference: None };
+        let first = Senses { sight: 1024 | 256 | 28, infrared: 1, see_in_dark: 0x40, see_invisible: 60 };
+        let entry = encode_camera(camera, None, [40, 40], [Some(13); 2], first, None).unwrap();
+        assert_eq!((entry[0], entry[1..].len()), (0xdf, 70));
+        assert!(entry.ends_with(&streams::tests::bytes(concat!(
+            "0d000d00", "040000000001000000", "77403c1c050100", "0000000000000000000000000000000027002700"))));
+        let plain = encode_camera(camera, None, [40, 40], [Some(13); 2], start, None).unwrap();
+        assert!(plain.ends_with(&streams::tests::bytes(concat!(
+            "0d000d00", "00", "040000000001000000", "730200", "0000000000000000000000000000000027002700"))));
+        assert_eq!(plain[0], 0xff);
+
+        let next = Senses { sight: 512 | 4, infrared: 0, see_in_dark: 5, see_invisible: 10 };
+        let step = Camera { body: [21, 20], center: [21, 20, 1], ..camera };
+        let moved = encode_camera(step, Some(camera), [40, 40], [Some(14), None], next, Some(first)).unwrap();
+        assert_eq!(moved[0], 0x8b);
+        assert!(moved.ends_with(&streams::tests::bytes("0e0007050a04020000")));
     }
 
     #[test]

@@ -193,9 +193,7 @@ pub(super) fn collect(
             } else {
                 (0, 0, 0)
             };
-            let flags = 4
-                | u8::from(obj.vars.get_sym(sym::OPACITY).is_some_and(Value::truthy))
-                | (u8::from(vm.is_dense(id)) << 1);
+            let flags = native_flags(vm, id);
             let app_json = appearance(vm, id, cache).unwrap_or_else(|| blank(vm, id));
             indices.insert(id, rows.len());
             rows.push(DrawRow {

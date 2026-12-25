@@ -1506,60 +1506,44 @@ fn steps_inside_the_buffer_send_no_grid_and_leaving_it_scrolls() {
 }
 
 #[test]
-fn the_ring_keeps_the_sight_rules_of_the_view() {
+fn hidden_tiles_reach_the_client_but_no_input_does() {
     let (_root, mut vm) = open_room(r#"
     for(var/yy in 18 to 22)
-        new /turf/wall(locate(23, yy, 1))
-    new /turf/wall(locate(16, 24, 1))
+        new /turf/wall(locate(22, yy, 1))
 "#);
-    let token = create(&mut vm, "/obj/token");
-    vm.relocate(token, Some(*vm.grid.get(&(16, 22, 1)).unwrap()));
-    vm.set_var(&Value::Ref(token), "invisibility", Value::Num(30.)).unwrap();
+    let place = |vm: &mut Vm, x| {
+        let token = create(vm, "/obj/token");
+        vm.relocate(token, Some(*vm.grid.get(&(x, 20, 1)).unwrap()));
+        token
+    };
+    let hidden = place(&mut vm, 23);
+    let unseen = place(&mut vm, 18);
+    vm.set_var(&Value::Ref(unseen), "invisibility", Value::Num(30.)).unwrap();
     let (client, rx) = connect(&mut vm, "sight");
     let mob = vm.client_mob(client).unwrap();
     let frames = view(&mut vm, client, &rx);
     let mut grid = CachedGrid::default();
     grid.apply(&frames);
-    assert_eq!(grid.turf(27, 20), Some(0));
-    assert_ne!(grid.turf(23, 20), Some(0));
-    assert_ne!(grid.turf(11, 20), Some(0));
-    assert_seen_as_by_a_wider_view(&mut vm, client, &grid);
-    assert!(!positioned_ids(&frames).contains(&on_wire(&vm, client, token)));
+    assert!(grid.cells.iter().all(|&turf| turf != 0));
+    let ids = positioned_ids(&frames);
+    assert!(ids.contains(&on_wire(&vm, client, hidden)) && !ids.contains(&on_wire(&vm, client, unseen)));
+    assert!(!vm.clients[&client].view_contains(hidden));
+    assert!(!vm.clients[&client].view_contains(*vm.grid.get(&(23, 20, 1)).unwrap()));
+    assert_eq!(native_click(&mut vm, client, hidden, (23, 20)), 0.);
 
-    // A step inside the buffer that changes what is seen sends a patch, not the grid.
+    // What the mob sees changes, the grid does not.
     step(&mut vm, mob, 0, 1);
-    let frames = view(&mut vm, client, &rx);
-    assert_eq!(kinds(&frames), [241]);
-    grid.apply(&frames);
-    assert_seen_as_by_a_wider_view(&mut vm, client, &grid);
+    assert!(kinds(&view(&mut vm, client, &rx)).is_empty());
 
-    vm.set_var(&Value::Ref(mob), "see_invisible", Value::Num(30.)).unwrap();
+    vm.set_var(&Value::Ref(mob), "sight", Value::Num(28.)).unwrap();
     let frames = view(&mut vm, client, &rx);
-    assert!(positioned_ids(&frames).contains(&on_wire(&vm, client, token)));
-    assert!(!vm.clients[&client].view_contains(token));
-}
+    assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<_>>(), [T_MOB_POSITION]);
+    assert_eq!(frames[0].1[..2], [0x21, 28]);
+    assert!(vm.clients[&client].view_contains(hidden));
 
-// Inside the view a cell is drawn when its turf is clickable; in the ring, when a view reaching the buffer edge would include it.
-fn assert_seen_as_by_a_wider_view(vm: &mut Vm, client: ObjId, grid: &CachedGrid) {
-    let (cx, cy, _) = vm.coords(vm.client_mob(client).unwrap()).unwrap();
-    let [x0, y0] = [grid.origin[0], grid.origin[1]].map(|v| i32::from(v) + 1);
-    let side = i32::from(CachedGrid::SIDE);
-    let [wx, wy] = [(cx - x0).max(x0 + side - 1 - cx), (cy - y0).max(y0 + side - 1 - cy)];
-    vm.set_var(&Value::Ref(client), "view", Value::str(&format!("{}x{}", 2 * wx + 1, 2 * wy + 1))).unwrap();
-    let wide: crate::fast::HashSet<ObjId> = vm.client_map(client).unwrap().atoms.into_iter().collect();
-    vm.set_var(&Value::Ref(client), "view", Value::Num(3.)).unwrap();
-    for y in y0..y0 + side {
-        for x in x0..x0 + side {
-            let turf = *vm.grid.get(&(x, y, 1)).unwrap();
-            let drawn = grid.turf(x as u16, y as u16).unwrap() != 0;
-            let expected = if (x - cx).abs() <= 3 && (y - cy).abs() <= 3 {
-                vm.clients[&client].view_contains(turf)
-            } else {
-                wide.contains(&turf)
-            };
-            assert_eq!(drawn, expected, "turf {x},{y}");
-        }
-    }
+    vm.set_var(&Value::Ref(mob), "sight", Value::Num(1.)).unwrap();
+    assert_eq!(view(&mut vm, client, &rx)[0].1[..2], [0x21, 1]);
+    assert!(!vm.clients[&client].view_contains(hidden));
 }
 
 fn open_room(extra: &str) -> (tempfile::TempDir, Vm) {

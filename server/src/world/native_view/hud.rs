@@ -39,8 +39,7 @@ pub(super) fn collect(
         }
         let hud = Some(Placement { screen_loc: loc.to_owned(), screen_only: true, order });
         let kind = obj.kind;
-        let opaque = obj.vars.get_sym(sym::OPACITY).is_some_and(Value::truthy);
-        let flags = 4 | (u8::from(vm.is_dense(id)) << 1) | u8::from(opaque);
+        let flags = native_flags(vm, id);
         let app_json = visual::appearance(vm, id, appearances).unwrap_or_else(|| visual::blank(vm, id));
         indices.insert(id, rows.len());
         rows.push(DrawRow {
