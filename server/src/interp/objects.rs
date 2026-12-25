@@ -1743,10 +1743,10 @@ impl Vm {
         del_res
     }
 
-    /// True when calling `sym` (`"Del"` or `"New"`) on a placed `Kind::Turf` of type `ty`
-    /// is guaranteed to be a no-op with no user code, overrides, tracing, or profiling.
+    /// True when calling `sym` (`"Del"` or `"New"`) on a placed `Kind::Turf` or `Kind::Area`
+    /// of type `ty` is guaranteed to be a no-op with no user code, overrides, tracing, or profiling.
     #[inline]
-    fn is_noop_turf_lifecycle(&mut self, ty: NodeIndex, sym: Sym, pname: &'static str) -> bool {
+    pub(crate) fn is_noop_turf_lifecycle(&mut self, ty: NodeIndex, sym: Sym, pname: &'static str) -> bool {
         if self.has_type_flag(ty, tflags::IMAGE)
             || !self.overrides.is_empty()
             || trace_active()
