@@ -38,11 +38,20 @@ export interface DeskShell {
   close(): void;
 }
 
+export interface MapTab {
+  id: string;
+  name: string;
+  path: string;
+  dirty: boolean;
+  active: boolean;
+  fixed: boolean;
+}
+
 export interface MapSide {
-  name(): string;
-  path(): string;
+  maps(): MapTab[];
+  showMap(id: string): void;
+  closeMap(id: string): void;
   project(): string;
-  dirty(): boolean;
   lists: Record<Exclude<ListId, "console">, HTMLElement>;
   counts(): Record<Exclude<ListId, "console">, string>;
   onList(id: ListId | null): void;
@@ -62,6 +71,7 @@ export interface DeskBridge {
   saveLayout(change: Partial<Layout>): void;
   resetLayout(): void;
   attach(side: MapSide, signal: AbortSignal): void;
+  maps(): MapTab[];
   changed(): void;
   showList(id: ListId | null): void;
   openSprite(path: string): void;

@@ -1,9 +1,10 @@
 import type { Context } from "../context";
 import type { WorkbenchScript } from "../load-tools";
 import { LOCALE_NAMES, LOCALES, type Locale } from "../i18n";
-import { addMessages, api, el, field, host, input, run, select, t, withBridgeToken } from "../tools-host";
+import { addMessages, api, el, field, host, input, run, select, t, toast, withBridgeToken } from "../tools-host";
+import { DraftStore, tabStorage } from "../world/drafts";
 import type { Crop } from "../world/model";
-import type { DeskApp, DeskBridge, DeskShell, MapSide, ThemeMode } from "./app";
+import type { DeskApp, DeskBridge, DeskShell, MapSide, MapTab, ThemeMode } from "./app";
 import { icon } from "./icons";
 import { KEY_PRESETS, type KeyName, keyLabel, parseKeys } from "./keys";
 import { clampSize, defaultLayout, fitLayout, type Layout, LIMITS, type ListId, parseLayout } from "./layout";
@@ -39,8 +40,10 @@ export const desk = { open, field: styleField };
 function styleField(app: DeskApp): HTMLElement {
   const look = select([["default", t("dk_styleDefault")], ["flat", t("dk_styleFlat")]], api.desk ? "flat" : "default");
   look.onchange = () => run(async () => {
+    const maps = look.value === "flat" ? 0 : openMaps(api.desk?.maps());
     await app.setFlat(look.value === "flat");
     app.preference("style", look.value);
+    if (maps > 1) toast(t("dk_otherMapsKept"));
   });
   return field("dk_look", look);
 }
@@ -52,7 +55,9 @@ function open(app: DeskApp): DeskShell {
   const tabs = TabList.parse(app.preference("desk_tabs"));
   let side: MapSide | undefined;
   let mapLife: AbortController | undefined, mapSession = -1, mapCrop: Crop | undefined;
+  let mapWanted: { id: string; close?: boolean } | undefined;
   let consoleLife: AbortController | undefined;
+  let savedTabs = "";
   let shownLanguage = document.documentElement.lang;
 
   const project = el("button", "dk-project"), tabRow = el("div", "dk-tabs");
@@ -89,9 +94,11 @@ function open(app: DeskApp): DeskShell {
         draw();
       }, { once: true });
       if (mapCrop) next.openMap(mapCrop);
-      mapCrop = undefined;
+      else if (mapWanted) mapWanted.close ? next.closeMap(mapWanted.id) : next.showMap(mapWanted.id);
+      mapCrop = mapWanted = undefined;
       draw();
     },
+    maps: () => side?.maps() ?? storedMaps(),
     changed: drawMapState,
     showList,
     openSprite: (path) => activate(tabs.show("dmi", path)),
@@ -171,7 +178,23 @@ function open(app: DeskApp): DeskShell {
     drawTabs();
   }
 
+  function pick(tab: Tab) {
+    if (tab.map !== undefined) {
+      if (side) side.showMap(tab.map);
+      else mapWanted = { id: tab.map };
+    }
+    activate(tab);
+  }
+
   function closeTab(tab: Tab) {
+    if (tab.map !== undefined) {
+      if (side) side.closeMap(tab.map);
+      else {
+        mapWanted = { id: tab.map, close: true };
+        activate(tab);
+      }
+      return;
+    }
     const wasActive = tabs.active === tab;
     tabs.close(tab);
     rememberTabs();
@@ -180,7 +203,8 @@ function open(app: DeskApp): DeskShell {
   }
 
   function rememberTabs() {
-    app.preference("desk_tabs", String(tabs));
+    const next = String(tabs);
+    if (next !== savedTabs) app.preference("desk_tabs", savedTabs = next);
   }
 
   function openMap(crop?: Crop) {
@@ -255,22 +279,24 @@ function open(app: DeskApp): DeskShell {
   }
 
   function drawTabs() {
+    const maps = bridge.maps();
+    tabs.sync(maps.map((map) => map.id), maps.find((map) => map.active)?.id ?? "");
     tabRow.replaceChildren(...tabs.tabs.filter((tab) => app.canView(tabView(tab.kind).view)).map((tab) => {
-      const kind = KIND[tab.kind];
-      const name = tab.kind === "map" ? side?.name() ?? t(kind.label) : tab.path?.split("/").at(-1) ?? t(kind.label);
-      const pick = el("button", "dk-tab-name", icon(kind.icon, 14), el("span", "dk-cut", name));
-      pick.type = "button";
-      pick.setAttribute("role", "tab");
-      pick.setAttribute("aria-selected", String(tab === tabs.active));
-      pick.title = tab.kind === "map" ? side?.path() || name : tab.path ?? name;
-      pick.onclick = () => activate(tab);
-      const item = el("div", "dk-tab" + (tab === tabs.active ? " on" : ""), pick);
-      if (tab.kind === "map" && side?.dirty()) {
+      const kind = KIND[tab.kind], map = maps.find((item) => item.id === tab.map);
+      const name = map?.name || tab.path?.split("/").at(-1) || t(kind.label);
+      const button = el("button", "dk-tab-name", icon(kind.icon, 14), el("span", "dk-cut", name));
+      button.type = "button";
+      button.setAttribute("role", "tab");
+      button.setAttribute("aria-selected", String(tab === tabs.active));
+      button.title = map?.path || tab.path || name;
+      button.onclick = () => pick(tab);
+      const item = el("div", "dk-tab" + (tab === tabs.active ? " on" : ""), button);
+      if (map?.dirty) {
         const dot = el("span", "dk-dot");
         dot.title = t("dk_unsaved");
         item.append(dot);
       }
-      if (tab.kind !== "map") {
+      if (tab.kind !== "map" || (map && !map.fixed)) {
         const close = iconButton("close", "dk_closeTab", 12);
         close.onclick = () => closeTab(tab);
         item.append(close);
@@ -281,6 +307,7 @@ function open(app: DeskApp): DeskShell {
       return item;
     }));
     tabRow.querySelector(".on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    rememberTabs();
   }
 
   function drawStatusLists() {
@@ -409,6 +436,18 @@ function open(app: DeskApp): DeskShell {
   function key(name: KeyName) {
     return keyLabel(keys, name);
   }
+}
+
+// Before the editor is loaded its open maps are known from the last visit of this browser tab
+function storedMaps(): MapTab[] {
+  const drafts = new DraftStore(tabStorage()), { active, maps } = drafts.notes(), unsaved = drafts.ids();
+  return maps.map(({ id, path, title }) => ({
+    id, name: title || path?.split("/").at(-1) || "", path: path ?? "", dirty: unsaved.includes(id), active: id === active, fixed: false,
+  }));
+}
+
+function openMaps(maps: MapTab[] = []): number {
+  return maps.filter((map) => !map.fixed).length;
 }
 
 function group(label: string, items: MenuItem[]): MenuItem[] {
