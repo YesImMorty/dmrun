@@ -91,7 +91,7 @@ pub struct NativeView {
     verb_ids: HashMap<NativeVerb, u16>,
     /// Verb id and argument behind each number a list argument is advertised with.
     lists: Vec<(u16, usize)>,
-    pub(crate) answers: super::native_questions::Answers,
+    pub(super) answers: super::native_questions::Answers,
     pub(super) mob_verb_ids: Vec<u16>,
     pub(super) client_verb_ids: Vec<u16>,
     client_app_id: Option<u32>,
@@ -123,8 +123,12 @@ impl NativeView {
         self.wire.obj(wire)
     }
 
-    pub(super) fn reserve_wire_id(&mut self) -> u32 {
-        self.wire.reserve()
+    pub(super) fn pin_wire_id(&mut self, id: ObjId) -> u32 {
+        self.wire.pin(id)
+    }
+
+    pub(super) fn unpin_wire_id(&mut self, wire: u32) {
+        self.wire.unpin(wire);
     }
 
     pub(super) fn verb(&self, id: u16) -> Option<&NativeVerb> {

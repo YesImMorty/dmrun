@@ -2978,9 +2978,9 @@ fn a_typed_name_finds_the_only_thing_called_that() {
     assert_eq!((far[0], &far[5..]), (2, &[0; 4][..]));
     assert_eq!(q.vm.clients[&q.client].native.as_ref().unwrap().wire_object(u32::from_le_bytes(far[1..5].try_into().unwrap())), None);
     view(&mut q.vm, q.client, &q.rx);
-    assert_eq!(q.call("Jump To Mob", CLIENT, &[&argument(&far)]), "JUMP far mob");
-    // The same answer does not reach past a verb's own range.
+    // The answer does not reach past a verb's own range.
     assert_eq!(q.call("Examine", (2, me), &[&argument(&far)]), "");
+    assert_eq!(q.call("Jump To Mob", CLIENT, &[&argument(&far)]), "JUMP far mob");
 }
 
 #[test]
@@ -3000,6 +3000,69 @@ fn a_stale_menu_pick_is_refused() {
         view(&mut q.vm, q.client, &q.rx);
         assert!(matches!(q.name(0x123, &format!("red-door.{:#x}", 0x2000000 | door))[..5], [0, 0xff, 0xff, 0, 0]), "view {n}");
     }
+}
+
+#[test]
+fn a_late_verb_hits_the_asked_thing_or_nothing() {
+    let mut q = Questions::new();
+    let door = q.find("red door");
+    let old = q.name(2, "red-door");
+    let far = q.name(1, "far-mob");
+    let numbers = [&old, &far].map(|a| u32::from_le_bytes(a[1..5].try_into().unwrap()));
+    let place = q.vm.grid.get(&(55, 5, 1)).copied();
+    q.vm.relocate(door, place);
+    let near = q.vm.grid.get(&(21, 20, 1)).copied();
+    for n in 0..40 {
+        let new = create(&mut q.vm, "/obj/marker");
+        q.vm.set_var(&Value::Ref(new), "name", Value::str(&format!("new {n}"))).unwrap();
+        q.vm.relocate(new, near);
+        view(&mut q.vm, q.client, &q.rx);
+        assert!(!numbers.contains(&wire(&q.vm, q.client, new)), "view {n}");
+        if n % 2 == 0 { q.vm.relocate(new, place); }
+    }
+    assert_eq!(q.call("View Variables", CLIENT, &[&argument(&old)]), "VV red door");
+    assert_eq!(q.call("Jump To Mob", CLIENT, &[&argument(&far)]), "JUMP far mob");
+    // One answer is good for one verb.
+    assert_eq!(q.call("Jump To Mob", CLIENT, &[&argument(&far)]), "");
+    let again = q.name(1, "far-mob");
+    let mob = q.find("far mob");
+    q.vm.delete(mob).unwrap();
+    assert_eq!(q.call("Jump To Mob", CLIENT, &[&argument(&again)]), "");
+}
+
+#[test]
+fn an_old_answer_does_not_replace_what_the_client_sees() {
+    let mut q = Questions::new();
+    let door = q.find("red door");
+    let old = q.name(2, "red-door");
+    let number = u32::from_le_bytes(old[1..5].try_into().unwrap());
+    let place = q.vm.grid.get(&(55, 5, 1)).copied();
+    q.vm.relocate(door, place);
+    for _ in 0..64 { q.name(1, "Bob-Smith"); }
+    let near = q.vm.grid.get(&(21, 20, 1)).copied();
+    let mut seen = None;
+    for n in 0..40 {
+        let new = create(&mut q.vm, "/obj/marker");
+        q.vm.set_var(&Value::Ref(new), "name", Value::str(&format!("new {n}"))).unwrap();
+        q.vm.relocate(new, near);
+        view(&mut q.vm, q.client, &q.rx);
+        if wire(&q.vm, q.client, new) == number { seen = Some(format!("VV new {n}")); }
+    }
+    assert_eq!(q.call("View Variables", CLIENT, &[&argument(&old)]), seen.expect("the number is used again"));
+}
+
+#[test]
+fn a_list_answer_is_good_for_one_verb_and_not_for_long() {
+    let mut q = Questions::new();
+    let one = q.pick("Pick A", "one");
+    assert_eq!(q.call("Pick A", CLIENT, &[&argument(&one)]), "PICKA one");
+    assert_eq!(q.call("Pick A", CLIENT, &[&argument(&one)]), "");
+    let one = q.pick("Pick A", "one");
+    q.vm.time += 299.;
+    let two = q.pick("Pick A", "two");
+    q.vm.time += 2.;
+    assert_eq!(q.call("Pick A", CLIENT, &[&argument(&one)]), "");
+    assert_eq!(q.call("Pick A", CLIENT, &[&argument(&two)]), "PICKA two");
 }
 
 #[test]

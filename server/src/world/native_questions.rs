@@ -12,7 +12,9 @@ use crate::byond_ui::name_like;
 use crate::interp::*;
 use crate::value::*;
 
+/// A verb has at most 16 arguments and is sent before the next question, so older answers have been used.
 const REMEMBERED: usize = 64;
+const LASTS: f32 = 300.;
 const MAX_NAMES_LEN: usize = 16 << 20;
 
 const OBJECT: u8 = 1;
@@ -32,7 +34,7 @@ const NUM_TYPES: u32 = InputType::NUM.bits() | InputType::ANYTHING.bits();
 
 /// What the client was told lately, so the verb it sends next can name off-screen things and list entries.
 #[derive(Default)]
-pub(crate) struct Answers {
+pub(super) struct Answers {
     given: VecDeque<Given>,
     choices: u32,
 }
@@ -40,23 +42,33 @@ pub(crate) struct Answers {
 struct Given {
     kind: u8,
     id: u32,
+    /// Not a counted reference. Object ids are never reused, so a deleted object reads as gone.
     value: Value,
     list: Option<u16>,
+    at: f32,
+    spent: bool,
 }
 
 impl Answers {
-    pub(crate) fn values(&self) -> impl Iterator<Item = &Value> {
-        self.given.iter().map(|given| &given.value)
-    }
-
-    fn remember(&mut self, given: Given) {
-        if self.given.len() == REMEMBERED {
-            self.given.pop_front();
-        }
+    fn remember(&mut self, given: Given) -> Option<Given> {
+        let oldest = if self.given.len() == REMEMBERED { self.given.pop_front() } else { None };
         self.given.push_back(given);
+        oldest
     }
 
-    fn recall(&self, raw: &Json, list: Option<u16>) -> Option<&Value> {
+    fn recall(&self, raw: &Json, list: Option<u16>, now: f32) -> Option<&Value> {
+        let given = &self.given[self.find(raw, list)?];
+        (!given.spent && now - given.at <= LASTS).then_some(&given.value)
+    }
+
+    /// An answer is good for one verb.
+    pub(super) fn spend(&mut self, raw: &Json, list: Option<u16>) {
+        if let Some(at) = self.find(raw, list) {
+            self.given[at].spent = true;
+        }
+    }
+
+    fn find(&self, raw: &Json, list: Option<u16>) -> Option<usize> {
         let number = u32::try_from(raw["id"].as_u64()?).ok()?;
         let wanted = match raw["kind"].as_str()? {
             "ref" => OBJECT,
@@ -65,9 +77,8 @@ impl Answers {
             "turf_number" => TURF,
             _ => return None,
         };
-        self.given.iter().rev()
-            .find(|given| given.id == number && given.list == list && if given.kind == MOB { OBJECT } else { given.kind } == wanted)
-            .map(|given| &given.value)
+        self.given.iter()
+            .rposition(|given| given.id == number && given.list == list && if given.kind == MOB { OBJECT } else { given.kind } == wanted)
     }
 }
 
@@ -126,7 +137,7 @@ impl Vm {
             Some(Scope::Unsupported) => param.input_type.is_none_or(|t| t.bits() & types != 0),
             Some(_) => false,
         };
-        let given = self.clients.get(&client).and_then(|c| c.native.as_ref()).and_then(|n| n.answers.recall(raw, list))
+        let given = self.clients.get(&client).and_then(|c| c.native.as_ref()).and_then(|n| n.answers.recall(raw, list, self.time))
             .filter(|value| value.as_ref().is_none_or(|id| self.obj(id).is_some()));
         match raw["kind"].as_str()? {
             "null" => (accepts_null(param) || anything && matches!(scope, None | Some(Scope::Unsupported))).then_some(Value::Null),
@@ -281,18 +292,22 @@ impl Vm {
     fn give_answer(&mut self, client: ObjId, value: Value, list: Option<u16>) -> Option<(u16, Vec<u8>)> {
         let atom = value.as_ref().and_then(|id| Some((id, self.obj(id)?))).filter(|(_, o)| o.kind.is_atom());
         let at = atom.map(|(id, o)| (id, o.kind, o.xyz));
-        let (width, height) = (self.maxx, self.maxy);
+        let (width, height, now) = (self.maxx, self.maxy, self.time);
         let native = self.clients.get_mut(&client)?.native.as_mut()?;
         let (kind, id) = match at {
             Some((_, Kind::Turf, (x, y, z))) => (TURF, u32::try_from(((z - 1) * height + y - 1) * width + x - 1).ok()?),
             Some((id, Kind::Area, _)) => (AREA, id.0),
-            Some((id, kind, _)) => (if kind == Kind::Mob { MOB } else { OBJECT }, native.wire_id(id).unwrap_or_else(|| native.reserve_wire_id())),
+            Some((id, kind, _)) => (if kind == Kind::Mob { MOB } else { OBJECT }, native.pin_wire_id(id)),
             None => {
                 native.answers.choices = native.answers.choices.wrapping_add(1);
                 (CHOICE, native.answers.choices)
             }
         };
-        native.answers.remember(Given { kind, id, value, list });
+        if let Some(oldest) = native.answers.remember(Given { kind, id, value, list, at: now, spent: false }) {
+            if matches!(oldest.kind, OBJECT | MOB) {
+                native.unpin_wire_id(oldest.id);
+            }
+        }
         Some(answer(kind, id, 0))
     }
 

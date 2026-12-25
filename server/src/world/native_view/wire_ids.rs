@@ -20,6 +20,7 @@ pub(super) struct WireIds {
     serials: Vec<u16>,
     free: VecDeque<u32>,
     cooldown: VecDeque<(u64, u32)>,
+    pins: HashMap<u32, u32>,
     view_seq: u64,
 }
 
@@ -38,11 +39,22 @@ impl WireIds {
         wire
     }
 
-    /// A number for something the client does not have. It stays out of use for the usual cooldown.
-    pub(super) fn reserve(&mut self) -> u32 {
-        let wire = self.fresh();
-        self.cooldown.push_back((self.view_seq, wire));
+    /// The number an answer names `id` by. It goes to nothing else until `unpin`.
+    pub(super) fn pin(&mut self, id: ObjId) -> u32 {
+        let wire = self.get(id).unwrap_or_else(|| self.fresh());
+        *self.pins.entry(wire).or_default() += 1;
         wire
+    }
+
+    pub(super) fn unpin(&mut self, wire: u32) {
+        let Some(pins) = self.pins.get_mut(&wire) else { return };
+        *pins -= 1;
+        if *pins == 0 {
+            self.pins.remove(&wire);
+            if self.obj(wire).is_none() {
+                self.cooldown.push_back((self.view_seq, wire));
+            }
+        }
     }
 
     pub(super) fn get(&self, id: ObjId) -> Option<u32> {
@@ -75,7 +87,9 @@ impl WireIds {
             if !std::mem::take(used) {
                 if let Some(id) = self.objs[wire].take() {
                     self.by_obj.remove(&id);
-                    self.cooldown.push_back((seq, wire as u32));
+                    if !self.pins.contains_key(&(wire as u32)) {
+                        self.cooldown.push_back((seq, wire as u32));
+                    }
                 }
             }
         }
