@@ -1483,37 +1483,115 @@ fn steps_inside_the_buffer_send_no_grid_and_leaving_it_scrolls() {
 }
 
 #[test]
-fn the_ring_keeps_the_sight_rules_of_the_view() {
+fn hidden_tiles_reach_the_client_but_no_input_does() {
     let (_root, mut vm) = open_room(r#"
     for(var/yy in 18 to 22)
-        new /turf/wall(locate(23, yy, 1))
-    new /turf/wall(locate(16, 24, 1))
+        new /turf/wall(locate(22, yy, 1))
 "#);
-    let token = create(&mut vm, "/obj/token");
-    vm.relocate(token, Some(*vm.grid.get(&(16, 22, 1)).unwrap()));
-    vm.set_var(&Value::Ref(token), "invisibility", Value::Num(30.)).unwrap();
+    let place = |vm: &mut Vm, x| {
+        let token = create(vm, "/obj/token");
+        vm.relocate(token, Some(*vm.grid.get(&(x, 20, 1)).unwrap()));
+        token
+    };
+    let hidden = place(&mut vm, 23);
+    let unseen = place(&mut vm, 18);
+    vm.set_var(&Value::Ref(unseen), "invisibility", Value::Num(30.)).unwrap();
     let (client, rx) = connect(&mut vm, "sight");
     let mob = vm.client_mob(client).unwrap();
     let frames = view(&mut vm, client, &rx);
     let mut grid = CachedGrid::default();
     grid.apply(&frames);
-    assert_eq!(grid.turf(27, 20), Some(0));
-    assert_ne!(grid.turf(23, 20), Some(0));
-    assert_ne!(grid.turf(11, 20), Some(0));
-    assert_seen_as_by_a_wider_view(&mut vm, client, &grid);
-    assert!(!positioned_ids(&frames).contains(&on_wire(&vm, client, token)));
+    assert!(grid.cells.iter().all(|&turf| turf != 0));
+    let ids = positioned_ids(&frames);
+    assert!(ids.contains(&on_wire(&vm, client, hidden)) && !ids.contains(&on_wire(&vm, client, unseen)));
+    assert!(!vm.clients[&client].view_contains(hidden));
+    assert!(!vm.clients[&client].view_contains(*vm.grid.get(&(23, 20, 1)).unwrap()));
+    assert_eq!(native_click(&mut vm, client, hidden, (23, 20)), 0.);
 
-    // A step inside the buffer that changes what is seen sends a patch, not the grid.
+    // What the mob sees changes, the grid does not.
     step(&mut vm, mob, 0, 1);
-    let frames = view(&mut vm, client, &rx);
-    assert_eq!(kinds(&frames), [241]);
-    grid.apply(&frames);
-    assert_seen_as_by_a_wider_view(&mut vm, client, &grid);
+    assert!(kinds(&view(&mut vm, client, &rx)).is_empty());
 
-    vm.set_var(&Value::Ref(mob), "see_invisible", Value::Num(30.)).unwrap();
+    vm.set_var(&Value::Ref(mob), "sight", Value::Num(28.)).unwrap();
     let frames = view(&mut vm, client, &rx);
-    assert!(positioned_ids(&frames).contains(&on_wire(&vm, client, token)));
-    assert!(!vm.clients[&client].view_contains(token));
+    assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<_>>(), [T_MOB_POSITION]);
+    assert_eq!(frames[0].1[..2], [0x21, 28]);
+    assert!(vm.clients[&client].view_contains(hidden));
+
+    // Going pure BLIND (EyeSight::None) clears hidden turfs and movables while sending sight=BLIND.
+    vm.set_var(&Value::Ref(mob), "sight", Value::Num(1.)).unwrap();
+    let blind_frames = view(&mut vm, client, &rx);
+    let mob_frame = blind_frames.iter().find(|f| f.0 == T_MOB_POSITION).unwrap();
+    assert_eq!(mob_frame.1[..2], [0x21, 1]);
+    grid.apply(&blind_frames);
+    assert!(grid.cells.iter().all(|&turf| turf == 0));
+    assert!(!vm.clients[&client].view_contains(hidden));
+    assert!(vm.clients[&client].native.as_ref().unwrap().movables.is_empty());
+}
+
+#[test]
+fn blind_mob_streams_zero_hidden_turfs_or_movables_even_in_default_mode() {
+    let (_root, mut vm) = open_room(r#"
+    for(var/yy in 18 to 22)
+        new /turf/wall(locate(22, yy, 1))
+"#);
+    let hidden = create(&mut vm, "/obj/token");
+    vm.relocate(hidden, Some(*vm.grid.get(&(23, 20, 1)).unwrap()));
+    let (client, rx) = connect(&mut vm, "blind");
+    let mob = vm.client_mob(client).unwrap();
+    vm.set_var(&Value::Ref(mob), "sight", Value::Num(1.)).unwrap();
+    vm.send_native_view_with_strict_los(client, &mut HashMap::default(), false);
+    let frames: Vec<_> = rx.try_iter().filter_map(|p| match p {
+        WsPayload::Native(kind, body) => Some((kind, body)),
+        _ => None,
+    }).collect();
+    let mut grid = CachedGrid::default();
+    grid.apply(&frames);
+    assert!(grid.cells.iter().all(|&turf| turf == 0), "blind client must receive no hidden turfs");
+    assert!(positioned_ids(&frames).is_empty(), "blind client must receive no hidden movables");
+    assert!(!vm.clients[&client].view_contains(hidden));
+}
+
+#[test]
+fn strict_los_mode_prefetches_outer_turfs_without_leaking_wall_occluded_movables() {
+    let (_root, mut vm) = open_room(r#"
+    for(var/yy in 17 to 23)
+        new /turf/wall(locate(22, yy, 1))
+"#);
+    let place = |vm: &mut Vm, kind: &str, x, y| {
+        let id = create(vm, kind);
+        vm.relocate(id, Some(*vm.grid.get(&(x, y, 1)).unwrap()));
+        id
+    };
+    let hidden_obj = place(&mut vm, "/obj/token", 23, 20);
+    let hidden_mob = place(&mut vm, "/mob", 23, 21);
+    let visible_obj = place(&mut vm, "/obj/token", 19, 20);
+    let (client, rx) = connect(&mut vm, "strict");
+    let mob = vm.client_mob(client).unwrap();
+    let send_strict = |vm: &mut Vm| {
+        vm.send_native_view_with_strict_los(client, &mut HashMap::default(), true);
+        rx.try_iter().filter_map(|p| match p {
+            WsPayload::Native(kind, body) => Some((kind, body)),
+            _ => None,
+        }).collect::<Vec<_>>()
+    };
+
+    let frames = send_strict(&mut vm);
+    let mut grid = CachedGrid::default();
+    grid.apply(&frames);
+    // Outer buffer turfs are prefetched (0 blank tiles while scrolling).
+    assert!(grid.cells.iter().all(|&turf| turf != 0));
+    let ids = positioned_ids(&frames);
+    assert!(ids.contains(&on_wire(&vm, client, visible_obj)));
+    assert!(!ids.contains(&on_wire(&vm, client, hidden_obj)), "wall-occluded obj leaked in strict mode");
+    assert!(!ids.contains(&on_wire(&vm, client, hidden_mob)), "wall-occluded mob leaked in strict mode");
+
+    // SEE_MOBS (4) reveals mobs behind walls in strict mode while keeping occluded objs hidden.
+    vm.set_var(&Value::Ref(mob), "sight", Value::Num(4.)).unwrap();
+    let frames = send_strict(&mut vm);
+    let ids = positioned_ids(&frames);
+    assert!(ids.contains(&on_wire(&vm, client, hidden_mob)));
+    assert!(!ids.contains(&on_wire(&vm, client, hidden_obj)));
 }
 
 #[test]
@@ -1565,7 +1643,7 @@ fn multi_tile_movable_anchored_in_ring_is_not_duplicated_by_margin() {
     let mut map = vm.client_map(client).unwrap();
     let in_view = map.atoms.len();
     assert!(map.atoms.contains(&wide));
-    vm.client_map_margin(client, [(11, 29), (11, 29)], (5, 5), &mut map.atoms);
+    vm.client_map_margin(client, [(11, 29), (11, 29)], (5, 5), false, &mut map.atoms);
     assert_eq!(map.atoms.iter().filter(|&&id| id == wide).count(), 1);
     assert!(!map.atoms[in_view..].contains(&wide));
 
@@ -1575,27 +1653,71 @@ fn multi_tile_movable_anchored_in_ring_is_not_duplicated_by_margin() {
     assert!(vm.clients[&client].view_contains(wide));
 }
 
-// Inside the view a cell is drawn when its turf is clickable; in the ring, when a view reaching the buffer edge would include it.
-fn assert_seen_as_by_a_wider_view(vm: &mut Vm, client: ObjId, grid: &CachedGrid) {
-    let (cx, cy, _) = vm.coords(vm.client_mob(client).unwrap()).unwrap();
-    let [x0, y0] = [grid.origin[0], grid.origin[1]].map(|v| i32::from(v) + 1);
-    let side = i32::from(CachedGrid::SIDE);
-    let [wx, wy] = [(cx - x0).max(x0 + side - 1 - cx), (cy - y0).max(y0 + side - 1 - cy)];
-    vm.set_var(&Value::Ref(client), "view", Value::str(&format!("{}x{}", 2 * wx + 1, 2 * wy + 1))).unwrap();
-    let wide: crate::fast::HashSet<ObjId> = vm.client_map(client).unwrap().atoms.into_iter().collect();
-    vm.set_var(&Value::Ref(client), "view", Value::Num(3.)).unwrap();
-    for y in y0..y0 + side {
-        for x in x0..x0 + side {
-            let turf = *vm.grid.get(&(x, y, 1)).unwrap();
-            let drawn = grid.turf(x as u16, y as u16).unwrap() != 0;
-            let expected = if (x - cx).abs() <= 3 && (y - cy).abs() <= 3 {
-                vm.clients[&client].view_contains(turf)
-            } else {
-                wide.contains(&turf)
-            };
-            assert_eq!(drawn, expected, "turf {x},{y}");
-        }
-    }
+#[test]
+fn luminosity_above_six_preserves_full_extended_byte_and_compact_flags() {
+    let (_root, mut vm) = room();
+    let (client, rx) = connect(&mut vm, "lumtest");
+    let lamp = create(&mut vm, "/obj/token");
+    vm.relocate(lamp, Some(*vm.grid.get(&(2, 1, 1)).unwrap()));
+    vm.set_var(&Value::Ref(lamp), "name", Value::str("bright_lamp")).unwrap();
+    vm.set_var(&Value::Ref(lamp), "luminosity", Value::Num(10.)).unwrap();
+    vm.set_var(&Value::Ref(lamp), "opacity", Value::Num(1.)).unwrap();
+    vm.set_var(&Value::Ref(lamp), "density", Value::Num(1.)).unwrap();
+
+    let parse_flags_and_lum = |body: &[u8]| -> Option<(String, u8, u8)> {
+        let mut s = &body[4..];
+        let name_end = s.iter().position(|&b| b == 0)?;
+        let name = String::from_utf8_lossy(&s[..name_end]).into_owned();
+        s = &s[name_end + 2 + 4..]; // NUL + desc NUL + icon slot
+        let state_end = s.iter().position(|&b| b == 0)?;
+        s = &s[state_end + 1..];
+        let init_end = s.iter().position(|&b| b == 0)?;
+        s = &s[init_end + 1..];
+        let mt_end = s.iter().position(|&b| b == 0)?;
+        s = &s[mt_end + 1 + 8..]; // maptext + w/h/x/y
+        let flags = s[1];
+        s = &s[12..]; // dir, flags, fixed0..2, [0,0], [1,255,255,0,0]
+        let verbs = usize::from(u16::from_le_bytes(s[..2].try_into().ok()?));
+        s = &s[2 + verbs * 2..];
+        let ov = usize::from(u16::from_le_bytes(s[..2].try_into().ok()?));
+        s = &s[2 + ov * 4..];
+        let uv = usize::from(u16::from_le_bytes(s[..2].try_into().ok()?));
+        s = &s[2 + uv * 4 + 4..]; // underlays + layer f32
+        let sl_end = s.iter().position(|&b| b == 0)?;
+        s = &s[sl_end + 1..];
+        let ext = if s[0] & 0x80 != 0 {
+            let v = u32::from_le_bytes(s[..4].try_into().ok()?);
+            s = &s[4..];
+            v
+        } else {
+            let v = u32::from(s[0]);
+            s = &s[1..];
+            v
+        };
+        let lum = if ext & 2 != 0 { s[0] } else { 0 };
+        Some((name, flags, lum))
+    };
+
+    let frames = view(&mut vm, client, &rx);
+    let (_, flags, lum) = frames.iter()
+        .filter(|(k, _)| *k == T_APPEARANCE)
+        .filter_map(|(_, b)| parse_flags_and_lum(b))
+        .find(|(n, _, _)| n == "bright_lamp")
+        .expect("bright_lamp appearance");
+    // 3-bit compact luminosity clamped to 7 (0x38) | drawn (0x04) | dense (0x02) | opaque (0x01) = 0x3f.
+    assert_eq!(flags, (7 << 3) | 4 | 2 | 1);
+    assert_eq!(lum, 10, "extended luminosity must not be truncated to compact 3-bit range");
+
+    // Changing luminosity from 10 to 15 (same compact flags 0x3f) must still emit a new appearance.
+    vm.set_var(&Value::Ref(lamp), "luminosity", Value::Num(15.)).unwrap();
+    let frames = view(&mut vm, client, &rx);
+    let (_, flags2, lum2) = frames.iter()
+        .filter(|(k, _)| *k == T_APPEARANCE)
+        .filter_map(|(_, b)| parse_flags_and_lum(b))
+        .find(|(n, _, _)| n == "bright_lamp")
+        .expect("updated bright_lamp appearance");
+    assert_eq!(flags2, (7 << 3) | 4 | 2 | 1);
+    assert_eq!(lum2, 15);
 }
 
 fn open_room(extra: &str) -> (tempfile::TempDir, Vm) {
