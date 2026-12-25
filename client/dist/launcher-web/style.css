@@ -3440,6 +3440,16 @@ button.dm-lbar-ver:hover {
   text-overflow: ellipsis;
 }
 
+.dm-settings-search {
+  flex: none;
+  padding: 8px 12px 0;
+  background: var(--bg-2);
+}
+
+.dm-settings-search input::placeholder {
+  color: var(--faint);
+}
+
 .dm-settings-nav {
   flex: none;
   display: flex;
@@ -3496,6 +3506,7 @@ button.dm-lbar-ver:hover {
 }
 
 .dm-settings-card[hidden],
+.dm-settings-miss,
 .dm-dev-only[hidden],
 .dm-settings-nav button[hidden] {
   display: none !important;
@@ -4085,6 +4096,10 @@ button.dm-lbar-ver:hover {
   width: 22px;
   height: 22px;
   flex: none;
+}
+
+@media (pointer: coarse) {
+  .dm-settings-search input { font-size: 16px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

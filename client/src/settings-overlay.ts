@@ -149,6 +149,8 @@ const COPY = {
     subtitleWeb: '主题、语言、目录镜像与社区 SSO',
     close: '关闭设置',
     closeNotice: '关闭提示',
+    search: '搜索设置',
+    searchEmpty: '没有匹配的设置',
     tabAll: '全部',
     tabGeneral: '常规',
     tabDisplay: '画面',
@@ -341,6 +343,8 @@ const COPY = {
     subtitleWeb: 'Theme, language, hub mirrors & SSO',
     close: 'Close settings',
     closeNotice: 'Dismiss notification',
+    search: 'Search settings',
+    searchEmpty: 'No matching settings',
     tabAll: 'All',
     tabGeneral: 'General',
     tabDisplay: 'Display',
@@ -533,6 +537,8 @@ const COPY = {
     subtitleWeb: '主題、語言、目錄鏡像與社群 SSO',
     close: '關閉設定',
     closeNotice: '關閉提示',
+    search: '搜尋設定',
+    searchEmpty: '沒有符合的設定',
     tabAll: '全部',
     tabGeneral: '一般',
     tabDisplay: '畫面',
@@ -725,6 +731,8 @@ const COPY = {
     subtitleWeb: 'テーマ・言語・ディレクトリミラー・SSO',
     close: '設定を閉じる',
     closeNotice: '通知を閉じる',
+    search: '設定を検索',
+    searchEmpty: '一致する設定がありません',
     tabAll: 'すべて',
     tabGeneral: '一般',
     tabDisplay: 'グラフィック',
@@ -917,6 +925,8 @@ const COPY = {
     subtitleWeb: '테마, 언어, 디렉터리 미러 및 커뮤니티 SSO',
     close: '설정 닫기',
     closeNotice: '알림 닫기',
+    search: '설정 검색',
+    searchEmpty: '일치하는 설정 없음',
     tabAll: '전체',
     tabGeneral: '일반',
     tabDisplay: '그래픽',
@@ -1109,6 +1119,8 @@ const COPY = {
     subtitleWeb: 'Тема, язык, зеркала каталога и SSO',
     close: 'Закрыть настройки',
     closeNotice: 'Скрыть уведомление',
+    search: 'Поиск настроек',
+    searchEmpty: 'Подходящих настроек нет',
     tabAll: 'Все',
     tabGeneral: 'Общие',
     tabDisplay: 'Графика',
@@ -1301,6 +1313,8 @@ const COPY = {
     subtitleWeb: 'Tema, idioma, espejos de directorio y SSO',
     close: 'Cerrar ajustes',
     closeNotice: 'Cerrar aviso',
+    search: 'Buscar ajustes',
+    searchEmpty: 'No hay ajustes que coincidan',
     tabAll: 'Todo',
     tabGeneral: 'General',
     tabDisplay: 'Pantalla',
@@ -1644,6 +1658,7 @@ export class SettingsOverlay {
   readonly root: HTMLDivElement;
   private readonly drawer: HTMLElement;
   private readonly bodyEl: HTMLElement;
+  private readonly searchEl: HTMLInputElement;
   private readonly tooltipEl: HTMLDivElement;
   private readonly toastEl: HTMLDivElement;
   private readonly toastTextEl: HTMLSpanElement;
@@ -1718,6 +1733,22 @@ export class SettingsOverlay {
 
     this.bodyEl = this.doc.createElement('div');
     this.bodyEl.className = 'dm-settings-body';
+
+    this.searchEl = this.el('input', 'dm-setting-input');
+    this.searchEl.id = 'dm-settings-search';
+    this.searchEl.type = 'search';
+    this.searchEl.autocomplete = 'off';
+    this.searchEl.spellcheck = false;
+    this.searchEl.addEventListener('input', () => {
+      if (!this.searchEl.value.trim()) this.render({ resetScroll: true });
+      else {
+        this.bodyEl.scrollTop = 0;
+        this.applySearch();
+      }
+    });
+    const searchRow = this.el('div', 'dm-settings-search');
+    searchRow.append(this.searchEl);
+    this.drawer.append(searchRow);
 
     this.tooltipEl = this.el('div', 'dm-settings-tooltip');
     this.tooltipEl.setAttribute('role', 'tooltip');
@@ -1818,7 +1849,11 @@ export class SettingsOverlay {
         if (this.doc.querySelector('.dm-cselect-menu')) return;
         e.preventDefault();
         e.stopImmediatePropagation();
-        if (!e.repeat) this.close();
+        if (e.repeat) return;
+        if (!this.searchEl.value) return this.close();
+        this.searchEl.value = '';
+        this.render({ resetScroll: true });
+        this.searchEl.focus({ preventScroll: true });
       }
     }, { capture: true, signal: this.listeners.signal });
 
@@ -1914,6 +1949,7 @@ export class SettingsOverlay {
   open(section?: SettingsSectionFilter): void {
     const prevFilter = this.filter;
     if (section) {
+      this.searchEl.value = '';
       this.filter = section === 'telemetry' && !this.webGame && !this.state.developerMode ? 'all' : section;
     }
     const wasOpen = this.openState;
@@ -1936,6 +1972,7 @@ export class SettingsOverlay {
     if (!this.openState) return;
     this.openState = false;
     this.addingSso = false;
+    this.searchEl.value = '';
     this.hideTooltip();
     // Language and theme updates can rebuild the trigger while the drawer is open.
     const previous = this.returnFocus;
@@ -2257,7 +2294,11 @@ export class SettingsOverlay {
         ? 'titleDev'
         : 'title';
 
-    this.drawer.replaceChildren();
+    // Taking the search field out would drop its focus, caret and IME composition
+    const searchRow = this.searchEl.parentElement!;
+    for (const child of [...this.drawer.children]) if (child !== searchRow) child.remove();
+    this.searchEl.placeholder = this.t('search');
+    this.searchEl.setAttribute('aria-label', this.t('search'));
     this.drawer.setAttribute('aria-label', this.t(headerTitleKey));
 
     // Header
@@ -2333,7 +2374,7 @@ export class SettingsOverlay {
     closeBtn.addEventListener('click', () => this.close());
     headActions.append(closeBtn);
     head.append(titleWrap, headActions);
-    this.drawer.append(head);
+    searchRow.before(head);
 
     // Quick section filter tabs
     const nav = this.el('nav', 'dm-settings-nav');
@@ -2365,8 +2406,9 @@ export class SettingsOverlay {
         btn.setAttribute('aria-hidden', 'true');
       }
       btn.addEventListener('click', () => {
-        const changed = this.filter !== id;
+        const changed = this.filter !== id || this.searchEl.value !== '';
         this.filter = id;
+        this.searchEl.value = '';
         this.render({ resetScroll: changed });
       });
       nav.append(btn);
@@ -2446,6 +2488,7 @@ export class SettingsOverlay {
     }
     if (!this.webGame) this.bodyEl.append(this.buildSsoCard(), this.buildMirrorsCard());
     this.drawer.append(this.bodyEl);
+    this.applySearch();
     this.bodyEl.scrollTop = prevScrollTop;
 
     if (focusTarget) {
@@ -2466,6 +2509,43 @@ export class SettingsOverlay {
     }
 
     if (this.telemetry) this.updateTelemetryDom();
+  }
+
+  private applySearch(): void {
+    const words = this.searchEl.value.toLowerCase().split(/\s+/).filter(Boolean);
+    // Rows owned by the game page outlive a rebuild
+    for (const row of this.bodyEl.querySelectorAll('.dm-settings-miss')) row.classList.remove('dm-settings-miss');
+    if (!words.length) return;
+    for (const tab of this.drawer.querySelectorAll('[data-settings-tab]')) tab.setAttribute('aria-pressed', 'false');
+    this.bodyEl.querySelector('.dm-settings-none')?.remove();
+    let found = false;
+    for (const card of this.bodyEl.querySelectorAll<HTMLElement>('[data-section]')) {
+      const title = card.querySelector('.dm-settings-card-title')!;
+      let shown = false;
+      for (const row of card.children as HTMLCollectionOf<HTMLElement>) {
+        if (row === title) continue;
+        const text = this.searchText(title, row);
+        const match = words.every(word => text.includes(word));
+        row.classList.toggle('dm-settings-miss', !match);
+        shown ||= match && !row.hidden;
+      }
+      if (shown) card.querySelector('.dm-form-grid')?.classList.remove('dm-settings-miss');
+      card.hidden = !shown || (card.dataset.section === 'telemetry' && !this.webGame && !this.state.developerMode);
+      found ||= !card.hidden;
+    }
+    if (found) return;
+    const none = this.el('p', 'dm-empty-note dm-settings-none', this.t('searchEmpty'));
+    none.setAttribute('role', 'status');
+    this.bodyEl.append(none);
+  }
+
+  private searchText(title: Element, row: HTMLElement): string {
+    const parts = [title.textContent, row.dataset.search];
+    if (!row.matches('.dm-updater-notes')) parts.push(row.textContent);
+    for (const node of [row, ...row.querySelectorAll<HTMLElement>('[data-tooltip], [title]')]) {
+      parts.push(node.dataset.tooltip, node.title);
+    }
+    return parts.join('\n').toLowerCase();
   }
 
   private buildAppearanceCard(): HTMLElement {
@@ -2521,6 +2601,7 @@ export class SettingsOverlay {
     // Language (7-language picker)
     const langRow = this.attachTooltip(this.el('label', 'dm-setting-row'), this.t('tipLanguage'));
     langRow.append(this.el('span', '', this.t('language')));
+    langRow.dataset.search = Object.values(COPY).map(copy => copy.language).join(' ');
     const langSel = this.el('select', 'dm-setting-select');
     langSel.id = 'dm-opt-locale';
     for (const optInfo of SUPPORTED_LOCALES) {
@@ -3300,6 +3381,7 @@ export class SettingsOverlay {
     if (!this.updaterCardEl) return;
     this.updaterCardEl.hidden = !this.showSection('update');
     this.populateUpdaterCard(this.updaterCardEl);
+    this.applySearch();
   }
 
   private populateUpdaterCard(card: HTMLElement): void {

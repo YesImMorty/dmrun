@@ -278,7 +278,22 @@ async function checkChat(page) {
   assert.ok((await chat.inputValue()).startsWith('compose'));
   assert.equal(await page.locator('#walk-toggle').getAttribute('aria-pressed'), 'false');
   await chat.fill('');
+  await checkSettingsSearch(page);
   await page.locator('#view').focus();
+}
+
+async function checkSettingsSearch(page) {
+  await page.keyboard.press('Control+,');
+  const search = page.locator('#dm-settings-search');
+  await search.click();
+  await page.keyboard.type('wasd ');
+  await page.keyboard.press('ArrowLeft');
+  assert.equal(await search.inputValue(), 'wasd ');
+  await page.keyboard.press('Escape');
+  assert.equal(await search.inputValue(), '');
+  assert.ok(await search.evaluate(e => e === document.activeElement));
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('#dm-settings-overlay.open').count(), 0);
 }
 
 // Focus a real nested browsing context while keys are physically held.

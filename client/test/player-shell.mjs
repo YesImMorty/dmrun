@@ -1116,6 +1116,21 @@ test('Web in-game settings open the shared drawer and persist gameplay and graph
   aa.dispatchEvent(new window.Event('change'));
   assert.equal(shell.playerSettings().quality.antiAliasing, 'xbr-lite');
   assert.ok(overlay.contains(get('renderer-pref')));
+
+  // Rows of the page are moved into the drawer, not rebuilt with it.
+  const search = get('dm-settings-search');
+  const type = value => {
+    search.value = value;
+    search.dispatchEvent(new window.Event('input'));
+  };
+  const listed = id => !get(id).closest('.dm-settings-miss, [hidden]');
+  type('webgpu');
+  assert.ok(listed('renderer-pref'));
+  assert.equal(listed('dm-opt-aa'), false);
+  assert.equal(listed('quality-giQuality'), false);
+  type('');
+  assert.ok(listed('quality-giQuality'));
+  assert.ok(listed('dm-opt-aa'));
   get('dm-settings-close').click();
   assert.equal(overlay.classList.contains('open'), false);
 });
