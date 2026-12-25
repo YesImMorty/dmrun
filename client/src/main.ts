@@ -74,7 +74,7 @@ import {
   autologin, computerId, connection, enterReplay, focusGameControl, login, mapDisplaySize, nameRefused, nameToken,
   onLocaleChange, onPlayerSettingsChange, pendingRejoin, playerSettings, reconnectGame, rendererPreference, reloadClient,
   replacedElsewhere, resolveLoopbackAutoconnect, revealDockedPanel, saveNameToken, serverRebooting, setGameInputMode,
-  setLocale, showInitialStatusPanel, gameSettingsOpen, setPerformanceSample, setPlayerMetrics, setSummaryReader, setSkinSidebarWidth, text, trackWorldEntry,
+  setLocale, showInitialStatusPanel, gameSettingsOpen, setPerformanceSample, setPlayerMetrics, setControlsReader, setSummaryReader, setSkinSidebarWidth, text, trackWorldEntry,
   whenWorldOpens, type CanvasFallbackReason, type Locale, type PlayerSettings, type RendererPreference,
 } from './shell.js';
 import { $ } from './dom.js';
@@ -1053,6 +1053,10 @@ class Game extends InGameShellController {
     this.updateCenterWindowsButton();
     this.updateFramelessActions();
     this.bindInput();
+    setControlsReader(() => ({
+      macros: this.macros,
+      popup: this.bridge || !this.popupMenusEnabled ? 'off' : skinFlag(this.skinWinget('map', 'right-click'), false) ? 'shift' : 'click',
+    }));
     setSummaryReader(() => ({
       renderer: this.canvas.dataset.renderer,
       requested: this.gpuMode,

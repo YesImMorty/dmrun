@@ -10,6 +10,7 @@ import { serverPath } from './server-path.js';
 import type { RebootMsg, ServerMsg } from './protocol.js';
 import { $, guardShellInput } from './dom.js';
 import { compositionGuard, isCompositionKey } from './input.js';
+import { directionCommand, skinCommandLines, type ActiveMacro } from './skin.js';
 import { loadMixerSettings, saveMixerSettings, type BackgroundAudio, type MixerSettings } from './sound.js';
 import type { PerformanceSample } from './game-feel.js';
 import type { GpuInfo, WebGPUStatus } from './gpu-info.js';
@@ -152,24 +153,16 @@ const BASE_STRINGS = {
     diagnosticCancel: "取消",
     diagnosticCopied: "已复制。可自行粘贴到反馈中。",
     diagnosticManual: "无法自动复制。请用系统复制菜单或 Ctrl+C（Mac 上为 ⌘C）。",
-    controlsWorldNote: "以下是常见 SS13 键位，实际操作以服务器和个人键位设置为准。",
     controlsMove: "移动",
     holdWalk: "按住 Alt 行走，或点击侧栏 Alt 保持，再点一次或离开地图即松开。具体动作由游戏决定。",
-    controlsExamine: "查看物体",
-    controlsPull: "拉动",
-    controlsTile: "查看地块",
     controlsDrag: "拖放",
-    controlsSwap: "切换手",
-    controlsDrop: "丢下物品",
-    controlsThrow: "切换投掷模式",
     controlsPopup: "对象菜单",
-    controlsPopupKeys: "经典模式用右键。战斗模式用 Shift + 右键，单按右键执行次要动作。",
-    controlsMenu: "游戏菜单",
-    controlsChat: "聊天 / 切换热键模式",
-    controlsSidebar: "折叠或展开侧栏",
-    controlsQuality: "设置 → 画面 → 画质",
-    controlsLeftClick: "左键",
     controlsLeftDrag: "按住左键拖动",
+    controlsRightClick: "右键",
+    controlsClient: "客户端按键",
+    controlsGame: "此游戏的按键",
+    controlsGameOwn: "此游戏自行处理键盘输入，因此无法在这里列出按键",
+    controlsRelease: "松开时",
     volumePercent: "{value}%",
     renderer: "渲染器",
     rendererAuto: "自动",
@@ -553,24 +546,16 @@ const BASE_STRINGS = {
     diagnosticCancel: "Cancel",
     diagnosticCopied: "Copied. You can paste it into your feedback.",
     diagnosticManual: "Automatic copy unavailable. Use the system Copy menu, Ctrl+C or ⌘C.",
-    controlsWorldNote: "These are common SS13 bindings. Your world and personal keybind settings may differ.",
     controlsMove: "Move",
     holdWalk: "Hold Alt to walk. Click Alt in the sidebar to hold it until the next click or focus change. The game controls its action.",
-    controlsExamine: "Examine",
-    controlsPull: "Pull",
-    controlsTile: "Inspect tile",
     controlsDrag: "Drag and drop",
-    controlsSwap: "Swap hands",
-    controlsDrop: "Drop held item",
-    controlsThrow: "Toggle throw mode",
     controlsPopup: "Object menu",
-    controlsPopupKeys: "Right-click in classic mode. In combat mode, Shift + right-click opens the menu and right-click uses the secondary action.",
-    controlsMenu: "Game menu",
-    controlsChat: "Chat / toggle hotkey mode",
-    controlsSidebar: "Collapse or expand sidebar",
-    controlsQuality: "Settings → Display → Visual quality",
-    controlsLeftClick: "Left click",
     controlsLeftDrag: "Hold left button and drag",
+    controlsRightClick: "Right click",
+    controlsClient: "Keys of the client",
+    controlsGame: "Keys of this game",
+    controlsGameOwn: "This game handles the keyboard itself, so its keys cannot be listed here",
+    controlsRelease: "on release",
     volumePercent: "{value}%",
     renderer: "Renderer",
     rendererAuto: "Auto",
@@ -954,24 +939,16 @@ const BASE_STRINGS = {
     diagnosticCancel: "取消",
     diagnosticCopied: "已複製，可自行貼到意見回饋。",
     diagnosticManual: "無法自動複製。請使用系統複製選單或 Ctrl+C（Mac 為 ⌘C）。",
-    controlsWorldNote: '以下為常見 SS13 鍵位，實際操作以伺服器與個人鍵位設定為準。',
     controlsMove: '移動',
     holdWalk: "按住 Alt 行走，或點擊側欄 Alt 保持，再點一次或離開地圖即鬆開。實際動作由遊戲決定。",
-    controlsExamine: '查看物體',
-    controlsPull: '拉動',
-    controlsTile: '查看地塊',
     controlsDrag: '拖放',
-    controlsSwap: '切換手',
-    controlsDrop: '丟下物品',
-    controlsThrow: '切換投擲模式',
     controlsPopup: '物件選單',
-    controlsPopupKeys: '經典模式用右鍵。戰鬥模式用 Shift + 右鍵，單按右鍵執行次要動作。',
-    controlsMenu: '遊戲選單',
-    controlsChat: '聊天 / 切換熱鍵模式',
-    controlsSidebar: '摺疊或展開側欄',
-    controlsQuality: '設定 → 畫面 → 畫質',
-    controlsLeftClick: '左鍵',
     controlsLeftDrag: '按住左鍵拖曳',
+    controlsRightClick: '右鍵',
+    controlsClient: '用戶端按鍵',
+    controlsGame: '此遊戲的按鍵',
+    controlsGameOwn: '此遊戲自行處理鍵盤輸入，因此無法在這裡列出按鍵',
+    controlsRelease: '放開時',
     volumePercent: '{value}%',
     renderer: '算繪器',
     rendererAuto: '自動',
@@ -1355,24 +1332,16 @@ const BASE_STRINGS = {
     diagnosticCancel: "キャンセル",
     diagnosticCopied: "コピーしました。報告に貼り付けられます。",
     diagnosticManual: "自動コピーができません。端末のコピー操作、Ctrl+C または ⌘C をお使いください。",
-    controlsWorldNote: '一般的な SS13 の操作です。サーバーや個人設定により異なる場合があります。',
     controlsMove: '移動',
     holdWalk: "Alt を押しながら歩きます。サイドバーの Alt は再度クリックするかフォーカスを外すまで押したままになります。動作はゲームによって異なります。",
-    controlsExamine: '調べる',
-    controlsPull: '引く',
-    controlsTile: 'タイルを確認',
     controlsDrag: 'ドラッグ＆ドロップ',
-    controlsSwap: '手を切り替え',
-    controlsDrop: 'アイテムを落とす',
-    controlsThrow: '投擲モード切替',
     controlsPopup: 'オブジェクトメニュー',
-    controlsPopupKeys: 'クラシックは右クリック。コンバットでは Shift+右クリックでメニュー、右クリックで副動作。',
-    controlsMenu: 'ゲームメニュー',
-    controlsChat: 'チャット / ホットキー切替',
-    controlsSidebar: 'サイドバー開閉',
-    controlsQuality: '設定 → グラフィック → 画質',
-    controlsLeftClick: '左クリック',
     controlsLeftDrag: '左ドラッグ',
+    controlsRightClick: '右クリック',
+    controlsClient: 'クライアントのキー',
+    controlsGame: 'このゲームのキー',
+    controlsGameOwn: 'このゲームはキー入力を独自に処理するため、ここにキーの一覧を表示できません',
+    controlsRelease: '離したとき',
     volumePercent: '{value}%',
     renderer: 'レンダラー',
     rendererAuto: '自動',
@@ -1721,24 +1690,16 @@ const BASE_STRINGS = {
     diagnosticCancel: "취소",
     diagnosticCopied: "복사했습니다. 피드백에 붙여넣을 수 있습니다.",
     diagnosticManual: "자동 복사를 사용할 수 없습니다. 복사 메뉴나 Ctrl+C 또는 ⌘C를 사용하세요.",
-    controlsWorldNote: '일반적인 SS13 단축키입니다. 서버 및 개인 설정에 따라 다를 수 있습니다.',
     controlsMove: '이동',
     holdWalk: "Alt를 누르고 걸으세요. 사이드바의 Alt를 클릭하면 다시 클릭하거나 포커스가 바뀔 때까지 유지됩니다. 동작은 게임에 따라 달라집니다.",
-    controlsExamine: '살펴보기',
-    controlsPull: '당기기',
-    controlsTile: '타일 검사',
     controlsDrag: '드래그 앤 드롭',
-    controlsSwap: '손 바꾸기',
-    controlsDrop: '아이템 버리기',
-    controlsThrow: '던지기 모드 전환',
     controlsPopup: '오브젝트 메뉴',
-    controlsPopupKeys: '클래식은 우클릭. 전투 모드에서는 Shift+우클릭으로 메뉴, 우클릭으로 보조 동작.',
-    controlsMenu: '게임 메뉴',
-    controlsChat: '채팅 / 단축키 모드 전환',
-    controlsSidebar: '사이드바 접기/펼치기',
-    controlsQuality: '설정 → 그래픽 → 화질',
-    controlsLeftClick: '좌클릭',
     controlsLeftDrag: '좌클릭 드래그',
+    controlsRightClick: '우클릭',
+    controlsClient: '클라이언트 키',
+    controlsGame: '이 게임의 키',
+    controlsGameOwn: '이 게임은 키 입력을 직접 처리하므로 여기에 키 목록을 표시할 수 없습니다',
+    controlsRelease: '뗄 때',
     volumePercent: '{value}%',
     renderer: '렌더러',
     rendererAuto: '자동',
@@ -2087,24 +2048,16 @@ const BASE_STRINGS = {
     diagnosticCancel: "Отмена",
     diagnosticCopied: "Скопировано. Можно вставить в отзыв.",
     diagnosticManual: "Автокопирование недоступно. Используйте меню копирования, Ctrl+C или ⌘C.",
-    controlsWorldNote: 'Типовые клавиши SS13. Фактические назначения зависят от сервера и ваших настроек.',
     controlsMove: 'Движение',
     holdWalk: "Удерживайте Alt для ходьбы. Кнопка Alt в боковой панели удерживает клавишу до повторного нажатия или потери фокуса. Действие зависит от игры.",
-    controlsExamine: 'Осмотреть',
-    controlsPull: 'Тащить',
-    controlsTile: 'Осмотреть тайл',
     controlsDrag: 'Перетащить',
-    controlsSwap: 'Сменить руку',
-    controlsDrop: 'Бросить предмет',
-    controlsThrow: 'Режим броска',
     controlsPopup: 'Меню объекта',
-    controlsPopupKeys: 'Правый клик в классическом режиме. В боевом: Shift+ПКМ — меню, ПКМ — доп. действие.',
-    controlsMenu: 'Меню игры',
-    controlsChat: 'Чат / переключить хоткеи',
-    controlsSidebar: 'Свернуть / развернуть панель',
-    controlsQuality: 'Настройки → Графика → Качество',
-    controlsLeftClick: 'ЛКМ',
     controlsLeftDrag: 'Удерживайте ЛКМ и тяните',
+    controlsRightClick: 'ПКМ',
+    controlsClient: 'Клавиши клиента',
+    controlsGame: 'Клавиши этой игры',
+    controlsGameOwn: 'Игра сама обрабатывает нажатия клавиш, поэтому показать их список здесь нельзя',
+    controlsRelease: 'при отпускании',
     volumePercent: '{value}%',
     renderer: 'Рендерер',
     rendererAuto: 'Авто',
@@ -2453,24 +2406,16 @@ const BASE_STRINGS = {
     diagnosticCancel: "Cancelar",
     diagnosticCopied: "Copiado. Puedes pegarlo en tus comentarios.",
     diagnosticManual: "No se pudo copiar automáticamente. Usa el menú Copiar, Ctrl+C o ⌘C.",
-    controlsWorldNote: 'Estos son atajos comunes de SS13. El servidor y tus ajustes personales pueden variar.',
     controlsMove: 'Mover',
     holdWalk: "Mantén Alt para caminar. Pulsa Alt en la barra lateral para mantenerlo hasta volver a pulsar o cambiar de foco. La acción depende del juego.",
-    controlsExamine: 'Examinar',
-    controlsPull: 'Tirar',
-    controlsTile: 'Inspeccionar casilla',
     controlsDrag: 'Arrastrar y soltar',
-    controlsSwap: 'Cambiar mano',
-    controlsDrop: 'Soltar objeto',
-    controlsThrow: 'Modo lanzamiento',
     controlsPopup: 'Menú de objeto',
-    controlsPopupKeys: 'Clic derecho en modo clásico. En combate: Shift+clic derecho abre menú y clic derecho acción secundaria.',
-    controlsMenu: 'Menú del juego',
-    controlsChat: 'Chat / alternar teclas rápidas',
-    controlsSidebar: 'Contraer o expandir barra lateral',
-    controlsQuality: 'Ajustes → Gráficos → Calidad visual',
-    controlsLeftClick: 'Clic izquierdo',
     controlsLeftDrag: 'Mantener clic izquierdo y arrastrar',
+    controlsRightClick: 'Clic derecho',
+    controlsClient: 'Teclas del cliente',
+    controlsGame: 'Teclas de este juego',
+    controlsGameOwn: 'Este juego gestiona el teclado por su cuenta, así que sus teclas no se pueden mostrar aquí',
+    controlsRelease: 'al soltar',
     volumePercent: '{value}%',
     renderer: 'Renderizador',
     rendererAuto: 'Auto',
@@ -4494,6 +4439,7 @@ export function enterGame() {
     setupSidebar();
     guardShellInput(document, () => focusGameControl('view'));
     onLocaleChange(() => {
+      renderControls();
       renderConnection();
       refreshInputMode();
       renderSettings();
@@ -4837,6 +4783,7 @@ function setupControlsHelp() {
       if (document.querySelector('.modal, dialog[open]')) return;
       button.setAttribute('aria-expanded', 'true');
       dialog.showModal();
+      renderControls();
     } else {
       resetSummary();
       dialog.close();
@@ -4863,6 +4810,84 @@ function setupControlsHelp() {
     event.stopPropagation();
     if (!event.repeat && !(event.key === 'Escape' && resetSummary(true))) toggle(!dialog.open);
   }, { capture: true });
+}
+
+interface GameControls {
+  macros: ReadonlyMap<string, ActiveMacro>;
+  popup: 'click' | 'shift' | 'off';
+  developerMode?: boolean;
+}
+let readControls: () => GameControls = () => ({ macros: new Map(), popup: 'click' });
+export function setControlsReader(reader: () => GameControls) { readControls = reader; }
+
+export function renderControls() {
+  const dialog = document.getElementById('controls-help') as HTMLDialogElement | null;
+  if (!dialog?.open) return;
+  const { macros, popup, developerMode } = readControls();
+  const any = macros.has('ANY') || macros.has('ANY+UP');
+  const free = (key: string) => !any && !macros.has(key) && !macros.has(key + '+UP');
+  const moves = (key: string) => free(key) || !any && !!directionCommand(macros.get(key)?.command ?? '');
+
+  const [letters, arrows] = $('controls-move').querySelectorAll('kbd');
+  letters.textContent = ['W', 'A', 'S', 'D'].filter(moves).join('');
+  arrows.textContent = ARROW_KEYS.filter(moves).map(keyLabel).join(' ');
+  for (const keys of [letters, arrows]) keys.hidden = !keys.textContent;
+  $('controls-move').hidden = letters.hidden && arrows.hidden;
+  const walk = document.getElementById('controls-walk');
+  if (walk) walk.hidden = !free('ALT') || !['W', 'A', 'S', 'D'].some(free);
+  $('controls-popup').hidden = popup === 'off';
+  $('controls-popup-shift').hidden = popup !== 'shift';
+
+  for (const row of dialog.querySelectorAll<HTMLElement>('[data-own-key]')) {
+    const { ownKey = '', spareKey } = row.dataset;
+    // F11 goes to the game only when it is bound by name
+    const taken = macros.has(ownKey) || any && ownKey !== 'F11';
+    row.querySelector('kbd')!.textContent = taken && spareKey || ownKey;
+    row.hidden = taken && !spareKey || row.hasAttribute('data-developer') && !developerMode;
+  }
+
+  const rows = any ? [] : gameBindings(macros, moves);
+  $('controls-game').hidden = !any && !rows.length;
+  $('controls-note').hidden = !any;
+  $('controls-macros').replaceChildren(...rows);
+}
+
+const ARROW_KEYS = ['NORTH', 'WEST', 'SOUTH', 'EAST'];
+
+function gameBindings(macros: GameControls['macros'], moves: (key: string) => boolean): HTMLElement[] {
+  const rows: HTMLElement[] = [];
+  for (const [name, macro] of macros) {
+    const release = name.endsWith('+UP');
+    const press = release ? name.slice(0, -3) : name;
+    if (!macro.command || release && macros.get(press)?.command) continue;
+    if (['W', 'A', 'S', 'D', ...ARROW_KEYS].includes(press) && moves(press)) continue;
+    const [, held, key] = /^((?:(?:ALT|CTRL|SHIFT)\+)*)(.+)$/s.exec(press)!;
+    const row = document.createElement('div');
+    row.className = 'controls-row';
+    const term = document.createElement('dt');
+    const command = document.createElement('code');
+    command.textContent = skinCommandLines(macro.command).join('; ').replaceAll('[[*]]', key);
+    term.append(command);
+    const description = document.createElement('dd');
+    const label = document.createElement('kbd');
+    label.textContent = [...held.split('+').slice(0, -1), key].map(keyLabel).join('+');
+    description.append(label);
+    if (release) description.append(' ' + text('controlsRelease'));
+    row.append(term, description);
+    rows.push(row);
+  }
+  return rows;
+}
+
+const KEY_LABELS: Record<string, string> = {
+  NORTH: '\u2191', WEST: '\u2190', SOUTH: '\u2193', EAST: '\u2192',
+  NORTHWEST: 'Home', SOUTHWEST: 'End', NORTHEAST: 'Page Up', SOUTHEAST: 'Page Down',
+  RETURN: 'Enter', BACK: 'Backspace', ESCAPE: 'Esc',
+  ADD: 'Numpad +', SUBTRACT: 'Numpad -', MULTIPLY: 'Numpad *', DIVIDE: 'Numpad /', DECIMAL: 'Numpad .',
+};
+
+function keyLabel(name: string): string {
+  return KEY_LABELS[name] ?? (/^F\d+$/.test(name) ? name : name.charAt(0) + name.slice(1).toLowerCase().replace(/\d+$/, ' $&'));
 }
 
 function renderSidebarToggle() {

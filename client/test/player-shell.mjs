@@ -803,14 +803,13 @@ test('controls help does not hijack F1 in-game, opens from the toolbar or off-ga
   assert.ok(dialog.open);
   assert.equal(window.document.activeElement.id, 'help-close');
   assert.equal(help.getAttribute('aria-expanded'), 'true');
-  assert.match(dialog.textContent, /查看地块/);
+  assert.match(dialog.textContent, /对象菜单/);
   assert.match(dialog.textContent, /WASD/);
   game.classList.add('on');
 
   shell.setLocale('en');
   assert.equal(get('controls-title').textContent, 'Controls quick reference');
-  assert.match(dialog.textContent, /Swap hands/);
-  assert.match(dialog.textContent, /Settings → Display → Visual quality/);
+  assert.match(dialog.textContent, /Object menu/);
   assert.equal(key(get('help-close'), 'Escape'), false);
   assert.deepEqual(seen, []);
   assert.equal(dialog.open, false);
@@ -1088,6 +1087,54 @@ async function gameShellPage(t, fixture) {
   shell.autologin('zh-Hans');
   return { window, shell, get: id => window.document.getElementById(id) };
 }
+
+test('controls help lists what the running game binds', async t => {
+  const { shell, get } = await gameShellPage(t, 'controls-game');
+  const { activeSkinMacros, loadSkinMacros } = await import('../dist/skin.js');
+  const controls = { macros: new Map(), popup: 'click' };
+  shell.setControlsReader(() => controls);
+  shell.setLocale('en');
+  const bind = names => {
+    const elems = Object.entries(names).map(([name, command]) => ({ name, command }));
+    controls.macros = activeSkinMacros(loadSkinMacros({ macros: { default: { elems } } }));
+    shell.renderControls();
+  };
+  const rows = selector => [...get('controls-help').querySelectorAll(selector + ' .controls-row')]
+    .filter(row => !row.closest('[hidden]'))
+    .map(row => [...row.children].map(cell => [...cell.childNodes]
+      .filter(node => !node.hidden).map(node => node.textContent).join('').trim()));
+  const moving = () => rows('dl:first-child');
+
+  get('help-toggle').click();
+  assert.deepEqual(moving().map(row => row[1]).filter(value => value.length < 30),
+    ['WASD \u2191 \u2190 \u2193 \u2192', 'Right click', 'Hold left button and drag']);
+  assert.ok(!get('controls-walk').hidden);
+  assert.ok(get('controls-game').hidden);
+  const own = () => rows('h3 + dl').map(row => row[1]);
+  assert.deepEqual(own(), ['Ctrl+,', 'F3', 'F4']);
+
+  controls.popup = 'shift';
+  bind({
+    W: 'say', 'NORTH+REP': '.north', SOUTH: 'crouch', T: '"say \\"hi\\""', 'CTRL+SHIFT+F2': 'photo', ALT: 'walk-start', 'ALT+UP': 'walk-stop',
+    'G+UP': 'let-go', NUMPAD5: 'press [[*]]', NORTHEAST: '.northeast', X: '', F3: 'who',
+  });
+  assert.deepEqual(moving()[0], ['Move', 'ASD \u2191 \u2190 \u2192']);
+  assert.ok(get('controls-walk').hidden);
+  assert.deepEqual(moving()[1], ['Object menu', 'Shift + Right click']);
+  assert.deepEqual(own(), ['Ctrl+,', 'Alt+F3', 'F4']);
+  assert.deepEqual(rows('#controls-macros'), [
+    ['say', 'W'], ['crouch', '\u2193'], ['say "hi"', 'T'], ['photo', 'Ctrl+Shift+F2'], ['walk-start', 'Alt'],
+    ['let-go', 'G on release'], ['press NUMPAD5', 'Numpad 5'], ['.northeast', 'Page Up'], ['who', 'F3'],
+  ]);
+  shell.setLocale('ru');
+  assert.match(get('controls-macros').textContent, /G при отпускании/);
+
+  controls.popup = 'off';
+  bind({ ANY: 'key-down [[*]]', 'ANY+UP': 'key-up [[*]]', ESCAPE: 'menu' });
+  assert.ok(get('controls-move').hidden && get('controls-popup').hidden && get('controls-walk').hidden);
+  assert.equal(get('controls-note').hidden, false);
+  assert.deepEqual(rows('#controls-macros'), []);
+});
 
 test('Web in-game settings open the shared drawer and persist gameplay and graphics changes', async t => {
   const {window, shell, get} = await gameShellPage(t,'shared-game-drawer');

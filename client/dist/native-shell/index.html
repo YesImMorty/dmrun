@@ -182,13 +182,12 @@ try {
     </div>
   </aside>
 </div>
-<dialog id="controls-help" data-shell-control aria-labelledby="controls-title" aria-describedby="controls-note">
+<dialog id="controls-help" data-shell-control aria-labelledby="controls-title">
   <div class="controls-card">
     <header class="controls-head">
       <h2 id="controls-title">操作速查</h2>
       <button id="help-close" type="button" class="icon-btn compact-icon" autofocus title="关闭操作速查" aria-label="关闭操作速查">×</button>
     </header>
-    <p id="controls-note" class="controls-note"></p>
     <button type="button" id="diagnostic-open" aria-controls="diagnostic-preview" data-i18n="diagnosticPreview"></button>
     <section id="diagnostic-preview" data-i18n-label="diagnosticPreview" hidden>
       <p id="diagnostic-notice" data-i18n="diagnosticPrivacy"></p>
@@ -203,22 +202,27 @@ try {
         <span id="diagnostic-manual" data-i18n="diagnosticManual" hidden></span>
       </div>
     </section>
-    <dl class="controls-list">
-      <dt data-help-i18n="controlsMove"></dt><dd><kbd>WASD</kbd> / <kbd>↑ ← ↓ →</kbd></dd>
-      <dt data-help-i18n="controlsExamine"></dt><dd><kbd>Shift</kbd> + <span data-help-i18n="controlsLeftClick"></span></dd>
-      <dt data-help-i18n="controlsPull"></dt><dd><kbd>Ctrl</kbd> + <span data-help-i18n="controlsLeftClick"></span></dd>
-      <dt data-help-i18n="controlsTile"></dt><dd><kbd>Alt</kbd> + <span data-help-i18n="controlsLeftClick"></span></dd>
-      <dt data-help-i18n="controlsPopup"></dt><dd data-help-i18n="controlsPopupKeys"></dd>
-      <dt data-help-i18n="controlsDrag"></dt><dd data-help-i18n="controlsLeftDrag"></dd>
-      <dt data-help-i18n="controlsSwap"></dt><dd><kbd>X</kbd></dd>
-      <dt data-help-i18n="controlsDrop"></dt><dd><kbd>Q</kbd></dd>
-      <dt data-help-i18n="controlsThrow"></dt><dd><kbd>R</kbd></dd>
-      <dt data-help-i18n="controlsMenu"></dt><dd><kbd>Esc</kbd></dd>
-      <dt data-help-i18n="controlsChat"></dt><dd><kbd>T</kbd> / <kbd>Tab</kbd></dd>
-      <dt data-native-i18n="controlsFullscreen"></dt><dd><kbd>F11</kbd></dd>
-      <dt data-native-i18n="controlsTelemetry"></dt><dd><kbd>F3</kbd> / <kbd>Alt+F3</kbd></dd>
-      <dt data-native-i18n="controlsGiToggle"></dt><dd><kbd>Ctrl+Alt+F8</kbd></dd>
-    </dl>
+    <div class="controls-list">
+      <dl>
+        <div class="controls-row" id="controls-move"><dt data-help-i18n="controlsMove"></dt><dd><kbd></kbd> <kbd></kbd></dd></div>
+        <div class="controls-row" id="controls-popup"><dt data-help-i18n="controlsPopup"></dt><dd><span id="controls-popup-shift"><kbd>Shift</kbd> + </span><span data-help-i18n="controlsRightClick"></span></dd></div>
+        <div class="controls-row"><dt data-help-i18n="controlsDrag"></dt><dd data-help-i18n="controlsLeftDrag"></dd></div>
+      </dl>
+      <h3 data-help-i18n="controlsClient"></h3>
+      <dl>
+        <div class="controls-row" data-own-key="F1"><dt data-help-i18n="controlsHelp"></dt><dd><kbd></kbd></dd></div>
+        <div class="controls-row"><dt data-help-i18n="playerSettings"></dt><dd><kbd>Ctrl+,</kbd></dd></div>
+        <div class="controls-row" data-own-key="F11"><dt data-native-i18n="controlsFullscreen"></dt><dd><kbd></kbd></dd></div>
+        <div class="controls-row" data-own-key="F3" data-spare-key="Alt+F3" data-developer><dt data-native-i18n="controlsTelemetry"></dt><dd><kbd></kbd></dd></div>
+        <div class="controls-row" data-own-key="F4" data-spare-key="Shift+F4" data-developer><dt data-help-i18n="inspHeading"></dt><dd><kbd></kbd></dd></div>
+        <div class="controls-row"><dt data-native-i18n="controlsGiToggle"></dt><dd><kbd>Ctrl+Alt+F8</kbd></dd></div>
+      </dl>
+      <section id="controls-game">
+        <h3 data-help-i18n="controlsGame"></h3>
+        <p class="controls-note" id="controls-note" data-help-i18n="controlsGameOwn"></p>
+        <dl id="controls-macros"></dl>
+      </section>
+    </div>
   </div>
 </dialog>
 <div id="toast" data-shell-control>
