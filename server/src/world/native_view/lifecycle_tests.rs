@@ -185,11 +185,7 @@ fn objects_and_mobs_keep_small_wire_ids_however_large_their_object_ids() {
     assert!(mob.0 > 5000 && token.0 > 5000);
     let (_, single) = frames.iter().find(|(kind, _)| *kind == T_SINGLE_ID).unwrap();
     assert_eq!(single[..], wire(&vm, client, mob).to_le_bytes());
-    let placed: Vec<u32> = frames
-        .iter()
-        .filter(|(kind, b)| matches!(*kind, T_MOB_POSITION | T_OBJ_POSITION) && b.starts_with(&[1, 0, 1]))
-        .map(|(_, b)| u32::from_le_bytes(b[3..7].try_into().unwrap()))
-        .collect();
+    let placed = positioned_ids(&frames);
     let token_wire = wire(&vm, client, token);
     assert!(placed.contains(&token_wire));
     assert!(placed.iter().all(|&id| id < 16), "{placed:?}");
@@ -210,10 +206,7 @@ fn a_reused_wire_id_comes_with_a_new_serial() {
     let reused = wire(&vm, client, first);
     vm.relocate(first, Some(far));
     let removal = view(&mut vm, client, &rx);
-    let mut gone = vec![1, 1];
-    push_u32(&mut gone, reused);
-    push_u16(&mut gone, 1);
-    assert!(removal.iter().any(|(kind, b)| *kind == T_OBJ_POSITION && b.starts_with(&gone)));
+    assert_eq!(section(&removal, T_OBJ_POSITION, 0), [(reused, 1, vec![])]);
     // Advance past the ABA cooldown using a marker toggled between two visible tiles.
     let marker = create(&mut vm, "/obj/token");
     let alt = *vm.grid.get(&(4, 1, 1)).unwrap();
@@ -225,10 +218,7 @@ fn a_reused_wire_id_comes_with_a_new_serial() {
     vm.relocate(second, Some(near));
     let frames = view(&mut vm, client, &rx);
     assert_eq!(wire(&vm, client, second), reused);
-    let mut placed = vec![1, 0, 1];
-    push_u32(&mut placed, reused);
-    push_u16(&mut placed, 2);
-    assert!(frames.iter().any(|(kind, b)| *kind == T_OBJ_POSITION && b.starts_with(&placed)));
+    assert!(section(&frames, T_OBJ_POSITION, 1).iter().any(|r| (r.0, r.1) == (reused, 2)));
 }
 
 #[test]
@@ -292,17 +282,9 @@ fn visual_graph_keeps_atom_identity_and_private_image_membership() {
     let added = view(&mut vm, client, &rx);
     let own = added.iter().find(|(t, _)| *t == 51).unwrap();
     assert_eq!(&own.1[8..], &[7, 1, 0, 0, 0, 1, 0, 1, 24, 0, 0, 0]);
-    let pos = [1, 0, 1, 1, 0, 0, 0, 0, 0];
-    let (_, entry) = added
-        .iter()
-        .find(|(t, b)| *t == 216 && b.starts_with(&pos))
-        .unwrap();
-    let mut tail = vec![1, 0, 2];
-    push_u32(&mut tail, wire(&vm, client, child));
-    assert_eq!(&entry[13..], tail);
-    assert!(added.iter().any(|(t, b)| *t == 8
-        && b.get(9) == Some(&1)
-        && b.ends_with(&[1, 0, 1, 1, 0, 0, 0, 0, 0])));
+    let entry = turf_visuals(&added).into_iter().find(|(pos, _)| *pos == [1, 0, 0]).unwrap();
+    assert_eq!(entry.1, [(2, wire(&vm, client, child))]);
+    assert!(section(&added, 8, 8).iter().any(|r| r.2 == [1, 0, 1, 1, 0, 0, 0]));
     assert!(!view(&mut vm, peer, &other).iter().any(|(t, _)| *t == 51));
     assert!(view(&mut vm, client, &rx).is_empty());
     vm.set_var(&Value::Ref(image), "loc", Value::Null).unwrap();
@@ -312,7 +294,7 @@ fn visual_graph_keeps_atom_identity_and_private_image_membership() {
     assert!(removed
         .iter()
         .any(|(t, b)| *t == 53 && b[8..13] == [0, 255, 255, 0, 0]));
-    assert!(removed.contains(&(216, [&pos[..], &[255, 255, 0, 0, 0, 0]].concat())));
+    assert!(removed.contains(&(216, vec![1, 0, 1, 1, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0])));
 }
 
 #[test]
@@ -371,20 +353,7 @@ fn shared_particle_datum_reaches_map_and_secondary_hud_owners() {
             .unwrap();
     }
     fn definitions(frames: Vec<(u16, Vec<u8>)>) -> std::collections::BTreeMap<u32, Vec<u8>> {
-        frames
-            .into_iter()
-            .filter_map(|(kind, body)| {
-                if kind != T_OBJ_POSITION || !body.starts_with(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]) {
-                    return None;
-                }
-                assert_eq!(&body[15..17], &[1, 0]);
-                assert_eq!(body.last(), Some(&0));
-                Some((
-                    u32::from_le_bytes(body[11..15].try_into().unwrap()),
-                    body[17..body.len() - 1].to_vec(),
-                ))
-            })
-            .collect()
+        section(&frames, T_OBJ_POSITION, 9).into_iter().map(|(id, _, definition)| (id, definition)).collect()
     }
     let initial = definitions(view(&mut vm, client, &rx));
     let first = &initial[&wire(&vm, client, token)];
@@ -416,12 +385,15 @@ fn turf_membership_matches_the_stock_516_1689_bridge_capture() {
     // stock_visual_contents_attach_and_detach_from_turf test.
     let empty = visual::Membership::new();
     let entries = [(visual::Owner::Turf([7, 8, 0]), (0, vec![(2, 0)]))].into();
-    let mut frames = Vec::new();
-    visual::update(&empty, &entries, &mut frames);
-    visual::update(&entries, &entries, &mut frames);
-    visual::update(&entries, &empty, &mut frames);
+    let sent = |old, new| {
+        let stream = || streams::Stream::new(T_OBJ_POSITION, None);
+        let (mut turfs, mut frames) = (visual::TurfVisuals::default(), Vec::new());
+        visual::update(old, new, |_| true, &mut stream(), &mut stream(), &mut turfs);
+        turfs.finish(&mut frames);
+        frames
+    };
     assert_eq!(
-        frames,
+        [sent(&empty, &entries), sent(&entries, &entries), sent(&entries, &empty)].concat(),
         [
             (
                 216,
@@ -430,6 +402,12 @@ fn turf_membership_matches_the_stock_516_1689_bridge_capture() {
             (216, vec![1, 0, 1, 7, 0, 8, 0, 0, 0, 255, 255, 0, 0, 0, 0]),
         ]
     );
+    // DreamDaemon 516.1689, three turfs changed in one tick.
+    let three = [(18, 0x335, 0x640), (19, 0x334, 0x641), (20, 0x333, 0x642)]
+        .map(|(x, a, b)| (visual::Owner::Turf([x, 19, 0]), (0, vec![(2, a), (2, b)]))).into();
+    let stock = "0300011200130000000000000002000235030000024006000001130013000000000000000200023403000002410600000114\
+                 001300000000000000020002330300000242060000";
+    assert_eq!(sent(&empty, &three), [(216, streams::tests::bytes(stock))]);
 }
 
 #[test]
@@ -513,11 +491,7 @@ fn crowded_tiles_and_large_layer_lists_survive_a_single_view() {
     assert!(objects
         .iter()
         .all(|id| vm.clients[&client].view_ids.contains(id)));
-    let positions = frames
-        .iter()
-        .filter(|(kind, _)| *kind == T_OBJ_POSITION)
-        .count();
-    assert!(positions >= objects.len());
+    assert!(section(&frames, T_OBJ_POSITION, 1).len() >= objects.len());
     let b = &frames
         .iter()
         .find(|(kind, b)| *kind == T_APPEARANCE && b.len() > usize::from(count) * 4)
@@ -1757,9 +1731,29 @@ fn runs(mut b: &[u8], len: usize) -> Vec<u32> {
 }
 
 fn positioned_ids(frames: &[(u16, Vec<u8>)]) -> Vec<u32> {
-    // A new object carries its id after the leading flag, removal and field bytes.
-    frames.iter().filter(|(t, b)| matches!(*t, T_MOB_POSITION | T_OBJ_POSITION) && b.len() > 7 && b[..3] == [1, 0, 1])
-        .map(|(_, b)| u32::from_le_bytes(b[3..7].try_into().unwrap())).collect()
+    [T_OBJ_POSITION, T_MOB_POSITION].into_iter().flat_map(|kind| section(frames, kind, 1)).map(|r| r.0).collect()
+}
+
+fn turf_visuals(frames: &[(u16, Vec<u8>)]) -> Vec<([u16; 3], Vec<(u8, u32)>)> {
+    let mut out = Vec::new();
+    for (_, b) in frames.iter().filter(|f| f.0 == 216) {
+        let word = |at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+        let mut at = 2;
+        for _ in 0..word(0) {
+            let pos = [word(at + 1), word(at + 3), word(at + 5)];
+            let members = usize::from(word(at + 11));
+            at += 13;
+            out.push((pos, b[at..at + 5 * members].chunks_exact(5)
+                .map(|m| (m[0], u32::from_le_bytes(m[1..].try_into().unwrap()))).collect()));
+            at += 5 * members;
+        }
+        assert_eq!(at, b.len());
+    }
+    out
+}
+
+fn section(frames: &[(u16, Vec<u8>)], kind: u16, n: usize) -> Vec<(u32, u16, Vec<u8>)> {
+    frames.iter().filter(|f| f.0 == kind).flat_map(|(kind, body)| streams::tests::decode(*kind, body).1[n].clone()).collect()
 }
 
 fn kinds(frames: &[(u16, Vec<u8>)]) -> Vec<u16> {
@@ -2228,4 +2222,88 @@ fn native_verb_enforces_in_list_nullability_typed_anything_and_subtype_overrides
     view(&mut vm, client, &rx);
     invoke(&mut vm, client, &verb_call(examine_area_id, 4, area.0.to_le_bytes(), &[]));
     assert_eq!(hits(&mut vm), "");
+}
+
+#[test]
+fn a_step_sends_one_object_and_one_mob_message() {
+    let (_root, mut vm) = room();
+    let (client, rx) = connect(&mut vm, "owner");
+    let mob = vm.client_mob(client).unwrap();
+    vm.relocate(mob, Some(*vm.grid.get(&(10, 1, 1)).unwrap()));
+    let npc = create(&mut vm, "/mob");
+    for id in [mob, npc] { vm.set_var(&Value::Ref(id), "icon", Value::Resource("equipment.dmi".into())).unwrap(); }
+    vm.relocate(npc, Some(*vm.grid.get(&(12, 1, 1)).unwrap()));
+    for x in 1..=25 {
+        let token = create(&mut vm, "/obj/token");
+        vm.relocate(token, Some(*vm.grid.get(&(x, 1, 1)).unwrap()));
+    }
+    let entry = view(&mut vm, client, &rx);
+    assert_eq!(entry.iter().filter(|f| f.0 == 9).count(), 1);
+    step(&mut vm, mob, 1, 0);
+    step(&mut vm, npc, 1, 0);
+    let frames = view(&mut vm, client, &rx);
+    let count = |kind| frames.iter().filter(|f| f.0 == kind).count();
+    assert_eq!((count(T_OBJ_POSITION), count(T_MOB_POSITION), count(9)), (1, 1, 0));
+    assert_eq!((section(&frames, T_OBJ_POSITION, 0).len(), section(&frames, T_OBJ_POSITION, 1).len()), (1, 1));
+    // The camera shares the message with the body it follows, which comes first.
+    let mobs: Vec<u32> = section(&frames, T_MOB_POSITION, 1).iter().map(|r| r.0).collect();
+    assert_eq!(mobs, [wire(&vm, client, mob), wire(&vm, client, npc)]);
+    let body = &frames.iter().find(|f| f.0 == T_MOB_POSITION).unwrap().1;
+    assert_eq!(body[..5], [0x0b, 10, 0, 10, 0]);
+    // Only the position changed.
+    assert!([3, 4, 5].iter().all(|&n| section(&frames, T_MOB_POSITION, n).is_empty()));
+}
+
+#[test]
+fn nullspace_login_mob_receives_type_9_binding_upon_entering_map() {
+    let (_root, mut vm) = room_from(r#"
+/client/authenticate = 0
+/world
+    maxx = 20
+    maxy = 20
+    view = 5
+/turf/icon = 'equipment.dmi'
+/mob/icon = 'equipment.dmi'
+/mob/Login()
+    ..()
+    loc = null
+"#);
+    let (client, rx) = connect(&mut vm, "lobby");
+    let mob = vm.client_mob(client).unwrap();
+    assert_eq!(vm.coords(mob), None);
+
+    // First view update in nullspace cannot bind a map mob yet.
+    let initial = view(&mut vm, client, &rx);
+    assert_eq!(initial.iter().filter(|f| f.0 == 9).count(), 0);
+
+    // Relocating onto the map must emit Type 9 mob binding immediately on arrival.
+    vm.relocate(mob, Some(*vm.grid.get(&(10, 10, 1)).unwrap()));
+    let arrived = view(&mut vm, client, &rx);
+    let bindings: Vec<&Vec<u8>> = arrived.iter().filter(|f| f.0 == 9).map(|(_, b)| b).collect();
+    assert_eq!(bindings.len(), 1);
+    let mob_wire = wire(&vm, client, mob);
+    assert_eq!(&bindings[0][..4], &mob_wire.to_le_bytes());
+
+    // Subsequent movement does not re-emit Type 9 for the already-bound mob.
+    step(&mut vm, mob, 1, 0);
+    let stepped = view(&mut vm, client, &rx);
+    assert_eq!(stepped.iter().filter(|f| f.0 == 9).count(), 0);
+}
+
+#[test]
+fn turf_visuals_flushes_before_exceeding_frame_byte_cap() {
+    let empty = visual::Membership::new();
+    let big_members: Vec<visual::Member> = (0..4000u32).map(|i| (2, i)).collect();
+    let entries: visual::Membership = [
+        (visual::Owner::Turf([1, 1, 0]), (1, big_members.clone())),
+        (visual::Owner::Turf([2, 1, 0]), (2, big_members)),
+    ].into();
+    let mut objects = streams::Stream::new(T_OBJ_POSITION, None);
+    let mut mobs = streams::Stream::new(T_MOB_POSITION, None);
+    let mut turfs = visual::TurfVisuals::default();
+    visual::update(&empty, &entries, |_| true, &mut objects, &mut mobs, &mut turfs);
+    let mut frames = Vec::new();
+    turfs.finish(&mut frames);
+    assert_eq!(frames.len(), 2);
+    assert!(frames.iter().all(|(kind, body)| *kind == 216 && body.len() <= 2 + 32 * 1024));
 }

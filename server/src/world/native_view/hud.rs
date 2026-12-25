@@ -114,28 +114,19 @@ pub(super) fn update(previous: &[Member], current: &[Member], frames: &mut Vec<(
     if !body.is_empty() { frames.push((T_SCREEN, body)); }
 }
 
-/// Stock sends three 0xffff coordinates for the camera room's HUD object,
-/// followed by its location, direction, appearance and eight zero offset bytes.
-pub(super) fn position(id: u32, serial: u16, appearance: u32, dir: u8) -> Vec<u8> {
-    let mut b = vec![1, 0];
-    for value in [
-        &[0xff; 6][..], &0xffff_u32.to_le_bytes(), &[dir],
-        &appearance.to_le_bytes(), &[0; 8],
-    ] {
-        b.push(1);
-        push_u32(&mut b, id);
-        push_u16(&mut b, serial);
-        b.extend_from_slice(value);
-    }
-    b.extend([0; 5]);
-    b
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const SERIAL: u16 = 1;
+
+    fn position(id: u32, serial: u16, appearance: u32) -> Vec<u8> {
+        let mut objects = streams::Stream::new(T_OBJ_POSITION, None);
+        objects.place(id, serial, None, &streams::Placed { kind: T_OBJ_POSITION, on_map: false, position: [0; 3], dir: 2, appearance });
+        let mut frames = Vec::new();
+        objects.finish(false, &mut frames);
+        frames.pop().unwrap().1
+    }
 
     fn membership(previous: &[Member], current: &[Member]) -> (u16, Vec<u8>) {
         let mut frames = Vec::new();
@@ -158,7 +149,7 @@ mod tests {
             107,101,116,0,105,0,0,32,0,32,0,0,0,0,0,2,4,2,0,0,0,0,1,255,255,
             0,0,0,0,0,0,0,0,0,0,64,64,49,44,49,0,0,
         ]);
-        assert_eq!(position(2, 5, 9, 2), [
+        assert_eq!(position(2, 5, 9), [
             1,0,1,2,0,0,0,5,0,255,255,255,255,255,255,1,2,0,0,0,5,0,255,255,
             0,0,1,2,0,0,0,5,0,2,1,2,0,0,0,5,0,9,0,0,0,1,2,0,0,0,5,0,0,0,0,0,
             0,0,0,0,0,0,0,0,0,
@@ -272,7 +263,7 @@ mod tests {
         let member = Member { kind: 2, id: wire, serial: SERIAL, appearance: app };
         let add = membership(&[], &[member]);
         let screen_frame = added.iter().position(|f| f == &add).unwrap();
-        let binding = added.iter().position(|f| f == &(T_OBJ_POSITION, position(wire, SERIAL, app, 2))).unwrap();
+        let binding = added.iter().position(|f| f == &(T_OBJ_POSITION, position(wire, SERIAL, app))).unwrap();
         assert!(definition < screen_frame && screen_frame < binding);
         assert!(view(&mut vm, owner, &first).is_empty());
         assert!(view(&mut vm, other, &second).is_empty());
