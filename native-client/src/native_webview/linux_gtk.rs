@@ -282,63 +282,137 @@ pub(crate) fn resolve_webkit_hw_accel_policy(
     }
 }
 
-/// Check whether GStreamer audio sink plugins (`autoaudiosink` / `pulseaudio` / `alsa` /
-/// `pipewire`) are discoverable by WebKitGTK on this host.
+/// Standard FHS GStreamer 1.0 plugin directories scanned by `libgstreamer-1.0` when
+/// `GST_PLUGIN_SYSTEM_PATH_1_0` / `GST_PLUGIN_SYSTEM_PATH` are unset.
+///
+/// NOTE: `/run/current-system/sw/lib/gstreamer-1.0` on NixOS is intentionally NOT included:
+/// NixOS's `libgstreamer-1.0` only scans its own `/nix/store/...-gstreamer-*/lib/gstreamer-1.0`
+/// prefix unless `GST_PLUGIN_SYSTEM_PATH_1_0` / `GST_PLUGIN_PATH_1_0` explicitly includes
+/// external directories, and `/run/current-system/sw/lib/gstreamer-1.0` frequently contains
+/// only a standalone plugin (e.g. `libgstpipewire.so`) without `libgstautodetect.so`.
+const FHS_GSTREAMER_PLUGIN_DIRS: &[&str] = &[
+    "/usr/lib/gstreamer-1.0",
+    "/usr/lib64/gstreamer-1.0",
+    "/usr/lib/x86_64-linux-gnu/gstreamer-1.0",
+    "/usr/lib/aarch64-linux-gnu/gstreamer-1.0",
+];
+
+/// Required core audio-sink pipeline plugins that WebKitGTK 2.54+'s
+/// `WebCore::MediaPlayerPrivateGStreamer::createAudioSink()` needs to construct an audio sink
+/// without calling `abort()` (`SIGABRT`).
+const REQUIRED_GST_AUDIO_PIPELINE_PLUGINS: &[&str] = &[
+    "libgstautodetect.so",
+    "libgstaudioconvert.so",
+    "libgstaudioresample.so",
+    "libgstvolume.so",
+];
+
+/// Concrete GStreamer audio output sink backends usable by `autoaudiosink`.
+const GST_AUDIO_BACKEND_PLUGINS: &[&str] = &[
+    "libgstpulseaudio.so",
+    "libgstpipewire.so",
+    "libgstalsa.so",
+];
+
+/// Resolve the directories `libgstreamer-1.0` actually scans for plugins, following
+/// GStreamer's `gstregistry.c` environment variable precedence:
+/// - `GST_PLUGIN_PATH_1_0` (falling back to `GST_PLUGIN_PATH` when unset) is always scanned.
+/// - `GST_PLUGIN_SYSTEM_PATH_1_0` (falling back to `GST_PLUGIN_SYSTEM_PATH` when unset)
+///   replaces the default system plugin dirs (an explicit empty value disables system scanning).
+/// - Standard FHS system directories are only consulted when neither system-path variable is set.
+pub(crate) fn gstreamer_plugin_search_dirs<F>(mut get_env: F) -> Vec<std::path::PathBuf>
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    let mut dirs = Vec::new();
+    let push_split = |dirs: &mut Vec<std::path::PathBuf>, raw: &std::ffi::OsStr| {
+        if raw.is_empty() {
+            return;
+        }
+        for dir in std::env::split_paths(raw) {
+            if !dir.as_os_str().is_empty() {
+                dirs.push(dir);
+            }
+        }
+    };
+
+    if let Some(raw) = get_env("GST_PLUGIN_PATH_1_0").or_else(|| get_env("GST_PLUGIN_PATH")) {
+        push_split(&mut dirs, &raw);
+    }
+
+    if let Some(raw) =
+        get_env("GST_PLUGIN_SYSTEM_PATH_1_0").or_else(|| get_env("GST_PLUGIN_SYSTEM_PATH"))
+    {
+        push_split(&mut dirs, &raw);
+    } else {
+        for std_dir in FHS_GSTREAMER_PLUGIN_DIRS {
+            dirs.push(std::path::PathBuf::from(std_dir));
+        }
+    }
+
+    dirs
+}
+
+/// Check whether `dirs` collectively contain the complete GStreamer audio sink pipeline
+/// required by WebKitGTK 2.54+ (`autoaudiosink`, `audioconvert`, `audioresample`, `volume`,
+/// plus at least one concrete backend sink).
+pub(crate) fn has_gstreamer_audio_sink_in_dirs(dirs: &[std::path::PathBuf]) -> bool {
+    let has_plugin = |lib: &str| dirs.iter().any(|dir| dir.join(lib).is_file());
+    REQUIRED_GST_AUDIO_PIPELINE_PLUGINS
+        .iter()
+        .all(|lib| has_plugin(lib))
+        && GST_AUDIO_BACKEND_PLUGINS.iter().any(|lib| has_plugin(lib))
+}
+
+/// Check whether a complete GStreamer audio sink pipeline (`autoaudiosink` + `audioconvert` +
+/// `audioresample` + `volume` + at least one of `pulseaudio` / `pipewire` / `alsa`) is
+/// discoverable by WebKitGTK on this host.
 ///
 /// WebKitGTK 2.54+ calls `abort()` (`SIGABRT`) inside
 /// `WebCore::MediaPlayerPrivateGStreamer::createAudioSink()` whenever an `<audio>` / `<video>`
-/// element loads without any GStreamer audio sink plugin in `GST_PLUGIN_SYSTEM_PATH_1_0` or
-/// standard system library directories. When none are installed (e.g. minimal Linux distros
-/// or unwrapped binaries), disabling WebKit's native `<audio>`/`<video>` backend prevents the
-/// entire `WebKitWebProcess` from crashing on TGUI click sounds (e.g. `escape_menu`).
+/// element loads without a working GStreamer audio sink in GStreamer's actual plugin search
+/// paths. Disabling WebKit's native `<audio>`/`<video>` backend when those plugins are absent
+/// prevents the entire `WebKitWebProcess` from crashing on TGUI click sounds (e.g. `escape_menu`).
 pub(crate) fn has_gstreamer_audio_sink() -> bool {
-    const AUDIO_SINK_LIBS: &[&str] = &[
-        "libgstautodetect.so",
-        "libgstpulseaudio.so",
-        "libgstalsa.so",
-        "libgstpipewire.so",
-    ];
-    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
-    for key in [
-        "GST_PLUGIN_SYSTEM_PATH_1_0",
-        "GST_PLUGIN_PATH_1_0",
-        "GST_PLUGIN_SYSTEM_PATH",
-        "GST_PLUGIN_PATH",
-    ] {
-        if let Some(raw) = std::env::var_os(key) {
-            dirs.extend(std::env::split_paths(&raw));
-        }
+    let dirs = gstreamer_plugin_search_dirs(|key| std::env::var_os(key));
+    has_gstreamer_audio_sink_in_dirs(&dirs)
+}
+
+/// Resolve whether WebKitGTK `HTMLMediaElement` (`<audio>` / `<video>`) should remain enabled,
+/// honoring explicit `DMRUN_WEBKIT_ENABLE_MEDIA` overrides (`1`/`true`/`yes`/`on` or
+/// `0`/`false`/`no`/`off`).
+pub(crate) fn resolve_webkit_enable_media(env_override: Option<&str>, has_audio_sink: bool) -> bool {
+    match env_override
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("1" | "true" | "yes" | "on") => true,
+        Some("0" | "false" | "no" | "off") => false,
+        _ => has_audio_sink,
     }
-    for std_dir in [
-        "/usr/lib/gstreamer-1.0",
-        "/usr/lib64/gstreamer-1.0",
-        "/usr/lib/x86_64-linux-gnu/gstreamer-1.0",
-        "/usr/lib/aarch64-linux-gnu/gstreamer-1.0",
-        "/run/current-system/sw/lib/gstreamer-1.0",
-    ] {
-        dirs.push(std::path::PathBuf::from(std_dir));
-    }
-    dirs.into_iter().any(|dir| {
-        AUDIO_SINK_LIBS
-            .iter()
-            .any(|lib| dir.join(lib).is_file())
-    })
 }
 
 /// Apply safe media settings to a WebKitGTK `WebView`, preventing `SIGABRT` inside
 /// `MediaPlayerPrivateGStreamer::createAudioSink()` when GStreamer audio sinks are absent.
 pub(crate) fn apply_webkit_safe_media_settings(webview: &WebView) {
-    let force_enable = std::env::var("DMRUN_WEBKIT_ENABLE_MEDIA")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
-    if !force_enable && !has_gstreamer_audio_sink() {
+    let env_override = std::env::var("DMRUN_WEBKIT_ENABLE_MEDIA").ok();
+    let has_sink = has_gstreamer_audio_sink();
+    if !resolve_webkit_enable_media(env_override.as_deref(), has_sink) {
         if let Some(settings) = WebViewExt::settings(webview) {
             settings.set_enable_media(false);
-            tracing::warn!(
-                "No GStreamer audio sink plugins found; disabled WebKitGTK HTMLMediaElement \
-                 to prevent SIGABRT in MediaPlayerPrivateGStreamer::createAudioSink \
-                 (set DMRUN_WEBKIT_ENABLE_MEDIA=1 to override)"
-            );
+            if has_sink {
+                tracing::info!(
+                    "Disabled WebKitGTK HTMLMediaElement via DMRUN_WEBKIT_ENABLE_MEDIA override"
+                );
+            } else {
+                tracing::warn!(
+                    "Complete GStreamer audio sink plugins not found in GStreamer search paths; \
+                     disabled WebKitGTK HTMLMediaElement to prevent SIGABRT in \
+                     MediaPlayerPrivateGStreamer::createAudioSink \
+                     (set DMRUN_WEBKIT_ENABLE_MEDIA=1 to override)"
+                );
+            }
         }
     }
 }
@@ -2717,5 +2791,112 @@ mod tests {
             WAYLAND_UNCAPPED_IDLE_PRIORITY < 200,
             "ImmediateIdle should stay above generic G_PRIORITY_DEFAULT_IDLE (200)"
         );
+    }
+
+    #[test]
+    fn gstreamer_plugin_search_dirs_follows_gst_env_precedence_and_excludes_nixos_sw() {
+        use std::ffi::OsString;
+        use std::path::PathBuf;
+
+        // With no env vars set, only standard FHS dirs are scanned — never NixOS /run/current-system/sw.
+        let defaults = gstreamer_plugin_search_dirs(|_| None);
+        assert!(
+            defaults
+                .iter()
+                .all(|d| d != &PathBuf::from("/run/current-system/sw/lib/gstreamer-1.0")),
+            "NixOS /run/current-system/sw/lib/gstreamer-1.0 is not searched by libgstreamer-1.0 by default"
+        );
+        assert!(defaults.contains(&PathBuf::from("/usr/lib/gstreamer-1.0")));
+
+        // An explicit empty GST_PLUGIN_SYSTEM_PATH_1_0 disables default FHS system scanning.
+        let disabled = gstreamer_plugin_search_dirs(|k| match k {
+            "GST_PLUGIN_SYSTEM_PATH_1_0" => Some(OsString::from("")),
+            _ => None,
+        });
+        assert!(disabled.is_empty());
+
+        // Explicit GST_PLUGIN_PATH_1_0 + GST_PLUGIN_SYSTEM_PATH_1_0 replace FHS defaults.
+        let custom = gstreamer_plugin_search_dirs(|k| match k {
+            "GST_PLUGIN_PATH_1_0" => Some(OsString::from("/opt/gst-user")),
+            "GST_PLUGIN_SYSTEM_PATH_1_0" => Some(OsString::from("/nix/store/base:/nix/store/good")),
+            "GST_PLUGIN_SYSTEM_PATH" => Some(OsString::from("/should/not/be/used")),
+            _ => None,
+        });
+        assert_eq!(
+            custom,
+            vec![
+                PathBuf::from("/opt/gst-user"),
+                PathBuf::from("/nix/store/base"),
+                PathBuf::from("/nix/store/good"),
+            ]
+        );
+    }
+
+    #[test]
+    fn gstreamer_audio_sink_check_requires_complete_pipeline_and_backend() {
+        let base = std::env::temp_dir().join(format!(
+            "dmrun_gst_audio_sink_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir_pipewire = base.join("pipewire_only");
+        let dir_base = base.join("gst_base");
+        let dir_good = base.join("gst_good");
+        std::fs::create_dir_all(&dir_pipewire).unwrap();
+        std::fs::create_dir_all(&dir_base).unwrap();
+        std::fs::create_dir_all(&dir_good).unwrap();
+
+        let touch = |dir: &std::path::Path, file: &str| {
+            std::fs::write(dir.join(file), b"").unwrap();
+        };
+
+        // Regression case: NixOS /run/current-system/sw/lib/gstreamer-1.0 containing only
+        // libgstpipewire.so (missing libgstautodetect.so / audioconvert / audioresample / volume).
+        touch(&dir_pipewire, "libgstpipewire.so");
+        assert!(!has_gstreamer_audio_sink_in_dirs(&[dir_pipewire.clone()]));
+
+        // gst-plugins-base alone (no autoaudiosink / libgstautodetect.so) is insufficient.
+        touch(&dir_base, "libgstaudioconvert.so");
+        touch(&dir_base, "libgstaudioresample.so");
+        touch(&dir_base, "libgstvolume.so");
+        assert!(!has_gstreamer_audio_sink_in_dirs(&[dir_base.clone()]));
+
+        // gst-plugins-base + libgstautodetect.so without any backend sink is still insufficient.
+        touch(&dir_good, "libgstautodetect.so");
+        assert!(!has_gstreamer_audio_sink_in_dirs(&[
+            dir_base.clone(),
+            dir_good.clone()
+        ]));
+
+        // Adding any concrete backend sink (pipewire, pulseaudio, or alsa) completes the pipeline.
+        assert!(has_gstreamer_audio_sink_in_dirs(&[
+            dir_base.clone(),
+            dir_good.clone(),
+            dir_pipewire.clone(),
+        ]));
+
+        touch(&dir_good, "libgstpulseaudio.so");
+        assert!(has_gstreamer_audio_sink_in_dirs(&[
+            dir_base.clone(),
+            dir_good.clone()
+        ]));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn webkit_enable_media_override_supports_explicit_enable_and_disable() {
+        assert!(!resolve_webkit_enable_media(None, false));
+        assert!(resolve_webkit_enable_media(None, true));
+        assert!(resolve_webkit_enable_media(Some("1"), false));
+        assert!(resolve_webkit_enable_media(Some("true"), false));
+        assert!(resolve_webkit_enable_media(Some("YES"), false));
+        assert!(resolve_webkit_enable_media(Some("on"), false));
+        assert!(!resolve_webkit_enable_media(Some("0"), true));
+        assert!(!resolve_webkit_enable_media(Some("false"), true));
+        assert!(!resolve_webkit_enable_media(Some("NO"), true));
+        assert!(!resolve_webkit_enable_media(Some("off"), true));
+        assert!(resolve_webkit_enable_media(Some("auto"), true));
+        assert!(!resolve_webkit_enable_media(Some(""), false));
     }
 }
