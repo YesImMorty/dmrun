@@ -251,6 +251,20 @@ fn a_reused_wire_id_comes_with_a_new_serial() {
 }
 
 #[test]
+fn a_glide_size_change_alone_reaches_the_client() {
+    let (_root, mut vm) = room();
+    let (client, rx) = connect(&mut vm, "owner");
+    let token = create(&mut vm, "/obj/token");
+    vm.relocate(token, Some(*vm.grid.get(&(3, 1, 1)).unwrap()));
+    view(&mut vm, client, &rx);
+    vm.set_var(&Value::Ref(token), "glide_size", Value::Num(4.)).unwrap();
+    let frames = view(&mut vm, client, &rx);
+    let glide = [0x10, 0, 0, 0x80, 0x40];
+    assert!(frames.iter().any(|(kind, b)| *kind == T_APPEARANCE && b.windows(5).any(|w| w == glide)));
+    assert!(frames.iter().any(|(kind, _)| *kind == T_OBJ_POSITION));
+}
+
+#[test]
 fn visual_graph_keeps_atom_identity_and_private_image_membership() {
     let (_root, mut vm) = room();
     let (client, rx) = connect(&mut vm, "owner");

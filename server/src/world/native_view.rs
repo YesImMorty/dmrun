@@ -273,6 +273,8 @@ pub struct NativeAppearance {
     luminosity: u8,
     pub mouse_track: bool,
     pub mouse_flags: u8,
+    pub glide_size: f32,
+    pub movement_flags: u8,
     pub unsupported: u32,
     screen_loc: String,
     overlays: Vec<NativeAppearance>,
@@ -520,6 +522,8 @@ fn resolve_appearance(raw: RawAppearance, child: bool, default_maptext: (u16, u1
         luminosity: 0,
         mouse_track: false,
         mouse_flags: 0,
+        glide_size: 0.0,
+        movement_flags: 0,
         unsupported: 0,
         screen_loc: String::new(),
         overlays: raw.o.into_iter().map(|item| resolve_appearance(item, true, default_maptext)).collect(),
@@ -811,7 +815,7 @@ fn encode_appearance(name: &str, slot: Option<u32>, flags: u8, app: &NativeAppea
     let dir_flag = if app.explicit_layer_dir { 0x02 } else { 0 };
     let screen_flag = if app.in_screen || !app.screen_loc.is_empty() { 0x02 } else { 0 };
     let mouse_track_flag = if app.mouse_track || app.mouse_flags != 0 { 0x08 } else { 0 };
-    let fixed0 = mouse | screen_flag | dir_flag | mouse_track_flag;
+    let fixed0 = mouse | screen_flag | dir_flag | mouse_track_flag | app.movement_flags;
     let fixed12 = (((app.appearance_flags & 0x07ff) << 5) as u16)
         | if app.explicit_layer_dir { 0x0002 } else { 0 }
         | if app.image_override { 0x0004 } else { 0 }
@@ -833,6 +837,7 @@ fn encode_appearance(name: &str, slot: Option<u32>, flags: u8, app: &NativeAppea
     if app.luminosity != 0 { ext |= 2; }
     if app.invisibility != 0 { ext |= 4; }
     if app.vis_flags != 0 { ext |= 0x2000; }
+    if app.glide_size != 0.0 { ext |= 0x10; }
     if app.transform.is_some() { ext |= 0x20; }
     if app.rgba != [255; 4] { ext |= 0x40; }
     if app.blend_mode.is_some_and(|m| m as i32 != 0) { ext |= 0x100; }
@@ -848,6 +853,7 @@ fn encode_appearance(name: &str, slot: Option<u32>, flags: u8, app: &NativeAppea
     if ext & 8 != 0 {
         for n in offsets { b.extend(n.to_le_bytes()); }
     }
+    if ext & 0x10 != 0 { b.extend(app.glide_size.to_le_bytes()); }
     if ext & 0x20 != 0 {
         for &v in app.transform.as_ref().unwrap() { b.extend(v.to_le_bytes()); }
     }
@@ -1358,10 +1364,11 @@ impl Vm {
             let luminosity = obj.filter(|_| row.kind == Kind::Area)
                 .and_then(|o| o.vars.get_sym(light)).and_then(Value::as_num).map(f32::to_bits);
             let name = self.view_name(row.id, cat);
+            let (glide, movement) = native_motion(self, row.id);
             row.revision = foldhash::fast::FixedState::default().hash_one((
                 row.app_json.as_bytes(), name.as_ref(), row.mouse_track, row.mouse_flags,
                 row.invisibility, row.flags, &row.hud, vis, luminosity, icon_size,
-                row.kind == Kind::Area, row.id == mob,
+                row.kind == Kind::Area, (row.id == mob, glide.to_bits(), movement),
             ));
             (row.id.0, row.x, row.y, row.z, row.visual_only, row.rank, row.revision).hash(&mut h);
             if let Some(tracks) = self.ext.animations.get(&row.id) {
@@ -1498,6 +1505,7 @@ impl Vm {
                 }
                 app.mouse_track = row.mouse_track;
                 app.mouse_flags = row.mouse_flags;
+                (app.glide_size, app.movement_flags) = native_motion(self, row.id);
                 row.dir = app.dir;
                 let previous = std::mem::take(&mut encoder.unsupported);
                 encoder.palette.recording = Some(Default::default());
@@ -1775,6 +1783,20 @@ impl Vm {
     }
 }
 
+/// The movable's glide_size and its animate_movement as the appearance flag bits stock sends.
+fn native_motion(vm: &Vm, id: ObjId) -> (f32, u8) {
+    let Some(obj) = vm.obj(id).filter(|o| o.kind.is_movable()) else { return (0.0, 0) };
+    let num = |key| obj.vars.get_sym(key).and_then(Value::as_num);
+    let glide = num(sym::GLIDE_SIZE).filter(|g| g.is_finite() && *g > 0.0).unwrap_or(0.0);
+    let movement = match num(sym::ANIMATE_MOVEMENT).filter(|n| n.is_finite()).map(|n| n as i32) {
+        Some(0) => 0xc4,
+        Some(2) => 0x40,
+        Some(3) => 0x80,
+        _ => 0,
+    };
+    (glide, movement)
+}
+
 fn word(v: i32) -> u16 {
     v.clamp(0, u16::MAX as i32) as u16
 }
@@ -1831,6 +1853,25 @@ mod tests {
         let body = encode_appearance("wall", Some(1), 7, &app, &[], &Default::default());
         assert_eq!(body, [0,0,0,0,119,97,108,108,0,0,1,0,0,0,114,105,118,101,116,101,100,0,
             119,0,0,32,0,32,0,0,0,0,0,2,7,0,0,0,0,0,1,255,255,0,0,0,0,0,0,0,0,0,0,0,64,0,0]);
+    }
+
+    #[test]
+    fn glide_and_animate_movement_match_stock_type_38() {
+        // DreamDaemon 516.1689: animate_movement 0/2/3 and glide_size 8 on plain objects.
+        let cases: [(&str, u8, f32, &str); 5] = [
+            ("a0", 0xc4, 0.0, "61300000000000000061000020002000000000000204c40000000001ffff0000000000000000000040400000"),
+            ("a2", 0x40, 0.0, "61320000000000000061000020002000000000000204400000000001ffff0000000000000000000040400000"),
+            ("a3", 0x80, 0.0, "61330000000000000061000020002000000000000204800000000001ffff0000000000000000000040400000"),
+            ("a0g", 0xc4, 8.0, "6130670000000000000061000020002000000000000204c40000000001ffff000000000000000000004040001000000041"),
+            ("g8", 0, 8.0, "67380000000000000067000020002000000000000204000000000001ffff000000000000000000004040001000000041"),
+        ];
+        for (name, movement, glide, stock) in cases {
+            let mut app = parse_appearance(r#"{"l":3}"#);
+            (app.glide_size, app.movement_flags) = (glide, movement);
+            let body = encode_appearance(name, Some(0), 4, &app, &[], &Default::default());
+            let stock: Vec<u8> = (0..stock.len()).step_by(2).map(|i| u8::from_str_radix(&stock[i..i + 2], 16).unwrap()).collect();
+            assert_eq!(body[4..], stock, "{name}");
+        }
     }
 
     #[test]
