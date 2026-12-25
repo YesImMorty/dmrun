@@ -3925,6 +3925,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       filter,
       grid: showGrid,
       lightTheme,
+      neutral: !!desk,
       multiZPreview: multiZPreview && doc.zLevels.length > 1,
       selection: activeSel,
       hover,
@@ -3932,7 +3933,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     });
 
     if (viewport && !minimapCollapsed && !minimapCanvas.parentElement?.hidden) {
-      renderer.renderMinimap(minimapCanvas, doc, camera, viewport.cssW, viewport.cssH);
+      renderer.renderMinimap(minimapCanvas, doc, camera, viewport.cssW, viewport.cssH, !!desk);
     }
 
     updateStatusBar();
