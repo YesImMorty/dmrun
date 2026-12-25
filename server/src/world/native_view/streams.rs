@@ -15,9 +15,12 @@ enum Section {
     Dir = 3,
     Appearance = 4,
     PixelOffset = 5,
+    StepOffset = 7,
     VisContents = 8,
     Particles = 9,
 }
+
+pub(super) const DEFAULT_STEP: ([i16; 2], u32) = ([0, 0], 32.0f32.to_bits());
 
 /// What a client was last told about a movable. `on_map` is false for screen objects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +29,10 @@ pub(super) struct Placed {
     pub on_map: bool,
     pub position: [u16; 3],
     pub dir: u8,
+    /// pixel_x, pixel_y, pixel_w and pixel_z. DreamSeeker ignores a movable's offsets in its appearance.
+    pub offset: [i16; 4],
+    /// step_x, step_y and step_size (f32 bits). Travels in section 7 separately from pixel offsets.
+    pub step: ([i16; 2], u32),
     pub appearance: u32,
 }
 
@@ -33,6 +40,7 @@ pub(super) struct Placed {
 pub(super) struct Stream {
     kind: u16,
     header: Option<Vec<u8>>,
+    default_step_size: u32,
     counts: [u8; SECTIONS],
     bodies: [Vec<u8>; SECTIONS],
     done: Vec<Vec<u8>>,
@@ -40,7 +48,19 @@ pub(super) struct Stream {
 
 impl Stream {
     pub(super) fn new(kind: u16, header: Option<Vec<u8>>) -> Self {
-        Self { kind, header, counts: [0; SECTIONS], bodies: Default::default(), done: Vec::new() }
+        Self {
+            kind,
+            header,
+            default_step_size: DEFAULT_STEP.1,
+            counts: [0; SECTIONS],
+            bodies: Default::default(),
+            done: Vec::new(),
+        }
+    }
+
+    pub(super) fn with_default_step_size(mut self, step_size: u32) -> Self {
+        self.default_step_size = step_size;
+        self
     }
 
     pub(super) fn remove(&mut self, id: u32, serial: u16) {
@@ -68,8 +88,23 @@ impl Stream {
         if old.is_none_or(|o| o.appearance != new.appearance) {
             self.record(Section::Appearance, id, serial, &new.appearance.to_le_bytes());
         }
-        if old.is_none() {
-            self.record(Section::PixelOffset, id, serial, &[0; 8]);
+        if old.is_none_or(|o| o.offset != new.offset) {
+            let mut bytes = [0u8; 8];
+            for (chunk, v) in bytes.chunks_exact_mut(2).zip(new.offset) {
+                chunk.copy_from_slice(&v.to_le_bytes());
+            }
+            self.record(Section::PixelOffset, id, serial, &bytes);
+        }
+        let default_step = ([0, 0], self.default_step_size);
+        if match old {
+            None => new.step != default_step,
+            Some(o) => o.step != new.step,
+        } {
+            let mut bytes = [0u8; 8];
+            bytes[0..2].copy_from_slice(&new.step.0[0].to_le_bytes());
+            bytes[2..4].copy_from_slice(&new.step.0[1].to_le_bytes());
+            bytes[4..8].copy_from_slice(&new.step.1.to_le_bytes());
+            self.record(Section::StepOffset, id, serial, &bytes);
         }
     }
 
@@ -155,7 +190,7 @@ pub(super) mod tests {
                     1 => 6,
                     2 | 4 => 4,
                     3 => 1,
-                    5 => 8,
+                    5 | 7 => 8,
                     8 => 2 + 5 * word(0),
                     9 if word(0) == 0xffff => 4,
                     9 => particles::tests::definition_len(&body[at..]),
@@ -174,7 +209,7 @@ pub(super) mod tests {
     }
 
     fn at(kind: u16, x: u16, y: u16, dir: u8, appearance: u32) -> Placed {
-        Placed { kind, on_map: true, position: [x, y, 1], dir, appearance }
+        Placed { kind, on_map: true, position: [x, y, 1], dir, offset: [0; 4], step: DEFAULT_STEP, appearance }
     }
 
     fn sent(stream: Stream) -> Vec<Vec<u8>> {
@@ -227,6 +262,27 @@ pub(super) mod tests {
         let (header, records) = decode(T_MOB_POSITION, &raw);
         assert_eq!(header, bytes("810400010100"));
         assert_eq!(records[1].len(), 1);
+    }
+
+    #[test]
+    fn pixel_offsets_travel_with_the_object() {
+        let still = at(8, 7, 11, 2, 5);
+        let mut objects = Stream::new(T_OBJ_POSITION, None);
+        objects.place(2, 4, Some(&still), &Placed { offset: [17, 18, 0, 0], ..still });
+        objects.place(7, 9, Some(&still), &Placed { offset: [19, 20, 0, 0], ..still });
+        assert_eq!(sent(objects), [bytes("01000000000002020000000400110012000000000007000000090013001400000000000000000000")]);
+    }
+
+    #[test]
+    fn step_offsets_travel_in_section_seven() {
+        let still = at(8, 28, 19, 2, 12);
+        let stepped = Placed { offset: [5, -3, 0, 0], step: ([7, 4], 32.0f32.to_bits()), ..still };
+        let mut objects = Stream::new(T_OBJ_POSITION, None);
+        objects.place(8, 10, None, &stepped);
+        let raw = sent(objects).pop().unwrap();
+        let (_, records) = decode(T_OBJ_POSITION, &raw);
+        assert_eq!(records[5], [(8, 10, bytes("0500fdff00000000"))]);
+        assert_eq!(records[7], [(8, 10, bytes("0700040000000042"))]);
     }
 
     #[test]

@@ -211,6 +211,8 @@ pub(super) fn collect(
                 mouse_flags: 0,
                 revision: 0,
                 dir: 2,
+                offset: [0; 4],
+                step: streams::DEFAULT_STEP,
                 appearance: 0,
                 app_json,
                 hud: None,
