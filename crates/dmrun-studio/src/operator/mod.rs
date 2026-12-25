@@ -552,7 +552,7 @@ impl OperatorManager {
             .get(instance_id)
             .with_context(|| format!("instance '{instance_id}' not found"))?;
         let worktree = self.store.resolve_worktree_dir(&rec.config);
-        let status = git::inspect_repo_status(&worktree);
+        let status = git::inspect_repo_status(&worktree, &git::Layout::of(&rec.config));
         let _ = self.store.mutate_record(instance_id, false, |r| {
             if status.initialized {
                 r.runtime.git_commit = status.commit.clone();
@@ -608,7 +608,12 @@ impl OperatorManager {
                 self.supervisor.live_workspace(&rec.config)
             };
             let sync = lock_res.and_then(|_checkout| {
-                git::fast_forward_live_worktree(&live, &rec.config.repo_url, &rec.config.branch)
+                git::fast_forward_live_worktree(
+                    &live,
+                    &rec.config.repo_url,
+                    &rec.config.branch,
+                    &git::Layout::of(&rec.config),
+                )
             });
             let now = now_ms();
             let res = match sync {
@@ -688,7 +693,7 @@ impl OperatorManager {
         let _checkout = lock_checkout(&target, true)?;
         let sync = git::sync_worktree(
             &target, &rec.config.repo_url, &rec.config.branch, &rec.test_merges,
-            rec.runtime.git_commit.as_deref(), staged, seed_worktree,
+            rec.runtime.git_commit.as_deref(), staged, seed_worktree, &git::Layout::of(&rec.config),
         ).and_then(|mut result| {
             if result.commit.is_empty() || (staged && result.merge_results.iter().any(|m| m.enabled && m.status != "merged")) {
                 bail!("candidate revision or enabled test merge unavailable");
@@ -698,7 +703,7 @@ impl OperatorManager {
                     // This only imports objects, never checking out candidate
                     // code. Fail before reporting success on a data conflict.
                     let _live = self.supervisor.live_workspace(&rec.config)?;
-                    let base = git::prepare_switch(&live, &target, &result.commit)?;
+                    let base = git::prepare_switch(&live, &target, &result.commit, &git::Layout::of(&rec.config))?;
                     result.changed_files = git::diff_name_only(&live, &base, &result.commit);
                     result.previous_commit = Some(base);
                 } else {
@@ -813,7 +818,7 @@ impl OperatorManager {
             self.supervisor.arm_upgrade_locked(instance_id)?;
             return Ok(res);
         }
-        let res = git::rollback_instance(&worktree, &commit)?;
+        let res = git::rollback_instance(&worktree, &commit, &git::Layout::of(&rec.config))?;
 
         let _ = self.store.mutate_record(instance_id, true, |r| {
             r.runtime.previous_commit = res.previous_commit.clone();

@@ -2560,3 +2560,183 @@ fn build_hook_runs_before_prewarm_and_launch_and_only_owners_configure_it() {
     let (_, view) = http_json("GET", &instance, owner, &[], None);
     assert!(view["instance"]["runtime"]["build_stamp"].is_null());
 }
+
+#[test]
+fn only_owners_declare_external_storage_and_runtime_generated_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shared_data = tmp.path().join("shared-data");
+    fs::create_dir_all(&shared_data).unwrap();
+    let shared_data_str = shared_data.to_string_lossy().into_owned();
+    let handle = spawn_for_test(StudioConfig {
+        http_port: 0,
+        data_dir: tmp.path().join("studio-layout"),
+        workspace_root: workspace_root_dir(),
+        token: Some("layout-owner".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let api = format!("{}/api/v1", handle.base_url());
+    let owner = Some("layout-owner");
+    let (st, created) = http_json("POST", &format!("{api}/instances"), owner, &[],
+        Some(&json!({"id": "layout", "name": "Layout", "http_port": 18396})));
+    assert_eq!(st, 201, "{created}");
+    let (st, issued) = http_json("POST", &format!("{api}/access/tokens"), owner, &[],
+        Some(&json!({"label": "ops", "role": "operator", "allowed_instances": ["layout"]})));
+    assert_eq!(st, 201, "{issued}");
+    let operator = issued["token"].as_str().map(str::to_string);
+    let instance = format!("{api}/instances/layout");
+    for body in [json!({"external_storage": {"data": shared_data_str}}), json!({"runtime_generated": ["icons"]})] {
+        let (st, denied) = http_json("PATCH", &instance, operator.as_deref(), &[], Some(&body));
+        assert_eq!(st, 403, "{denied}");
+    }
+    let (st, bad) = http_json("PATCH", &instance, owner, &[], Some(&json!({"runtime_generated": ["../outside"]})));
+    assert_eq!(st, 400, "{bad}");
+    let (st, saved) = http_json("PATCH", &instance, owner, &[], Some(&json!({
+        "external_storage": {"data/": shared_data_str, "config": ""},
+        "runtime_generated": ["icons/map_icons/", "icons/map_icons"],
+    })));
+    assert_eq!(st, 200, "{saved}");
+    assert_eq!(saved["instance"]["external_storage"], json!({"config": "", "data": shared_data_str}));
+    assert_eq!(saved["instance"]["runtime_generated"], json!(["icons/map_icons"]));
+}
+
+#[cfg(unix)]
+#[test]
+fn build_command_integrates_with_external_storage_runtime_generated_and_config_editor() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("origin.git");
+    let seed = tmp.path().join("seed");
+    let shared_data = tmp.path().join("shared-data");
+    let shared_config = tmp.path().join("shared-config");
+    let outside = tmp.path().join("outside");
+    for d in [&bare, &seed, &shared_data, &shared_config, &outside] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(shared_data.join("seed.txt"), "external-ok\n").unwrap();
+    fs::write(shared_config.join("config.txt"), "SERVERNAME ExternalStation\n").unwrap();
+    fs::write(outside.join("secret.txt"), "do-not-read\n").unwrap();
+    std::os::unix::fs::symlink(outside.join("secret.txt"), shared_config.join("escape.txt")).unwrap();
+
+    git_in(&bare, &["init", "--bare"]);
+    git_in(&seed, &["init"]);
+    fs::create_dir_all(seed.join("icons/map")).unwrap();
+    fs::create_dir_all(seed.join("config")).unwrap();
+    fs::write(seed.join("tgstation.dme"), "/world/New()\n\t..()\n").unwrap();
+    fs::write(seed.join("config/config.txt"), "SERVERNAME RepoDefault\n").unwrap();
+    fs::write(seed.join("icons/map/gen.dmi"), "orig-icon\n").unwrap();
+    fs::write(seed.join(".gitignore"), "out/\n").unwrap();
+    git_in(&seed, &["add", "."]);
+    git_in(&seed, &["commit", "-m", "v1"]);
+    let bare_url = format!("file://{}", bare.display());
+    git_in(&seed, &["remote", "add", "origin", &bare_url]);
+    git_in(&seed, &["push", "origin", "master"]);
+
+    let log = tmp.path().join("events.log");
+    let build = tmp.path().join("build-combined.sh");
+    fs::write(&build, format!(
+        "#!/bin/sh\n\
+         set -e\n\
+         if [ \"$DMRUN_STUDIO_BUILD_STAGE\" = live ]; then\n\
+           grep -qx external-ok data/seed.txt\n\
+         fi\n\
+         echo generated-by-build > icons/map/gen.dmi\n\
+         mkdir -p out && echo ok > out/built\n\
+         echo \"build $DMRUN_STUDIO_BUILD_STAGE\" >> '{log}'\n",
+        log = log.display(),
+    )).unwrap();
+    let mock_dmrun = tmp.path().join("mock-dmrun-combined.sh");
+    fs::write(&mock_dmrun, format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = deployment-protocol ]; then echo dmrun-deploy-v1; exit 0; fi\n\
+         [ -f out/built ] || exit 3\n\
+         echo \"$1\" >> '{log}'\n\
+         [ \"$1\" = prewarm ] && exit 0\n\
+         exec sleep 30\n",
+        log = log.display(),
+    )).unwrap();
+    for s in [&build, &mock_dmrun] {
+        fs::set_permissions(s, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let data = tmp.path().join("studio-combined");
+    let handle = spawn_for_test(StudioConfig {
+        http_port: 0,
+        data_dir: data.clone(),
+        workspace_root: workspace_root_dir(),
+        token: Some("comb-owner".into()),
+        dmrun_bin: Some(mock_dmrun),
+        ..Default::default()
+    })
+    .unwrap();
+    let api = format!("{}/api/v1", handle.base_url());
+    let owner = Some("comb-owner");
+    let instance = format!("{api}/instances/comb");
+
+    // 1. Create instance and do initial git sync BEFORE external_storage/build_command are added.
+    let (st, created) = http_json("POST", &format!("{api}/instances"), owner, &[], Some(&json!({
+        "id": "comb",
+        "name": "Combined",
+        "repo_url": bare_url,
+        "branch": "master",
+        "http_port": 18395,
+        "extra_env": {"DMRUN_CACHE_DIR": tmp.path().join("mock-cache")},
+    })));
+    assert_eq!(st, 201, "{created}");
+    assert_eq!(http_json("POST", &format!("{instance}/git/sync"), owner, &[], None).0, 200);
+
+    // Replace tracked config/ directory with an operator symlink (as required when migrating an existing checkout)
+    // and leave data/ absent so prepare_layout must create data -> shared_data before build_live runs!
+    let live = data.join("instances/comb/repo");
+    fs::remove_dir_all(live.join("config")).unwrap();
+    std::os::unix::fs::symlink(&shared_config, live.join("config")).unwrap();
+
+    // 2. Now configure external_storage + runtime_generated + build_command on the stopped instance.
+    let (st, patched) = http_json("PATCH", &instance, owner, &[], Some(&json!({
+        "external_storage": {
+            "data": shared_data.to_string_lossy(),
+            "config": shared_config.to_string_lossy(),
+        },
+        "runtime_generated": ["icons/map/gen.dmi"],
+        "build_command": [build.to_string_lossy()],
+    })));
+    assert_eq!(st, 200, "{patched}");
+
+    // 3. Starting the stopped instance runs prepare_layout BEFORE build_live so data/seed.txt is
+    // already linked, and build_live modifying runtime_generated icons/map/gen.dmi succeeds!
+    let (st, started) = http_json("POST", &format!("{instance}/start"), owner, &[], None);
+    assert_eq!(st, 200, "{started}");
+    assert_eq!(fs::read_link(live.join("data")).unwrap(), shared_data);
+    assert_eq!(fs::read_to_string(live.join("icons/map/gen.dmi")).unwrap(), "generated-by-build\n");
+    let (st, _) = http_json("POST", &format!("{instance}/stop"), owner, &[], None);
+    assert_eq!(st, 200);
+
+    // 4. Studio Config Editor reads & writes inside declared external config/ while rejecting escape symlink.
+    let (st, list) = http_json("GET", &format!("{instance}/configs"), owner, &[], None);
+    assert_eq!(st, 200, "{list}");
+    assert!(list["files"].as_array().unwrap().iter().any(|f| f["path"] == "config/config.txt" && f["exists"] == true), "{list}");
+    assert!(!list["files"].as_array().unwrap().iter().any(|f| f["path"] == "config/escape.txt"), "{list}");
+
+    let (st, cfg_file) = http_json("GET", &format!("{instance}/configs/file?path=config/config.txt"), owner, &[], None);
+    assert_eq!(st, 200, "{cfg_file}");
+    assert_eq!(cfg_file["raw"], "SERVERNAME ExternalStation\n");
+
+    let (st, saved_cfg) = http_json("PUT", &format!("{instance}/configs/file"), owner, &[], Some(&json!({
+        "path": "config/config.txt",
+        "raw": "SERVERNAME EditedExternal\n",
+    })));
+    assert_eq!(st, 200, "{saved_cfg}");
+    assert_eq!(fs::read_to_string(shared_config.join("config.txt")).unwrap(), "SERVERNAME EditedExternal\n");
+
+    let (st, escaped) = http_json("GET", &format!("{instance}/configs/file?path=config/escape.txt"), owner, &[], None);
+    assert_eq!(st, 400, "{escaped}");
+
+    // 5. Deploying a new commit runs candidate build (which edits runtime_generated) + prewarm cleanly.
+    fs::write(seed.join("next.dm"), "// v2\n").unwrap();
+    git_in(&seed, &["add", "."]);
+    git_in(&seed, &["commit", "-m", "v2"]);
+    git_in(&seed, &["push", "origin", "master"]);
+    let (st, deployed) = http_json("POST", &format!("{instance}/deploy"), owner, &[], Some(&json!({"mode": "manual"})));
+    assert_eq!(st, 200, "{deployed}");
+    assert_eq!(deployed["prewarm"]["ok"], true, "{deployed}");
+}

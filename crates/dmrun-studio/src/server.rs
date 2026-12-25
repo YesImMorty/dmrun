@@ -1844,6 +1844,8 @@ fn dispatch_instance_api(
                 || patch.build_command.is_some()
                 || patch.repo_url.is_some()
                 || (patch.branch.is_some() && has_build_command)
+                || patch.external_storage.is_some()
+                || patch.runtime_generated.is_some()
                 || patch.worktree_dir.is_some()
                 || patch.external_managed.is_some()
                 || patch.systemd_unit.is_some();
@@ -2098,7 +2100,10 @@ fn dispatch_instance_api(
         // Sandboxed Config File Editor
         (Method::Get, ["configs"]) => {
             let root = state.operator.store.resolve_worktree_dir(&existing_rec.config);
-            match config_files::discover_config_files(&root) {
+            match config_files::discover_config_files_with_external(
+                &root,
+                &existing_rec.config.external_storage,
+            ) {
                 Ok(mut files) => {
                     if !principal.has(Permission::EditConfigs) {
                         files.retain(|f| !f.path.to_ascii_lowercase().contains("dbconfig"));
@@ -2148,8 +2153,9 @@ fn dispatch_instance_api(
                 Ok(lock) => lock,
                 Err(error) => return StudioResponse::error(409, format!("{error:#}")),
             };
-            match config_files::restore_backup(
+            match config_files::restore_backup_with_external(
                 &root,
+                &existing_rec.config.external_storage,
                 state.operator.store.data_dir(),
                 id,
                 &body.name,
@@ -2169,7 +2175,11 @@ fn dispatch_instance_api(
                 return StudioResponse::error(403, "forbidden: requires edit_configs for dbconfig");
             }
             let root = state.operator.store.resolve_worktree_dir(&existing_rec.config);
-            match config_files::read_config_file(&root, &rel) {
+            match config_files::read_config_file_with_external(
+                &root,
+                &existing_rec.config.external_storage,
+                &rel,
+            ) {
                 Ok(payload) => StudioResponse::json(
                     200,
                     json!({
@@ -2209,8 +2219,9 @@ fn dispatch_instance_api(
                 Ok(lock) => lock,
                 Err(error) => return StudioResponse::error(409, format!("{error:#}")),
             };
-            match config_files::save_config_file(
+            match config_files::save_config_file_with_external(
                 &root,
+                &rec.config.external_storage,
                 state.operator.store.data_dir(),
                 id,
                 &rel,

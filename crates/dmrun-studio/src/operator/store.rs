@@ -164,6 +164,12 @@ pub struct InstanceConfig {
     /// Argv run in a checkout after Git sync and before prewarm or launch, empty for none.
     #[serde(default)]
     pub build_command: Vec<String>,
+    /// Checkout path -> outside directory it links to, kept out of Git and the storage guard.
+    #[serde(default)]
+    pub external_storage: BTreeMap<String, String>,
+    /// Tracked paths the world rewrites at runtime. They never block a sync and are restored before one.
+    #[serde(default)]
+    pub runtime_generated: Vec<String>,
 }
 
 /// Pull request configured for test-merging on an instance.
@@ -447,6 +453,10 @@ pub struct CreateInstanceRequest {
     #[serde(default)]
     pub build_command: Option<Vec<String>>,
     #[serde(default)]
+    pub external_storage: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub runtime_generated: Option<Vec<String>>,
+    #[serde(default)]
     pub test_merges: Option<Vec<TestMerge>>,
 }
 
@@ -497,6 +507,8 @@ pub struct UpdateInstanceRequest {
     pub extra_args: Option<Vec<String>>,
     pub extra_env: Option<BTreeMap<String, String>>,
     pub build_command: Option<Vec<String>>,
+    pub external_storage: Option<BTreeMap<String, String>>,
+    pub runtime_generated: Option<Vec<String>>,
 }
 
 /// Top-level JSON structure persisted to `studio-state.json`.
@@ -549,7 +561,7 @@ fn checkout_path(path: &Path) -> anyhow::Result<PathBuf> {
         suffix.push(existing.file_name().context("ambiguous checkout path")?);
         existing = existing.parent().context("missing checkout parent")?;
     }
-    let mut resolved = existing.canonicalize()?;
+    let mut resolved = crate::strip_windows_verbatim_prefix(existing.canonicalize()?);
     resolved.extend(suffix.into_iter().rev());
     Ok(resolved)
 }
@@ -702,16 +714,53 @@ impl Store {
     }
 
     fn validate_checkout(&self, config: &InstanceConfig, state: &StudioState) -> anyhow::Result<()> {
-        let live = checkout_path(&self.resolve_worktree_dir(config))?;
-        let root = self.data_dir.canonicalize()?;
+        validate_layout_disjoint(&config.external_storage, &config.runtime_generated)?;
+        let raw_live = self.resolve_worktree_dir(config);
+        let live = checkout_path(&raw_live)?;
+        let lex_live = lexical_normalize_abs(&raw_live)?;
+        let root = crate::strip_windows_verbatim_prefix(self.data_dir.canonicalize()?);
+        let lex_root = lexical_normalize_abs(&self.data_dir)?;
         let own = root.join("instances").join(&config.id).join("repo");
+        anyhow::ensure!(!paths_overlap_fs(&root, &live) || (live == own),
+            "keep Studio locks and staged checkouts separate from live worlds");
         anyhow::ensure!(!root.starts_with(&live) && !live.starts_with(root.join("candidates"))
             && (!live.starts_with(root.join("instances")) || live == own),
             "keep Studio locks and staged checkouts separate from live worlds");
+        let mut other_checkouts = Vec::new();
         for rec in state.instances.values().filter(|r| r.config.id != config.id) {
-            let other = checkout_path(&self.resolve_worktree_dir(&rec.config))?;
-            anyhow::ensure!(!live.starts_with(&other) && !other.starts_with(&live),
+            let other_raw = self.resolve_worktree_dir(&rec.config);
+            let other = checkout_path(&other_raw)?;
+            let lex_other = lexical_normalize_abs(&other_raw)?;
+            anyhow::ensure!(!paths_overlap_fs(&live, &other),
                 "checkout overlaps instance '{}'", rec.config.id);
+            other_checkouts.push((rec.config.id.as_str(), other, lex_other));
+        }
+        for (key, target) in &config.external_storage {
+            if target.is_empty() {
+                continue;
+            }
+            let target_path = Path::new(target);
+            let lex_target = lexical_normalize_abs(target_path)?;
+            let resolved_target = checkout_path(target_path)?;
+            anyhow::ensure!(
+                !paths_overlap_fs(&resolved_target, &live) && !paths_overlap_fs(&lex_target, &lex_live),
+                "external storage target for '{key}' must not overlap the live checkout"
+            );
+            anyhow::ensure!(
+                !paths_overlap_fs(&resolved_target, &root) && !paths_overlap_fs(&lex_target, &lex_root),
+                "external storage target for '{key}' must not overlap Studio data_dir or candidates"
+            );
+            anyhow::ensure!(
+                !has_git_component(&resolved_target) && !has_git_component(&lex_target),
+                "external storage target for '{key}' must not reference a .git directory"
+            );
+            for (other_id, other, lex_other) in &other_checkouts {
+                anyhow::ensure!(
+                    !paths_overlap_fs(&resolved_target, other)
+                        && !paths_overlap_fs(&lex_target, lex_other),
+                    "external storage target for '{key}' overlaps instance '{other_id}' checkout"
+                );
+            }
         }
         Ok(())
     }
@@ -885,6 +934,8 @@ impl Store {
             extra_args: req.extra_args.unwrap_or_default(),
             extra_env: req.extra_env.unwrap_or_default(),
             build_command: validate_build_command(req.build_command.unwrap_or_default())?,
+            external_storage: validate_external_storage(req.external_storage.unwrap_or_default())?,
+            runtime_generated: validate_runtime_generated(req.runtime_generated.unwrap_or_default())?,
         };
 
         let mut test_merges = req.test_merges.unwrap_or_default();
@@ -1093,6 +1144,12 @@ impl Store {
         if let Some(v) = patch.build_command {
             rec.config.build_command = validate_build_command(v)?;
         }
+        if let Some(v) = patch.external_storage {
+            rec.config.external_storage = validate_external_storage(v)?;
+        }
+        if let Some(v) = patch.runtime_generated {
+            rec.config.runtime_generated = validate_runtime_generated(v)?;
+        }
 
         rec.runtime.next_pull_at_ms = None;
         rec.runtime.pull_failures = 0;
@@ -1245,6 +1302,148 @@ pub fn validate_build_command(argv: Vec<String>) -> anyhow::Result<Vec<String>> 
         bail!("build_command must not contain NUL bytes");
     }
     Ok(argv)
+}
+
+fn rel_paths_overlap(a: &str, b: &str) -> bool {
+    let a = a.to_ascii_lowercase();
+    let b = b.to_ascii_lowercase();
+    a == b
+        || a.strip_prefix(&b).is_some_and(|r| r.starts_with('/'))
+        || b.strip_prefix(&a).is_some_and(|r| r.starts_with('/'))
+}
+
+fn lexical_normalize_abs(path: &Path) -> anyhow::Result<PathBuf> {
+    use std::path::Component;
+    let abs = std::path::absolute(path)?;
+    let abs = crate::strip_windows_verbatim_prefix(abs);
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Ok(out)
+}
+
+fn paths_overlap_fs(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let a_norm = a.to_string_lossy().to_ascii_lowercase().replace('\\', "/");
+        let b_norm = b.to_string_lossy().to_ascii_lowercase().replace('\\', "/");
+        let a_trim = a_norm.trim_end_matches('/');
+        let b_trim = b_norm.trim_end_matches('/');
+        a_trim == b_trim
+            || a_trim.strip_prefix(b_trim).is_some_and(|r| r.starts_with('/'))
+            || b_trim.strip_prefix(a_trim).is_some_and(|r| r.starts_with('/'))
+    }
+    #[cfg(not(windows))]
+    {
+        a.starts_with(b) || b.starts_with(a)
+    }
+}
+
+fn has_git_component(path: &Path) -> bool {
+    path.components().any(|c| {
+        matches!(c, std::path::Component::Normal(s) if s.to_string_lossy().eq_ignore_ascii_case(".git"))
+    })
+}
+
+/// Plain relative paths keep sparse patterns and pathspecs literal.
+fn checkout_relative(raw: &str) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        !raw.chars().any(char::is_control),
+        "invalid checkout path '{raw}': control characters are not allowed"
+    );
+    let path = raw.trim().trim_end_matches('/').to_string();
+    let plain = !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.contains(['*', '?', '[', ']', '!', '#', '\0', ':'])
+        && path
+            .split('/')
+            .all(|c| !c.is_empty() && c != "." && c != ".." && !c.eq_ignore_ascii_case(".git"));
+    anyhow::ensure!(plain, "invalid checkout path '{raw}': use a plain relative path");
+    Ok(path)
+}
+
+pub fn validate_external_storage(
+    paths: BTreeMap<String, String>,
+) -> anyhow::Result<BTreeMap<String, String>> {
+    use std::path::Component;
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    for (raw_path, raw_target) in paths {
+        let path = checkout_relative(&raw_path)?;
+        anyhow::ensure!(
+            !raw_target.chars().any(char::is_control),
+            "external storage target for '{path}' must not contain control characters"
+        );
+        let target = raw_target.trim().to_string();
+        if !target.is_empty() {
+            let tp = Path::new(&target);
+            anyhow::ensure!(
+                tp.is_absolute(),
+                "external storage target for '{path}' must be an absolute path"
+            );
+            anyhow::ensure!(
+                !tp.components().any(|c| matches!(c, Component::ParentDir)),
+                "external storage target for '{path}' must not contain '..' components"
+            );
+            anyhow::ensure!(
+                tp.components().any(|c| matches!(c, Component::Normal(_))),
+                "external storage target for '{path}' must not be a filesystem root"
+            );
+            anyhow::ensure!(
+                !has_git_component(tp),
+                "external storage target for '{path}' must not reference a .git directory"
+            );
+        }
+        anyhow::ensure!(
+            !out.keys().any(|existing| existing.eq_ignore_ascii_case(&path)),
+            "duplicate or case-colliding external storage path: '{path}'"
+        );
+        anyhow::ensure!(
+            out.keys().all(|existing| !rel_paths_overlap(existing, &path)),
+            "external storage paths must not be nested: '{path}'"
+        );
+        out.insert(path, target);
+    }
+    Ok(out)
+}
+
+pub fn validate_runtime_generated(paths: Vec<String>) -> anyhow::Result<Vec<String>> {
+    let mut out = Vec::new();
+    for raw in &paths {
+        anyhow::ensure!(
+            !raw.chars().any(char::is_control),
+            "invalid runtime_generated path '{raw}': control characters are not allowed"
+        );
+        if raw.trim().is_empty() {
+            continue;
+        }
+        out.push(checkout_relative(raw)?);
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+fn validate_layout_disjoint(
+    external: &BTreeMap<String, String>,
+    generated: &[String],
+) -> anyhow::Result<()> {
+    for gen_path in generated {
+        for ext_path in external.keys() {
+            anyhow::ensure!(
+                !rel_paths_overlap(ext_path, gen_path),
+                "runtime_generated path '{gen_path}' overlaps external_storage path '{ext_path}'"
+            );
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_auth_mode(mode: &str) -> anyhow::Result<()> {
@@ -1451,5 +1650,156 @@ mod tests {
             )
             .unwrap();
         assert_eq!(store.get("b").unwrap().runtime.build_stamp, None);
+    }
+
+    #[test]
+    fn checkout_layout_paths_stay_plain_and_relative() {
+        let shared_config = if cfg!(windows) {
+            r"C:\srv\shared\config"
+        } else {
+            "/srv/shared/config"
+        };
+        let fs_root = if cfg!(windows) { r"C:\" } else { "/" };
+        let parent_target = if cfg!(windows) {
+            r"C:\srv\..\etc"
+        } else {
+            "/srv/../etc"
+        };
+        let git_target = if cfg!(windows) {
+            r"C:\srv\.git\hooks"
+        } else {
+            "/srv/.git/hooks"
+        };
+
+        for bad in [
+            "/abs",
+            "../up",
+            "a/../b",
+            ".git",
+            "x/*.dmi",
+            "a\\b",
+            ":(top)x",
+            "data\n!/*",
+            "data\r",
+            "data\0x",
+            "\n",
+        ] {
+            assert!(
+                validate_runtime_generated(vec![bad.into(), "ok".into()]).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        assert_eq!(
+            validate_runtime_generated(vec!["icons/map/".into(), " ".into(), "icons/map".into()])
+                .unwrap(),
+            vec!["icons/map".to_string()]
+        );
+
+        let ok = BTreeMap::from([
+            ("config/".to_string(), shared_config.to_string()),
+            ("data".into(), "".into()),
+        ]);
+        assert_eq!(
+            validate_external_storage(ok).unwrap().keys().collect::<Vec<_>>(),
+            ["config", "data"]
+        );
+
+        // Reject relative targets, control chars, `..`, filesystem root, `.git`, duplicate/case-colliding, and nested keys.
+        assert!(validate_external_storage(BTreeMap::from([("data".into(), "relative".into())])).is_err());
+        assert!(validate_external_storage(BTreeMap::from([("data".into(), format!("{shared_config}\n"))])).is_err());
+        assert!(validate_external_storage(BTreeMap::from([("data".into(), parent_target.into())])).is_err());
+        assert!(validate_external_storage(BTreeMap::from([("data".into(), fs_root.into())])).is_err());
+        assert!(validate_external_storage(BTreeMap::from([("data".into(), git_target.into())])).is_err());
+        assert!(validate_external_storage(BTreeMap::from([
+            ("data".into(), "".into()),
+            ("data/".into(), "".into()),
+        ])).is_err());
+        assert!(validate_external_storage(BTreeMap::from([
+            ("data".into(), "".into()),
+            ("Data".into(), "".into()),
+        ])).is_err());
+        assert!(validate_external_storage(BTreeMap::from([
+            ("data".into(), "".into()),
+            ("data/x".into(), "".into()),
+        ])).is_err());
+
+        // Reject runtime_generated overlapping external_storage (equal, nested, or enclosing)
+        // and reject external_storage targets overlapping live checkout or Studio data_dir/candidates.
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("studio");
+        let live = dir.path().join("live");
+        let safe_ext = dir.path().join("shared-data");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&safe_ext).unwrap();
+        let store = Store::open(&data_dir).unwrap();
+        store
+            .create(CreateInstanceRequest {
+                id: Some("game".into()),
+                name: "Game".into(),
+                worktree_dir: Some(live.display().to_string()),
+                external_storage: Some(BTreeMap::from([(
+                    "data".into(),
+                    safe_ext.display().to_string(),
+                )])),
+                ..Default::default()
+            })
+            .unwrap();
+        // Equal, nested inside, and enclosing overlaps between runtime_generated and external_storage.
+        for bad_gen in [vec!["data".into()], vec!["data/sub".into()], vec!["DATA/x".into()]] {
+            assert!(
+                store
+                    .update(
+                        "game",
+                        UpdateInstanceRequest {
+                            runtime_generated: Some(bad_gen.clone()),
+                            ..Default::default()
+                        }
+                    )
+                    .is_err(),
+                "expected overlap rejection for {bad_gen:?}"
+            );
+        }
+        assert!(
+            store
+                .update(
+                    "game",
+                    UpdateInstanceRequest {
+                        external_storage: Some(BTreeMap::from([(
+                            "data/saves".into(),
+                            safe_ext.display().to_string(),
+                        )])),
+                        runtime_generated: Some(vec!["data".into()]),
+                        ..Default::default()
+                    }
+                )
+                .is_err(),
+            "enclosing runtime_generated must be rejected"
+        );
+        // External targets overlapping live checkout, Studio data_dir, or candidates must be rejected.
+        for bad_target in [
+            live.clone(),
+            live.join("sub"),
+            dir.path().to_path_buf(),
+            data_dir.clone(),
+            data_dir.join("candidates/game"),
+            data_dir.join("instances/game"),
+        ] {
+            assert!(
+                store
+                    .update(
+                        "game",
+                        UpdateInstanceRequest {
+                            external_storage: Some(BTreeMap::from([(
+                                "data".into(),
+                                bad_target.display().to_string(),
+                            )])),
+                            ..Default::default()
+                        }
+                    )
+                    .is_err(),
+                "expected target overlap rejection for {}",
+                bad_target.display()
+            );
+        }
     }
 }

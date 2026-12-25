@@ -1,6 +1,6 @@
 import { spawn, execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync, readdirSync, unlinkSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync, readdirSync, unlinkSync, symlinkSync, readlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { once } from 'node:events';
@@ -351,7 +351,38 @@ async function run() {
   assert.deepEqual(readFileSync(builds,'utf8').trim().split('\n').slice(2),
     ['candidate ' + broken, 'live ' + broken, 'live ' + built]);
   await api('/legacy/stop',{});
+  await api('/legacy',{build_command:[]},'PATCH');
   console.log('PASS build hook prepares the candidate, rebuilds the live checkout at activation and after a refused build');
+
+  const shared = join(directory, 'shared-data');
+  mkdirSync(shared);
+  writeFileSync(join(shared, 'kept.sav'), 'outside');
+  symlinkSync(directory, join(shared, 'asset-store'));
+  writeFileSync(join(source, 'map_icon.txt'), 'tracked\n');
+  git(source, 'add', 'map_icon.txt');
+  const world = '    text2file("rewritten", "map_icon.txt")\n    fdel("seen")\n    text2file(file2text("data/kept.sav"), "seen")\n';
+  const generated = version('generated', world);
+  rmSync(join(legacyLive, 'data'), {recursive:true, force:true});
+  symlinkSync(shared, join(legacyLive, 'data'));
+  await assert.rejects(api('/legacy/deploy',{mode:'immediate'}),/independent rollback check/);
+  unlinkSync(join(legacyLive, 'data'));
+  await api('/legacy',{external_storage:{data:shared}, runtime_generated:['map_icon.txt']},'PATCH');
+  await api('/legacy/deploy',{mode:'immediate'});
+  assert.equal((await api('/legacy')).instance.runtime.deployment.phase,'active');
+  assert.equal(git(legacyLive,'rev-parse','HEAD'), generated);
+  assert.equal(readlinkSync(join(legacyLive, 'data')), shared);
+  assert.equal(readFileSync(join(legacyLive, 'seen'),'utf8').trim(), 'outside');
+  assert.match(readFileSync(join(legacyLive, 'map_icon.txt'),'utf8'), /rewritten/);
+  assert.equal(git(legacyLive,'status','--porcelain','--untracked-files=no'), 'M map_icon.txt');
+  assert.equal((await api('/legacy')).instance.runtime.git_dirty, false);
+  const later = version('generated-later', world);
+  await api('/legacy/deploy',{mode:'round_end'});
+  await waitFor(async () => (await api('/legacy')).instance.runtime.deployment.phase === 'active'
+    && git(legacyLive,'rev-parse','HEAD') === later, 'round-end switch over a rewritten tracked file', 40000);
+  assert.equal(readFileSync(join(shared, 'kept.sav'),'utf8'), 'outside');
+  assert.equal(readFileSync(join(legacyLive, 'map_icon.txt'),'utf8').match(/rewritten/g).length, 1);
+  await api('/legacy/stop',{});
+  console.log('PASS declared external data and runtime-generated files let Deploy switch a live checkout');
 }
 try {
   await run();

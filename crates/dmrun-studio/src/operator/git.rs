@@ -4,15 +4,15 @@ use std::collections::HashSet;
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use super::store::TestMerge;
+use super::store::{InstanceConfig, TestMerge};
 
 const GIT_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 const GIT_CLONE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -59,6 +59,50 @@ pub struct GitStatusInfo {
     pub branch: Option<String>,
     pub dirty: bool,
     pub worktree_dir: String,
+}
+
+/// Live checkout paths whose contents belong to outside storage or to the running world.
+#[derive(Clone, Debug, Default)]
+pub struct Layout {
+    /// Relative path -> outside directory it links to. An empty target is provided by the operator.
+    pub external: Vec<(String, String)>,
+    /// Tracked files the world rewrites at runtime. Studio restores them before changing revision.
+    pub generated: Vec<String>,
+}
+
+impl Layout {
+    pub fn of(config: &InstanceConfig) -> Self {
+        Self {
+            external: config.external_storage.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            generated: config.runtime_generated.clone(),
+        }
+    }
+
+    pub(super) fn is_external(&self, path: &str) -> bool {
+        self.external.iter().any(|(p, _)| {
+            #[cfg(windows)]
+            {
+                path.eq_ignore_ascii_case(p)
+                    || (path.len() > p.len()
+                        && path.is_char_boundary(p.len())
+                        && path[..p.len()].eq_ignore_ascii_case(p)
+                        && path.as_bytes()[p.len()] == b'/')
+            }
+            #[cfg(not(windows))]
+            {
+                path == p
+                    || path
+                        .strip_prefix(p.as_str())
+                        .is_some_and(|r| r.starts_with('/'))
+            }
+        })
+    }
+
+    fn pathspec(&self) -> Vec<String> {
+        let excluded: Vec<String> = self.external.iter().map(|(p, _)| p).chain(&self.generated)
+            .map(|p| format!(":(exclude,literal){p}")).collect();
+        if excluded.is_empty() { excluded } else { std::iter::once(".".to_string()).chain(excluded).collect() }
+    }
 }
 
 /// Validate a git repository URL or local path against option/flag injection.
@@ -300,7 +344,7 @@ pub(super) fn diff_name_only(worktree: &Path, from: &str, to: &str) -> Vec<Strin
 }
 
 /// Inspect current commit, branch, and tracked dirty status for `worktree_dir`.
-pub fn inspect_repo_status(worktree_dir: &Path) -> GitStatusInfo {
+pub fn inspect_repo_status(worktree_dir: &Path, layout: &Layout) -> GitStatusInfo {
     let initialized = worktree_dir.join(".git").exists();
     if !initialized {
         return GitStatusInfo {
@@ -317,12 +361,9 @@ pub fn inspect_repo_status(worktree_dir: &Path) -> GitStatusInfo {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     // Tracked modifications only (SS13 servers keep untracked logs/config inside data/).
-    let dirty = run_git_checked(
-        Some(worktree_dir),
-        &["status", "--porcelain", "--untracked-files=no"],
-    )
-    .map(|s| !s.trim().is_empty())
-    .unwrap_or(true);
+    let dirty = tracked_status(worktree_dir, layout)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(true);
     GitStatusInfo {
         initialized: true,
         commit,
@@ -332,9 +373,9 @@ pub fn inspect_repo_status(worktree_dir: &Path) -> GitStatusInfo {
     }
 }
 
-/// Paths with tracked modifications, staged or not.
-pub(super) fn tracked_changes(worktree: &Path) -> anyhow::Result<Vec<String>> {
-    let (mut config, other) = inspect_tracked_dirty_paths(worktree)?;
+/// Paths with tracked modifications, staged or not, excluding declared external/generated paths.
+pub(super) fn tracked_changes(worktree: &Path, layout: &Layout) -> anyhow::Result<Vec<String>> {
+    let (mut config, other) = inspect_tracked_dirty_paths(worktree, layout)?;
     config.extend(other);
     Ok(config)
 }
@@ -379,11 +420,17 @@ fn is_protected_config_path(path: &str) -> bool {
     path.starts_with("config/")
 }
 
-fn inspect_tracked_dirty_paths(worktree: &Path) -> anyhow::Result<(Vec<String>, Vec<String>)> {
-    let status_out = run_git_checked(
-        Some(worktree),
-        &["status", "--porcelain", "--untracked-files=no", "-z"],
-    )?;
+fn inspect_tracked_dirty_paths(
+    worktree: &Path,
+    layout: &Layout,
+) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    let pathspec = layout.pathspec();
+    let mut args = vec!["status", "--porcelain", "--untracked-files=no", "-z"];
+    if !pathspec.is_empty() {
+        args.push("--");
+        args.extend(pathspec.iter().map(String::as_str));
+    }
+    let status_out = run_git_checked(Some(worktree), &args)?;
     let mut dirty_config = Vec::new();
     let mut dirty_other = Vec::new();
     let mut parts = status_out.split('\0');
@@ -433,6 +480,7 @@ pub fn fast_forward_live_worktree(
     worktree: &Path,
     repo_url: &str,
     branch: &str,
+    layout: &Layout,
 ) -> anyhow::Result<GitSyncResult> {
     let repo_url = repo_url.trim();
     let branch = branch.trim();
@@ -446,7 +494,8 @@ pub fn fast_forward_live_worktree(
         bail!("refusing to fast-forward live worktree during an unfinished merge");
     }
 
-    let (dirty_config, dirty_other) = inspect_tracked_dirty_paths(worktree)?;
+    prepare_layout(worktree, layout, false)?;
+    let (dirty_config, dirty_other) = inspect_tracked_dirty_paths(worktree, layout)?;
     if !dirty_other.is_empty() {
         bail!(
             "refusing to fast-forward dirty live worktree outside config/: {}",
@@ -516,7 +565,7 @@ pub fn fast_forward_live_worktree(
     )?;
     let changed_files: Vec<String> = diff_raw
         .split('\0')
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !layout.is_external(s))
         .map(str::to_string)
         .collect();
 
@@ -551,7 +600,10 @@ pub fn fast_forward_live_worktree(
             "--",
         ],
     )?;
-    for path in additions.split('\0').filter(|p| !p.is_empty()) {
+    for path in additions
+        .split('\0')
+        .filter(|p| !p.is_empty() && !layout.is_external(p))
+    {
         if worktree.join(path).symlink_metadata().is_ok() {
             bail!(
                 "refusing to fast-forward because incoming addition would overwrite existing local path: {path}"
@@ -594,8 +646,10 @@ fn clear_directory_contents(dir: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        let ft = entry.file_type()?;
-        if ft.is_dir() {
+        let meta = std::fs::symlink_metadata(&path)?;
+        if is_dir_link(&meta) {
+            remove_dir_link(&path)?;
+        } else if meta.is_dir() {
             std::fs::remove_dir_all(&path)?;
         } else {
             std::fs::remove_file(&path)?;
@@ -631,6 +685,7 @@ pub fn sync_instance(
         known_previous_commit,
         false,
         None,
+        &Layout::default(),
     )
 }
 
@@ -642,6 +697,7 @@ pub(super) fn sync_worktree(
     known_previous_commit: Option<&str>,
     isolated: bool,
     seed_worktree: Option<&Path>,
+    layout: &Layout,
 ) -> anyhow::Result<GitSyncResult> {
     sync_worktree_with_timeouts(
         worktree_dir,
@@ -651,6 +707,7 @@ pub(super) fn sync_worktree(
         known_previous_commit,
         isolated,
         seed_worktree,
+        layout,
         GIT_CLONE_TIMEOUT,
         GIT_FETCH_TIMEOUT,
     )
@@ -665,6 +722,7 @@ fn sync_worktree_with_timeouts(
     known_previous_commit: Option<&str>,
     isolated: bool,
     seed_worktree: Option<&Path>,
+    layout: &Layout,
     clone_timeout: Duration,
     fetch_timeout: Duration,
 ) -> anyhow::Result<GitSyncResult> {
@@ -767,6 +825,9 @@ fn sync_worktree_with_timeouts(
             Ok(())
         })();
 
+        let clone_res = clone_res.and_then(|()| {
+            if isolated { Ok(()) } else { prepare_layout(worktree_dir, layout, true) }
+        });
         if let Err(err) = clone_res {
             if was_empty_before {
                 cleanup_partial_clone(worktree_dir, existed_before);
@@ -775,7 +836,10 @@ fn sync_worktree_with_timeouts(
         }
         before_commit = known_previous_commit.map(str::to_string);
     } else {
-        require_clean(worktree_dir)?;
+        if !isolated {
+            prepare_layout(worktree_dir, layout, false)?;
+        }
+        require_clean(worktree_dir, layout)?;
         before_commit = rev_parse_head(worktree_dir)
             .or_else(|| known_previous_commit.map(str::to_string));
 
@@ -803,7 +867,7 @@ fn sync_worktree_with_timeouts(
         )?;
         if let Some(before) = &before_commit {
             let target = run_git_checked(Some(worktree_dir), &["rev-parse", "FETCH_HEAD"])?;
-            check_checkout(worktree_dir, before, target.trim(), isolated)?;
+            check_checkout(worktree_dir, before, target.trim(), isolated, layout)?;
         }
         run_git_checked(
             Some(worktree_dir),
@@ -866,7 +930,7 @@ fn sync_worktree_with_timeouts(
 
         let commit_msg = format!("DMRun Studio test-merge PR #{}", tm.pr_number);
         if let (Some(base), Some(target)) = (rev_parse_head(worktree_dir), &pr_sha) {
-            check_checkout(worktree_dir, &base, target, isolated)?;
+            check_checkout(worktree_dir, &base, target, isolated, layout)?;
         }
         // Generated merge commits represent fixed inputs. Using wall time
         // here would generate a new revision at every poll and re-arm idle
@@ -974,8 +1038,15 @@ fn sync_worktree_with_timeouts(
     })
 }
 
-fn require_clean(dir: &Path) -> anyhow::Result<()> {
-    let status = run_git_checked(Some(dir), &["status", "--porcelain", "--untracked-files=no"])?;
+fn tracked_status(dir: &Path, layout: &Layout) -> anyhow::Result<String> {
+    let mut args = vec!["status".to_string(), "--porcelain".into(), "--untracked-files=no".into(), "--".into()];
+    args.extend(layout.pathspec());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_git_checked(Some(dir), &args)
+}
+
+fn require_clean(dir: &Path, layout: &Layout) -> anyhow::Result<()> {
+    let status = tracked_status(dir, layout)?;
     if !status.trim().is_empty() || run_git(Some(dir), &["rev-parse", "--verify", "MERGE_HEAD"])?.status == 0 {
         bail!("refusing to replace a modified checkout or unfinished merge");
     }
@@ -1017,7 +1088,7 @@ pub(super) fn stage_rollback(live: &Path, dir: &Path, target: &str) -> anyhow::R
         &["fetch", "--no-tags", "--", source, target],
         GIT_FETCH_TIMEOUT,
     )?;
-    let mut result = rollback_worktree(dir, target, true)?;
+    let mut result = rollback_worktree(dir, target, true, &Layout::default())?;
     result.changed_files = diff_name_only(live, &base, target);
     result.previous_commit = Some(base);
     result.message = format!("rollback staged @ {}", short_sha(target));
@@ -1026,10 +1097,10 @@ pub(super) fn stage_rollback(live: &Path, dir: &Path, target: &str) -> anyhow::R
 
 /// Initial deploy only. Clone the exact prepared checkout into a new
 /// directory or an empty directory. Git refuses a non-empty destination.
-pub(super) fn install_first(live: &Path, staged: &Path, target: &str, origin: &str) -> anyhow::Result<()> {
+pub(super) fn install_first(live: &Path, staged: &Path, target: &str, origin: &str, layout: &Layout) -> anyhow::Result<()> {
     validate_repo_url(origin)?;
     validate_commit_sha(target)?;
-    require_clean(staged)?;
+    require_clean(staged, &Layout::default())?;
     anyhow::ensure!(rev_parse_head(staged).as_deref() == Some(target), "staged checkout changed");
     let source = staged.to_str().context("invalid candidate path")?;
     let dir = live.to_str().context("invalid live path")?;
@@ -1039,15 +1110,16 @@ pub(super) fn install_first(live: &Path, staged: &Path, target: &str, origin: &s
         GIT_CLONE_TIMEOUT,
     )?;
     run_git_checked(Some(live), &["remote", "set-url", "origin", "--", origin])?;
-    check_switch(live, target, target)
+    prepare_layout(live, layout, true)?;
+    check_switch(live, target, target, layout)
 }
 
 /// Import a fixed object into the active object database without changing its
 /// index, refs or files. Only the process exit monitor may switch a live tree.
-pub(super) fn prepare_switch(live: &Path, staged: &Path, target: &str) -> anyhow::Result<String> {
+pub(super) fn prepare_switch(live: &Path, staged: &Path, target: &str, layout: &Layout) -> anyhow::Result<String> {
     validate_commit_sha(target)?;
-    require_clean(live)?;
-    require_clean(staged)?;
+    require_clean(live, layout)?;
+    require_clean(staged, &Layout::default())?;
     let base = rev_parse_head(live).context("missing live git revision")?;
     if rev_parse_head(staged).as_deref() != Some(target) {
         bail!("staged checkout changed since sync");
@@ -1068,7 +1140,7 @@ pub(super) fn prepare_switch(live: &Path, staged: &Path, target: &str) -> anyhow
             ],
             GIT_FETCH_TIMEOUT,
         )?;
-        check_switch(live, &base, target)?;
+        check_switch(live, &base, target, layout)?;
     }
     Ok(base)
 }
@@ -1087,23 +1159,24 @@ pub(super) fn storage_component(name: &str) -> bool {
     matches!(name.to_ascii_lowercase().as_str(), "data" | "saves" | "savefiles" | ".env")
 }
 
-pub(super) fn check_switch(live: &Path, base: &str, target: &str) -> anyhow::Result<()> {
-    check_checkout(live, base, target, false)
+pub(super) fn check_switch(live: &Path, base: &str, target: &str, layout: &Layout) -> anyhow::Result<()> {
+    check_checkout(live, base, target, false, layout)
 }
 
 // A never-booted candidate can discard tracked inputs rejected by the
 // live storage guard, so a corrected upstream revision can be retried.
 // Dirty files, ignored additions and untracked collisions remain protected.
-fn check_checkout(live: &Path, base: &str, target: &str, isolated: bool) -> anyhow::Result<()> {
+fn check_checkout(live: &Path, base: &str, target: &str, isolated: bool, layout: &Layout) -> anyhow::Result<()> {
     validate_commit_sha(base)?;
     validate_commit_sha(target)?;
-    require_clean(live)?;
+    require_clean(live, layout)?;
     if rev_parse_head(live).as_deref() != Some(base) {
         bail!("live checkout changed after candidate preparation");
     }
     if base == target { return Ok(()); }
     let paths = run_git_checked(Some(live), &["diff", "--no-renames", "--name-only", "-z", base, target, "--"])?;
-    for name in paths.split('\0').filter(|name| !name.is_empty()) {
+    // Sparse patterns keep Git out of external storage, so upstream files there are never written.
+    for name in paths.split('\0').filter(|name| !name.is_empty() && !layout.is_external(name)) {
         if name.contains('\u{fffd}') || (!isolated && (storage_file(name) || name.split('/').any(storage_component)))
         {
             bail!("candidate touches runtime data; use an offline data migration");
@@ -1111,7 +1184,7 @@ fn check_checkout(live: &Path, base: &str, target: &str, isolated: bool) -> anyh
     }
     let additions = run_git_checked(Some(live), &["diff", "--no-renames", "--name-only",
         "--diff-filter=A", "-z", base, target, "--"])?;
-    for path in additions.split('\0').filter(|name| !name.is_empty()) {
+    for path in additions.split('\0').filter(|name| !name.is_empty() && !layout.is_external(name)) {
         if live.join(path).symlink_metadata().is_ok() {
             bail!("candidate would overwrite an untracked or ignored path");
         }
@@ -1119,29 +1192,483 @@ fn check_checkout(live: &Path, base: &str, target: &str, isolated: bool) -> anyh
     Ok(())
 }
 
-pub(super) fn switch(live: &Path, base: &str, target: &str) -> anyhow::Result<()> {
-    check_switch(live, base, target)?;
+/// Only call while no world runs from `live`: it restores files the world rewrites.
+pub(super) fn switch(live: &Path, base: &str, target: &str, layout: &Layout) -> anyhow::Result<()> {
+    check_switch(live, base, target, layout)?;
+    prepare_layout(live, layout, false)?;
     if base != target {
         run_git_checked(Some(live), &["checkout", "--no-overwrite-ignore", "--detach", target])?;
     }
     if rev_parse_head(live).as_deref() != Some(target) {
         bail!("activation did not select the staged commit");
     }
-    require_clean(live)
+    require_clean(live, layout)
+}
+
+const EXTERNAL_LINKS_JOURNAL: &str = "dmrun-external-links.json";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SavedExternalLink {
+    path: String,
+    target: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ExternalLinksJournal {
+    links: Vec<SavedExternalLink>,
+}
+
+/// True when `meta` (from `symlink_metadata`) represents a directory symlink or Windows NTFS junction.
+#[cfg(windows)]
+pub(super) fn is_dir_link(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::{FileTypeExt, MetadataExt};
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    if meta.file_type().is_symlink_dir() {
+        return true;
+    }
+    let attrs = meta.file_attributes();
+    (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
+}
+
+#[cfg(not(windows))]
+pub(super) fn is_dir_link(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+/// True when `meta` (from `symlink_metadata`) is any symlink or Windows directory reparse point/junction.
+pub(super) fn is_any_link(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink() || is_dir_link(meta)
+}
+
+#[cfg(unix)]
+pub(super) fn remove_dir_link(path: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(path)
+}
+
+#[cfg(windows)]
+pub(super) fn remove_dir_link(path: &Path) -> std::io::Result<()> {
+    std::fs::remove_dir(path)
+}
+
+#[cfg(unix)]
+fn create_dir_link(target: &Path, link: &Path) -> anyhow::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+        .with_context(|| format!("link {} to {}", link.display(), target.display()))
+}
+
+#[cfg(windows)]
+fn create_dir_link(target: &Path, link: &Path) -> anyhow::Result<()> {
+    use std::os::windows::process::CommandExt;
+    const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let clean_target = crate::strip_windows_verbatim_prefix(
+        target.canonicalize().unwrap_or_else(|_| target.to_path_buf()),
+    );
+    let clean_link = PathBuf::from(link.to_string_lossy().replace('/', "\\"));
+    match std::os::windows::fs::symlink_dir(&clean_target, &clean_link) {
+        Ok(()) => Ok(()),
+        Err(err) if err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {
+            let link_str = clean_link
+                .to_str()
+                .context("non-UTF8 junction link path on Windows")?
+                .replace('/', "\\");
+            let target_str = clean_target
+                .to_str()
+                .context("non-UTF8 junction target path on Windows")?
+                .replace('/', "\\");
+            anyhow::ensure!(
+                !link_str.contains(['"', '%'])
+                    && !target_str.contains(['"', '%'])
+                    && !link_str.chars().any(char::is_control)
+                    && !target_str.chars().any(char::is_control),
+                "cannot create NTFS junction fallback with unsafe path characters"
+            );
+            let mut cmd = Command::new("cmd.exe");
+            cmd.args(["/D", "/Q", "/V:OFF", "/C"])
+                .raw_arg(format!(r#"mklink /J "{link_str}" "{target_str}""#))
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let out = cmd.output().context("spawn cmd.exe mklink /J fallback")?;
+            if !out.status.success() {
+                bail!(
+                    "mklink /J fallback failed (exit {:?}): {}",
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            let meta = std::fs::symlink_metadata(&clean_link)
+                .with_context(|| format!("verify junction at {}", clean_link.display()))?;
+            anyhow::ensure!(
+                is_dir_link(&meta),
+                "mklink /J did not produce a directory junction at {}",
+                clean_link.display()
+            );
+            let actual = crate::strip_windows_verbatim_prefix(std::fs::read_link(&clean_link)?);
+            anyhow::ensure!(
+                same_link_target(&actual, &clean_target),
+                "junction target mismatch at {}: got {}, expected {}",
+                clean_link.display(),
+                actual.display(),
+                clean_target.display()
+            );
+            Ok(())
+        }
+        Err(err) => Err(err)
+            .with_context(|| format!("link {} to {}", clean_link.display(), clean_target.display())),
+    }
+}
+
+fn same_link_target(actual: &Path, expected: &Path) -> bool {
+    let a_clean = crate::strip_windows_verbatim_prefix(actual.to_path_buf());
+    let e_clean = crate::strip_windows_verbatim_prefix(expected.to_path_buf());
+    let a = a_clean
+        .canonicalize()
+        .map(crate::strip_windows_verbatim_prefix)
+        .unwrap_or(a_clean);
+    let e = e_clean
+        .canonicalize()
+        .map(crate::strip_windows_verbatim_prefix)
+        .unwrap_or(e_clean);
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .eq_ignore_ascii_case(e.to_string_lossy().trim_end_matches(['\\', '/']))
+    }
+    #[cfg(not(windows))]
+    {
+        a == e
+    }
+}
+
+fn git_dir_path(live: &Path) -> anyhow::Result<PathBuf> {
+    if let Ok(out) = run_git_checked(Some(live), &["rev-parse", "--git-dir"]) {
+        let trimmed = out.trim();
+        if !trimmed.is_empty() {
+            let p = Path::new(trimmed);
+            return Ok(if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                live.join(p)
+            });
+        }
+    }
+    Ok(live.join(".git"))
+}
+
+fn journal_file_path(live: &Path) -> anyhow::Result<PathBuf> {
+    Ok(git_dir_path(live)?.join(EXTERNAL_LINKS_JOURNAL))
+}
+
+fn verify_safe_parent_dirs(live: &Path, rel_path: &str) -> anyhow::Result<()> {
+    let canon_live = crate::strip_windows_verbatim_prefix(
+        live.canonicalize().context("resolve live checkout directory")?,
+    );
+    let parts: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        bail!("empty checkout relative path");
+    }
+    let mut cursor = canon_live.clone();
+    for comp in &parts[..parts.len() - 1] {
+        if *comp == "." || *comp == ".." || comp.eq_ignore_ascii_case(".git") {
+            bail!("invalid path component '{comp}' in '{rel_path}'");
+        }
+        cursor.push(comp);
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if is_any_link(&meta) {
+                    bail!(
+                        "refusing to traverse symlink parent '{}' for external storage path '{rel_path}'",
+                        cursor.display()
+                    );
+                }
+                if !meta.is_dir() {
+                    bail!(
+                        "parent component '{}' for external storage path '{rel_path}' is not a directory",
+                        cursor.display()
+                    );
+                }
+                let canon_cursor = crate::strip_windows_verbatim_prefix(cursor.canonicalize()?);
+                if !canon_cursor.starts_with(&canon_live) {
+                    bail!(
+                        "parent component '{}' escapes live checkout for '{rel_path}'",
+                        cursor.display()
+                    );
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+fn ensure_safe_parent_dirs(live: &Path, rel_path: &str) -> anyhow::Result<()> {
+    verify_safe_parent_dirs(live, rel_path)?;
+    let at = live.join(rel_path);
+    if let Some(parent) = at.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create parent directory for '{rel_path}'"))?;
+    }
+    verify_safe_parent_dirs(live, rel_path)
+}
+
+fn replay_external_links_journal(live: &Path) -> anyhow::Result<()> {
+    let jpath = journal_file_path(live)?;
+    if !jpath.is_file() {
+        return Ok(());
+    }
+    let raw = std::fs::read_to_string(&jpath)
+        .with_context(|| format!("read external links recovery journal {}", jpath.display()))?;
+    let journal: ExternalLinksJournal = serde_json::from_str(&raw)
+        .with_context(|| format!("parse external links recovery journal {}", jpath.display()))?;
+    restore_links(live, &journal.links)?;
+    std::fs::remove_file(&jpath)
+        .with_context(|| format!("remove replayed recovery journal {}", jpath.display()))?;
+    Ok(())
+}
+
+fn extract_sparse_excluded_paths(list_output: &str) -> Vec<String> {
+    list_output
+        .lines()
+        .map(str::trim)
+        .filter_map(|line| line.strip_prefix("!/"))
+        .map(|s| s.trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// `fresh` allows removing tracked files at an external path in a checkout Studio just cloned.
+pub(super) fn prepare_layout(live: &Path, layout: &Layout, fresh: bool) -> anyhow::Result<()> {
+    // 1. Recover any operator-provided links detached before an interrupted sparse-checkout.
+    replay_external_links_journal(live)?;
+
+    // 2. Establish or cleanly disable sparse-checkout BEFORE restoring runtime-generated files.
+    let sparse =
+        run_git(Some(live), &["config", "--bool", "core.sparseCheckout"])?.stdout.trim() == "true";
+    if layout.external.is_empty() {
+        if sparse {
+            let current = run_git_checked(Some(live), &["sparse-checkout", "list"])?;
+            for excluded in extract_sparse_excluded_paths(&current) {
+                if let Ok(meta) = live.join(&excluded).symlink_metadata() {
+                    if is_any_link(&meta) {
+                        bail!(
+                            "cannot disable sparse-checkout while external link '{excluded}' still exists; remove or redeclare it first"
+                        );
+                    }
+                }
+            }
+            run_git_checked(Some(live), &["sparse-checkout", "disable"])?;
+            let _ = run_git(
+                Some(live),
+                &["config", "--unset", "sparse.expectFilesOutsideOfPatterns"],
+            );
+        }
+    } else {
+        for (path, _) in &layout.external {
+            verify_safe_parent_dirs(live, path)?;
+        }
+        let mut patterns = vec!["/*".to_string()];
+        patterns.extend(layout.external.iter().map(|(p, _)| format!("!/{p}/")));
+        let current = if sparse {
+            run_git_checked(Some(live), &["sparse-checkout", "list"])?
+        } else {
+            String::new()
+        };
+        if current.lines().map(str::trim).ne(patterns.iter().map(String::as_str)) {
+            if sparse {
+                for prev_excl in extract_sparse_excluded_paths(&current) {
+                    if !layout.is_external(&prev_excl) {
+                        if let Ok(meta) = live.join(&prev_excl).symlink_metadata() {
+                            if is_any_link(&meta) {
+                                bail!(
+                                    "cannot drop '{prev_excl}' from external_storage while external link still exists; remove or redeclare it first"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut moved = Vec::new();
+            for (path, _) in &layout.external {
+                let at = live.join(path);
+                match at.symlink_metadata() {
+                    Ok(meta) if is_dir_link(&meta) => {
+                        let target = crate::strip_windows_verbatim_prefix(std::fs::read_link(&at)?);
+                        moved.push(SavedExternalLink {
+                            path: path.clone(),
+                            target: target.to_string_lossy().into_owned(),
+                        });
+                    }
+                    Ok(meta) if meta.is_dir() && !fresh => {
+                        bail!("external storage path {path} is a directory inside the checkout; replace it with a link");
+                    }
+                    Ok(_) if !fresh => {
+                        bail!("external storage path {path} exists and is not a link");
+                    }
+                    _ => {}
+                }
+            }
+
+            let jpath = journal_file_path(live)?;
+            if !moved.is_empty() {
+                let journal_bytes = serde_json::to_vec_pretty(&ExternalLinksJournal {
+                    links: moved.clone(),
+                })
+                .context("serialize external links recovery journal")?;
+                dmrun_core::persistence::replace(&jpath, &journal_bytes)
+                    .with_context(|| format!("persist recovery journal {}", jpath.display()))?;
+                for entry in &moved {
+                    remove_dir_link(&live.join(&entry.path))
+                        .with_context(|| format!("detach external link '{}'", entry.path))?;
+                }
+            }
+
+            // Git would otherwise read tracked names through the links and clear their skip-worktree bits.
+            let set = (|| -> anyhow::Result<()> {
+                run_git_checked(
+                    Some(live),
+                    &["config", "sparse.expectFilesOutsideOfPatterns", "true"],
+                )?;
+                let mut args = vec!["sparse-checkout", "set", "--no-cone"];
+                args.extend(patterns.iter().map(String::as_str));
+                run_git_checked(Some(live), &args)?;
+                Ok(())
+            })();
+
+            let restore_res = restore_links(live, &moved);
+            if restore_res.is_ok() && !moved.is_empty() && jpath.is_file() {
+                std::fs::remove_file(&jpath)
+                    .with_context(|| format!("remove completed recovery journal {}", jpath.display()))?;
+            }
+            if let Err(restore_err) = restore_res {
+                if let Err(set_err) = set {
+                    bail!(
+                        "sparse-checkout failed ({set_err:#}) and restoring external links also failed ({restore_err:#}); recovery journal kept at {}",
+                        jpath.display()
+                    );
+                }
+                return Err(restore_err);
+            }
+            set?;
+        }
+        for (path, target) in &layout.external {
+            link_external(live, path, target)?;
+        }
+    }
+
+    // 3. Restore declared runtime-generated files after sparse-checkout is active.
+    restore_generated(live, layout)?;
+    Ok(())
+}
+
+fn restore_links(live: &Path, moved: &[SavedExternalLink]) -> anyhow::Result<()> {
+    for entry in moved {
+        ensure_safe_parent_dirs(live, &entry.path)?;
+        let at = live.join(&entry.path);
+        match at.symlink_metadata() {
+            Ok(meta) if is_dir_link(&meta) => {
+                let actual = crate::strip_windows_verbatim_prefix(std::fs::read_link(&at)?);
+                anyhow::ensure!(
+                    same_link_target(&actual, Path::new(&entry.target)),
+                    "external link '{}' points to '{}' instead of expected '{}'",
+                    entry.path,
+                    actual.display(),
+                    entry.target
+                );
+            }
+            Ok(_) => {
+                bail!(
+                    "cannot restore external link '{}' because a non-link path now exists there",
+                    entry.path
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                create_dir_link(Path::new(&entry.target), &at)
+                    .with_context(|| format!("restore external link '{}'", entry.path))?;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+fn link_external(live: &Path, path: &str, target: &str) -> anyhow::Result<()> {
+    verify_safe_parent_dirs(live, path)?;
+    if target.is_empty() {
+        return Ok(());
+    }
+    let at = live.join(path);
+    match at.symlink_metadata() {
+        Ok(meta) if is_dir_link(&meta) => {
+            let actual = crate::strip_windows_verbatim_prefix(std::fs::read_link(&at)?);
+            anyhow::ensure!(
+                same_link_target(&actual, Path::new(target)),
+                "external storage path {path} links somewhere other than {target}"
+            );
+        }
+        Ok(_) => bail!("external storage path {path} exists and is not a link to {target}"),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::ensure!(
+                Path::new(target).is_dir(),
+                "external storage target {target} is not a directory"
+            );
+            ensure_safe_parent_dirs(live, path)?;
+            create_dir_link(Path::new(target), &at)
+                .with_context(|| format!("link {path} to {target}"))?;
+        }
+        Err(err) => return Err(err.into()),
+    }
+    Ok(())
+}
+
+fn restore_generated(live: &Path, layout: &Layout) -> anyhow::Result<()> {
+    if layout.generated.is_empty() {
+        return Ok(());
+    }
+    let specs: Vec<String> = layout
+        .generated
+        .iter()
+        .map(|p| format!(":(literal){p}"))
+        .collect();
+    let mut changed: Vec<String> = Vec::new();
+    for batch in chunk_pathspecs(&specs) {
+        let mut args = vec!["diff", "--no-renames", "--name-only", "-z", "HEAD", "--"];
+        args.extend(batch.iter().map(String::as_str));
+        let out = run_git_checked(Some(live), &args)?;
+        for p in out.split('\0').filter(|p| !p.is_empty()) {
+            changed.push(format!(":(literal){p}"));
+        }
+    }
+    changed.sort();
+    changed.dedup();
+    for batch in chunk_pathspecs(&changed) {
+        let mut restore = vec!["checkout", "HEAD", "--"];
+        restore.extend(batch.iter().map(String::as_str));
+        run_git_checked(Some(live), &restore)?;
+    }
+    Ok(())
 }
 
 /// Roll back an instance worktree to `target_commit`.
 pub fn rollback_instance(
     worktree_dir: &Path,
     target_commit: &str,
+    layout: &Layout,
 ) -> anyhow::Result<GitRollbackResult> {
-    rollback_worktree(worktree_dir, target_commit, false)
+    rollback_worktree(worktree_dir, target_commit, false, layout)
 }
 
 fn rollback_worktree(
     worktree_dir: &Path,
     target_commit: &str,
     isolated: bool,
+    layout: &Layout,
 ) -> anyhow::Result<GitRollbackResult> {
     if !worktree_dir.join(".git").exists() {
         bail!(
@@ -1152,14 +1679,17 @@ fn rollback_worktree(
     let target_commit = target_commit.trim();
     validate_commit_sha(target_commit)?;
 
-    require_clean(worktree_dir)?;
+    if !isolated {
+        prepare_layout(worktree_dir, layout, false)?;
+    }
+    require_clean(worktree_dir, layout)?;
     let before_commit = rev_parse_head(worktree_dir);
     let verify_arg = format!("{target_commit}^{{commit}}");
     let resolved = run_git_checked(Some(worktree_dir), &["rev-parse", "--verify", &verify_arg])?
         .trim()
         .to_string();
 
-    if let Some(before) = &before_commit { check_checkout(worktree_dir, before, &resolved, isolated)?; }
+    if let Some(before) = &before_commit { check_checkout(worktree_dir, before, &resolved, isolated, layout)?; }
     run_git_checked(Some(worktree_dir), &["checkout", "--no-overwrite-ignore", "--detach", &resolved])?;
     let changed_files = match before_commit.as_deref() {
         Some(prev) => diff_name_only(worktree_dir, prev, &resolved),
@@ -1213,6 +1743,267 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn external_storage_stays_out_of_git_and_generated_files_never_block_a_switch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bare, seed, live, cand) = (tmp.path().join("origin.git"), tmp.path().join("seed"),
+            tmp.path().join("live"), tmp.path().join("cand"));
+        let (config, data) = (tmp.path().join("shared-config"), tmp.path().join("shared-data"));
+        for dir in [&bare, &seed, &config, &data] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        git_in(&bare, &["init", "--bare"]);
+        git_in(&seed, &["init"]);
+        fs::create_dir_all(seed.join("config")).unwrap();
+        fs::create_dir_all(seed.join("icons/map")).unwrap();
+        fs::write(seed.join("config/game.txt"), "REPO DEFAULT\n").unwrap();
+        fs::write(seed.join("icons/map/a.dmi"), "tracked icon\n").unwrap();
+        fs::write(seed.join("game.dm"), "// v1\n").unwrap();
+        git_in(&seed, &["add", "."]);
+        git_in(&seed, &["commit", "-m", "v1"]);
+        let url = format!("file://{}", bare.display());
+        git_in(&seed, &["remote", "add", "origin", &url]);
+        git_in(&seed, &["push", "origin", "master"]);
+        fs::write(config.join("game.txt"), "SERVER VALUE\n").unwrap();
+        fs::create_dir_all(data.join("player_saves")).unwrap();
+        fs::write(data.join("player_saves/preferences.json"), "{}").unwrap();
+        let layout = Layout {
+            external: vec![("config".into(), config.to_string_lossy().into()), ("data".into(), data.to_string_lossy().into())],
+            generated: vec!["icons/map".into()],
+        };
+
+        // A fresh direct sync clones, excludes the tracked config directory and links both stores.
+        let c1 = sync_worktree(&live, &url, "master", &[], None, false, None, &layout).unwrap().commit;
+        assert_eq!(fs::read_link(live.join("config")).unwrap(), config);
+        assert_eq!(fs::read_link(live.join("data")).unwrap(), data);
+        assert_eq!(git_in(&live, &["ls-files", "-t", "config"]), "S config/game.txt");
+        assert_eq!(fs::read_to_string(config.join("game.txt")).unwrap(), "SERVER VALUE\n");
+
+        // The world rewrites a tracked icon at init. Only the declared layout ignores it.
+        fs::write(live.join("icons/map/a.dmi"), "rewritten at runtime\n").unwrap();
+        assert!(!inspect_repo_status(&live, &layout).dirty);
+        assert!(inspect_repo_status(&live, &Layout::default()).dirty);
+
+        // Upstream edits and adds files under config and data, which Git must never write through the links.
+        fs::write(seed.join("config/game.txt"), "NEW DEFAULT\n").unwrap();
+        fs::write(seed.join("config/added.txt"), "new\n").unwrap();
+        fs::create_dir_all(seed.join("data")).unwrap();
+        fs::write(seed.join("data/seed.json"), "{}").unwrap();
+        fs::write(seed.join("game.dm"), "// v2\n").unwrap();
+        git_in(&seed, &["add", "."]);
+        git_in(&seed, &["commit", "-m", "v2"]);
+        git_in(&seed, &["push", "origin", "master"]);
+        let c2 = sync_worktree(&cand, &url, "master", &[], None, true, Some(&live), &layout).unwrap().commit;
+        assert_eq!(prepare_switch(&live, &cand, &c2, &layout).unwrap(), c1);
+        assert!(prepare_switch(&live, &cand, &c2, &Layout::default()).is_err());
+        switch(&live, &c1, &c2, &layout).unwrap();
+        assert_eq!(fs::read_to_string(live.join("game.dm")).unwrap(), "// v2\n");
+        assert_eq!(fs::read_to_string(live.join("icons/map/a.dmi")).unwrap(), "tracked icon\n");
+        assert_eq!(fs::read_to_string(config.join("game.txt")).unwrap(), "SERVER VALUE\n");
+        assert!(!config.join("added.txt").exists() && !data.join("seed.json").exists());
+        assert!(!inspect_repo_status(&live, &layout).dirty);
+
+        // A rollback also restores rewritten files, and a link moved elsewhere stops the switch.
+        fs::write(live.join("icons/map/a.dmi"), "rewritten again\n").unwrap();
+        rollback_instance(&live, &c1, &layout).unwrap();
+        assert_eq!(fs::read_to_string(live.join("game.dm")).unwrap(), "// v1\n");
+        fs::remove_file(live.join("data")).unwrap();
+        std::os::unix::fs::symlink(tmp.path(), live.join("data")).unwrap();
+        let err = switch(&live, &c1, &c2, &layout).unwrap_err();
+        assert!(err.to_string().contains("links somewhere other"), "{err:#}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_checkout_adopts_an_operator_link_but_never_a_real_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, shared) = (tmp.path().join("repo"), tmp.path().join("shared"));
+        fs::create_dir_all(repo.join("config")).unwrap();
+        fs::create_dir_all(&shared).unwrap();
+        git_in(&repo, &["init"]);
+        fs::write(repo.join("config/game.txt"), "REPO DEFAULT\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-m", "v1"]);
+        let layout = Layout { external: vec![("config".into(), String::new())], generated: Vec::new() };
+        let err = prepare_layout(&repo, &layout, false).unwrap_err();
+        assert!(err.to_string().contains("is a directory inside the checkout"), "{err:#}");
+        assert_eq!(fs::read_to_string(repo.join("config/game.txt")).unwrap(), "REPO DEFAULT\n");
+
+        fs::write(shared.join("game.txt"), "REPO DEFAULT\n").unwrap();
+        fs::remove_dir_all(repo.join("config")).unwrap();
+        std::os::unix::fs::symlink(&shared, repo.join("config")).unwrap();
+        prepare_layout(&repo, &layout, false).unwrap();
+        assert_eq!(fs::read_link(repo.join("config")).unwrap(), shared);
+        assert_eq!(fs::read_to_string(shared.join("game.txt")).unwrap(), "REPO DEFAULT\n");
+        assert!(!inspect_repo_status(&repo, &layout).dirty);
+        assert_eq!(git_in(&repo, &["ls-files", "-t", "config"]), "S config/game.txt");
+        prepare_layout(&repo, &layout, false).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_recovers_operator_links_after_crash_and_sparse_disables_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, shared) = (tmp.path().join("repo"), tmp.path().join("shared"));
+        fs::create_dir_all(repo.join("a/b")).unwrap();
+        fs::create_dir_all(&shared).unwrap();
+        git_in(&repo, &["init"]);
+        fs::write(repo.join("a/b/file.txt"), "tracked\n").unwrap();
+        fs::write(repo.join("game.dm"), "// v1\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-m", "v1"]);
+
+        fs::remove_dir_all(repo.join("a/b")).unwrap();
+        std::os::unix::fs::symlink(&shared, repo.join("a/b")).unwrap();
+        let layout = Layout {
+            external: vec![("a/b".into(), String::new())],
+            generated: Vec::new(),
+        };
+        prepare_layout(&repo, &layout, false).unwrap();
+        assert_eq!(fs::read_link(repo.join("a/b")).unwrap(), shared);
+        assert!(!journal_file_path(&repo).unwrap().exists());
+
+        // Simulate SIGKILL mid-sparse-checkout: journal exists on disk, link AND its parent dir are gone.
+        let journal = ExternalLinksJournal {
+            links: vec![SavedExternalLink {
+                path: "a/b".into(),
+                target: shared.to_string_lossy().into_owned(),
+            }],
+        };
+        fs::remove_dir_all(repo.join("a")).unwrap();
+        dmrun_core::persistence::replace(
+            &journal_file_path(&repo).unwrap(),
+            &serde_json::to_vec_pretty(&journal).unwrap(),
+        )
+        .unwrap();
+        prepare_layout(&repo, &layout, false).unwrap();
+        assert_eq!(fs::read_link(repo.join("a/b")).unwrap(), shared);
+        assert!(!journal_file_path(&repo).unwrap().exists());
+
+        // Disabling external storage while stale symlink still exists must refuse.
+        let err = prepare_layout(&repo, &Layout::default(), false).unwrap_err();
+        assert!(err.to_string().contains("cannot disable sparse-checkout"), "{err:#}");
+
+        // Once the stale symlink is removed, sparse-checkout disables cleanly.
+        remove_dir_link(&repo.join("a/b")).unwrap();
+        prepare_layout(&repo, &Layout::default(), false).unwrap();
+        assert_ne!(
+            run_git(Some(&repo), &["config", "--bool", "core.sparseCheckout"])
+                .unwrap()
+                .stdout
+                .trim(),
+            "true"
+        );
+        assert_eq!(fs::read_to_string(repo.join("a/b/file.txt")).unwrap(), "tracked\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_layout_rejects_symlink_parent_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, outside, target) = (
+            tmp.path().join("repo"),
+            tmp.path().join("outside"),
+            tmp.path().join("target"),
+        );
+        for d in [&repo, &outside, &target] {
+            fs::create_dir_all(d).unwrap();
+        }
+        git_in(&repo, &["init"]);
+        fs::write(repo.join("game.dm"), "// v1\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-m", "v1"]);
+
+        // Plant a symlink parent `a -> outside` inside checkout.
+        std::os::unix::fs::symlink(&outside, repo.join("a")).unwrap();
+        let layout = Layout {
+            external: vec![("a/b".into(), target.to_string_lossy().into_owned())],
+            generated: Vec::new(),
+        };
+        let err = prepare_layout(&repo, &layout, false).unwrap_err();
+        assert!(err.to_string().contains("symlink parent"), "{err:#}");
+        assert!(!outside.join("b").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fast_forward_live_worktree_respects_external_storage_and_runtime_generated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bare, seed, live, shared_cfg) = (
+            tmp.path().join("origin.git"),
+            tmp.path().join("seed"),
+            tmp.path().join("live"),
+            tmp.path().join("shared-cfg"),
+        );
+        for d in [&bare, &seed, &shared_cfg] {
+            fs::create_dir_all(d).unwrap();
+        }
+        git_in(&bare, &["init", "--bare"]);
+        git_in(&seed, &["init"]);
+        fs::create_dir_all(seed.join("config")).unwrap();
+        fs::create_dir_all(seed.join("icons")).unwrap();
+        fs::write(seed.join("config/game.txt"), "DEFAULT\n").unwrap();
+        fs::write(seed.join("icons/gen.dmi"), "v1-icon\n").unwrap();
+        fs::write(seed.join("code.dm"), "// v1\n").unwrap();
+        git_in(&seed, &["add", "."]);
+        git_in(&seed, &["commit", "-m", "v1"]);
+        let url = format!("file://{}", bare.display());
+        git_in(&seed, &["remote", "add", "origin", &url]);
+        git_in(&seed, &["push", "origin", "master"]);
+        fs::write(shared_cfg.join("game.txt"), "PROD\n").unwrap();
+
+        let layout = Layout {
+            external: vec![("config".into(), shared_cfg.to_string_lossy().into_owned())],
+            generated: vec!["icons/gen.dmi".into()],
+        };
+        sync_worktree(&live, &url, "master", &[], None, false, None, &layout).unwrap();
+        // World rewrites runtime-generated icon at runtime.
+        fs::write(live.join("icons/gen.dmi"), "runtime-modified\n").unwrap();
+
+        // Upstream modifies config/game.txt, icons/gen.dmi, and code.dm.
+        fs::write(seed.join("config/game.txt"), "UPSTREAM_V2\n").unwrap();
+        fs::write(seed.join("icons/gen.dmi"), "v2-icon\n").unwrap();
+        fs::write(seed.join("code.dm"), "// v2\n").unwrap();
+        git_in(&seed, &["add", "."]);
+        git_in(&seed, &["commit", "-m", "v2"]);
+        let c2 = git_in(&seed, &["rev-parse", "HEAD"]);
+        git_in(&seed, &["push", "origin", "master"]);
+
+        let ff = fast_forward_live_worktree(&live, &url, "master", &layout).unwrap();
+        assert_eq!(ff.commit, c2);
+        assert_eq!(fs::read_to_string(live.join("code.dm")).unwrap(), "// v2\n");
+        assert_eq!(fs::read_to_string(live.join("icons/gen.dmi")).unwrap(), "v2-icon\n");
+        assert_eq!(fs::read_to_string(shared_cfg.join("game.txt")).unwrap(), "PROD\n");
+    }
+
+    #[test]
+    fn restore_generated_chunks_large_pathspec_lists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("gen")).unwrap();
+        git_in(&repo, &["init"]);
+        let mut generated = Vec::new();
+        for i in 0..125 {
+            let rel = format!("gen/file_{i:03}.txt");
+            fs::write(repo.join(&rel), format!("orig-{i}\n")).unwrap();
+            generated.push(rel);
+        }
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-m", "init"]);
+        for (i, rel) in generated.iter().enumerate() {
+            fs::write(repo.join(rel), format!("dirty-{i}\n")).unwrap();
+        }
+        let layout = Layout {
+            external: Vec::new(),
+            generated: generated.clone(),
+        };
+        restore_generated(&repo, &layout).unwrap();
+        for (i, rel) in generated.iter().enumerate() {
+            assert_eq!(fs::read_to_string(repo.join(rel)).unwrap(), format!("orig-{i}\n"));
+        }
+    }
+
     #[test]
     fn manual_rollback_cannot_remove_persistent_files() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1225,7 +2016,7 @@ mod tests {
             git_in(repo, &["add", "-f", "--", name]);
             git_in(repo, &["commit", "-m", "synthetic tracked storage"]);
             let current = git_in(repo, &["rev-parse", "HEAD"]);
-            let error = rollback_instance(repo, &before).unwrap_err();
+            let error = rollback_instance(repo, &before, &Layout::default()).unwrap_err();
             assert!(error.to_string().contains("runtime data"), "{error:#}");
             assert_eq!(fs::read(repo.join(name)).unwrap(), b"progress");
             assert_eq!(git_in(repo, &["rev-parse", "HEAD"]), current);
@@ -1347,12 +2138,12 @@ mod tests {
             fs::read_to_string(worktree.join("config/motd.txt")).unwrap(),
             "Welcome!\n"
         );
-        let status = inspect_repo_status(&worktree);
+        let status = inspect_repo_status(&worktree, &Layout::default());
         assert!(status.initialized);
         assert!(!status.dirty, "repo must be clean after conflict auto-abort");
 
         // C. Roll back to c1!
-        let rb = rollback_instance(&worktree, &c1).unwrap();
+        let rb = rollback_instance(&worktree, &c1, &Layout::default()).unwrap();
         assert!(rb.ok);
         assert_eq!(rb.commit, c1);
         assert_eq!(
@@ -1391,7 +2182,7 @@ mod tests {
         // Uninitialized worktree fails cleanly.
         let uninit = tmp.path().join("not-a-repo");
         fs::create_dir_all(&uninit).unwrap();
-        assert!(fast_forward_live_worktree(&uninit, &bare_url, "master").is_err());
+        assert!(fast_forward_live_worktree(&uninit, &bare_url, "master", &Layout::default()).is_err());
 
         // Clone live worktree at c1 and make a local production config edit.
         git_in(
@@ -1401,7 +2192,8 @@ mod tests {
         fs::write(live.join("config/config.txt"), "SERVERNAME ProdLive\n").unwrap();
 
         // Already up to date when remote matches HEAD.
-        let up_to_date = fast_forward_live_worktree(&live, &bare_url, "master").unwrap();
+        let up_to_date =
+            fast_forward_live_worktree(&live, &bare_url, "master", &Layout::default()).unwrap();
         assert!(up_to_date.ok);
         assert_eq!(up_to_date.commit, c1);
         assert_eq!(up_to_date.previous_commit.as_deref(), Some(c1.as_str()));
@@ -1415,7 +2207,8 @@ mod tests {
         let c2 = git_in(&seed, &["rev-parse", "HEAD"]);
         git_in(&seed, &["push", "origin", "master"]);
 
-        let ff = fast_forward_live_worktree(&live, &bare_url, "master").unwrap();
+        let ff =
+            fast_forward_live_worktree(&live, &bare_url, "master", &Layout::default()).unwrap();
         assert!(ff.ok);
         assert_eq!(ff.commit, c2);
         assert_eq!(ff.previous_commit.as_deref(), Some(c1.as_str()));
@@ -1428,7 +2221,8 @@ mod tests {
 
         // Dirty file outside config/ refuses cleanly with exact dirty path list.
         fs::write(live.join("code/game.dm"), "// local hotfix\n").unwrap();
-        let err = fast_forward_live_worktree(&live, &bare_url, "master").unwrap_err();
+        let err =
+            fast_forward_live_worktree(&live, &bare_url, "master", &Layout::default()).unwrap_err();
         assert!(err.to_string().contains("code/game.dm"), "{err:#}");
         assert_eq!(
             fs::read_to_string(live.join("code/game.dm")).unwrap(),
@@ -1441,7 +2235,8 @@ mod tests {
         git_in(&seed, &["add", "."]);
         git_in(&seed, &["commit", "-m", "v3 config"]);
         git_in(&seed, &["push", "origin", "master"]);
-        let err = fast_forward_live_worktree(&live, &bare_url, "master").unwrap_err();
+        let err =
+            fast_forward_live_worktree(&live, &bare_url, "master", &Layout::default()).unwrap_err();
         assert!(err.to_string().contains("config/config.txt"), "{err:#}");
         assert_eq!(git_in(&live, &["rev-parse", "HEAD"]), c2);
         assert_eq!(
@@ -1457,7 +2252,8 @@ mod tests {
         git_in(&seed, &["commit", "-m", "v4 ignore local override"]);
         let c4 = git_in(&seed, &["rev-parse", "HEAD"]);
         git_in(&seed, &["push", "origin", "master"]);
-        let ff4 = fast_forward_live_worktree(&live, &bare_url, "master").unwrap();
+        let ff4 =
+            fast_forward_live_worktree(&live, &bare_url, "master", &Layout::default()).unwrap();
         assert_eq!(ff4.commit, c4);
 
         fs::write(live.join("config/local_override.txt"), "PROD_SECRET=1\n").unwrap();
@@ -1465,7 +2261,8 @@ mod tests {
         git_in(&seed, &["add", "-f", "config/local_override.txt"]);
         git_in(&seed, &["commit", "-m", "v5 force-add ignored config"]);
         git_in(&seed, &["push", "origin", "master"]);
-        let err = fast_forward_live_worktree(&live, &bare_url, "master").unwrap_err();
+        let err =
+            fast_forward_live_worktree(&live, &bare_url, "master", &Layout::default()).unwrap_err();
         assert!(err.to_string().contains("config/local_override.txt"), "{err:#}");
         assert_eq!(git_in(&live, &["rev-parse", "HEAD"]), c4);
         assert_eq!(
@@ -1479,7 +2276,8 @@ mod tests {
         git_in(&live, &["add", "code/local_only.dm"]);
         git_in(&live, &["commit", "-m", "local diverge"]);
         let diverged_head = git_in(&live, &["rev-parse", "HEAD"]);
-        let err = fast_forward_live_worktree(&live, &bare_url, "master").unwrap_err();
+        let err =
+            fast_forward_live_worktree(&live, &bare_url, "master", &Layout::default()).unwrap_err();
         assert!(
             err.to_string().contains("diverged") || err.to_string().contains("ancestor"),
             "{err:#}"
@@ -1534,7 +2332,7 @@ mod tests {
             fs::metadata(&cand).unwrap().ino()
         };
 
-        let res = sync_worktree(&cand, &bare_url, "master", &[], Some(&c2), true, Some(&live))
+        let res = sync_worktree(&cand, &bare_url, "master", &[], Some(&c2), true, Some(&live), &Layout::default())
             .unwrap();
         assert!(res.ok);
         assert_eq!(res.commit, c3);
@@ -1626,6 +2424,7 @@ mod tests {
             None,
             true,
             None,
+            &Layout::default(),
             short_timeout,
             short_timeout,
         )
@@ -1654,6 +2453,7 @@ mod tests {
             None,
             true,
             Some(&live),
+            &Layout::default(),
             Duration::from_secs(10),
             short_timeout,
         )
@@ -1672,7 +2472,7 @@ mod tests {
 
         // 3. Existing initialized repo enforces `fetch_timeout` without deleting the repo.
         let existing = tmp.path().join("existing-cand");
-        sync_worktree(&existing, &bare_url, "master", &[], None, true, Some(&live)).unwrap();
+        sync_worktree(&existing, &bare_url, "master", &[], None, true, Some(&live), &Layout::default()).unwrap();
         let err = sync_worktree_with_timeouts(
             &existing,
             &tarpit_url,
@@ -1681,6 +2481,7 @@ mod tests {
             Some(&c1),
             true,
             Some(&live),
+            &Layout::default(),
             Duration::from_secs(10),
             short_timeout,
         )
@@ -1724,6 +2525,7 @@ mod tests {
             None,
             true,
             Some(&live),
+            &Layout::default(),
         )
         .unwrap_err();
         assert!(err.to_string().contains("failed"), "{err:#}");
@@ -1733,7 +2535,7 @@ mod tests {
             "partial seeded clone must be wiped on fetch failure"
         );
 
-        let retry = sync_worktree(&cand, &bare_url, "master", &[], None, true, Some(&live)).unwrap();
+        let retry = sync_worktree(&cand, &bare_url, "master", &[], None, true, Some(&live), &Layout::default()).unwrap();
         assert_eq!(retry.commit, c1);
 
         // Simulate a half-cloned isolated candidate left behind by a hard crash (`.git` exists
@@ -1744,7 +2546,7 @@ mod tests {
         fs::write(broken.join("stale.tmp"), "partial").unwrap();
 
         let healed =
-            sync_worktree(&broken, &bare_url, "master", &[], None, true, Some(&live)).unwrap();
+            sync_worktree(&broken, &bare_url, "master", &[], None, true, Some(&live), &Layout::default()).unwrap();
         assert_eq!(healed.commit, c1);
         assert!(!broken.join("stale.tmp").exists());
         assert_eq!(fs::read_to_string(broken.join("game.dm")).unwrap(), "// base\n");
