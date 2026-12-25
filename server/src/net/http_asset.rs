@@ -36,7 +36,7 @@ pub(super) fn header(name: &str, value: &str) -> Header {
     Header::from_bytes(name, value).unwrap()
 }
 
-pub(crate) use dmrun_core::media_path::generated_icon;
+pub(crate) use dmrun_core::media_path::{generated_icon, generated_sound};
 
 pub(super) fn named_hash(path: &str) -> Option<&str> {
     path.rsplit('/').next()?.split(['.', '-', '_'])
@@ -45,7 +45,11 @@ pub(super) fn named_hash(path: &str) -> Option<&str> {
 
 fn policy(path: &str, version: &str) -> &'static str {
     let immutable = "public, max-age=31536000, immutable";
-    if path.strip_prefix("/rsc/").and_then(crate::icons::generated_resource_name).is_some_and(generated_icon) {
+    if path
+        .strip_prefix("/rsc/")
+        .and_then(crate::icons::generated_resource_name)
+        .is_some_and(|name| generated_icon(name) || generated_sound(name))
+    {
         return immutable;
     }
     if path.starts_with("/cache/") {
@@ -943,6 +947,14 @@ mod tests {
         );
         assert_eq!(policy("/status", "sample"), "no-cache");
         assert_eq!(policy("/dist/main.js", "sample"), "no-cache");
+        assert_eq!(
+            policy("/rsc/data/dmrun-rsc/snd-0123456789abcdef0123456789abcdef-invalid.ogg", "sample"),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            policy("/rsc/tmp/tts/invalid.ogg", "sample"),
+            "public, max-age=86400, stale-while-revalidate=604800"
+        );
     }
 
     #[test]

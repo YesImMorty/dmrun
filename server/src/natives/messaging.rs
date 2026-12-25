@@ -54,6 +54,79 @@ fn copied_asset_basename<'a>(source: &'a str, alias: &str) -> Option<&'a str> {
     (asset_digest == digest && asset_ext == ext).then_some(original)
 }
 
+const MAX_BROWSER_SOUND_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
+
+fn filename_has_content_hash(path: &str) -> bool {
+    let Some(name) = path.rsplit('/').next() else {
+        return false;
+    };
+    name.split(['.', '-', '_'])
+        .any(|tok| tok.len() >= 32 && tok.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn is_volatile_sound_dir(rel: &str) -> bool {
+    let top = rel.split('/').next().unwrap_or("");
+    top.eq_ignore_ascii_case("tmp")
+        || top.eq_ignore_ascii_case("data")
+        || top.eq_ignore_ascii_case("cache")
+}
+
+fn sanitize_sound_basename(rel: &str) -> String {
+    let raw = rel.rsplit('/').next().unwrap_or("");
+    let (raw_stem, raw_ext) = match raw.rsplit_once('.') {
+        Some((s, e)) if !e.is_empty() => (s, Some(e)),
+        _ => (raw, None),
+    };
+    let stem = raw_stem
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(48)
+        .collect::<String>()
+        .trim_matches('.')
+        .to_string();
+    let ext = raw_ext
+        .map(|e| {
+            e.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(12)
+                .collect::<String>()
+                .to_ascii_lowercase()
+        })
+        .filter(|e| !e.is_empty());
+    let stem = if stem.is_empty() {
+        "sound".to_string()
+    } else {
+        stem
+    };
+    match ext {
+        Some(ext) => format!("{stem}.{ext}"),
+        None => stem,
+    }
+}
+
+fn write_sound_snapshot_file(dest: &std::path::Path, bytes: &[u8]) -> bool {
+    use std::io::Write;
+    if dest.is_file() {
+        return true;
+    }
+    let Some(dir) = dest.parent() else {
+        return false;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir) else {
+        return false;
+    };
+    if tmp.write_all(bytes).is_err() {
+        return false;
+    }
+    match tmp.persist_noclobber(dest) {
+        Ok(_) => true,
+        Err(err) => err.error.kind() == std::io::ErrorKind::AlreadyExists,
+    }
+}
+
 struct BrowserSound<'a> {
     file: &'a str,
     vars: &'a VarStore,
@@ -152,29 +225,47 @@ impl Vm {
             }
             // `<< sound(...)` sends a sound cue.
             if self.obj(*id).is_some_and(|o| self.type_path(o.ty) == "/sound") {
-                let o = self.obj(*id).unwrap();
-                let file_value = o.vars.get_sym(sym::FILE);
-                let runtime_file = matches!(file_value, Some(Value::Resource(ResourceFile::Filesystem(_))));
-                let file = match file_value {
-                    Some(Value::Resource(r)) => r.to_string(),
-                    Some(v) => self.flat(v).to_string(),
-                    None => String::new(),
+                let (runtime_file, file) = {
+                    let o = self.obj(*id).unwrap();
+                    let file_value = o.vars.get_sym(sym::FILE);
+                    let runtime_file = matches!(file_value, Some(Value::Resource(ResourceFile::Filesystem(_))));
+                    let file = match file_value {
+                        Some(Value::Resource(r)) => r.to_string(),
+                        Some(v) => self.flat(v).to_string(),
+                        None => String::new(),
+                    };
+                    (runtime_file, file)
                 };
-                // BYOND's /sound vars as the client plays them (see playSound in main.ts).
-                let cue = serde_json::to_string(&BrowserSound { file: &file, vars: &o.vars })
-                    .expect("serializing a sound cue to a string");
-                if crate::replay_visual::recording(){
-                    if let Ok(mut s)=serde_json::from_str::<serde_json::Value>(&cue){
-                        s["vis"]=if public{"public"}else{"admin"}.into();
-                        if let Some((x,y,z))=origin{
-                            s["x"]=x.into();s["y"]=y.into();s["z"]=z.into();
+                let recording = crate::replay_visual::recording();
+                let any_browser = clients
+                    .iter()
+                    .any(|c| self.clients.get(c).is_some_and(|cl| cl.native.is_none()));
+                let cue = if any_browser || recording {
+                    let browser_file = self.resolve_browser_sound_file(&file, runtime_file);
+                    let o = self.obj(*id).unwrap();
+                    // BYOND's /sound vars as the client plays them (see playSound in main.ts).
+                    let cue = serde_json::to_string(&BrowserSound { file: &browser_file, vars: &o.vars })
+                        .expect("serializing a sound cue to a string");
+                    if recording {
+                        if let Ok(mut s) = serde_json::from_str::<serde_json::Value>(&cue) {
+                            s["vis"] = if public { "public" } else { "admin" }.into();
+                            if let Some((x, y, z)) = origin {
+                                s["x"] = x.into();
+                                s["y"] = y.into();
+                                s["z"] = z.into();
+                            }
+                            crate::replay_visual::event("sounds", s);
                         }
-                        crate::replay_visual::event("sounds",s);
                     }
-                }
+                    Some(cue)
+                } else {
+                    None
+                };
                 if let [c] = clients.as_slice() {
                     if let Some(cl) = self.clients.get(c).filter(|cl| cl.native.is_none()) {
-                        let _ = cl.out.send(cue);
+                        if let Some(cue) = cue {
+                            let _ = cl.out.send(cue);
+                        }
                         return;
                     }
                 }
@@ -219,7 +310,9 @@ impl Vm {
                 for c in clients {
                     let Some(cl) = self.clients.get(&c) else { continue };
                     if cl.native.is_none() {
-                        self.send_raw(c, &cue);
+                        if let Some(cue) = &cue {
+                            self.send_raw(c, cue);
+                        }
                         continue;
                     }
                     if let Some(packet) = &mut native_sound {
@@ -358,6 +451,204 @@ impl Vm {
             let rendered = self.render_for(c, msg);
             self.send(c, serde_json::json!({ "t": "msg", "text": rendered }));
         }
+    }
+
+    /// Resolve the path emitted in a browser/desktop `BrowserSound` JSON cue.
+    ///
+    /// Web (`SoundPlayer.buffers`) and Desktop (`sound_cache` + `disk_cache`)
+    /// cache audio permanently by `cue.file`. Static compiled sounds and
+    /// already content-hashed runtime files pass through untouched, while
+    /// mutable runtime sounds (or any sound whose on-disk metadata changed)
+    /// are snapshotted into `<rsc_root>/data/dmrun-rsc/snd-<md5>-<basename>`.
+    fn resolve_browser_sound_file<'a>(&mut self, file: &'a str, runtime_file: bool) -> std::borrow::Cow<'a, str> {
+        use std::borrow::Cow;
+        use std::io::Read;
+        use std::path::Path;
+
+        if file.is_empty() {
+            return Cow::Borrowed(file);
+        }
+        let normalized: Cow<'a, str> = if file.contains('\\') {
+            Cow::Owned(file.replace('\\', "/"))
+        } else {
+            Cow::Borrowed(file)
+        };
+        let rel = normalized.trim_start_matches("./");
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel.split('/').any(|seg| seg == "..")
+            || crate::icons::generated_resource_name(rel).is_some()
+        {
+            return Cow::Borrowed(file);
+        }
+        if !crate::net::is_media(Path::new(rel)) {
+            return Cow::Borrowed(file);
+        }
+
+        let unique_runtime = filename_has_content_hash(rel)
+            || crate::prompt_upload::is_safe_prompt_rel_path(rel);
+
+        // Fast path for live cache hits: one stat() without canonicalize().
+        if !self.standby_mode {
+            if let Some(cached) = self.ext.browser_sound_cache.get(rel).cloned() {
+                if let Ok(meta) = std::fs::metadata(self.rsc_root.join(rel)) {
+                    if meta.is_file() && crate::natives::SoundFileStamp::from_metadata(&meta) == cached.stamp {
+                        match cached.resolved {
+                            Some(snapshot) if self.rsc_root.join(&snapshot).is_file() => {
+                                return Cow::Owned(snapshot);
+                            }
+                            None if !runtime_file || unique_runtime => {
+                                return Cow::Borrowed(file);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        // Resolve the backing file inside `rsc_root` (or standby overlay).
+        let source_path = if self.standby_mode && crate::standby::overlay_active() {
+            match crate::standby::overlay_read_path(Path::new(rel)) {
+                crate::standby::OverlayRead::Deleted => return Cow::Borrowed(file),
+                crate::standby::OverlayRead::Overlay(staged) => {
+                    if !crate::net::is_media(&staged) || !staged.is_file() {
+                        return Cow::Borrowed(file);
+                    }
+                    staged
+                }
+                crate::standby::OverlayRead::Real => {
+                    let Some(p) = crate::net::safe_join(&self.rsc_root, rel, true)
+                        .filter(|p| crate::net::is_media(p) && p.is_file())
+                    else {
+                        return Cow::Borrowed(file);
+                    };
+                    p
+                }
+            }
+        } else {
+            let Some(p) = crate::net::safe_join(&self.rsc_root, rel, true)
+                .filter(|p| crate::net::is_media(p) && p.is_file())
+            else {
+                return Cow::Borrowed(file);
+            };
+            p
+        };
+
+        let Ok(meta) = std::fs::metadata(&source_path) else {
+            return Cow::Borrowed(file);
+        };
+        if !meta.is_file() {
+            return Cow::Borrowed(file);
+        }
+        let stamp = crate::natives::SoundFileStamp::from_metadata(&meta);
+
+        if let Some(cached) = self.ext.browser_sound_cache.get(rel).cloned() {
+            if cached.stamp == stamp {
+                match cached.resolved {
+                    Some(snapshot) => {
+                        let exists = if self.standby_mode && crate::standby::overlay_active() {
+                            self.rsc_root.join(&snapshot).is_file()
+                                || matches!(
+                                    crate::standby::overlay_read_path(Path::new(&snapshot)),
+                                    crate::standby::OverlayRead::Overlay(p) if p.is_file()
+                                )
+                        } else {
+                            self.rsc_root.join(&snapshot).is_file()
+                        };
+                        if exists {
+                            return Cow::Owned(snapshot);
+                        }
+                    }
+                    None if !runtime_file || unique_runtime => {
+                        return Cow::Borrowed(file);
+                    }
+                    None => {}
+                }
+            }
+            // Otherwise: file changed on disk, snapshot vanished, or upgraded to `file(...)`.
+        } else {
+            let is_compiled = !runtime_file
+                && (self.ext.native_resources.as_ref().is_some_and(|r| r.slot(rel).is_some())
+                    || self.compiled_resources.as_ref().is_some_and(|c| c.contains(rel)));
+            let pre_boot_static = !runtime_file
+                && !is_volatile_sound_dir(rel)
+                && stamp.modified.is_some_and(|m| m <= self.boot_time);
+            if unique_runtime || is_compiled || pre_boot_static {
+                self.ext.browser_sound_cache.insert(
+                    rel.to_owned(),
+                    crate::natives::BrowserSoundCacheEntry {
+                        stamp,
+                        resolved: None,
+                    },
+                );
+                return Cow::Borrowed(file);
+            }
+        }
+
+        if stamp.len == 0 || stamp.len > MAX_BROWSER_SOUND_SNAPSHOT_BYTES {
+            return Cow::Borrowed(file);
+        }
+        let Ok(Some((mut opened, open_len))) = crate::net::open_regular(&source_path) else {
+            return Cow::Borrowed(file);
+        };
+        if open_len == 0 || open_len > MAX_BROWSER_SOUND_SNAPSHOT_BYTES {
+            return Cow::Borrowed(file);
+        }
+        let open_stamp = opened
+            .metadata()
+            .ok()
+            .map(|m| crate::natives::SoundFileStamp::from_metadata(&m))
+            .unwrap_or(stamp);
+        let mut bytes = Vec::with_capacity(open_len as usize);
+        if (&mut opened)
+            .take(MAX_BROWSER_SOUND_SNAPSHOT_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            return Cow::Borrowed(file);
+        }
+        if bytes.is_empty() || bytes.len() as u64 > MAX_BROWSER_SOUND_SNAPSHOT_BYTES {
+            return Cow::Borrowed(file);
+        }
+        let after_stamp = opened
+            .metadata()
+            .ok()
+            .map(|m| crate::natives::SoundFileStamp::from_metadata(&m));
+
+        let Some(digest) = super::encoding::hash("md5", &bytes) else {
+            return Cow::Borrowed(file);
+        };
+        let base = sanitize_sound_basename(rel);
+        let snapshot_rel = format!("{}/snd-{digest}-{base}", crate::icons::GENERATED_DIR);
+
+        if self.standby_mode {
+            if !self.rsc_root.join(&snapshot_rel).is_file() {
+                if crate::standby::overlay_active() {
+                    let Some(staged) = crate::standby::overlay_write_path(Path::new(&snapshot_rel)) else {
+                        return Cow::Borrowed(file);
+                    };
+                    if !write_sound_snapshot_file(&staged, &bytes) {
+                        return Cow::Borrowed(file);
+                    }
+                } else {
+                    return Cow::Borrowed(file);
+                }
+            }
+        } else if !write_sound_snapshot_file(&self.rsc_root.join(&snapshot_rel), &bytes) {
+            return Cow::Borrowed(file);
+        }
+
+        if after_stamp == Some(open_stamp) {
+            self.ext.browser_sound_cache.insert(
+                rel.to_owned(),
+                crate::natives::BrowserSoundCacheEntry {
+                    stamp: open_stamp,
+                    resolved: Some(snapshot_rel.clone()),
+                },
+            );
+        }
+        Cow::Owned(snapshot_rel)
     }
 
     fn cache_browser_resource<'a>(
@@ -1069,5 +1360,219 @@ mod browser_resource_tests {
         assert!(other.try_iter().all(|m| !matches!(m, WsPayload::BrowserResource(_))));
         assert!(!vm.ext.rsc_cache.lock().unwrap()[&scope].contains_key("script.js"));
         drop(browser);
+    }
+
+    fn sound_test_vm(root: &std::path::Path, dme_source: &str) -> (Vm, ObjId, std::sync::mpsc::Receiver<String>) {
+        let dme = root.join("test.dme");
+        std::fs::write(&dme, dme_source).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, root.into(), Default::default());
+        vm.boot(&[]).unwrap();
+        let login = Login {
+            key: "SoundTester".into(),
+            locale: "en".into(),
+            token: String::new(),
+            cid: String::new(),
+            address: "127.0.0.1".into(),
+            view_delta: false,
+        };
+        let (tx, rx) = channel();
+        let client = vm.connect(&login, WsOut::from_channel(tx));
+        rx.try_iter().for_each(drop);
+        (vm, client, rx)
+    }
+
+    fn emit_sound_cue(vm: &mut Vm, client: ObjId, rx: &std::sync::mpsc::Receiver<String>, file_arg: Value) -> String {
+        let snd = vm.native_sound(vec![(None, file_arg)]).unwrap();
+        vm.output(&Value::Ref(client), &snd);
+        let msg: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(msg["t"], "sound");
+        msg["file"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn overwritten_runtime_sound_emits_distinct_content_addressed_snapshots_and_serves_over_http() {
+        use std::io::Read;
+
+        let root = tempfile::tempdir().unwrap();
+        let (mut vm, client, rx) = sound_test_vm(root.path(), "/world\n    maxx = 1\n    maxy = 1\n");
+
+        let tts_dir = root.path().join("tmp/tts");
+        std::fs::create_dir_all(&tts_dir).unwrap();
+        let invalid_path = tts_dir.join("invalid.ogg");
+
+        let clip1 = b"OggS\x00first-tts-clip-bytes";
+        let clip2 = b"OggS\x00second-overwritten-tts-clip-payload";
+        let md5_1 = crate::natives::hash("md5", clip1).unwrap();
+        let md5_2 = crate::natives::hash("md5", clip2).unwrap();
+        assert_ne!(md5_1, md5_2);
+
+        std::fs::write(&invalid_path, clip1).unwrap();
+        let cue1 = emit_sound_cue(&mut vm, client, &rx, Value::str("tmp/tts/invalid.ogg"));
+        assert_eq!(cue1, format!("data/dmrun-rsc/snd-{md5_1}-invalid.ogg"));
+        assert_eq!(std::fs::read(root.path().join(&cue1)).unwrap(), clip1);
+
+        // Replaying unchanged file reuses the exact same snapshot path.
+        let cue1_repeat = emit_sound_cue(&mut vm, client, &rx, Value::str("tmp/tts/invalid.ogg"));
+        assert_eq!(cue1_repeat, cue1);
+
+        // Overwriting the same path on disk must produce a distinct snapshot path.
+        std::fs::write(&invalid_path, clip2).unwrap();
+        let cue2 = emit_sound_cue(&mut vm, client, &rx, Value::str("tmp/tts/invalid.ogg"));
+        assert_eq!(cue2, format!("data/dmrun-rsc/snd-{md5_2}-invalid.ogg"));
+        assert_ne!(cue1, cue2);
+        assert_eq!(std::fs::read(root.path().join(&cue2)).unwrap(), clip2);
+
+        // Rewriting the first bytes back deduplicates to the first snapshot path.
+        std::fs::write(&invalid_path, clip1).unwrap();
+        let cue1_again = emit_sound_cue(&mut vm, client, &rx, Value::str("tmp/tts/invalid.ogg"));
+        assert_eq!(cue1_again, cue1);
+        assert_eq!(
+            std::fs::read_dir(root.path().join("data/dmrun-rsc")).unwrap().count(),
+            2
+        );
+
+        // Verify /rsc/ serves both immutable snapshots with audio/ogg and immutable Cache-Control.
+        let (addr, http) = cache_http(&vm, root.path());
+        for (rel, expected) in [(&cue1, clip1.as_slice()), (&cue2, clip2.as_slice())] {
+            let resp = http.get(&format!("http://{addr}/rsc/{rel}")).call().unwrap();
+            assert_eq!(resp.status(), 200);
+            assert_eq!(resp.header("Content-Type"), Some("audio/ogg"));
+            assert_eq!(resp.header("Cache-Control"), Some("public, max-age=31536000, immutable"));
+            let mut body = Vec::new();
+            resp.into_reader().read_to_end(&mut body).unwrap();
+            assert_eq!(body, expected);
+        }
+    }
+
+    #[test]
+    fn filesystem_sound_file_overwritten_on_disk_produces_distinct_snapshots() {
+        let root = tempfile::tempdir().unwrap();
+        let preview_dir = root.path().join("custom");
+        std::fs::create_dir_all(&preview_dir).unwrap();
+        let preview_path = preview_dir.join("preview.ogg");
+
+        let clip_a = b"OggS\x00preview-alpha";
+        let clip_b = b"OggS\x00preview-beta-longer-clip";
+        std::fs::write(&preview_path, clip_a).unwrap();
+
+        let (mut vm, client, rx) = sound_test_vm(root.path(), "/world\n    maxx = 1\n    maxy = 1\n");
+
+        // Even though preview.ogg existed before boot, `file("...")` (`ResourceFile::Filesystem`)
+        // denotes mutable filesystem bytes and is snapshotted by content.
+        let first = emit_sound_cue(
+            &mut vm,
+            client,
+            &rx,
+            Value::Resource(ResourceFile::Filesystem("custom/preview.ogg".into())),
+        );
+        let md5_a = crate::natives::hash("md5", clip_a).unwrap();
+        assert_eq!(first, format!("data/dmrun-rsc/snd-{md5_a}-preview.ogg"));
+        assert_eq!(std::fs::read(root.path().join(&first)).unwrap(), clip_a);
+
+        std::fs::write(&preview_path, clip_b).unwrap();
+        let second = emit_sound_cue(
+            &mut vm,
+            client,
+            &rx,
+            Value::Resource(ResourceFile::Filesystem("custom/preview.ogg".into())),
+        );
+        let md5_b = crate::natives::hash("md5", clip_b).unwrap();
+        assert_eq!(second, format!("data/dmrun-rsc/snd-{md5_b}-preview.ogg"));
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(root.path().join(&second)).unwrap(), clip_b);
+    }
+
+    #[test]
+    fn static_preexisting_and_compiled_sounds_pass_through_without_copying() {
+        let root = tempfile::tempdir().unwrap();
+        let sound_dir = root.path().join("sound");
+        std::fs::create_dir_all(&sound_dir).unwrap();
+        std::fs::write(sound_dir.join("click.ogg"), b"OggS\x00static-click").unwrap();
+        std::fs::write(sound_dir.join("plain.ogg"), b"OggS\x00static-plain").unwrap();
+
+        let (mut vm, client, rx) = sound_test_vm(
+            root.path(),
+            "/world\n    maxx = 1\n    maxy = 1\n/var/global/click_snd = 'sound/click.ogg'\n",
+        );
+
+        // Compiled resource literal and pre-existing static string both pass through untouched.
+        let compiled_cue = emit_sound_cue(
+            &mut vm,
+            client,
+            &rx,
+            Value::cached_resource("sound/click.ogg"),
+        );
+        assert_eq!(compiled_cue, "sound/click.ogg");
+        let compiled_repeat = emit_sound_cue(
+            &mut vm,
+            client,
+            &rx,
+            Value::cached_resource("sound/click.ogg"),
+        );
+        assert_eq!(compiled_repeat, "sound/click.ogg");
+
+        let plain_cue = emit_sound_cue(&mut vm, client, &rx, Value::str("sound/plain.ogg"));
+        assert_eq!(plain_cue, "sound/plain.ogg");
+        assert!(
+            !root.path().join("data/dmrun-rsc").exists(),
+            "static unchanged sounds must not copy into data/dmrun-rsc/"
+        );
+
+        // Empty path, already-snapshotted path, non-media, and traversal pass through untouched.
+        assert_eq!(emit_sound_cue(&mut vm, client, &rx, Value::str("")), "");
+        let pre_snap = "data/dmrun-rsc/snd-0123456789abcdef0123456789abcdef-click.ogg";
+        assert_eq!(emit_sound_cue(&mut vm, client, &rx, Value::str(pre_snap)), pre_snap);
+        std::fs::create_dir_all(root.path().join("config")).unwrap();
+        std::fs::write(root.path().join("config/admins.txt"), b"secret").unwrap();
+        assert_eq!(
+            emit_sound_cue(&mut vm, client, &rx, Value::str("config/admins.txt")),
+            "config/admins.txt"
+        );
+        assert!(
+            !root.path().join("data/dmrun-rsc").exists(),
+            "passthrough / non-media sounds must not create data/dmrun-rsc/"
+        );
+    }
+
+    #[test]
+    fn already_hashed_runtime_tts_skips_copy_until_overwritten() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut vm, client, rx) = sound_test_vm(root.path(), "/world\n    maxx = 1\n    maxy = 1\n");
+
+        let tts_dir = root.path().join("tmp/tts");
+        std::fs::create_dir_all(&tts_dir).unwrap();
+        let hashed_rel = "tmp/tts/39402a4cd6fba4ea5e43747b4921636c64c22507.12494.ogg";
+        let hashed_path = root.path().join(hashed_rel);
+
+        let initial = b"OggS\x00unique-chat-tts-line";
+        std::fs::write(&hashed_path, initial).unwrap();
+
+        // Both string and file(...) pass through without copying when not overwritten.
+        assert_eq!(emit_sound_cue(&mut vm, client, &rx, Value::str(hashed_rel)), hashed_rel);
+        assert_eq!(
+            emit_sound_cue(
+                &mut vm,
+                client,
+                &rx,
+                Value::Resource(ResourceFile::Filesystem(hashed_rel.into())),
+            ),
+            hashed_rel
+        );
+        assert!(
+            !root.path().join("data/dmrun-rsc").exists(),
+            "already-hashed unique TTS files must not create duplicate copies"
+        );
+
+        // If the same hashed path IS later overwritten on disk, snapshot it.
+        let replaced = b"OggS\x00replaced-audio-at-same-hashed-path";
+        std::fs::write(&hashed_path, replaced).unwrap();
+        let md5_replaced = crate::natives::hash("md5", replaced).unwrap();
+        let after = emit_sound_cue(&mut vm, client, &rx, Value::str(hashed_rel));
+        assert_eq!(
+            after,
+            format!("data/dmrun-rsc/snd-{md5_replaced}-39402a4cd6fba4ea5e43747b4921636c64c22507.12494.ogg")
+        );
+        assert_eq!(std::fs::read(root.path().join(&after)).unwrap(), replaced);
     }
 }

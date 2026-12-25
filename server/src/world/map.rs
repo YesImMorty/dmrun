@@ -371,6 +371,7 @@ impl Vm {
     pub fn boot(&mut self, maps: &[std::path::PathBuf]) -> anyhow::Result<()> {
         let trace = crate::settings::env_var_os("DMRUN_STARTUP_PROFILE").is_some();
         let boot_t0 = std::time::Instant::now();
+        self.boot_time = std::time::SystemTime::now();
         for map in maps{crate::standby::opened(map);}
         self.snapshot_declared_resources(maps)?;
         let rsc_dur = boot_t0.elapsed();

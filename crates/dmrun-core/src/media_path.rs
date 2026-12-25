@@ -27,6 +27,22 @@ pub fn generated_icon(name: &str) -> bool {
         .is_some_and(|hash| hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+pub fn generated_sound(name: &str) -> bool {
+    if name.contains(['/', '\\']) {
+        return false;
+    }
+    let Some(rest) = name.strip_prefix("snd-") else {
+        return false;
+    };
+    let Some((hash, base)) = rest.split_once('-') else {
+        return false;
+    };
+    hash.len() == 32
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        && !base.is_empty()
+        && !matches!(base, "." | "..")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -37,6 +53,17 @@ mod tests {
         assert!(generated_icon("icon-0123456789abcdef0123456789abcdef.png"));
         assert!(!generated_icon("icon-short.dmi"));
         assert!(!generated_icon("custom.dmi"));
+    }
+
+    #[test]
+    fn generated_sound_matches_md5_prefixed_names_only() {
+        assert!(generated_sound("snd-0123456789abcdef0123456789abcdef-invalid.ogg"));
+        assert!(generated_sound("snd-0123456789ABCDEF0123456789ABCDEF-preview.wav"));
+        assert!(!generated_sound("snd-short-invalid.ogg"));
+        assert!(!generated_sound("snd-0123456789abcdef0123456789abcdef-"));
+        assert!(!generated_sound("snd-0123456789abcdef0123456789abcdef-.."));
+        assert!(!generated_sound("snd-0123456789abcdef0123456789abcdef-a/b.ogg"));
+        assert!(!generated_sound("invalid.ogg"));
     }
 
     #[test]

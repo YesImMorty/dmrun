@@ -120,6 +120,7 @@ impl Vm {
             mouse_down: HashMap::default(),
             catalogs,
             rsc_root,
+            boot_time: std::time::SystemTime::now(),
             warned: HashSet::default(),
             depth: 0,
             call_stack: Vec::new(),

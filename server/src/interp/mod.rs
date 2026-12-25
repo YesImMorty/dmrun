@@ -2706,6 +2706,9 @@ pub struct Vm {
     pub(crate) mouse_down: HashMap<ObjId, (Value, Value, Value)>,
     pub catalogs: HashMap<String, Catalog>,
     pub rsc_root: PathBuf,
+    /// Wall-clock time captured when this `Vm` was created / booted, used to
+    /// distinguish pre-existing static audio assets from post-boot runtime files.
+    pub(crate) boot_time: std::time::SystemTime,
     warned: HashSet<String>,
     pub(crate) depth: usize,
     /// DM call stack (type, proc) for diagnostics.

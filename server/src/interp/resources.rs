@@ -20,6 +20,12 @@ pub(crate) struct CompiledResources {
     pub(crate) asset_hash: String,
 }
 
+impl CompiledResources {
+    pub(crate) fn contains(&self, path: &str) -> bool {
+        self.entries.get(path).is_some_and(Option::is_some)
+    }
+}
+
 fn native_source(root: &Path, source: &Path) -> Option<PathBuf> {
     let relative = source.strip_prefix(root).ok();
     // A canonical Windows game root may have a verbatim prefix while an

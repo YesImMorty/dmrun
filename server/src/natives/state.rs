@@ -83,6 +83,73 @@ impl OversizedEntry {
     }
 }
 
+/// Bounded per-VM cache for browser/desktop sound path resolution.
+pub const MAX_BROWSER_SOUND_CACHE_ENTRIES: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SoundFileStamp {
+    pub len: u64,
+    pub modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    pub dev: u64,
+    #[cfg(unix)]
+    pub ino: u64,
+    #[cfg(unix)]
+    pub ctime: i64,
+    #[cfg(unix)]
+    pub ctime_nsec: i64,
+}
+
+impl SoundFileStamp {
+    pub fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BrowserSoundCacheEntry {
+    pub stamp: SoundFileStamp,
+    /// `None` means the original path passed through untouched;
+    /// `Some(path)` is the content-addressed `data/dmrun-rsc/snd-...` snapshot.
+    pub resolved: Option<String>,
+}
+
+#[derive(Default)]
+pub struct BrowserSoundCache {
+    entries: Option<lru::LruCache<String, BrowserSoundCacheEntry>>,
+}
+
+impl BrowserSoundCache {
+    pub fn get(&mut self, key: &str) -> Option<&BrowserSoundCacheEntry> {
+        self.entries.as_mut()?.get(key)
+    }
+
+    pub fn insert(&mut self, key: String, entry: BrowserSoundCacheEntry) {
+        let cap = std::num::NonZeroUsize::new(MAX_BROWSER_SOUND_CACHE_ENTRIES).unwrap();
+        self.entries
+            .get_or_insert_with(|| lru::LruCache::new(cap))
+            .put(key, entry);
+    }
+}
+
 #[derive(Default)]
 pub struct ExtState {
     pub byond_api: crate::byond_api::Extensions,
@@ -108,6 +175,9 @@ pub struct ExtState {
     /// Resource aliases for each active browser session.
     pub rsc_cache: crate::net::RscCache,
     pub(super) resource_pool: std::cell::RefCell<crate::net::ResourcePool>,
+    /// Per-VM cache mapping sound paths to their last-seen file stamp and
+    /// optional content-addressed snapshot under `data/dmrun-rsc/`.
+    pub(crate) browser_sound_cache: BrowserSoundCache,
     /// rust_g iconforge's GAGS configs.
     pub gags: crate::gags::Gags,
     /// rust_g jobs: results are removed after they are collected.
