@@ -251,7 +251,7 @@ pub(super) enum Owner {
 pub(super) type Membership = BTreeMap<Owner, (u32, Vec<Member>)>;
 
 impl Scene {
-    pub(super) fn membership(&self, rows: &[DrawRow]) -> Membership {
+    pub(super) fn membership(&self, rows: &[DrawRow], wire: &mut wire_ids::WireIds) -> Membership {
         rows.iter()
             .filter_map(|r| {
                 let members = self.children.get(&r.id);
@@ -264,14 +264,21 @@ impl Scene {
                         r.appearance,
                     ),
                     k if k.is_movable() => {
-                        (Owner::Entity(if k == Kind::Mob { 3 } else { 2 }, r.id.0), 0)
+                        (Owner::Entity(if k == Kind::Mob { 3 } else { 2 }, wire.wire(r.id)), 0)
                     }
                     _ => return None,
                 };
-                Some((owner, (app, members.cloned().unwrap_or_default())))
+                Some((owner, (app, members.map_or_else(Vec::new, |m| wire_members(m, wire)))))
             })
             .collect()
     }
+}
+
+pub(super) fn wire_members(members: &[Member], wire: &mut wire_ids::WireIds) -> Vec<Member> {
+    members.iter().map(|&(kind, reference)| match kind {
+        2 | 3 => (kind, wire.wire(ObjId(reference))),
+        _ => (kind, reference),
+    }).collect()
 }
 
 pub(super) fn update(old: &Membership, current: &Membership, frames: &mut Vec<(u16, Vec<u8>)>) {

@@ -34,6 +34,9 @@ fn create(vm: &mut Vm, path: &str) -> ObjId {
     vm.create(vm.tree.find(path).unwrap().index(), Vec::new(), Value::Null)
         .unwrap()
 }
+fn wire(vm: &Vm, client: ObjId, id: ObjId) -> u32 {
+    vm.clients[&client].native.as_ref().unwrap().wire_id(id).unwrap()
+}
 fn room() -> (tempfile::TempDir, Vm) {
     let root = tempfile::tempdir().unwrap();
     let dme = root.path().join("room.dme");
@@ -136,7 +139,8 @@ fn animations_follow_native_bindings_and_resume_at_original_phase() {
     let added = view(&mut vm, client, &rx);
     let initial = packets(&added);
     assert_eq!(initial.len(), 5);
-    for (k, id) in [(1, 1), (2, obj.0), (4, area.0), (2, hud.0), (13, 0)] {
+    let (obj_wire, hud_wire) = (wire(&vm, client, obj), wire(&vm, client, hud));
+    for (k, id) in [(1, 1), (2, obj_wire), (4, area.0), (2, hud_wire), (13, 0)] {
         let p = initial
             .iter()
             .find(|p| (p.atom_kind, p.atom_id) == (k, id))
@@ -145,7 +149,7 @@ fn animations_follow_native_bindings_and_resume_at_original_phase() {
     }
     let second = &initial
         .iter()
-        .find(|p| p.atom_id == hud.0 && p.atom_kind == 2)
+        .find(|p| p.atom_id == hud_wire && p.atom_kind == 2)
         .unwrap()
         .steps[1];
     assert_eq!((second.flags, second.start_offset_ds), (4, Some(2.)));
@@ -160,7 +164,7 @@ fn animations_follow_native_bindings_and_resume_at_original_phase() {
     name(&mut vm, "renamed");
     let changed = packets(&view(&mut vm, client, &rx));
     assert_eq!(changed.len(), 1);
-    assert_eq!(changed[0].atom_id, obj.0);
+    assert_eq!(changed[0].atom_id, obj_wire);
     name(&mut vm, "changed again");
     assert_eq!(packets(&view(&mut vm, client, &rx)).len(), 1);
     vm.ext.animations.remove(&image);
@@ -171,18 +175,46 @@ fn animations_follow_native_bindings_and_resume_at_original_phase() {
         .any(|p| p.atom_kind == 13 && p.steps.is_empty()));
     assert!(updated
         .iter()
-        .any(|p| p.atom_id == hud.0 && p.steps.len() == 1));
+        .any(|p| p.atom_id == hud_wire && p.steps.len() == 1));
     let mob = vm.client_mob(client).unwrap();
     vm.relocate(mob, Some(far));
     view(&mut vm, client, &rx);
     vm.time += 7.;
     vm.relocate(mob, Some(turf));
     let reentry = packets(&view(&mut vm, client, &rx));
-    for (kind, id) in [(2, obj.0), (1, 1)] {
+    for (kind, id) in [(2, wire(&vm, client, obj)), (1, 1)] {
         assert!(reentry
             .iter()
             .any(|p| (p.atom_kind, p.atom_id, p.elapsed_ds) == (kind, id, -7.)));
     }
+}
+
+#[test]
+fn objects_and_mobs_keep_small_wire_ids_however_large_their_object_ids() {
+    let (_root, mut vm) = room();
+    for _ in 0..5000 {
+        create(&mut vm, "/obj/token");
+    }
+    let (client, rx) = connect(&mut vm, "owner");
+    let mob = vm.client_mob(client).unwrap();
+    let token = create(&mut vm, "/obj/token");
+    let tile = *vm.grid.get(&(3, 1, 1)).unwrap();
+    vm.relocate(token, Some(tile));
+    let frames = view(&mut vm, client, &rx);
+    assert!(mob.0 > 5000 && token.0 > 5000);
+    let (_, single) = frames.iter().find(|(kind, _)| *kind == T_SINGLE_ID).unwrap();
+    assert_eq!(single[..], wire(&vm, client, mob).to_le_bytes());
+    let placed: Vec<u32> = frames
+        .iter()
+        .filter(|(kind, b)| matches!(*kind, T_MOB_POSITION | T_OBJ_POSITION) && b.starts_with(&[1, 0, 1]))
+        .map(|(_, b)| u32::from_le_bytes(b[3..7].try_into().unwrap()))
+        .collect();
+    let token_wire = wire(&vm, client, token);
+    assert!(placed.contains(&token_wire));
+    assert!(placed.iter().all(|&id| id < 16), "{placed:?}");
+    let native = vm.clients[&client].native.as_ref().unwrap();
+    assert_eq!(native.wire_object(token_wire), Some(token));
+    assert_eq!(native.wire_object(token.0), None);
 }
 
 #[test]
@@ -238,7 +270,7 @@ fn visual_graph_keeps_atom_identity_and_private_image_membership() {
         .find(|(t, b)| *t == 216 && b.starts_with(&pos))
         .unwrap();
     let mut tail = vec![1, 0, 2];
-    push_u32(&mut tail, child.0);
+    push_u32(&mut tail, wire(&vm, client, child));
     assert_eq!(&entry[13..], tail);
     assert!(added.iter().any(|(t, b)| *t == 8
         && b.get(9) == Some(&1)
@@ -286,7 +318,7 @@ fn private_screen_replays_after_reconnect() {
     let replay = view(&mut vm, again, &rx);
     assert!(replay
         .iter()
-        .any(|(t, b)| *t == 118 && b[4..8] == hud.0.to_le_bytes()));
+        .any(|(t, b)| *t == 118 && b[4..8] == wire(&vm, again, hud).to_le_bytes()));
 }
 
 #[test]
@@ -327,8 +359,8 @@ fn shared_particle_datum_reaches_map_and_secondary_hud_owners() {
             .collect()
     }
     let initial = definitions(view(&mut vm, client, &rx));
-    let first = &initial[&token.0];
-    assert_eq!(first, &initial[&indicator.0]);
+    let first = &initial[&wire(&vm, client, token)];
+    assert_eq!(first, &initial[&wire(&vm, client, indicator)]);
     assert_eq!(first[..4], set.0.to_le_bytes());
     let n = usize::from(u16::from_le_bytes(first[4..6].try_into().unwrap()));
     assert_eq!(
@@ -347,7 +379,7 @@ fn shared_particle_datum_reaches_map_and_secondary_hud_owners() {
         .unwrap();
     let detached = definitions(view(&mut vm, client, &rx));
     assert_eq!(detached.len(), 1);
-    assert_eq!(detached[&token.0], 0xffffu32.to_le_bytes());
+    assert_eq!(detached[&wire(&vm, client, token)], 0xffffu32.to_le_bytes());
 }
 
 #[test]
@@ -497,7 +529,7 @@ fn nullspace_eye_still_receives_private_screen_edits_and_map_removals() {
     assert!(frames.iter().any(|(kind, b)| *kind == 118 && b[0] == 2));
     assert!(frames
         .iter()
-        .any(|(kind, b)| *kind == 8 && b.starts_with(&[1, 1]) && b[2..6] == token.0.to_le_bytes()));
+        .any(|(kind, b)| *kind == 8 && b.starts_with(&[1, 1]) && b[2..6] == wire(&vm, client, token).to_le_bytes()));
     assert!(vm.clients[&client].view_ids.contains(&hud));
     vm.set_var(&Value::Ref(client), "screen", Value::Null)
         .unwrap();
@@ -528,7 +560,8 @@ fn private_image_retargets_between_area_contained_item_and_mob() {
         let body = &frames.iter().find(|(t, _)| *t == opcode).unwrap().1;
         assert_eq!(&body[..4], &[0; 4]);
         assert_eq!(body[8], kind);
-        assert_eq!(body[9..13], host.0.to_le_bytes());
+        let reference = if kind == 4 { host.0 } else { wire(&vm, client, host) };
+        assert_eq!(body[9..13], reference.to_le_bytes());
         assert_eq!(&body[13..], &[0, 0]);
     }
 }
@@ -827,4 +860,529 @@ fn invisible_areas_stay_in_area_table_with_lighting_without_leaking_clicks() {
     assert!(vm.clients[&client].view_ids.contains(&dim_area));
     assert!(vm.clients[&client].view_ids.contains(&ghost_area));
     assert!(!vm.clients[&client].view_ids.contains(&hidden_area));
+}
+
+fn bump_obj_ids(vm: &mut Vm, min_id: u32) {
+    while (vm.objs.len() as u32) < min_id {
+        vm.objs.push(None);
+    }
+}
+
+#[test]
+fn native_flick_uses_compact_wire_ids_for_movables_and_skips_turfs_and_areas() {
+    use crate::byond_media::{decode_flick, FlickTarget, FLICK};
+
+    let root = tempfile::tempdir().unwrap();
+    let dme = root.path().join("flick_wire.dme");
+    std::fs::write(
+        root.path().join("equipment.dmi"),
+        include_bytes!("../../../../tests/native/equipment.dmi"),
+    )
+    .unwrap();
+    std::fs::write(
+        &dme,
+        r#"
+/client/authenticate = 0
+/world
+    maxx = 5
+    maxy = 5
+    maxz = 1
+    view = 2
+/area/high_area
+    icon = 'equipment.dmi'
+    icon_state = "body"
+/turf
+    icon = 'equipment.dmi'
+    icon_state = "body"
+/obj/token
+    icon = 'equipment.dmi'
+    icon_state = "body"
+/mob
+    icon = 'equipment.dmi'
+    icon_state = "body"
+    Login()
+        ..()
+        loc = locate(2, 2, 1)
+"#,
+    )
+    .unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, root.path().into(), Default::default());
+    vm.ext.native_resources = Some(
+        crate::byond_resources::Resources::load(
+            root.path(),
+            vec!["equipment.dmi".into()],
+            &root.path().join("flick_wire.rsc"),
+            false,
+        )
+        .unwrap()
+        .into(),
+    );
+    vm.boot(&[]).unwrap();
+
+    // Low-ID turf created during boot would collide with compact movable wire IDs if leaked.
+    let low_turf = *vm.grid.get(&(2, 2, 1)).unwrap();
+    let other_turf = *vm.grid.get(&(3, 2, 1)).unwrap();
+
+    // High-ID (> 100k) area, mob, and obj test raw ObjId leak prevention and compact translation.
+    bump_obj_ids(&mut vm, 120_000);
+    let high_area = create(&mut vm, "/area/high_area");
+    vm.relocate(other_turf, Some(high_area));
+    let token = create(&mut vm, "/obj/token");
+    vm.relocate(token, Some(low_turf));
+
+    let (native_client, native_rx) = connect(&mut vm, "native_viewer");
+    let mob = vm.client_mob(native_client).unwrap();
+    assert!(high_area.0 >= 120_000 && token.0 >= 120_000 && mob.0 >= 120_000);
+
+    let (web_tx, web_rx) = channel();
+    let _web_client = vm.connect(
+        &Login {
+            key: "web_viewer".into(),
+            locale: "en".into(),
+            token: String::new(),
+            cid: String::new(),
+            address: "127.0.0.1".into(),
+            view_delta: false,
+        },
+        WsOut::from_channel(web_tx),
+    );
+
+    vm.tick();
+    assert!(vm.clients[&native_client].view_contains(low_turf));
+    assert!(vm.clients[&native_client].view_contains(high_area));
+    assert!(vm.clients[&native_client].view_contains(token));
+    assert!(vm.clients[&native_client].view_contains(mob));
+    native_rx.try_iter().for_each(drop);
+    web_rx.try_iter().for_each(drop);
+
+    // Flicking a visible turf (low ObjId) and a visible area (high ObjId) must NOT send
+    // any native FLICK frames, while web clients still receive JSON flick events.
+    let mut frame = Frame::new(Value::Null, Value::Null);
+    vm.call_global_pub(&mut frame, "flick", vec![(None, Value::str("body")), (None, Value::Ref(low_turf))]).unwrap();
+    vm.call_global_pub(&mut frame, "flick", vec![(None, Value::str("body")), (None, Value::Ref(high_area))]).unwrap();
+    vm.tick();
+
+    let native_non_movable_flicks: Vec<_> = native_rx
+        .try_iter()
+        .filter_map(|p| match p {
+            WsPayload::Native(FLICK, body) => Some(decode_flick(&body)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        native_non_movable_flicks.is_empty(),
+        "turf/area flick must not emit native FLICK frames: {native_non_movable_flicks:?}"
+    );
+    let web_flick_ids: Vec<u32> = web_rx
+        .try_iter()
+        .filter_map(|t| {
+            let v: serde_json::Value = serde_json::from_str(&t).ok()?;
+            (v["t"] == "flick").then(|| v["id"].as_u64().unwrap() as u32)
+        })
+        .collect();
+    assert!(web_flick_ids.contains(&low_turf.0));
+
+    // Flicking visible movables emits compact wire IDs (never raw >100k ObjIds).
+    let token_wire = wire(&vm, native_client, token);
+    let mob_wire = wire(&vm, native_client, mob);
+    assert!(token_wire < 16 && mob_wire < 16);
+
+    vm.call_global_pub(&mut frame, "flick", vec![(None, Value::str("body")), (None, Value::Ref(token))]).unwrap();
+    vm.call_global_pub(&mut frame, "flick", vec![(None, Value::str("body")), (None, Value::Ref(mob))]).unwrap();
+    vm.tick();
+
+    let movable_flicks: Vec<_> = native_rx
+        .try_iter()
+        .filter_map(|p| match p {
+            WsPayload::Native(FLICK, body) => Some(decode_flick(&body).unwrap()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(movable_flicks.len(), 2);
+    assert!(matches!(
+        &movable_flicks[0],
+        FlickTarget::State { state, atom_kind: 2, atom_id, .. }
+            if state == "body" && *atom_id == token_wire
+    ));
+    assert!(matches!(
+        &movable_flicks[1],
+        FlickTarget::State { state, atom_kind: 1, atom_id, .. }
+            if state == "body" && *atom_id == mob_wire
+    ));
+}
+
+#[test]
+fn native_input_translates_compact_wire_ids_to_large_object_ids() {
+    let root = tempfile::tempdir().unwrap();
+    let dme = root.path().join("native_input_wire.dme");
+    std::fs::write(
+        root.path().join("equipment.dmi"),
+        include_bytes!("../../../../tests/native/equipment.dmi"),
+    )
+    .unwrap();
+    std::fs::write(
+        &dme,
+        r#"
+/var/global/clicked_obj
+/var/global/dropped_src
+/var/global/dropped_over
+/var/global/verb_target
+/var/global/verb_calls = 0
+/client/authenticate = 0
+/world
+    maxx = 5
+    maxy = 5
+    maxz = 1
+    view = 2
+/turf/icon = 'equipment.dmi'
+/obj/token
+    icon = 'equipment.dmi'
+    icon_state = "body"
+/client/Click(object, location, control, params)
+    clicked_obj = object
+/client/MouseDrop(src_object, over_object, src_location, over_location, src_control, over_control, params)
+    dropped_src = src_object
+    dropped_over = over_object
+/mob
+    Login()
+        ..()
+        loc = locate(2, 2, 1)
+    verb/inspect_item(obj/O as obj in view())
+        verb_target = O
+        verb_calls += 1
+"#,
+    )
+    .unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, root.path().into(), Default::default());
+    vm.ext.native_resources = Some(
+        crate::byond_resources::Resources::load(
+            root.path(),
+            vec!["equipment.dmi".into()],
+            &root.path().join("native_input_wire.rsc"),
+            false,
+        )
+        .unwrap()
+        .into(),
+    );
+    vm.boot(&[]).unwrap();
+
+    bump_obj_ids(&mut vm, 150_000);
+    let (client, rx) = connect(&mut vm, "actor");
+    let mob = vm.client_mob(client).unwrap();
+    let tile_a = *vm.grid.get(&(2, 2, 1)).unwrap();
+    let tile_b = *vm.grid.get(&(3, 2, 1)).unwrap();
+    let item_a = create(&mut vm, "/obj/token");
+    let item_b = create(&mut vm, "/obj/token");
+    vm.relocate(item_a, Some(tile_a));
+    vm.relocate(item_b, Some(tile_b));
+    assert!(mob.0 >= 150_000 && item_a.0 >= 150_000 && item_b.0 >= 150_000);
+
+    view(&mut vm, client, &rx);
+    let mob_wire = wire(&vm, client, mob);
+    let a_wire = wire(&vm, client, item_a);
+    let b_wire = wire(&vm, client, item_b);
+    assert!(mob_wire < 16 && a_wire < 16 && b_wire < 16);
+
+    let global = |vm: &mut Vm, name: &str| {
+        let sym = vm.intern(name);
+        vm.get_global_sym(sym).unwrap().unwrap()
+    };
+
+    // 1. native_click translates compact wire ID -> large ObjId, and rejects raw ObjId.
+    vm.handle_input(
+        client,
+        &json!({
+            "t": "native_click",
+            "target": {"kind": "ref", "id": item_a.0},
+            "loc": {"kind": "turf", "x": 2, "y": 2},
+            "control": "mapwindow.map",
+            "raw_params": "left=1"
+        })
+        .to_string(),
+    );
+    assert_eq!(global(&mut vm, "clicked_obj").as_ref(), None);
+
+    vm.handle_input(
+        client,
+        &json!({
+            "t": "native_click",
+            "target": {"kind": "ref", "id": a_wire},
+            "loc": {"kind": "turf", "x": 2, "y": 2},
+            "control": "mapwindow.map",
+            "raw_params": "left=1"
+        })
+        .to_string(),
+    );
+    assert_eq!(global(&mut vm, "clicked_obj").as_ref(), Some(item_a));
+
+    // 2. native_mouse_drop translates both src and over compact wire IDs -> large ObjIds.
+    vm.handle_input(
+        client,
+        &json!({
+            "t": "native_mouse_drop",
+            "src": {"kind": "ref", "id": a_wire},
+            "over": {"kind": "ref", "id": b_wire},
+            "src_loc": {"kind": "turf", "x": 2, "y": 2},
+            "over_loc": {"kind": "turf", "x": 3, "y": 2},
+            "src_control": "mapwindow.map",
+            "over_control": "mapwindow.map",
+            "raw_params": "left=1"
+        })
+        .to_string(),
+    );
+    assert_eq!(global(&mut vm, "dropped_src").as_ref(), Some(item_a));
+    assert_eq!(global(&mut vm, "dropped_over").as_ref(), Some(item_b));
+
+    // 3. native_verb translates src mob wire ID and "ref" argument wire ID -> large ObjId.
+    let inspect_id = {
+        let native = vm.clients[&client].native.as_ref().unwrap();
+        native
+            .mob_verb_ids
+            .iter()
+            .copied()
+            .find(|&id| native.verbs[usize::from(id - FIRST_VERB)].proc == "inspect_item")
+            .expect("missing inspect_item native verb")
+    };
+    vm.handle_input(
+        client,
+        &json!({
+            "t": "native_verb",
+            "src_kind": 2,
+            "src": mob_wire,
+            "id": inspect_id,
+            "args": [{"kind": "ref", "id": b_wire}]
+        })
+        .to_string(),
+    );
+    assert_eq!(global(&mut vm, "verb_target").as_ref(), Some(item_b));
+    assert_eq!(global(&mut vm, "verb_calls").as_num(), Some(1.0));
+
+    // 4. native_verb rejects raw mob.0 and rejects missing src even if mob has no wire ID
+    //    (guards against Option::None == Option::None).
+    vm.handle_input(
+        client,
+        &json!({
+            "t": "native_verb",
+            "src_kind": 2,
+            "src": mob.0,
+            "id": inspect_id,
+            "args": [{"kind": "ref", "id": a_wire}]
+        })
+        .to_string(),
+    );
+    assert_eq!(global(&mut vm, "verb_calls").as_num(), Some(1.0));
+
+    // Clear wire mapping so wire_id(mob) == None while mob_verb_ids still holds inspect_id.
+    vm.clients.get_mut(&client).unwrap().native.as_mut().unwrap().wire = wire_ids::WireIds::default();
+    assert_eq!(vm.clients[&client].native.as_ref().unwrap().wire_id(mob), None);
+    vm.handle_input(
+        client,
+        &json!({
+            "t": "native_verb",
+            "src_kind": 2,
+            "src": null,
+            "id": inspect_id,
+            "args": [{"kind": "null"}]
+        })
+        .to_string(),
+    );
+    assert_eq!(global(&mut vm, "verb_calls").as_num(), Some(1.0));
+}
+
+#[test]
+fn native_statpanels_and_missile_emit_compact_wire_ids() {
+    use crate::byond_media::{
+        decode_missile, encode_statpanels, StatRow, StatValue, MISSILE, STATPANELS,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let dme = root.path().join("stat_missile_wire.dme");
+    std::fs::write(
+        root.path().join("equipment.dmi"),
+        include_bytes!("../../../../tests/native/equipment.dmi"),
+    )
+    .unwrap();
+    std::fs::write(
+        &dme,
+        r#"
+/client
+    authenticate = 0
+    var/obj/stat_target
+    Stat()
+        if(stat_target)
+            stat("Held", stat_target)
+/world
+    maxx = 5
+    maxy = 5
+    maxz = 1
+    view = 2
+/turf/icon = 'equipment.dmi'
+/obj/token
+    icon = 'equipment.dmi'
+    icon_state = "body"
+/mob
+    icon = 'equipment.dmi'
+    icon_state = "body"
+    Login()
+        ..()
+        loc = locate(2, 2, 1)
+"#,
+    )
+    .unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, root.path().into(), Default::default());
+    vm.ext.native_resources = Some(
+        crate::byond_resources::Resources::load(
+            root.path(),
+            vec!["equipment.dmi".into()],
+            &root.path().join("stat_missile_wire.rsc"),
+            false,
+        )
+        .unwrap()
+        .into(),
+    );
+    vm.boot(&[]).unwrap();
+
+    bump_obj_ids(&mut vm, 180_000);
+    let (client, rx) = connect(&mut vm, "shooter");
+    let mob = vm.client_mob(client).unwrap();
+    let start_turf = *vm.grid.get(&(2, 2, 1)).unwrap();
+    let end_turf = *vm.grid.get(&(4, 2, 1)).unwrap();
+    let token = create(&mut vm, "/obj/token");
+    vm.relocate(token, Some(start_turf));
+    vm.set_var(&Value::Ref(client), "stat_target", Value::Ref(token)).unwrap();
+    assert!(mob.0 >= 180_000 && token.0 >= 180_000);
+
+    view(&mut vm, client, &rx);
+    let mob_wire = wire(&vm, client, mob);
+    let token_wire = wire(&vm, client, token);
+    assert!(mob_wire < 16 && token_wire < 16);
+
+    // 1. Native STATPANELS StatValue::Atom must carry compact wire ID.
+    let (kind, stat_wire, dir, app_id) = vm.clients[&client]
+        .native
+        .as_ref()
+        .unwrap()
+        .movable_stat_info(token)
+        .unwrap();
+    assert_eq!((kind, stat_wire), (2, token_wire));
+    vm.refresh_stat(client);
+    let stat_packet = rx
+        .try_iter()
+        .find_map(|p| match p {
+            WsPayload::Native(STATPANELS, bytes) => Some(bytes),
+            _ => None,
+        })
+        .expect("expected native STATPANELS packet");
+    assert_eq!(
+        stat_packet,
+        encode_statpanels(
+            &[String::new()],
+            0,
+            &[StatRow {
+                label: "Held".into(),
+                value: StatValue::Atom {
+                    kind: 2,
+                    id: token_wire,
+                    dir,
+                    app_id,
+                },
+                index: 0,
+            }],
+        )
+    );
+
+    // 2. emit_missile start_atom must carry compact wire IDs for both mob and obj emitters.
+    let mut frame = Frame::new(Value::Null, Value::Null);
+    vm.call_global_pub(
+        &mut frame,
+        "missile",
+        vec![
+            (None, Value::Ref(token)),
+            (None, Value::Ref(mob)),
+            (None, Value::Ref(end_turf)),
+        ],
+    )
+    .unwrap();
+    vm.call_global_pub(
+        &mut frame,
+        "missile",
+        vec![
+            (None, Value::Ref(token)),
+            (None, Value::Ref(token)),
+            (None, Value::Ref(end_turf)),
+        ],
+    )
+    .unwrap();
+    let missiles: Vec<_> = rx
+        .try_iter()
+        .filter_map(|p| match p {
+            WsPayload::Native(MISSILE, body) => Some(decode_missile(&body).unwrap()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(missiles.len(), 2);
+    assert_eq!(missiles[0].start_atom, Some((1, mob_wire)));
+    assert_eq!(missiles[1].start_atom, Some((2, token_wire)));
+}
+
+#[test]
+fn native_view_cooldown_prevents_immediate_aba_and_stays_compact_across_churn() {
+    let (_root, mut vm) = room();
+    bump_obj_ids(&mut vm, 200_000);
+    let (client, rx) = connect(&mut vm, "watcher");
+    let tile = *vm.grid.get(&(3, 1, 1)).unwrap();
+
+    let first = create(&mut vm, "/obj/token");
+    vm.relocate(first, Some(tile));
+    view(&mut vm, client, &rx);
+    let first_wire = wire(&vm, client, first);
+    assert!(first_wire < 16);
+
+    // Remove `first` (view sends its removal frame while keeping its wire ID).
+    vm.relocate(first, None);
+    view(&mut vm, client, &rx);
+
+    // Next update does not mention `first`, moving `first_wire` into cooldown.
+    let second = create(&mut vm, "/obj/token");
+    vm.relocate(second, Some(tile));
+    view(&mut vm, client, &rx);
+    let second_wire = wire(&vm, client, second);
+    assert_ne!(second_wire, first_wire);
+
+    // Even on the following update (after `first` has been unmapped), a new object must
+    // NOT immediately steal `first_wire`, so any late click referencing `first_wire` is dropped.
+    let third = create(&mut vm, "/obj/token");
+    vm.relocate(third, Some(tile));
+    view(&mut vm, client, &rx);
+    let third_wire = wire(&vm, client, third);
+    assert_ne!(third_wire, first_wire);
+    assert_eq!(
+        vm.clients[&client].native.as_ref().unwrap().wire_object(first_wire),
+        None
+    );
+
+    // Clean up temporary tokens and churn across many spawn/despawn cycles past COOLDOWN_VIEWS.
+    vm.relocate(second, None);
+    vm.relocate(third, None);
+    view(&mut vm, client, &rx);
+
+    let mut max_wire = 0u32;
+    let mut reused_first_wire = false;
+    for _ in 0..(wire_ids::COOLDOWN_VIEWS as usize + 12) {
+        let ephemeral = create(&mut vm, "/obj/token");
+        vm.relocate(ephemeral, Some(tile));
+        view(&mut vm, client, &rx);
+        let w = wire(&vm, client, ephemeral);
+        max_wire = max_wire.max(w);
+        if w == first_wire {
+            reused_first_wire = true;
+        }
+        vm.relocate(ephemeral, None);
+        view(&mut vm, client, &rx);
+    }
+    assert!(reused_first_wire, "expected freed wire ID {first_wire} to be recycled after cooldown");
+    assert!(max_wire < 64, "expected churn wire IDs to remain compact, got {max_wire}");
 }

@@ -12,7 +12,8 @@ impl Vm {
                 Some((None, Value::str(s), Some(s.to_string())))
             }
             "ref" => {
-                let id = ObjId(u32::try_from(spec["id"].as_u64()?).ok()?);
+                let wire = u32::try_from(spec["id"].as_u64()?).ok()?;
+                let id = self.clients.get(&client)?.native.as_ref()?.wire_object(wire)?;
                 if self.obj(id).is_none() { return None; }
                 let in_view = self.clients.get(&client).is_some_and(|c| c.view_contains(id));
                 let on_screen = self.client_screen(client).contains(&id);
@@ -600,7 +601,10 @@ impl Vm {
                     let Some(native) = self.clients.get(&client).and_then(|c| c.native.as_ref()) else { return };
                     let target = match src_kind {
                         2 => {
-                            if msg["src"].as_u64() != Some(u64::from(mob.0)) || !native.mob_verb_ids.contains(&id) {
+                            let Some(mob_wire) = native.wire_id(mob) else {
+                                return;
+                            };
+                            if msg["src"].as_u64() != Some(u64::from(mob_wire)) || !native.mob_verb_ids.contains(&id) {
                                 return;
                             }
                             Value::Ref(mob)
@@ -3431,12 +3435,13 @@ world/maxz = 1
             };
             (find_id("toggle_cropping"), find_id("speak"))
         };
+        let mob_wire = vm.clients[&client].native.as_ref().unwrap().wire_id(mob).unwrap();
         vm.handle_input(
             client,
             &json!({
                 "t": "native_verb",
                 "src_kind": 2,
-                "src": mob.0,
+                "src": mob_wire,
                 "id": crop_id,
                 "args": [{"kind": "num", "v": 21}]
             })
@@ -3458,7 +3463,7 @@ world/maxz = 1
             &json!({
                 "t": "native_verb",
                 "src_kind": 2,
-                "src": mob.0,
+                "src": mob_wire,
                 "id": speak_id,
                 "args": []
             })

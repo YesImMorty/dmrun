@@ -1646,7 +1646,7 @@ impl Vm {
                 // Only emit native 0x0025 when the connection already has an
                 // interned appearance ID for the projectile; otherwise cleanly
                 // no-op so DreamSeeker never receives an unknown appearance ID.
-                if let Some((_, _, app_id)) = spec.source_obj.and_then(|id| nv.movable_stat_info(id)) {
+                if let Some((_, _, _, app_id)) = spec.source_obj.and_then(|id| nv.movable_stat_info(id)) {
                     let (Ok(sx), Ok(sy), Ok(ex), Ok(ey)) = (
                         u16::try_from(spec.start.0 - 1),
                         u16::try_from(spec.start.1 - 1),
@@ -1657,7 +1657,7 @@ impl Vm {
                     };
                     let start_atom = nv
                         .movable_stat_info(spec.start_id)
-                        .map(|(kind, _, _)| (kind, spec.start_id.0));
+                        .map(|(kind, id, _, _)| (kind, id));
                     let turf_idx = u32::from(sy) * (self.maxx.max(1) as u32) + u32::from(sx);
                     let pkt = crate::byond_media::MissilePacket {
                         app_id,

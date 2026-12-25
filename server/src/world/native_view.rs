@@ -8,6 +8,7 @@ mod images;
 mod lifecycle_tests;
 mod particles;
 mod visual;
+mod wire_ids;
 
 use std::hash::{BuildHasher as _, Hash as _, Hasher as _};
 use std::rc::Rc;
@@ -93,6 +94,7 @@ pub struct NativeView {
     sent_anims: animation::Sent,
     visual: visual::Membership,
     particles: particles::Attachments,
+    wire: wire_ids::WireIds,
 }
 
 impl NativeView {
@@ -100,10 +102,18 @@ impl NativeView {
         self.geometry.is_some()
     }
 
-    pub(crate) fn movable_stat_info(&self, id: ObjId) -> Option<(u8, u16, u32)> {
+    pub(crate) fn movable_stat_info(&self, id: ObjId) -> Option<(u8, u32, u16, u32)> {
         let &(wire_kind, _, dir, _, app_id) = self.movables.get(&id)?;
         let kind = if wire_kind == T_MOB_POSITION { 1 } else { 2 };
-        Some((kind, u16::from(dir), app_id))
+        Some((kind, self.wire.get(id)?, u16::from(dir), app_id))
+    }
+
+    pub(crate) fn wire_id(&self, id: ObjId) -> Option<u32> {
+        self.wire.get(id)
+    }
+
+    pub(crate) fn wire_object(&self, wire: u32) -> Option<ObjId> {
+        self.wire.obj(wire)
     }
 }
 
@@ -1351,6 +1361,15 @@ impl Vm {
         let mut membership = std::mem::take(&mut native.images);
         let mut registered_verbs = std::mem::take(&mut native.verbs);
         let mut verb_id_map = std::mem::take(&mut native.verb_ids);
+        let mut wire = std::mem::take(&mut native.wire);
+        let mob_wire = wire.wire(mob);
+        let camera = Camera {
+            reference: camera.reference.map(|(kind, id)| match kind {
+                2 | 3 => (kind, wire.wire(ObjId(id))),
+                _ => (kind, id),
+            }),
+            ..camera
+        };
         let prev = self.clients.get(&client).and_then(|c| c.native.as_ref());
         let prev_geometry = prev.and_then(|n| n.geometry);
         let prev_mob = prev.and_then(|n| n.mob);
@@ -1380,7 +1399,7 @@ impl Vm {
             frames.push((55, lag.to_le_bytes().to_vec()));
         }
         if prev_mob != Some(mob) {
-            frames.push((T_SINGLE_ID, encode_single_id(mob.0)));
+            frames.push((T_SINGLE_ID, encode_single_id(mob_wire)));
         }
         let mut encoder = LayerEncoder {
             root: &self.rsc_root, out: &self.clients[&client].out,
@@ -1475,9 +1494,9 @@ impl Vm {
                 encoder.unsupported |= previous;
                 let target = match row.kind {
                     Kind::Turf => visual::turf_reference(self, (row.x, row.y, row.z)).map(|id| (1, id)),
-                    Kind::Mob => Some((3, row.id.0)),
+                    Kind::Mob => Some((3, wire.wire(row.id))),
                     Kind::Area => Some((4, row.id.0)),
-                    k if k.is_movable() => Some((2, row.id.0)),
+                    k if k.is_movable() => Some((2, wire.wire(row.id))),
                     _ => None,
                 };
                 if let (Some(target), Some(tracks)) = (target, self.ext.animations.get(&row.id)) {
@@ -1554,14 +1573,14 @@ impl Vm {
                 if self.ext.animations.contains_key(&image.id) {
                     image_apps.push((image.id, app));
                 }
+                let host = match image.host_kind {
+                    1 | 2 => wire.wire(ObjId(image.host)),
+                    _ => image.host,
+                };
+                let members = scene.children.get(&image.id).map_or_else(Vec::new, |m| visual::wire_members(m, &mut wire));
                 (
                     image.id,
-                    images::Binding {
-                        appearance,
-                        host_kind: image.host_kind,
-                        host: image.host,
-                        members: scene.children.get(&image.id).cloned().unwrap_or_default(),
-                    },
+                    images::Binding { appearance, host_kind: image.host_kind, host, members },
                 )
             })
             .collect::<Vec<_>>();
@@ -1586,7 +1605,7 @@ impl Vm {
         area_cells.dedup_by_key(|c| c.0);
         let layer_count = encoder.layer_count;
         unsupported |= encoder.unsupported;
-        let screen = hud::members(&rows);
+        let screen = hud::members(&rows, &mut wire);
         hud::update(prev.map_or(&[], |v| v.screen.as_slice()), &screen, &mut frames);
         let grid_hash = foldhash::fast::FixedState::default()
             .hash_one((geometry, &grid, &cells, &area_cells, &area_apps));
@@ -1643,12 +1662,13 @@ impl Vm {
         for ((id, kind, position, dir, appearance), screen_only) in movables.chain(anchor.map(|row| (row, false))) {
             let state = (kind, position, dir, id == mob, appearance);
             current_movables.insert(id, state);
+            let id_on_wire = wire.wire(id);
             if prev.and_then(|v| v.movables.get(&id)) == Some(&state) { continue; }
-            let body = if screen_only { hud::position(id.0, 1, appearance, dir) }
-                else { encode_position(id.0, appearance, position, dir) };
+            let body = if screen_only { hud::position(id_on_wire, 1, appearance, dir) }
+                else { encode_position(id_on_wire, appearance, position, dir) };
             frames.push((kind, body));
             if kind == T_MOB_POSITION {
-                let mut binding = id.0.to_le_bytes().to_vec();
+                let mut binding = id_on_wire.to_le_bytes().to_vec();
                 binding.extend(appearance.to_le_bytes());
                 binding.push(0);
                 frames.push((9, binding));
@@ -1664,15 +1684,15 @@ impl Vm {
             frames.push((T_MOB_POSITION, body));
         }
 
-        let visual = scene.membership(&rows);
+        let visual = scene.membership(&rows, &mut wire);
         if let Some(previous) = prev {
             visual::update(&previous.visual, &visual, &mut frames);
-            particles::update(&previous.particles, &attachments, &mut frames);
+            particles::update(&previous.particles, &attachments, &mut wire, &mut frames);
             for (id, (kind, _, _, _, _)) in &previous.movables {
                 if !current_movables.contains_key(id) {
                     // Section one removes the id/serial pair from this client's view.
                     let mut removal = vec![1, 1];
-                    push_u32(&mut removal, id.0);
+                    push_u32(&mut removal, wire.wire(*id));
                     push_u16(&mut removal, 1);
                     removal.extend([0; 10]);
                     frames.push((*kind, removal));
@@ -1705,6 +1725,8 @@ impl Vm {
             nv.client_app_id = Some(client_app_id);
             nv.tick_ms = Some(tick_ms);
             palette.finish_view();
+            wire.finish_view();
+            nv.wire = wire;
             cached_rows.retain(|_, entry| std::mem::take(&mut entry.used));
             nv.cached_rows = cached_rows;
             nv.palette = palette;
