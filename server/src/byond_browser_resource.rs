@@ -278,7 +278,7 @@ impl Catalog {
             base.split_once('-')?.0
         };
         if digest.len() != 32 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
-        let file = File::open(crate::net::safe_join(root, path, false)?).ok()?;
+        let file = File::open(crate::net::safe_join(root, path, true)?).ok()?;
         let limit = (16 << 20).min(MAX_SESSION - self.size);
         let meta = file.metadata().ok()?;
         if !meta.is_file() || meta.len() == 0 || meta.len() > limit as u64 { return None; }
@@ -574,6 +574,26 @@ mod tests {
         assert_eq!(&record[6..10], &content_id(pixels).to_le_bytes());
         assert_eq!(&record[18..22], &(pixels.len() as u32).to_le_bytes());
         assert_eq!(record[22..].strip_prefix(format!("{name}\0").as_bytes()), Some(pixels.as_slice()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_icons_resolve_when_the_data_directory_is_a_link() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        let pixels = include_bytes!("../../tests/native/garments.dmi");
+        let digest = crate::natives::hash("md5", pixels).unwrap();
+        std::fs::create_dir(shared.path().join("dmrun-rsc")).unwrap();
+        std::os::unix::fs::symlink(shared.path(), root.path().join("data")).unwrap();
+        for path in [
+            crate::icons::rendered_path(pixels, None),
+            crate::icons::rendered_path(pixels, Some(&[7; 32])),
+            format!("data/dmrun-rsc/{digest}-dyed-suit-#3f3f3f.dmi"),
+        ] {
+            std::fs::write(root.path().join(&path), pixels).unwrap();
+            let (slot, frames) = Catalog::new(3).generated_icon(root.path(), &path).unwrap();
+            assert_eq!((slot, frames.len()), (3, 1), "{path}");
+        }
     }
 
     #[test]
