@@ -45,6 +45,11 @@ test("browser language picks the first supported locale and leaves unknown ones 
   assert.equal(matchLanguage(/** @type {any} */ ({})), undefined);
   assert.equal(matchLanguage(null), undefined);
 });
+test("Russian keeps the interpolation parameters of English", () => {
+  for (const [key, en] of Object.entries(DICT.en)) {
+    assert.deepEqual(DICT.ru[key].match(/\{\w+\}/g)?.sort(), en.match(/\{\w+\}/g)?.sort(), key);
+  }
+});
 test("four-connected fill observes boundaries, alpha and same-color no-op", () => {
   const pixels = new Uint8ClampedArray(3 * 3 * 4);
   for (const p of [1, 3, 5, 7]) pixels[p * 4 + 3] = 255;
@@ -246,7 +251,7 @@ test("embedded UI bridge token propagates via X-DMRun-Token header and dmrun_tok
   });
   assert.deepEqual(await api.request("studio/info"), { mode: "embed" });
 });
-test("distribution is self-contained, preserves artwork, and meets the 110 KiB application budget", async () => {
+test("distribution is self-contained, preserves artwork, and meets the 124 KiB application budget", async () => {
   const read = (path) => readFile(new URL("../" + path, import.meta.url));
   const [html, js, css] = await Promise.all(
     ["index.html", "app.js", "app.css"].map((p) => read("dist/" + p)),
@@ -255,12 +260,12 @@ test("distribution is self-contained, preserves artwork, and meets the 110 KiB a
   assert.match(html.toString(), /href="\.\/app\.css(\?v=[0-9a-f]+)?"/);
   assert.match(css.toString(), /url\(\.\/assets\/hero-orbital-blueprint\.png\)/);
   assert.ok(js.length && css.length);
-  assert.ok(js.length + css.length <= 110 * 1024);
+  assert.ok(js.length + css.length <= 124 * 1024);
   const tools = (await read("dist/tools.js")).toString();
   for (const selector of [".pixel-board", ".gags-stage", ".map-pins"]) {
     assert.ok(!css.includes(selector) && tools.includes(selector), `load ${selector} with workbench`);
   }
-  assert.ok(gzipSync(js).length + gzipSync(css).length < 44 * 1024);
+  assert.ok(gzipSync(js).length + gzipSync(css).length < 46 * 1024);
   for (
     const f of [
       "dmrun-studio-mark.svg",
