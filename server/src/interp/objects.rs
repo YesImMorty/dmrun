@@ -554,18 +554,20 @@ impl Vm {
 
     /// The caller's `try` does not catch errors in `body`, it only keeps them out of the log
     pub(crate) fn outside_try<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
-        struct OutsideTryGuard(*mut Vm, usize, bool, bool);
+        struct OutsideTryGuard(*mut Vm, usize, bool, ErrorReach);
         impl Drop for OutsideTryGuard {
             fn drop(&mut self) {
                 unsafe {
                     (*self.0).try_depth = self.1;
                     (*self.0).outer_try = self.2;
-                    (*self.0).silent_errors = self.3;
+                    (*self.0).error_reach = self.3;
                 }
             }
         }
-        let guard = OutsideTryGuard(self, self.try_depth, self.outer_try, self.silent_errors);
-        self.silent_errors |= self.try_depth > 0 || self.outer_try;
+        let guard = OutsideTryGuard(self, self.try_depth, self.outer_try, self.error_reach);
+        if self.try_depth > 0 || self.outer_try {
+            self.error_reach = self.error_reach.max(ErrorReach::Handler);
+        }
         self.try_depth = 0;
         self.outer_try = false;
         let result = body(self);

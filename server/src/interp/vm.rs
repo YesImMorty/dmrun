@@ -139,7 +139,7 @@ impl Vm {
             avg_tick_ms: 0.0,
             avg_map_ms: 0.0,
             try_depth: 0,
-            silent_errors: false,
+            error_reach: ErrorReach::Log,
             out_of_memory_logged: Default::default(),
             prompts: HashMap::default(),
             wingets: HashMap::default(),

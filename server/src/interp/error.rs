@@ -79,7 +79,11 @@ impl Vm {
             });
         if user_handler && !in_error {
             self.in_error_handler = true;
-            let ex = self.make_exception(e);
+            let ex = if self.error_reach == ErrorReach::BareHandler && e.thrown.is_none() {
+                Value::Null
+            } else {
+                self.make_exception(e)
+            };
             let world = Value::Ref(self.world);
             let saved = self.try_depth;
             self.try_depth = 0;
@@ -90,7 +94,7 @@ impl Vm {
                 return;
             }
         }
-        if self.silent_errors {
+        if self.error_reach > ErrorReach::Log || self.standby_mode {
             return;
         }
         if let Some(thrown) = &e.thrown {

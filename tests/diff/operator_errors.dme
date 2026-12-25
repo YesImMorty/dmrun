@@ -65,6 +65,37 @@
 	. = "label"
 	throw 6
 
+/datum/text
+	var/done = 0
+
+/datum/text/proc/act()
+
+/datum/text/proc/operator""()
+	. = "text"
+	act()
+	world.log << "text went on"
+
+/datum/text/crash/operator""()
+	. = "crash"
+	CRASH("in the text")
+
+/datum/text/callee/act()
+	fail("callee")
+
+/datum/text/plus/act()
+	var/datum/op/D = new
+	world.log << (D + 1)
+
+/datum/text/catches/act()
+	try
+		throw EXCEPTION("kept")
+	catch(var/exception/e)
+		world.log << "text catches [e.name]"
+
+/datum/text/spawns/act()
+	spawn(-1)
+		fail("spawn")
+
 /proc/use(which)
 	var/datum/op/D = new
 	. = "nothing"
@@ -89,17 +120,31 @@
 		if("waitfor") . = D / 2
 		if("text") . = "a [new /datum/label]"
 		if("joined text") . = jointext(list(new /datum/label, "b"), " ")
+		if("text crash") . = "a [new /datum/text/crash]"
+		if("text callee") . = "a [new /datum/text/callee]"
+		if("text plus") . = "a [new /datum/text/plus]"
+		if("text catches") . = "a [new /datum/text/catches]"
+		if("text spawns") . = "a [new /datum/text/spawns]"
+		if("joined crash") . = jointext(list(new /datum/text/crash, "b"), " ")
+		if("text()") . = text("a []", new /datum/text/crash)
+		if("text proc call")
+			var/datum/text/crash/T = new
+			. = T.operator""()
 		if("proc call") . = D.operator+(1)
 		if("after")
 			. = D["a"]
 			fail("after an operator")
 
 /world/New()
-	for(var/which in list("+", "-", "-=", "++", "<=", ">", "~=", "~!", "~", "index", "index assign", "turn", "nested", "waitfor", "text", "joined text", "proc call", "after"))
+	for(var/which in list("+", "-", "-=", "++", "<=", ">", "~=", "~!", "~", "index", "index assign", "turn", "nested", "waitfor", "text", "joined text", "text crash", "text callee", "text plus", "text catches", "text spawns", "joined crash", "text()", "text proc call", "proc call", "after"))
 		world.log << "== [which]"
 		try
 			var/result = use(which)
 			world.log << "gave [isnull(result) ? "null" : result]"
 		catch(var/exception/e)
 			world.log << "caught [e.name]"
-	del(world)
+	world.log << "== no try"
+	var/datum/text/crash/T = new
+	var/datum/label/L = new
+	world.log << "[T] [L]"
+	del world

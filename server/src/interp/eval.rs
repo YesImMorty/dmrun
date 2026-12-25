@@ -229,6 +229,14 @@ impl Vm {
         self.outside_try(|vm| vm.call_proc(v.clone(), name, args.into_iter().map(|a| (None, a)).collect(), Value::Null))
     }
 
+    /// BYOND never prints an error in here, not even outside of any `try`
+    pub(crate) fn call_operator_text(&mut self, ty: NodeIndex, idx: usize, src: Value, usr: Value) -> RtResult<Value> {
+        self.outside_try(|vm| {
+            vm.error_reach = ErrorReach::BareHandler;
+            vm.invoke(ty, idx, "operator\"\"", src, usr, Vec::new())
+        })
+    }
+
     pub fn binop(&mut self, op: BinaryOp, l: Value, r: Value) -> RtResult<Value> {
         use BinaryOp::*;
         if let Value::Ref(_) = &l {
@@ -1761,7 +1769,7 @@ impl Vm {
                         if let Value::Ref(id) = v {
                             if let Some(ty) = self.obj(id).map(|o| o.ty) {
                                 if let Some((pt, idx)) = self.find_proc(ty, "operator\"\"") {
-                                    let t = frame_call!(self, f, self.outside_try(|vm| vm.invoke(pt, idx, "operator\"\"", v.clone(), f.usr.clone(), Vec::new())));
+                                    let t = frame_call!(self, f, self.call_operator_text(pt, idx, v.clone(), f.usr.clone()));
                                     if let Value::Text(txt) = t {
                                         args.push(self.interpolated_arg(&tpl, &v, Some(txt)));
                                         continue;
@@ -2052,7 +2060,7 @@ impl Vm {
                         if let Value::Ref(id) = v {
                             if let Some(ty) = self.obj(id).map(|o| o.ty) {
                                 if let Some((pt, idx)) = self.find_proc(ty, "operator\"\"") {
-                                    let t = frame_call!(self, f, self.outside_try(|vm| vm.invoke(pt, idx, "operator\"\"", v.clone(), f.usr.clone(), Vec::new())));
+                                    let t = frame_call!(self, f, self.call_operator_text(pt, idx, v.clone(), f.usr.clone()));
                                     if let Value::Text(txt) = t {
                                         args.push(self.interpolated_arg(&tpl, &v, Some(txt)));
                                         continue;
@@ -2845,6 +2853,57 @@ var/GLOB_TARGET = null
             vm.boot(&[]).unwrap();
             let log = vm.log_sink.take().unwrap().into_inner();
             assert_eq!(log, ["operator goes on", "1 1 text text", "caught bang"], "vm={vm_enabled}");
+        }
+    }
+
+    #[test]
+    fn errors_in_the_text_operator_are_never_printed() {
+        let text = r#"
+/datum/text/proc/operator""()
+    . = "text"
+    fails()
+    world.log << "goes on"
+    throw EXCEPTION("thrown")
+/datum/late/proc/operator""()
+    . = "late"
+    detached()
+/proc/fails()
+    CRASH("bang")
+/proc/detached()
+    set waitfor = 0
+    sleep(1)
+    throw EXCEPTION("after a sleep")
+/world/New()
+    var/datum/late/L = new
+    world.log << "[new /datum/text] [jointext(list(new /datum/text), "")] [L]"
+    outside()
+/proc/outside()
+    throw EXCEPTION("outside")
+"#;
+        let handler = r#"
+/world/Error(exception/e)
+    world.log << "handler [isnull(e) ? "null" : e.name]"
+"#;
+        let bare = ["handler null", "goes on", "handler thrown"];
+        let handled = [&bare[..], &bare[..], &["text text late", "handler outside", "handler after a sleep"]].concat();
+        let printed = ["goes on", "goes on", "text text late", "runtime error: outside", "runtime error: after a sleep"];
+        for vm_enabled in [true, false] {
+            for (src, wanted) in [(text.to_owned(), &printed[..]), (format!("{text}{handler}"), &handled[..])] {
+                let dir = tempfile::tempdir().unwrap();
+                let dme = dir.path().join("operator_text_errors.dme");
+                std::fs::write(&dme, src).unwrap();
+                let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+                let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+                vm.headless = true;
+                vm.vm_enabled = vm_enabled;
+                vm.log_sink = Some(Default::default());
+                vm.boot(&[]).unwrap();
+                for _ in 0..4 {
+                    vm.tick_start = std::time::Instant::now();
+                    vm.tick();
+                }
+                assert_eq!(vm.log_sink.take().unwrap().into_inner(), wanted, "vm={vm_enabled}");
+            }
         }
     }
 }
