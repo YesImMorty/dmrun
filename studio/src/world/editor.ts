@@ -28,6 +28,7 @@ import {
   applyLayerPreset,
   defaultLayerFilter,
   isPrefabLocked,
+  isPrefabVisible,
   type LayerPresetId,
 } from "./layers";
 import {
@@ -88,6 +89,7 @@ import { createDragGrip, makeFloatingPanelDraggable } from "./floating-panel";
 import { parseAllDmmZLevels } from "./dmm-client-parse";
 import { tr } from "./copy";
 import { DraftStore, tabStorage } from "./drafts";
+import { clampShift, moveArea, moveObject, nudgeObject, type ObjectPlace, type Shift } from "./move";
 import { type MapSession, OpenMaps, type SelectionRect, sessionName } from "./sessions";
 import { createDeskView, type DeskView, type EditorHandle } from "./desk-view";
 import { DeskInspector } from "./desk-inspector";
@@ -108,6 +110,7 @@ type ToolId =
   | "erase"
   | "select"
   | "paste"
+  | "move"
   | "inspect"
   | "pan";
 
@@ -138,6 +141,7 @@ const ICON_PATHS: Record<string, string> = {
   erase: "m3 14 11-11 7 7-11 11H8z M8 9l7 7 M9 21h12",
   select: "M3 6V3h3M10 3h4M18 3h3v3M3 10v4M21 10v4M3 18v3h3M10 21h4M18 21h3v-3",
   paste: "M9 9h12v12H9z M15 6V3H3v12h3",
+  moveObject: "M3 12h9v9H3z M13 11l8-8 M15 3h6v6",
   inspect: "M19 11a8 8 0 1 0-16 0 8 8 0 0 0 16 0ZM17 17l5 5M8 11h6M11 8v6",
   pan: "M12 2v20M2 12h20M9 5l3-3 3 3M19 9l3 3-3 3M9 19l3 3 3-3M5 9l-3 3 3 3",
   undo: "m8 4-6 6 6 6 M3 10h12a6 6 0 0 1 6 6v3",
@@ -804,6 +808,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     { id: "erase", icon: "erase", labelKey: "erase", key: "E" },
     { id: "select", icon: "select", labelKey: "selectBox", key: "S" },
     { id: "paste", icon: "paste", labelKey: "pasteSlot", key: "V" },
+    ...desk ? [{ id: "move" as const, icon: "moveObject", labelKey: "dk_tool_move", key: "M" }] : [],
     { id: "inspect", icon: "inspect", labelKey: "inspect", key: "I" },
     { id: "pan", icon: "pan", labelKey: "pan", key: "Space" },
   ];
@@ -3203,7 +3208,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   // --- Pointer / Gesture State Machine ---
   interface ActiveDrag {
     pointerId: number;
-    kind: "pan" | "brush" | "line" | "connect" | "rect" | "rect_outline" | "erase_free" | "erase_rect" | "select";
+    kind: "pan" | "brush" | "line" | "connect" | "rect" | "rect_outline" | "erase_free" | "erase_rect" | "select" | "move" | "move_area";
     startX: number;
     startY: number;
     lastX: number;
@@ -3215,6 +3220,15 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     moved: boolean;
     connectPoints?: TilePoint[];
     connectHorizFirst?: boolean;
+    grabbed?: ObjectPlace;
+    /** Selection before it was dragged */
+    area?: SelectionRect;
+    shift?: Shift;
+    /** Pointer on the map, in tiles */
+    lastAt?: Shift;
+    /** Where the pointer was when Shift went down, less the offset set before */
+    nudgeFrom?: Shift;
+    nudge?: Shift;
   }
 
   let drag: ActiveDrag | null = null;
@@ -3223,10 +3237,82 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
 
   /** What was painted so far belongs to the map it was painted on */
   function settlePointer(): void {
-    if (drag?.kind === "brush" || drag?.kind === "erase_free") doc.commitBatch();
-    drag = pinchState = hoverTile = null;
+    endStroke();
+    pinchState = hoverTile = null;
     activePointers.clear();
     releaseKeys();
+  }
+
+  /** Strokes that change the map while they are drawn are one undo step each */
+  function endStroke(): void {
+    if (drag && ["brush", "erase_free", "move", "move_area"].includes(drag.kind)) doc.commitBatch();
+    drag = null;
+  }
+
+  function startMove(e: PointerEvent, tile: TilePoint): void {
+    const base = {
+      pointerId: e.pointerId, startX: tile.x, startY: tile.y, lastX: tile.x, lastY: tile.y,
+      startClientX: e.clientX, startClientY: e.clientY, startCamX: camera.x, startCamY: camera.y, moved: false,
+    };
+    if (tool === "select") {
+      drag = { ...base, kind: "move_area", area: selection! };
+      return;
+    }
+    if (!deskHandle || !doc.contains(tile.x, tile.y)) return;
+    const picked = deskInspector?.chosen;
+    const index = picked?.x === tile.x && picked.y === tile.y && movable(tile, picked.index) ? picked.index : topIndex(deskHandle, tile.x, tile.y);
+    deskHandle.act.selectTile(tile.x, tile.y, index);
+    if (movable(tile, index)) drag = { ...base, kind: "move", grabbed: { ...tile, z: doc.z, index }, lastAt: onMap(e) };
+  }
+
+  function movable({ x, y }: TilePoint, index: number): boolean {
+    const item = doc.getStack(x, y)?.[index], meta = item && projectIndex?.types[item.path];
+    return Boolean(item && item.kind !== "area" && isPrefabVisible(item, filter, meta) && !isPrefabLocked(item, filter, meta));
+  }
+
+  /** Every step starts again from the map as it was, tiles on the way stay as they were */
+  function dragObject(cur: ActiveDrag, e: PointerEvent, tile: TilePoint): void {
+    const at = onMap(e), from = cur.lastAt!, before = cur.nudge ?? { x: 0, y: 0 };
+    cur.lastAt = at;
+    if (e.shiftKey) {
+      cur.nudgeFrom ??= { x: from.x - before.x / 32, y: from.y - before.y / 32 };
+      cur.nudge = { x: Math.round((at.x - cur.nudgeFrom.x) * 32), y: Math.round((at.y - cur.nudgeFrom.y) * 32) };
+      if (cur.nudge.x === before.x && cur.nudge.y === before.y) return;
+    } else {
+      cur.nudgeFrom = undefined;
+      if (!doc.contains(tile.x, tile.y) || (tile.x === cur.lastX && tile.y === cur.lastY)) return;
+      [cur.lastX, cur.lastY] = [tile.x, tile.y];
+    }
+    doc.abortBatch();
+    doc.beginBatch("move");
+    const place = moveObject(doc, cur.grabbed!, { x: cur.lastX, y: cur.lastY });
+    if (!place) return;
+    if (cur.nudge) nudgeObject(doc, place, cur.nudge, projectIndex);
+    deskHandle!.act.selectTile(place.x, place.y, place.index);
+    onDocMutated();
+  }
+
+  function onMap(e: PointerEvent): Shift {
+    return { x: camera.x + e.clientX / camera.zoom, y: camera.y - e.clientY / camera.zoom };
+  }
+
+  function dragArea(cur: ActiveDrag, tile: TilePoint): void {
+    const area = cur.area!, shift = clampShift(doc, area, { x: tile.x - cur.startX, y: tile.y - cur.startY });
+    if (shift.x === (cur.shift?.x ?? 0) && shift.y === (cur.shift?.y ?? 0)) return;
+    cur.shift = shift;
+    doc.abortBatch();
+    doc.beginBatch("move_area");
+    moveArea(doc, area, shift, doc.z, filter, projectIndex);
+    selection = { ...area, x: area.x + shift.x, y: area.y + shift.y };
+    selectTile(selection.x, selection.y);
+    onDocMutated();
+  }
+
+  function cancelMove(cur: ActiveDrag): void {
+    doc.abortBatch();
+    if (cur.area) selection = cur.area;
+    if (cur.grabbed) deskHandle!.act.selectTile(cur.grabbed.x, cur.grabbed.y, cur.grabbed.index);
+    onDocMutated();
   }
 
   function clientToTile(clientX: number, clientY: number): { x: number; y: number } {
@@ -3259,10 +3345,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
 
     // Two-finger pinch zoom
     if (activePointers.size === 2) {
-      if (drag) {
-        if (drag.kind === "brush" || drag.kind === "erase_free") doc.commitBatch();
-        drag = null;
-      }
+      endStroke();
       const [a, b] = Array.from(activePointers.values());
       pinchState = {
         dist: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1,
@@ -3364,6 +3447,12 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
         liveMode.onTileSelected(selectedTile);
         scheduleRender(false);
       }
+      return;
+    }
+
+    const inArea = selection && tile.x >= selection.x && tile.x < selection.x + selection.width && tile.y >= selection.y && tile.y < selection.y + selection.height;
+    if (desk && (tool === "move" || (tool === "select" && inArea))) {
+      startMove(e, tile);
       return;
     }
 
@@ -3558,7 +3647,17 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       return;
     }
 
+    if (drag.kind === "move") {
+      dragObject(drag, e, tile);
+      return;
+    }
     if (tile.x === drag.lastX && tile.y === drag.lastY) return;
+
+    if (drag.kind === "move_area") {
+      [drag.lastX, drag.lastY] = [tile.x, tile.y];
+      dragArea(drag, tile);
+      return;
+    }
 
     if (drag.kind === "brush") {
       const pts = linePoints(drag.lastX, drag.lastY, tile.x, tile.y);
@@ -3628,15 +3727,18 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
 
     if (!drag || drag.pointerId !== e.pointerId) return;
     const cur = drag;
-    drag = null;
+    endStroke();
 
     if (canceled) {
-      if (cur.kind === "brush" || cur.kind === "erase_free") {
-        doc.commitBatch();
-        updateUI();
-      }
+      updateUI();
       scheduleRender(false);
       return;
+    }
+
+    // A click inside the selection starts a new one, as anywhere else
+    if (cur.kind === "move_area" && !cur.shift) {
+      cur.kind = "select";
+      selection = { x: cur.startX, y: cur.startY, width: 1, height: 1 };
     }
 
     if (cur.kind === "pan") {
@@ -3649,8 +3751,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       return;
     }
 
-    if (cur.kind === "brush" || cur.kind === "erase_free") {
-      doc.commitBatch();
+    if (cur.kind === "brush" || cur.kind === "erase_free" || cur.kind === "move" || cur.kind === "move_area") {
       updateUI();
       scheduleRender(true);
       return;
@@ -3758,6 +3859,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   window.addEventListener("keydown", (e) => {
     if (desk && (!desk.onMap || frame.inert || document.querySelector("dialog[open]"))) return;
     const mod = e.ctrlKey || e.metaKey;
+    if ((drag?.kind === "move" || drag?.kind === "move_area") && e.key !== "Shift" && e.key !== "Escape") endStroke();
 
     // Global Ctrl shortcuts even if focus is in sidebars
     if (mod && e.key.toLowerCase() === "s") {
@@ -3881,6 +3983,9 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
         if (clipboard) setTool("paste");
         break;
       case "i": setTool("inspect"); break;
+      case "m":
+        if (desk) setTool("move");
+        break;
       case "p": {
         const target = hoverTile ?? selectedTile;
         if (target) pickAt(target.x, target.y, e.shiftKey);
@@ -3915,8 +4020,9 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
           pickNext = false;
           updateModifierBadge();
         } else if (drag) {
-          if (drag.kind === "brush" || drag.kind === "erase_free") doc.commitBatch();
-          drag = null;
+          const cur = drag;
+          if (cur.kind === "move" || cur.kind === "move_area") cancelMove(cur);
+          endStroke();
         } else if (searchModal.isOpen) {
           searchModal.close();
         } else if (!layerPopover.hidden) {

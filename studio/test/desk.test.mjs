@@ -98,7 +98,8 @@ test("the StrongDMM keys do what they do there", () => {
   assert.deepEqual(press("Digit1", "1"), { do: "tool", tool: "brush" });
   assert.deepEqual(press("Digit2", "2"), { do: "tool", tool: "rect" });
   assert.deepEqual(press("Digit3", "3"), { do: "tool", tool: "select" });
-  assert.deepEqual(press("Digit4", "4"), { do: "nothing" });
+  assert.deepEqual(press("Digit4", "4"), { do: "tool", tool: "move" });
+  assert.deepEqual(press("Digit5", "5"), { do: "nothing" });
   assert.deepEqual(press("Digit3", "#", { shiftKey: true }), { do: "slot", index: 2 });
   assert.deepEqual(press("KeyS", "ы"), { do: "hold", held: "pick" });
   assert.deepEqual(press("KeyD", "d", { altKey: true }), { do: "hold", held: "delete" });
