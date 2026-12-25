@@ -818,7 +818,7 @@ impl Vm {
         self.cut_tiles(which, n);
         let mut created = Vec::new();
         let grown = self.grow_world(which, n, &mut created);
-        self.new_tiles(created)?;
+        self.new_tiles(created);
         grown
     }
 
@@ -987,18 +987,25 @@ impl Vm {
         }
     }
 
-    fn new_tiles(&mut self, created: Vec<ObjId>) -> RtResult<()> {
-        let new_sym = self.intern("New");
+    fn new_tiles(&mut self, created: Vec<ObjId>) {
+        let mut last_noop_ty = None;
         for t in created {
-            let Some(kind) = self.obj(t).map(|o| o.kind) else {
+            let Some((kind, ty)) = self.obj(t).map(|o| (o.kind, o.ty)) else {
                 continue;
             };
+            if last_noop_ty == Some(ty) {
+                continue;
+            }
+            if self.is_noop_turf_lifecycle(ty, sym::NEW, "New") {
+                last_noop_ty = Some(ty);
+                continue;
+            }
+            last_noop_ty = None;
             // BYOND passes no arguments to /area/New() and passes src to /turf/New()
             // when creating tiles via runtime world.maxx/maxy/maxz growth.
             let arg = (kind == Kind::Turf).then_some(Value::Ref(t));
-            self.call_proc_pos(Value::Ref(t), new_sym, "New", arg.as_slice(), Value::Null)?;
+            self.run_hook(t, sym::NEW, "New", arg, Value::Null);
         }
-        Ok(())
     }
 
     fn cut_tiles(&mut self, which: &str, n: i32) {
@@ -1477,6 +1484,57 @@ a
             assert!(vm.grid.get(&(1, 1, 1)).is_some());
             assert!(vm.grid.first_matching(|id| vm.obj(id).is_some_and(|o| o.xyz.2 > 1)).is_none());
             assert!(vm.opacity_rev >= 1);
+        }
+    }
+
+    #[test]
+    fn errors_in_the_new_of_added_tiles_do_not_reach_the_try_around_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("world.dme");
+        std::fs::write(&dme, r#"
+/world/turf = /turf/base
+/world/area = /area/base
+/proc/fails()
+    throw EXCEPTION("bang")
+/area/base/New()
+    fails()
+    world.log << "area goes on"
+/turf/base/New()
+    if(y == 2)
+        sleep(1)
+        world.log << "woke [x],[y]"
+        return
+    fails()
+    world.log << "new [x],[y]"
+/world/New()
+    maxy = 1
+    maxz = 1
+    try
+        maxx = 2
+        maxy = 2
+        world.log << "[maxx] [maxy]"
+        fails()
+    catch(var/exception/e)
+        world.log << "caught [e.name]"
+"#).unwrap();
+        for compiled in [false, true] {
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.headless = true;
+            vm.vm_enabled = compiled;
+            vm.gc_verify_override = Some((1, true));
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+            for _ in 0..4 {
+                vm.tick_start = std::time::Instant::now();
+                vm.tick();
+            }
+            let output = vm.log_sink.take().unwrap().into_inner();
+            assert_eq!(
+                output,
+                ["area goes on", "new 1,1", "new 2,1", "2 2", "caught bang", "woke 1,2", "woke 2,2"],
+                "compiled {compiled}"
+            );
         }
     }
 

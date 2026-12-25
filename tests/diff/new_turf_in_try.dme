@@ -1,0 +1,80 @@
+// New() of the tiles that a bigger world.maxx, maxy or maxz adds runs outside of the `try` around the assignment
+/world
+	turf = /turf/base
+	area = /area/base
+
+/var/mode = "callee"
+
+/world/Error(exception/e)
+	world.log << "handler [istype(e) ? e.name : e]"
+
+/proc/fails(name)
+	throw EXCEPTION(name)
+
+/area/base/New()
+	world.log << "new area, [length(args)] args"
+	fails("area")
+	world.log << "area goes on"
+	CRASH("own area")
+
+/turf/base/New()
+	world.log << "new [x],[y],[z] [mode]"
+	switch(mode)
+		if("callee")
+			fails("callee")
+			world.log << "goes on"
+		if("own")
+			CRASH("own")
+		if("throw")
+			throw 5
+		if("first")
+			if(x == 1)
+				fails("only the first")
+			world.log << "fine"
+		if("catches")
+			try
+				fails("caught by itself")
+			catch(var/exception/e)
+				world.log << "own catch [e.name]"
+		if("sleeps")
+			sleep(1)
+			world.log << "woke [x],[y],[z]"
+			CRASH("after the sleep")
+
+/proc/grow(which)
+	switch(which)
+		if("maxx") world.maxx++
+		if("maxy") world.maxy++
+		if("maxz") world.maxz++
+		if("maxx, then an error")
+			world.maxx++
+			fails("after")
+
+/proc/attempt(which)
+	try
+		grow(which)
+		world.log << "went on, [world.maxx] [world.maxy] [world.maxz]"
+	catch(var/exception/e)
+		world.log << "caught [e.name], [world.maxx] [world.maxy] [world.maxz]"
+
+/world/New()
+	world.maxy = 1
+	world.maxz = 1
+	world.log << "== first tile"
+	attempt("maxx")
+	mode = "quiet"
+	world.maxx = 2
+	for(var/next in list("callee", "own", "throw", "first", "catches", "sleeps"))
+		for(var/which in (next == "callee" ? list("maxx", "maxy", "maxz", "maxx, then an error") : list("maxy")))
+			mode = next
+			world.log << "== [mode] [which]"
+			attempt(which)
+			sleep(2)
+			world.maxx = 2
+			world.maxy = 1
+			world.maxz = 1
+	world.log << "== no try"
+	mode = "callee"
+	world.maxx = 3
+	world.log << "went on"
+	del world
