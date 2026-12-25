@@ -3011,7 +3011,7 @@ impl Vm {
         let Some(h) = self.ext.sf.handles.get_mut(&sf) else { return err("savefile closed before callback") };
         let data = h.data.clone();
         let previous = h.callbacks.insert(task, Stream { cd, pos: 0, fresh: true });
-        let result = self.call_proc(obj, method, vec![(None, Value::Ref(sf))], Value::Null);
+        let result = self.outside_try(|vm| vm.call_proc(obj, method, vec![(None, Value::Ref(sf))], Value::Null));
         let Some(h) = self.ext.sf.handles.get_mut(&sf).filter(|h| Rc::ptr_eq(&h.data, &data)) else {
             result?;
             return err(format!("savefile closed or reopened during {method}"));
@@ -3182,7 +3182,7 @@ impl Vm {
                 if self.type_path(t).starts_with("/turf") {
                     return Ok(self.grid.get(&xyz).map(|t| Value::Ref(*t)).unwrap_or(Value::Null));
                 }
-                let obj = self.new_value(t, crate::interp::CallArgs::Pos(&[]), Value::Null, None)?;
+                let obj = self.outside_try(|vm| vm.new_value(t, crate::interp::CallArgs::Pos(&[]), Value::Null, None))?;
                 self.gc_retain(&obj);
                 self.graph(sf).read.insert((dir.clone(), None), obj.clone());
                 self.object_io(sf, dir, obj.clone(), "Read")?;

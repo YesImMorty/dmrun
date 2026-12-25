@@ -281,7 +281,7 @@ impl Vm {
                         if still_overlaps {
                             continue;
                         }
-                        if !self.call_proc(Value::Ref(o), "Uncross", vec![(None, Value::Ref(mover))], usr.clone())?.truthy() {
+                        if !self.outside_try(|vm| vm.call_proc(Value::Ref(o), "Uncross", vec![(None, Value::Ref(mover))], usr.clone()))?.truthy() {
                             return Ok(Value::bool(false));
                         }
                     }
@@ -398,7 +398,7 @@ impl Vm {
                         continue;
                     }
                     let ok = if custom {
-                        self.call_proc(Value::Ref(o), "Cross", vec![(None, Value::Ref(mover))], usr.clone())?.truthy()
+                        self.outside_try(|vm| vm.call_proc(Value::Ref(o), "Cross", vec![(None, Value::Ref(mover))], usr.clone()))?.truthy()
                     } else {
                         !(self.is_dense(o) && self.is_dense(mover))
                     };
@@ -426,7 +426,7 @@ impl Vm {
                 }
                 self.call_proc_pos(mob, crate::interp::sym::MOVE, "Move", args, usr)?
             }
-            "Move" => return self.default_move(src.as_ref().unwrap(), args, usr),
+            "Move" => return self.outside_try(|vm| vm.default_move(src.as_ref().unwrap(), args, usr)),
             // The default datum Read()/Write(): saved vars to and from a savefile.
             "Read" | "Write" if src.as_ref().is_some() && args.first().is_some_and(|f| self.savefile_id(f).is_some()) => {
                 let (obj, sf) = (src.as_ref().unwrap(), self.savefile_id(&args[0]).unwrap());

@@ -740,19 +740,17 @@ impl Vm {
 
     /// A replacetext callback runs on its own: if it sleeps, `.` is used at once, and an error never reaches the caller.
     fn text_callback(&mut self, f: &Frame, callback: &std::rc::Rc<ProcRef>, found: &str) -> Value {
-        let silent = self.try_depth > 0;
         let mut target = vec![(None, Value::ProcRef(callback.clone()))];
         // `.proc/name` still has to be looked up on src.
         if !callback.global && callback.ty.is_none() {
             target.insert(0, (None, f.src.clone()));
         }
         let (usr, found) = (f.usr.clone(), Value::str(found));
-        let result = self.run_task(move |vm| {
-            vm.try_depth = usize::from(silent);
+        let result = self.outside_try(|vm| vm.run_task(move |vm| {
             vm.export_dot_next = true;
             let mut f = Frame::new(Value::Null, usr);
             vm.dynamic_call(&mut f, &target, vec![(None, found)])
-        });
+        }));
         self.export_dot_next = false;
         match result {
             Some(result) => result.unwrap_or(Value::Null),
