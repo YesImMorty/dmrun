@@ -1,6 +1,7 @@
 import type { ContextItem } from './protocol.js';
 
-type ContextVerb = ContextItem['verbs'][number];
+type ContextVerb = Omit<ContextItem['verbs'][number], 'cat'> & { cat?: string; title?: string; pressed?: boolean };
+type MenuItem = Pick<ContextItem, 'id' | 'name'> & { verbs: ContextVerb[] };
 
 interface CategoryGroup {
   cat: string;
@@ -97,6 +98,8 @@ export class ContextMenu {
   constructor(private readonly map: HTMLElement,
     private readonly invoke: (id: number, proc: string, holder: number) => void) {}
 
+  get root(): HTMLElement | undefined { return this.panels[0]; }
+
   begin() {
     this.close();
     this.pending = true;
@@ -126,7 +129,7 @@ export class ContextMenu {
     return true;
   }
 
-  show(request: number, x: number, y: number, items: ContextItem[]) {
+  show(request: number, x: number, y: number, items: MenuItem[]) {
     if (!this.pending || request !== this.request) return;
     this.pending = false;
     if (!items.length) return;
@@ -170,6 +173,7 @@ export class ContextMenu {
     panel.setAttribute('role', 'group');
     panel.style.left = '0px';
     panel.style.top = '0px';
+    panel.addEventListener('keydown', moveFocus);
     if (depth > 0) {
       panel.style.zIndex = String(10000 + depth);
       panel.addEventListener('keydown', (e) => {
@@ -300,6 +304,8 @@ export class ContextMenu {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.textContent = verb.name;
+    if (verb.title) btn.title = verb.title;
+    if (verb.pressed) btn.setAttribute('aria-pressed', 'true');
     btn.addEventListener('mouseenter', () => this.closeFrom(depth + 1));
     btn.addEventListener('click', () => {
       this.close(true);
@@ -309,7 +315,7 @@ export class ContextMenu {
     return btn;
   }
 
-  private populateItemVerbs(panel: HTMLElement, depth: number, item: ContextItem) {
+  private populateItemVerbs(panel: HTMLElement, depth: number, item: MenuItem) {
     const direct: ContextVerb[] = [];
     const categorized: ContextVerb[] = [];
     for (const verb of item.verbs) {
@@ -358,4 +364,14 @@ export class ContextMenu {
       }
     }
   }
+}
+
+function moveFocus(event: KeyboardEvent) {
+  const buttons = [...(event.currentTarget as HTMLElement).querySelectorAll('button')];
+  const at = buttons.indexOf(event.target as HTMLButtonElement);
+  const next = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: -1 }[event.key];
+  if (next === undefined || !buttons.length) return;
+  event.preventDefault();
+  event.stopPropagation();
+  buttons.at(next % buttons.length)!.focus();
 }

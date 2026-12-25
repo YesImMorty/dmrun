@@ -244,11 +244,11 @@
   #frameless-actions { flex-wrap: nowrap; gap: 4px; }
   #frameless-title { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--muted); }
   #frameless-actions button { min-width: 26px; width: 26px; height: 26px; font-size: 15px; line-height: 1; }
-  #skin-actions { display: flex; flex-wrap: wrap; gap: 3px; }
-  #skin-actions:empty { display: none; }
-  #skin-actions .skin-action-btn { min-height: 20px; padding: 1px 6px; font-size: 11px; line-height: 1.2; border-radius: 4px; border: 1px solid var(--line-2); background: var(--bg-2); color: var(--fg); cursor: pointer; white-space: nowrap; transition: border-color .12s ease, background .12s ease, color .12s ease; }
-  #skin-actions .skin-action-btn:hover, #skin-actions .skin-action-btn:focus-visible { border-color: var(--accent); background: rgb(var(--accent-rgb) / .14); }
-  #skin-actions .skin-action-btn[aria-pressed="true"] { border-color: var(--accent); background: rgb(var(--accent-rgb) / .22); color: var(--accent); font-weight: 600; }
+  #skin-action-row, #skin-actions { min-width: 0; display: flex; gap: 3px; }
+  #skin-action-row:has(#skin-actions:empty) { display: none; }
+  #skin-action-row .skin-action-btn { flex: none; min-height: 20px; padding: 1px 6px; font-size: 11px; line-height: 1.2; border-radius: 4px; border: 1px solid var(--line-2); background: var(--bg-2); color: var(--fg); cursor: pointer; white-space: nowrap; transition: border-color .12s ease, background .12s ease, color .12s ease; }
+  #skin-action-row .skin-action-btn:hover, #skin-action-row .skin-action-btn:focus-visible { border-color: var(--accent); background: rgb(var(--accent-rgb) / .14); }
+  #skin-action-row .skin-action-btn[aria-pressed="true"] { border-color: var(--accent); background: rgb(var(--accent-rgb) / .22); color: var(--accent); font-weight: 600; }
   #window-shelf { display: flex; flex-wrap: wrap; gap: 5px; overflow: auto; max-height: min(100px, 25dvh); }
   #window-shelf:empty { display: none; }
   #window-shelf button { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -585,6 +585,7 @@
     border:0; border-radius:4px; padding:.3rem .55rem; font:inherit; font-size:13px; line-height:1.35;
     overflow-wrap:anywhere; cursor:pointer; }
   .map-context button:hover,.map-context button:focus-visible,.map-context button.is-open { background:var(--hover, #33485f); }
+  .map-context button[aria-pressed="true"] { color:var(--accent, #66e6dc); font-weight:600; }
   .map-context-label { min-width:0; flex:1 1 auto; }
   .map-context-arrow { flex:none; margin-inline-start:auto; opacity:.72; font-size:1.05em; line-height:1; }
   .map-context button:hover .map-context-arrow,.map-context button:focus-visible .map-context-arrow,
@@ -832,7 +833,10 @@
           </div>
         </details>
       </div>
-      <div id="skin-actions" class="skin-actions" role="toolbar"></div>
+      <div id="skin-action-row">
+        <div id="skin-actions" class="skin-actions" role="toolbar"></div>
+        <button type="button" id="skin-more" class="skin-action-btn" aria-haspopup="true" aria-expanded="false" data-i18n-title="moreButtons" data-i18n-label="moreButtons" hidden>&hellip;</button>
+      </div>
       <div id="frameless-actions" class="side-row" hidden>
         <span id="frameless-title"></span>
         <button id="frameless-center" type="button" class="icon-btn" data-i18n-title="windowRecenter" data-i18n-label="windowRecenter">
