@@ -2429,3 +2429,148 @@ fn turf_visuals_flushes_before_exceeding_frame_byte_cap() {
     assert_eq!(frames.len(), 2);
     assert!(frames.iter().all(|(kind, body)| *kind == 216 && body.len() <= 2 + 32 * 1024));
 }
+
+#[test]
+fn a_movables_pixel_offsets_leave_its_appearance() {
+    let (_root, mut vm) = room();
+    let (client, rx) = connect(&mut vm, "owner");
+    let token = create(&mut vm, "/obj/token");
+    vm.relocate(token, Some(*vm.grid.get(&(3, 1, 1)).unwrap()));
+    let tile = *vm.grid.get(&(2, 1, 1)).unwrap();
+    vm.set_var(&Value::Ref(token), "pixel_x", Value::Num(5.)).unwrap();
+    vm.set_var(&Value::Ref(token), "pixel_z", Value::Num(-3.)).unwrap();
+    let frames = view(&mut vm, client, &rx);
+    let id = wire(&vm, client, token);
+    let sent = |frames: &[_], n| section(frames, T_OBJ_POSITION, n).into_iter().find(|r| r.0 == id).map(|r| r.2);
+    assert_eq!(sent(&frames, 5), Some(vec![5, 0, 0, 0, 0, 0, 0xfd, 0xff]));
+
+    vm.set_var(&Value::Ref(token), "pixel_x", Value::Num(9.)).unwrap();
+    let frames = view(&mut vm, client, &rx);
+    assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<_>>(), [T_OBJ_POSITION]);
+    assert_eq!((sent(&frames, 4), sent(&frames, 5)), (None, Some(vec![9, 0, 0, 0, 0, 0, 0xfd, 0xff])));
+
+    // A turf has no position record, its offset stays in the appearance.
+    vm.set_var(&Value::Ref(tile), "pixel_x", Value::Num(5.)).unwrap();
+    assert!(view(&mut vm, client, &rx).iter().any(|(kind, b)| *kind == T_APPEARANCE && b.ends_with(&[8, 5, 0, 0, 0, 0, 0, 0, 0])));
+}
+
+#[test]
+fn step_offsets_and_animations_keep_raw_pixel_offsets_without_folding_or_snapping() {
+    let (_root, mut vm) = room();
+    let (client, rx) = connect(&mut vm, "animstep");
+    let parse_ext_offsets_and_alpha = |body: &[u8]| -> (u32, Option<[i16; 4]>, Option<u8>) {
+        let app_id = u32::from_le_bytes(body[..4].try_into().unwrap());
+        let mut s = &body[4..];
+        let skip_cstr = |s: &mut &[u8]| {
+            let end = s.iter().position(|&b| b == 0).unwrap();
+            *s = &s[end + 1..];
+        };
+        skip_cstr(&mut s); // name
+        assert_eq!(s[0], 0);
+        s = &s[5..]; // desc NUL + icon slot
+        skip_cstr(&mut s); // icon_state
+        skip_cstr(&mut s); // initial glyph
+        skip_cstr(&mut s); // maptext
+        s = &s[8 + 12..]; // maptext w/h/x/y + dir/flags/fixed/etc.
+        let verbs = usize::from(u16::from_le_bytes(s[..2].try_into().unwrap()));
+        s = &s[2 + verbs * 2..];
+        let ov = usize::from(u16::from_le_bytes(s[..2].try_into().unwrap()));
+        s = &s[2 + ov * 4..];
+        let uv = usize::from(u16::from_le_bytes(s[..2].try_into().unwrap()));
+        s = &s[2 + uv * 4 + 4..]; // underlays + layer f32
+        skip_cstr(&mut s); // screen_loc
+        let ext = if s[0] & 0x80 != 0 {
+            let v = u32::from_le_bytes(s[..4].try_into().unwrap());
+            s = &s[4..];
+            v
+        } else {
+            let v = u32::from(s[0]);
+            s = &s[1..];
+            v
+        };
+        if ext & 2 != 0 { s = &s[1..]; }
+        if ext & 4 != 0 { s = &s[1..]; }
+        let offsets = if ext & 8 != 0 {
+            let o = [0, 2, 4, 6].map(|i| i16::from_le_bytes(s[i..i + 2].try_into().unwrap()));
+            s = &s[8..];
+            Some(o)
+        } else {
+            None
+        };
+        if ext & 0x10 != 0 { s = &s[4..]; }
+        if ext & 0x20 != 0 { s = &s[24..]; }
+        let alpha = if ext & 0x40 != 0 { Some(s[3]) } else { None };
+        (app_id, offsets, alpha)
+    };
+
+    // 1. Movable with both pixel_* and step_*: Section 5 carries raw pixel_*, Section 7 carries step_*.
+    let stepped = create(&mut vm, "/obj/token");
+    vm.relocate(stepped, Some(*vm.grid.get(&(3, 1, 1)).unwrap()));
+    vm.set_var(&Value::Ref(stepped), "pixel_x", Value::Num(5.)).unwrap();
+    vm.set_var(&Value::Ref(stepped), "pixel_y", Value::Num(-3.)).unwrap();
+    vm.set_var(&Value::Ref(stepped), "step_x", Value::Num(7.)).unwrap();
+    vm.set_var(&Value::Ref(stepped), "step_y", Value::Num(4.)).unwrap();
+
+    let frames = view(&mut vm, client, &rx);
+    let sid = wire(&vm, client, stepped);
+    let sec = |frames: &[_], id, n| section(frames, T_OBJ_POSITION, n).into_iter().find(|r| r.0 == id).map(|r| r.2);
+    assert_eq!(sec(&frames, sid, 5), Some(streams::tests::bytes("0500fdff00000000")));
+    assert_eq!(sec(&frames, sid, 7), Some(streams::tests::bytes("0700040000000042")));
+    let base_app_id = u32::from_le_bytes(sec(&frames, sid, 4).unwrap().try_into().unwrap());
+    let apps: HashMap<u32, (Option<[i16; 4]>, Option<u8>)> = frames.iter()
+        .filter(|(k, _)| *k == T_APPEARANCE)
+        .map(|(_, b)| { let (id, off, a) = parse_ext_offsets_and_alpha(b); (id, (off, a)) })
+        .collect();
+    assert_eq!(apps[&base_app_id].0, None, "base movable type-38 must strip pixel offsets");
+
+    // 2. animate(pixel_x = 20) on stepped movable: endpoints use raw pixel_x (5 -> 20) with no step_x jump.
+    let start = vm.time;
+    vm.set_var(&Value::Ref(stepped), "pixel_x", Value::Num(20.)).unwrap();
+    vm.ext.animations.insert(stepped, vec![AnimTrack {
+        parallel: false,
+        start,
+        loops: 1,
+        steps: vec![AnimStep { time: 10., easing: 1, vars: vec![("x", json!(5), json!(20))] }],
+    }]);
+    let frames = view(&mut vm, client, &rx);
+    assert_eq!(sec(&frames, sid, 5), Some(streams::tests::bytes("1400fdff00000000")));
+    assert_eq!(sec(&frames, sid, 7), None, "unchanged step_x/step_y must not resend");
+    let anim = packets(&frames).into_iter().find(|p| (p.atom_kind, p.atom_id) == (2, sid)).unwrap();
+    let apps: HashMap<u32, (Option<[i16; 4]>, Option<u8>)> = frames.iter()
+        .filter(|(k, _)| *k == T_APPEARANCE)
+        .map(|(_, b)| { let (id, off, a) = parse_ext_offsets_and_alpha(b); (id, (off, a)) })
+        .collect();
+    assert_eq!(apps[&anim.steps[0].from_app].0, Some([5, -3, 0, 0]));
+    assert_eq!(apps[&anim.steps[0].to_app].0, Some([20, -3, 0, 0]));
+
+    // 3. animate(alpha = 100) on an offset+stepped movable keeps raw pixel_x=6 in animation step appearances (no snap to 0 or 15).
+    let faded = create(&mut vm, "/obj/token");
+    vm.relocate(faded, Some(*vm.grid.get(&(2, 1, 1)).unwrap()));
+    vm.set_var(&Value::Ref(faded), "pixel_x", Value::Num(6.)).unwrap();
+    vm.set_var(&Value::Ref(faded), "step_x", Value::Num(9.)).unwrap();
+    let _ = view(&mut vm, client, &rx);
+    let fid = wire(&vm, client, faded);
+    vm.set_var(&Value::Ref(faded), "alpha", Value::Num(100.)).unwrap();
+    vm.ext.animations.insert(faded, vec![AnimTrack {
+        parallel: false,
+        start: vm.time,
+        loops: 1,
+        steps: vec![AnimStep { time: 10., easing: 1, vars: vec![("a", json!(255), json!(100))] }],
+    }]);
+    let frames = view(&mut vm, client, &rx);
+    let base_faded_app = u32::from_le_bytes(sec(&frames, fid, 4).unwrap().try_into().unwrap());
+    let anim = packets(&frames).into_iter().find(|p| (p.atom_kind, p.atom_id) == (2, fid)).unwrap();
+    let apps: HashMap<u32, (Option<[i16; 4]>, Option<u8>)> = frames.iter()
+        .filter(|(k, _)| *k == T_APPEARANCE)
+        .map(|(_, b)| { let (id, off, a) = parse_ext_offsets_and_alpha(b); (id, (off, a)) })
+        .collect();
+    assert_eq!(apps[&base_faded_app], (None, Some(100)));
+    assert_eq!(apps[&anim.steps[0].from_app], (Some([6, 0, 0, 0]), None));
+    assert_eq!(apps[&anim.steps[0].to_app], (Some([6, 0, 0, 0]), Some(100)));
+
+    // 4. Clearing step_x/step_y back to 0 emits Section 7 with [0, 0, 32.0].
+    vm.set_var(&Value::Ref(stepped), "step_x", Value::Num(0.)).unwrap();
+    vm.set_var(&Value::Ref(stepped), "step_y", Value::Num(0.)).unwrap();
+    let frames = view(&mut vm, client, &rx);
+    assert_eq!(sec(&frames, sid, 7), Some(streams::tests::bytes("0000000000000042")));
+}
