@@ -2516,6 +2516,7 @@ world/maxz = 1
         // Answering Bob's prompt still completes normally, and ticking cleans up Alice's exited task.
         let bob_prompt_id = *vm.prompts.keys().next().unwrap();
         vm.handle_input(bob, &json!({"t": "prompt_reply", "id": bob_prompt_id, "value": "hi"}).to_string());
+        vm.tick_start = std::time::Instant::now();
         vm.tick();
         vm.tick();
         assert!(vm.prompts.is_empty());
