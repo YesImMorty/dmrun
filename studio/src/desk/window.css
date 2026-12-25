@@ -99,6 +99,7 @@
   .dk-console .metric-grid { display: none; }
 
   .toasts { bottom: 36px; }
+  &:has(dialog[open]) .toast:not(.bad) { display: none; }
   .dk-status { display: flex; align-items: stretch; flex: none; height: 26px; background: var(--gap); color: var(--faint); }
   .dk-status-lists { display: flex; flex: none; }
   .dk-status-lists > button { min-height: 26px; padding: 0 12px; gap: 7px; border-radius: 0; background: transparent; color: var(--faint); }
