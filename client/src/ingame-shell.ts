@@ -19,7 +19,7 @@ import { buildPromptList } from './prompt-list.js';
 import type { App, Atom, ServerMsg } from './protocol.js';
 import { safeStyle, sanitize } from './sanitize.js';
 import { serverPath } from './server-path.js';
-import { labelControl, text, translatedText, showInitialStatusPanel, revealDockedPanel } from './shell.js';
+import { labelControl, renderControls, text, translatedText, showInitialStatusPanel, revealDockedPanel } from './shell.js';
 import {
   activeSkinMacros, controlBox, dockedBrowserPanel, editSkinMacros, isDetachedParent, isMacroMainControl,
   isSkinActionPropertyUpdate, loadSkinMacros, mapOverlayControls, mapPaneShown, parseParams, runtimeMapControl,
@@ -514,6 +514,7 @@ export abstract class InGameShellController {
     this.macros.clear();
     for (const [name, macro] of activeSkinMacros(this.macroState)) this.macros.set(name, macro);
     this.refreshInputMode();
+    renderControls();
   }
 
   protected isMainMap(control: string): boolean {

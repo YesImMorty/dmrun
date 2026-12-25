@@ -2297,6 +2297,27 @@ test('DMF infobuttons render in #skin-actions, honor live winset updates, and ro
   assert.deepEqual(labels(), []);
 });
 
+test('controls help follows the macro set of the game while it is open', t => {
+  const { document, shell } = createHarness(t);
+  shell.handleHostMessage({ t: 'skin', skin: {
+    windows: { mainwindow: { elems: [{ id: 'mainwindow', type: 'MAIN', 'is-default': 'true', macro: 'walk' }] } },
+    macros: { walk: { elems: [{ name: 'T', command: 'say' }] }, type: { elems: [{ name: 'W', command: 'write' }, { name: 'F1', command: 'help' }] } },
+  } });
+  document.getElementById('help-toggle').click();
+  const game = () => [...document.querySelectorAll('#controls-macros .controls-row')].map(row => row.textContent);
+  const own = () => [...document.querySelectorAll('[data-own-key]')].filter(row => !row.hidden).map(row => row.dataset.ownKey);
+  assert.deepEqual(game(), ['sayT']);
+  assert.deepEqual(own(), ['F1', 'F11']);
+  shell.handleHostMessage({ t: 'winset', control: 'mainwindow', params: 'macro=type' });
+  assert.deepEqual(game(), ['writeW', 'helpF1']);
+  assert.deepEqual(own(), ['F11']);
+  assert.equal(document.querySelector('#controls-move kbd').textContent, 'ASD');
+  shell.handleHostMessage({ t: 'native_settings_state', developerMode: true });
+  shell.applyLocale('ru');
+  assert.deepEqual(own(), ['F11', 'F3', 'F4']);
+  assert.match(document.getElementById('controls-help').textContent, /Клавиши этой игры/);
+});
+
 test('native F4 inspector uses the shared drawer and consumes live plane and atom replies', t => {
   const {window, document, sent, shell} = createHarness(t);
   shell.handleHostMessage({t:'native_mode',mode:'ingame'});

@@ -76,6 +76,7 @@ async function check(browser, origin, host, [width, height, locale, theme]) {
     const button = page.locator('#help-toggle');
     const writes = () => page.evaluate(() => window.writes);
     const focus = () => page.evaluate(() => document.activeElement.id);
+    await checkBindings(page, native);
     await button.click();
     await help.waitFor();
     const label = await item('open').innerText();
@@ -128,6 +129,28 @@ async function check(browser, origin, host, [width, height, locale, theme]) {
   } finally {
     await ctx.close();
   }
+}
+
+async function checkBindings(page, native) {
+  await page.evaluate(native => {
+    const { macros } = native ? window.dmrunNativeShell : window.dmrun;
+    for (let i = 0; i < 60; i++) macros.set((i % 2 ? 'ALT+CTRL+SHIFT+NUMPAD' : 'SHIFT+F') + i, { control: '', command: 'action-' + i });
+    macros.set('NORTHEAST+UP', { control: '', command: 'open-the-nearest-door-and-close-it-behind-you '.repeat(3) });
+  }, native);
+  await page.locator('#help-toggle').click();
+  const layout = await page.locator('#controls-help').evaluate(dialog => {
+    const rows = [...dialog.querySelectorAll('.controls-row')].filter(row => !row.hidden);
+    const boxes = rows.map(row => [...row.children].map(cell => cell.getBoundingClientRect()));
+    return {
+      rows: dialog.querySelectorAll('#controls-macros .controls-row').length,
+      overflow: [dialog, dialog.firstElementChild, ...dialog.querySelectorAll('dt, dd')].filter(el => el.scrollWidth > el.clientWidth + 1).length,
+      overlaps: boxes.filter(([name, key], i) => name.right > key.left + 1 || name.width < 60 ||
+        i && Math.max(...boxes[i - 1].map(box => box.bottom)) > name.top + 1).length,
+    };
+  });
+  assert.deepEqual(layout, { rows: 61, overflow: 0, overlaps: 0 });
+  await page.locator('#help-close').click();
+  await page.evaluate(native => (native ? window.dmrunNativeShell : window.dmrun).macros.clear(), native);
 }
 
 const browser = await chromium.launch({ executablePath: process.env.DMRUN_CHROMIUM || undefined, args: ['--mute-audio'] });

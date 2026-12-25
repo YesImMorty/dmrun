@@ -5396,6 +5396,7 @@ body:is(.splitting, .floating-drag, .map-dragging) iframe { pointer-events: none
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  margin-bottom: 10px;
 }
 .controls-head h2 {
   margin: 0;
@@ -5403,7 +5404,7 @@ body:is(.splitting, .floating-drag, .map-dragging) iframe { pointer-events: none
   font-weight: 700;
 }
 .controls-note {
-  margin: 6px 0 12px;
+  margin: 0;
   color: var(--muted);
   font-size: 12px;
 }
@@ -5427,15 +5428,22 @@ body:is(.splitting, .floating-drag, .map-dragging) iframe { pointer-events: none
 #diagnostic-status { color: var(--accent); }
 #diagnostic-status span { display: block; padding-top: 9px; }
 #diagnostic-manual { color: var(--accent-warm); }
-#controls-help:has(#diagnostic-preview:not([hidden])) .controls-note { display: none; }
-#controls-help:has(#diagnostic-preview:not([hidden])) .controls-head { margin-bottom: 10px; }
-.controls-list {
+.controls-list dl {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  overflow-wrap: anywhere;
   align-items: baseline;
   margin: 0;
   font-size: 12.5px;
 }
+.controls-list h3 {
+  margin: 16px 0 6px;
+  color: var(--accent);
+  font-size: 12.5px;
+}
+.controls-row:not([hidden]) { display: contents; }
+#controls-macros { grid-template-columns: minmax(0, 1fr) fit-content(60%); }
+#controls-macros code { font-family: var(--mono); font-size: 12px; }
 .controls-list :is(dt, dd) {
   margin: 0;
   padding: 5px 0;

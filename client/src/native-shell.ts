@@ -36,7 +36,7 @@ import { serverPath } from './server-path.js';
 import { isSettingsShortcut, SettingsOverlay, applyThemeMode, watchSystemTheme, type SettingsSectionFilter } from './settings-overlay.js';
 import {
   warmRejoinPlan, watchWarmRound, admissionNotice, pausedRetryMessage, type AdmissionNotice, showLastFrame, clampSidebarWidth, labelControl,
-  latencyLevel, setLocale, text, type InputMode,
+  latencyLevel, renderControls, setControlsReader, setLocale, text, type InputMode,
 } from './shell.js';
 import { parseWinsetParams, skinCommandLines, skinControlDefaults, skinFlag, type Skin } from './skin.js';
 import { invalidateSprites, TILE } from './sprites.js';
@@ -1973,6 +1973,7 @@ export class NativeShell extends InGameShellController {
     } else {
       dialog.setAttribute('open', '');
     }
+    renderControls();
     this.releaseHeldMapKeys();
     this.setStageFocus(false);
     this.refreshInputMode();
@@ -2004,8 +2005,6 @@ export class NativeShell extends InGameShellController {
     }
     const title = this.maybeEl('controls-title');
     if (title) title.textContent = text('controlsHelp');
-    const note = this.maybeEl('controls-note');
-    if (note) note.textContent = text('controlsWorldNote');
     const close = this.maybeEl('help-close');
     if (close) {
       const closeLbl = text('closeControlsHelp');
@@ -2019,6 +2018,7 @@ export class NativeShell extends InGameShellController {
         if (key) el.textContent = text(key);
       }
     }
+    renderControls();
   }
 
   private renderIdentity(): void {
@@ -2494,6 +2494,11 @@ export class NativeShell extends InGameShellController {
       else this.openControlsHelp();
     }, { signal });
     this.maybeEl('help-close')?.addEventListener('click', () => this.closeControlsHelp(), { signal });
+    setControlsReader(() => ({
+      macros: this.macros,
+      popup: !this.popupMenusEnabled ? 'off' : skinFlag(this.skinWinget('map', 'right-click'), false) ? 'shift' : 'click',
+      developerMode: this.developerMode,
+    }));
     const helpDialog = this.maybeEl<HTMLDialogElement>('controls-help');
     if (helpDialog) {
       this.resetSummary = bindDiagnosticSummary(helpDialog, () => {
