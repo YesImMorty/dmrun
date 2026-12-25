@@ -2556,6 +2556,16 @@ impl ObjTable {
 
 pub(crate) const PROC_DISPATCH_L1_SIZE: usize = 8192;
 
+/// Where an error that no `try` catches is reported
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ErrorReach {
+    Log,
+    /// Inside `outside_try`: only world/Error()
+    Handler,
+    /// Inside `operator""`: only world/Error(), with null for everything that was not thrown
+    BareHandler,
+}
+
 pub struct Vm {
     pub(crate) headless: bool,
     pub ctx: VmContext,
@@ -2739,8 +2749,7 @@ pub struct Vm {
     pub avg_map_ms: f32,
     /// Active `try` blocks in the running task; errors only propagate to them.
     pub(crate) try_depth: usize,
-    /// Inside `outside_try`: errors reach only world/Error()
-    pub(crate) silent_errors: bool,
+    pub(crate) error_reach: ErrorReach,
     pub(crate) out_of_memory_logged: std::cell::Cell<bool>,
     /// Open alert()/input() prompts, indexed by the reply id.
     pub(crate) prompts: HashMap<u64, PromptState>,

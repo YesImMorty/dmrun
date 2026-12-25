@@ -1,0 +1,82 @@
+// Errors in operator"" are never printed, with or without a `try`
+/proc/fails()
+	CRASH("bang")
+
+/datum/crash/proc/operator""()
+	. = "crash"
+	CRASH("in the operator")
+
+/datum/null_read/proc/operator""()
+	. = "null read"
+	var/datum/D
+	D.tag = "x"
+
+/datum/throws/proc/operator""()
+	. = "throws"
+	throw EXCEPTION("thrown")
+
+/datum/number/proc/operator""()
+	. = "number"
+	throw 5
+
+/datum/no_dot/proc/operator""()
+	CRASH("no dot")
+
+/datum/callee/proc/operator""()
+	. = "callee"
+	fails()
+	world.log << "goes on"
+
+/datum/makes/New()
+	fails()
+
+/datum/makes/proc/operator+(x)
+	. = 3
+	fails()
+
+/datum/nested/proc/operator""()
+	var/datum/makes/M = new
+	return "nested [M + 1] [replacetext("aa", "a", /proc/replaces)] [new /datum/crash]"
+
+/proc/replaces(m)
+	. = "r"
+	CRASH("replaces")
+
+/datum/late/var/done = 0
+
+/datum/late/proc/operator""()
+	. = "late"
+	if(!done)
+		done = 1
+		detached()
+
+/proc/detached()
+	set waitfor = 0
+	sleep(1)
+	throw EXCEPTION("after a sleep")
+
+/datum/spawns/proc/operator""()
+	spawn(-1)
+		fails()
+	spawn(0)
+		throw EXCEPTION("spawned")
+	return "spawns"
+
+/proc/show(type)
+	world.log << "[new type]"
+
+/world/New()
+	fails()
+	for(var/type in list(/datum/crash, /datum/null_read, /datum/throws, /datum/number, /datum/no_dot, /datum/callee, /datum/nested, /datum/spawns, /datum/late))
+		show(type)
+		try
+			show(type)
+		catch
+			world.log << "caught"
+		sleep(2)
+	var/datum/crash/C = new
+	var/datum/throws/T = new
+	world.log << jointext(list(C, T), " ")
+	world.log << text("[] []", C, T)
+	fails()
+	del world

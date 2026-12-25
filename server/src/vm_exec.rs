@@ -3076,7 +3076,7 @@ impl Vm {
                                 if let Value::Ref(id) = v {
                                     if let Some(ty) = self.obj(id).map(|o| o.ty) {
                                         if let Some((pt, pidx)) = self.find_proc(ty, "operator\"\"") {
-                                            let t = vtry!(self.outside_try(|vm| vm.invoke(pt, pidx, "operator\"\"", v.clone(), f.usr.clone(), Vec::new())));
+                                            let t = vtry!(self.call_operator_text(pt, pidx, v.clone(), f.usr.clone()));
                                             if let Value::Text(txt) = t {
                                                 args.push(self.interpolated_arg(&spec.template, &v, Some(txt)));
                                                 continue;
