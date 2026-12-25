@@ -1473,6 +1473,30 @@ export class MapDocument implements MapRenderSource {
     return this.paintPrefab(x, y, prefab, "add");
   }
 
+  countPath(path: string): number {
+    let count = 0;
+    for (const stack of this.layers.get(this.z) ?? []) for (const item of stack ?? []) if (item.path === path) count++;
+    return count;
+  }
+
+  replacePath(path: string, prefab: PrefabDto): number {
+    let count = 0;
+    this.beginBatch("replace_all");
+    for (let y = 1; y <= this.height; y++) {
+      for (let x = 1; x <= this.width; x++) {
+        const stack = this.getStack(x, y);
+        if (!stack?.some((item) => item.path === path)) continue;
+        this.setTileStack(x, y, stack.map((item) => {
+          if (item.path !== path) return item;
+          count++;
+          return prefab;
+        }));
+      }
+    }
+    this.commitBatch();
+    return count;
+  }
+
   sanitizePrefab(x: number, y: number, stackIdx: number, defaults: Record<string, string>): number {
     const current = this.getStack(x, y);
     if (!current || stackIdx < 0 || stackIdx >= current.length) return 0;

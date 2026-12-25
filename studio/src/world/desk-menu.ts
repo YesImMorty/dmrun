@@ -1,4 +1,4 @@
-import { t, toast } from "../tools-host";
+import { confirmModal, t, toast } from "../tools-host";
 import { keyLabel } from "../desk/keys";
 import type { MenuItem } from "../desk/menu";
 import { deskThumb } from "./desk-look";
@@ -55,7 +55,7 @@ export function objectMenu(ed: EditorHandle, x: number, y: number, at: number): 
     {
       label: t("dk_replaceAll"), icon: "replace",
       off: locked || brush.kind !== prefab.kind || Boolean(ed.state().stamp),
-      run: () => replaceAll(ed, prefab.path, brush),
+      run: () => void replaceAll(ed, prefab.path, brush),
     },
     { label: t("dk_showInTypes"), icon: "tree", run: () => ed.act.showInTypes(prefab.path) },
     { label: t("dk_openIcon"), icon: "image", off: !icon, run: () => icon && ed.desk.openSprite(icon) },
@@ -98,23 +98,15 @@ async function clean(ed: EditorHandle, x: number, y: number, picked: number[]): 
   toast(ed.tr(removed ? "sanitizedCount" : "sanitizeNone").replace("{n}", String(removed)));
 }
 
-function replaceAll(ed: EditorHandle, path: string, brush: PrefabDto): void {
-  const { doc } = ed.state();
-  let count = 0;
-  doc.beginBatch("replace_all");
-  for (let y = 1; y <= doc.height; y++) {
-    for (let x = 1; x <= doc.width; x++) {
-      const stack = doc.getStack(x, y);
-      if (!stack?.some((item) => item.path === path)) continue;
-      const next = stack.map((item) => {
-        if (item.path !== path) return clonePrefab(item);
-        count++;
-        return clonePrefab(brush);
-      });
-      doc.setTileStack(x, y, next);
-    }
-  }
-  doc.commitBatch();
-  if (count) ed.act.mutated();
-  toast(t("dk_replaced", { n: count }));
+async function replaceAll(ed: EditorHandle, path: string, brush: PrefabDto): Promise<void> {
+  const { doc } = ed.state(), z = doc.z;
+  const count = doc.countPath(path);
+  const question = t("dk_replaceAllAsk", { n: count, from: shortName(path), to: shortName(brush.path) });
+  if (!(await confirmModal(question, { title: t("dk_replaceAll"), confirmLabel: t("dk_replace"), signal: ed.signal }))) return;
+  if (ed.state().doc !== doc || doc.z !== z) return;
+  const replaced = doc.replacePath(path, brush);
+  if (replaced) ed.act.mutated();
+  toast(t("dk_replaced", { n: replaced }));
 }
+
+const shortName = (path: string): string => path.split("/").slice(-2).join("/");

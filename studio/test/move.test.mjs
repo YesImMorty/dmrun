@@ -111,3 +111,13 @@ test("a dragged area stops at the edge of the map", () => {
   assert.deepEqual(clampShift(doc, area, { x: 9, y: 9 }), { x: 2, y: 1 });
   assert.deepEqual(clampShift(doc, area, { x: -9, y: -9 }), { x: -1, y: -1 });
 });
+
+test("replacing a type counts it first and is one undo step", () => {
+  const doc = map(), before = start(doc, [1, 1, chair, chair], [3, 2, chair, table]);
+  assert.equal(doc.countPath(chair.path), 3);
+  assert.equal(doc.replacePath(chair.path, mouse), 3);
+  assert.deepEqual([names(doc, 1, 1), names(doc, 3, 2)], [["mouse", "mouse", "floor", "hall"], ["mouse", "table", "floor", "hall"]]);
+  assert.equal(doc.countPath(chair.path), 0);
+  assert.equal(undoAll(doc), 1);
+  assert.equal(all(doc), before);
+});
