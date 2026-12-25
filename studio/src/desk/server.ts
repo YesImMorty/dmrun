@@ -172,7 +172,7 @@ export function serverPage(outer: Context, desk: ServerDesk) {
     const round = status.fresh?.round;
     if (!round) return metrics.replaceChildren(el("p", "dk-empty", t(/stopped|crashed/.test(shown.runtime.state) ? "srv_off" : "srv_noMetrics")));
     const rows = (["fast_init", "first", "second", "steady"] as const).map((key) => window(key, round[key]));
-    if (round.first_view_ms > 0) rows.push(el("tr", "", el("th", "", t("firstView")), el("td"), el("td"), cell(Math.round(round.first_view_ms) + " ms"), el("td")));
+    if (round.first_view_ms > 0) rows.push(el("tr", "", el("th", "", t("firstView")), el("td"), el("td"), cell(t("srv_ms", { n: Math.round(round.first_view_ms) })), el("td")));
     fill(metrics, ["roundHealth", "srv_ticks", "overBudget", "slowest", "srv_inputWait"], rows);
   }
 
@@ -224,7 +224,7 @@ function window(key: string, data?: RoundWindow) {
   if (!known) return el("tr", "", label, ...[0, 1, 2, 3].map(() => cell("-")));
   const over = cell(data.overruns);
   if (data.overruns) over.className = "amber";
-  return el("tr", "", label, cell(data.ticks), over, cell(data.max_ms.toFixed(1) + " ms"), cell(data.input_wait_ms.toFixed(1) + " ms"));
+  return el("tr", "", label, cell(data.ticks), over, cell(t("srv_ms", { n: data.max_ms.toFixed(1) })), cell(t("srv_ms", { n: data.input_wait_ms.toFixed(1) })));
 }
 
 function cell(value: string | number, span = 1) {

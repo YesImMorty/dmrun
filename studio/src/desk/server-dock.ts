@@ -406,7 +406,7 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
     pr.required = true;
     pr.step = "1";
     pr.placeholder = t("pr");
-    title.placeholder = t("prTitle");
+    title.placeholder = t("srv_prTitle");
     pr.setAttribute("aria-label", t("pr"));
     title.setAttribute("aria-label", t("prTitle"));
     const add = el("button", "dk-ib", icon("plus"));
