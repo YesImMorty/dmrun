@@ -63,6 +63,16 @@ function breakdown(data: IncidentDetail) {
 }
 
 export function blackbox(path: string, signal: AbortSignal) {
+  const { capture, refresh, list, details } = incidentsPart(path, signal);
+  return panel(
+    "",
+    el("div", "row panel-head", el("h3", "", t("blackbox")), row(capture, btn("refresh", refresh, "text-btn"))),
+    list,
+    details,
+  );
+}
+
+export function incidentsPart(path: string, signal: AbortSignal, counted?: (n?: number) => void) {
   const base = path + "/incidents";
   const list = el("div", "replay-list", muted(t("loading"))), details = stack();
   details.setAttribute("aria-live", "polite");
@@ -105,6 +115,7 @@ export function blackbox(path: string, signal: AbortSignal) {
       if (request !== version) return;
       if (!Array.isArray(items)) throw Error(t("missing"));
       capture.hidden = false;
+      counted?.(items.length);
       const next = items.map(item => item.id).join(",") || "empty";
       if (previous === next) return;
       if (selected && !items.some(item => item.id === selected)) {
@@ -119,6 +130,7 @@ export function blackbox(path: string, signal: AbortSignal) {
     } catch (error) {
       if (request !== version || signal.aborted) return;
       previous = "";
+      counted?.();
       capture.hidden = error instanceof HttpError && error.status === 404;
       list.replaceChildren(muted(roundError(error)));
     }
@@ -138,10 +150,5 @@ export function blackbox(path: string, signal: AbortSignal) {
   }, "primary");
   run(refresh);
   poll(signal, 15000, async () => { if (!capture.hidden) await refresh(); });
-  return panel(
-    "",
-    el("div", "row panel-head", el("h3", "", t("blackbox")), row(capture, btn("refresh", refresh, "text-btn"))),
-    list,
-    details,
-  );
+  return { capture, refresh, list, details };
 }

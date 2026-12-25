@@ -21,7 +21,7 @@ import {
 } from "../ui";
 import type { Instance, PlatformUpdateInfo } from "../types";
 import { api, withBridgeToken } from "../api";
-import { live, needsReview } from "./release";
+import { live, needsReview } from "../server-state";
 
 export const personas = ["operator", "developer", "atelier"] as const;
 

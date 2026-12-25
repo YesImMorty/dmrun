@@ -28,11 +28,12 @@ import {
 import { withBrowse } from "../browse";
 import { computeLineDiff } from "../pixel-core";
 import { standardConfigs } from "../samples";
+import { hotInterval, joinDiskMib, splitDiskMib, whole } from "../setting-values.ts";
 
 addMessages(`build_command|构建命令（每行一个参数）|Build command (one argument per line)|構建命令（每行一個參數）|ビルドコマンド（1行に1引数）|빌드 명령 (한 줄에 인수 하나)|Команда сборки (по аргументу на строку)|Comando de compilación (un argumento por línea)
 build_failed|构建失败|Build failed|構建失敗|ビルド失敗|빌드 실패|Сборка не удалась|Error de compilación`);
 
-function tags(values: string[], change: (values: string[]) => void) {
+export function tags(values: string[], change: (values: string[]) => void) {
   const list = [...values], chips = row(), entry = input();
   function display() {
     chips.replaceChildren(...list.map((v, i) => {
@@ -135,30 +136,26 @@ export function configuration(
     return field(key, holder);
   }
 
-  const initDiskMib = i.replay_max_disk_mib ?? 4096;
-  const initDiskGiB = initDiskMib <= 0 || initDiskMib % 1024 === 0;
+  const [initDisk, initUnit] = splitDiskMib(i.replay_max_disk_mib ?? 4096);
   const auth = select(["legacy", "pubkey", "email", "email-verify", "sso"], i.auth_mode),
-    hotInterval = numeric(i.hot_reload_interval_ms ?? 500, 250, 10000),
-    diskVal = numeric(initDiskMib <= 0 ? 0 : initDiskGiB ? initDiskMib / 1024 : initDiskMib, 0),
-    diskUnit = select([["GiB", "GiB"], ["MiB", "MiB"]], initDiskGiB ? "GiB" : "MiB"),
+    hotMs = numeric(i.hot_reload_interval_ms ?? 500, 250, 10000),
+    diskVal = numeric(initDisk, 0),
+    diskUnit = select([["GiB", "GiB"], ["MiB", "MiB"]], initUnit),
     maxRounds = numeric(i.replay_max_rounds ?? 50, 0),
     extra = area(i.extra_args.join("\n")),
     build = area((i.build_command ?? []).join("\n"));
-  hotInterval.step = "50";
+  hotMs.step = "50";
   diskVal.step = "any";
   maxRounds.step = "1";
-  getters.hot_reload_interval_ms = () => Math.min(10000, Math.max(250, Math.round(Number(hotInterval.value) || 500)));
-  getters.replay_max_disk_mib = () => {
-    const n = Number(diskVal.value);
-    return Number.isFinite(n) && n > 0 ? Math.round(n * (diskUnit.value === "GiB" ? 1024 : 1)) : 0;
-  };
-  getters.replay_max_rounds = () => Math.max(0, Math.round(Number(maxRounds.value) || 0));
+  getters.hot_reload_interval_ms = () => hotInterval(hotMs.value);
+  getters.replay_max_disk_mib = () => joinDiskMib(diskVal.value, diskUnit.value);
+  getters.replay_max_rounds = () => whole(maxRounds.value, 0);
   resetters.push(() => {
     auth.value = i.auth_mode;
     auth.dispatchEvent(new Event("change"));
-    hotInterval.value = String(i.hot_reload_interval_ms ?? 500);
-    diskVal.value = String(initDiskMib <= 0 ? 0 : initDiskGiB ? initDiskMib / 1024 : initDiskMib);
-    diskUnit.value = initDiskGiB ? "GiB" : "MiB";
+    hotMs.value = String(i.hot_reload_interval_ms ?? 500);
+    diskVal.value = initDisk;
+    diskUnit.value = initUnit;
     diskUnit.dispatchEvent(new Event("change"));
     maxRounds.value = String(i.replay_max_rounds ?? 50);
     extra.value = i.extra_args.join("\n");
@@ -213,7 +210,7 @@ export function configuration(
     ),
     grid(
       field("auth_mode", auth),
-      field("hotWatchInterval", hotInterval),
+      field("hotWatchInterval", hotMs),
       field("replayMaxDisk", row(diskVal, diskUnit)),
       field("replayMaxRounds", maxRounds),
       text("bind_addr"),
@@ -374,16 +371,28 @@ export function configuration(
 }
 
 async function configFiles(ctx: Context, path: string, root: HTMLElement, signal: AbortSignal) {
-  const files = await api.request<{ path: string; exists?: boolean }[]>(path + "/configs", {
-    signal,
-    wrap: "files",
-  });
-  const options = [...new Set([...standardConfigs, ...files.map((f) => f.path)])];
-  const picker = select(options.map((p) => [p, p])), body = stack();
+  const files = await listConfigs(path, signal);
+  const picker = select(configNames(files).map((p) => [p, p])), { body, load } = configEditor(ctx, path, files, signal);
   root.append(panel("files", field("file", picker), body));
+  picker.onchange = () => run(() => load(picker.value));
+  await load(picker.value);
+}
+
+interface ConfigName {
+  path: string;
+  exists?: boolean;
+}
+
+export const listConfigs = (path: string, signal: AbortSignal) =>
+  api.request<ConfigName[]>(path + "/configs", { signal, wrap: "files" });
+
+export const configNames = (files: ConfigName[]) => [...new Set([...standardConfigs, ...files.map((f) => f.path)])];
+
+export function configEditor(ctx: Context, path: string, files: ConfigName[], signal: AbortSignal, drafts = new Map<string, string>()) {
+  const body = stack();
   let seq = 0;
-  async function load() {
-    const n = ++seq, file = picker.value;
+  async function load(file: string) {
+    const n = ++seq;
     body.replaceChildren(muted(t("loading")));
     const known = files.find((f) => f.path === file);
     const source = (!known || known.exists === false)
@@ -394,7 +403,9 @@ async function configFiles(ctx: Context, path: string, root: HTMLElement, signal
         signal,
       });
     if (n !== seq || signal.aborted) return;
-    let draft = source.raw, mode = "visual";
+    const draft = () => drafts.get(file) ?? source.raw;
+    const edit = (next: string) => next === source.raw ? drafts.delete(file) : drafts.set(file, next);
+    let mode = "visual";
     const editor = stack(), tabs = el("div"), filterIn = input("", "search");
     filterIn.placeholder = t("search") + "…";
     filterIn.style.maxWidth = "260px";
@@ -415,11 +426,11 @@ async function configFiles(ctx: Context, path: string, root: HTMLElement, signal
       filterIn.hidden = mode === "raw";
       editor.replaceChildren();
       if (mode === "raw") {
-        const raw = area(draft);
+        const raw = area(draft());
         raw.setAttribute("aria-label", t("raw"));
         raw.style.minHeight = "260px";
         raw.oninput = () => {
-          draft = raw.value;
+          edit(raw.value);
         };
         editor.append(raw);
         return;
@@ -427,7 +438,7 @@ async function configFiles(ctx: Context, path: string, root: HTMLElement, signal
       if (source.format === "json") {
         let record: Record<string, unknown>;
         try {
-          record = JSON.parse(draft || "{}");
+          record = JSON.parse(draft() || "{}");
           if (!record || typeof record !== "object" || Array.isArray(record)) throw Error();
         } catch {
           draw("raw");
@@ -439,7 +450,7 @@ async function configFiles(ctx: Context, path: string, root: HTMLElement, signal
             try {
               record[k] = typeof v === "string" ? control.value : JSON.parse(control.value);
               control.setCustomValidity("");
-              draft = JSON.stringify(record, null, 2) + "\n";
+              edit(JSON.stringify(record, null, 2) + "\n");
             } catch {
               control.setCustomValidity(t("invalid"));
             }
@@ -451,7 +462,7 @@ async function configFiles(ctx: Context, path: string, root: HTMLElement, signal
         if (!Object.keys(record).length) draw("raw");
         else applyFilter();
       } else {
-        const lines = draft.split("\n");
+        const lines = draft().split("\n");
         for (let idx = 0; idx < lines.length; idx++) {
           const match = /^(\s*)([^#\s]\S*)(\s*)(.*)$/.exec(lines[idx]);
           if (!match) continue;
@@ -459,7 +470,7 @@ async function configFiles(ctx: Context, path: string, root: HTMLElement, signal
           control.oninput = () => {
             lines[idx] = match[1] + match[2] +
               (control.value ? (match[3] || " ") + control.value : "");
-            draft = lines.join("\n");
+            edit(lines.join("\n"));
           };
           const rowField = field(match[2], control);
           rowField.dataset.cfgKey = match[2] + " " + match[4];
@@ -478,7 +489,7 @@ async function configFiles(ctx: Context, path: string, root: HTMLElement, signal
           for (const control of editor.querySelectorAll("input")) {
             if (!control.reportValidity()) return;
           }
-          const diff = computeLineDiff(source.raw, draft);
+          const diff = computeLineDiff(source.raw, draft());
           const pre = el(
             "pre",
             "diff",
@@ -497,7 +508,7 @@ async function configFiles(ctx: Context, path: string, root: HTMLElement, signal
             btn("save", async () => {
               const result = await api.request<{ backup_path?: string }>(path + "/configs/file", {
                 method: "PUT",
-                body: { path: file, raw: draft },
+                body: { path: file, raw: draft() },
                 wrap: "result",
                 signal,
               });
@@ -505,7 +516,8 @@ async function configFiles(ctx: Context, path: string, root: HTMLElement, signal
               toast(result.backup_path ? t("backup", { path: result.backup_path }) : t("saved"));
               if (!known) files.push({ path: file, exists: true });
               else known.exists = true;
-              await load();
+              drafts.delete(file);
+              await load(file);
             }, "primary"),
           );
         }, "primary")]
@@ -513,6 +525,5 @@ async function configFiles(ctx: Context, path: string, root: HTMLElement, signal
     );
     draw(mode);
   }
-  picker.onchange = () => run(load);
-  await load();
+  return { body, load };
 }
