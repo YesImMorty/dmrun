@@ -30,12 +30,17 @@ impl Scope {
                 Follow::Field(_, key) => key.as_str(),
                 _ => return Self::Unsupported,
             },
+            [first, second] => match (&first.elem, &second.elem) {
+                (Follow::Field(_, k1), Follow::Field(_, k2)) if k1 == "loc" && k2 == "contents" => "loc.contents",
+                _ => return Self::Unsupported,
+            },
             _ => return Self::Unsupported,
         };
         match &term.elem {
             Term::Ident(base) => match (base.as_str(), field, mode) {
                 ("usr", "", SettingMode::Assign) => Self::User,
                 ("usr", "" | "contents", _) => Self::Inventory,
+                ("usr", "loc.contents", _) => Self::LocationContents,
                 ("usr", "loc", SettingMode::In) => Self::LocationContents,
                 ("usr", "loc", _) => Self::Location,
                 ("usr", "group", _) => Self::Group,
@@ -187,33 +192,14 @@ impl<'a> Menu<'a> {
     }
 
     fn argument_type_matches(&self, param: &Parameter, id: ObjId) -> bool {
-        let Some(obj) = self.vm.obj(id) else { return false };
-        let ty = obj.ty;
-        let path = &param.var_type.type_path;
-        if !path.is_empty()
-            && !self.vm.find_type(&format!("/{}", path.join("/"))).is_some_and(|p| self.vm.is_subtype(ty, p))
-        {
-            return false;
-        }
-        let mask = param.input_type;
-        if mask.is_some_and(|m| {
-            !m.contains(InputType::ANYTHING) && !self.vm.matches_input_type(&Value::Ref(id), m)
-        }) || (mask.is_none() && path.is_empty() && param.in_list.is_none())
-        {
-            return false;
-        }
-        true
+        self.vm.argument_type_matches(param, id)
     }
 
     fn argument_matches(&mut self, param: &Parameter, id: ObjId) -> bool {
         if !self.argument_type_matches(param, id) {
             return false;
         }
-        let scope = param
-            .in_list
-            .as_deref()
-            .map(|e| Scope::parse(e, SettingMode::In))
-            .unwrap_or(Scope::Nearby { distance: None, others: false, sight: true });
+        let Some(scope) = parameter_scope(param) else { return false };
         self.allows(scope, id)
     }
 
@@ -240,8 +226,8 @@ impl<'a> Menu<'a> {
                 {
                     continue;
                 }
-                let params =
-                    &self.vm.active_proc(&self.vm.ty(owner).procs[name.as_str()].value[index]).parameters;
+                let Some(proc_val) = self.vm.active_proc_at(owner, index, &name) else { continue };
+                let params = &proc_val.parameters;
                 let argument = match params.as_ref() {
                     [first, ..]
                         if (holder == self.mob || holder == self.client)
@@ -365,6 +351,16 @@ impl Vm {
             return;
         };
         let Some((owner, index)) = self.find_proc(v.owner, &v.name) else { return };
+        let Some(proc_val) = self.active_proc_at(owner, index, &v.name) else { return };
+        let params = &proc_val.parameters;
+        let args_len = usize::from(v.argument.is_some());
+        let prompted = params.len() > args_len;
+        if prompted
+            && params[args_len..].iter().any(|p| can_prompt(p, true))
+            && self.client_pending_prompts(client) > 0
+        {
+            return;
+        }
         if crate::replay_visual::capturing_inputs() {
             crate::replay_visual::record_input_verb(
                 self.replay_tick_ms(),
@@ -375,9 +371,7 @@ impl Vm {
             );
         }
         self.top_level(move |vm| {
-            let params = &vm.active_proc(&vm.ty(owner).procs[v.name.as_str()].value[index]).parameters;
             let mut args: Vec<_> = v.argument.into_iter().map(Value::Ref).collect();
-            let prompted = params.len() > args.len();
             let _roots = crate::gc::TemporaryRoots::new(vm);
             if prompted {
                 let mut frame = Frame::new(Value::Ref(v.holder), Value::Ref(mob));
@@ -402,26 +396,310 @@ impl Vm {
         });
     }
 
-    /// The arguments for a verb whose command line left required ones out, after asking the player.
-    /// None when the player backed out or no longer has the verb.
-    pub(super) fn ask_command_arguments(
+    pub(super) fn verb_parameters(&self, owner: NodeIndex, name: &str) -> Option<&'static [Parameter]> {
+        let (ty, index) = self.find_proc(owner, name)?;
+        Some(&self.active_proc_at(ty, index, name)?.parameters)
+    }
+
+    fn argument_type_matches(&self, param: &Parameter, id: ObjId) -> bool {
+        let Some(obj) = self.obj(id) else { return false };
+        let ty = obj.ty;
+        let path = &param.var_type.type_path;
+        if !path.is_empty()
+            && !self.find_type(&format!("/{}", path.join("/"))).is_some_and(|p| self.is_subtype(ty, p))
+        {
+            return false;
+        }
+        let mask = param.input_type;
+        if mask.is_some_and(|m| {
+            !m.contains(InputType::ANYTHING) && !self.matches_input_type(&Value::Ref(id), m)
+        }) || (mask.is_none() && path.is_empty() && param.in_list.is_none())
+        {
+            return false;
+        }
+        true
+    }
+
+    fn nearby_query_box(&self, distance: Option<i32>) -> QueryBox {
+        distance
+            .map(|d| {
+                let d = d.clamp(-1, QueryBox::MAX_SIDE);
+                QueryBox::sized(2 * d + 1, 2 * d + 1)
+            })
+            .unwrap_or_else(|| self.default_query_box(None))
+    }
+
+    fn collect_scope_candidates(
+        &self,
+        param: &Parameter,
+        scope: Scope,
+        client: ObjId,
+        mob: ObjId,
+    ) -> Vec<ObjId> {
+        let mut out = Vec::new();
+        match scope {
+            Scope::User => {
+                if self.argument_type_matches(param, mob) {
+                    out.push(mob);
+                }
+            }
+            Scope::Client => {
+                if self.argument_type_matches(param, client) {
+                    out.push(client);
+                }
+            }
+            Scope::Inventory => {
+                if let Some(m) = self.obj(mob) {
+                    out.extend(m.contents.iter().filter(|&id| self.argument_type_matches(param, id)));
+                }
+            }
+            Scope::Location => {
+                if let Some(loc) = self.obj(mob).and_then(|m| m.loc) {
+                    if self.argument_type_matches(param, loc) {
+                        out.push(loc);
+                    }
+                }
+            }
+            Scope::LocationContents => {
+                if let Some(loc) = self.obj(mob).and_then(|m| m.loc).and_then(|id| self.obj(id)) {
+                    out.extend(loc.contents.iter().filter(|&id| self.argument_type_matches(param, id)));
+                }
+            }
+            Scope::Group => {
+                if let Some(Value::List(l)) = self.obj(mob).and_then(|m| m.vars.get(&self.syms, "group")) {
+                    let mut seen = HashSet::default();
+                    for id in l.borrow().items.iter().filter_map(Value::as_ref) {
+                        if seen.insert(id) && self.argument_type_matches(param, id) {
+                            out.push(id);
+                        }
+                    }
+                }
+            }
+            Scope::World => {
+                for &kind in world_kinds_for_param(param) {
+                    if let Some(mask) = param.input_type {
+                        if !mask.contains(InputType::ANYTHING) {
+                            let kind_ok = match kind {
+                                Kind::Mob => mask.contains(InputType::MOB),
+                                Kind::Obj | Kind::Movable => mask.contains(InputType::OBJ),
+                                Kind::Turf => mask.contains(InputType::TURF),
+                                Kind::Area => mask.contains(InputType::AREA),
+                                _ => false,
+                            };
+                            if !kind_ok {
+                                continue;
+                            }
+                        }
+                    }
+                    out.extend(
+                        self.world_by_kind[kind as usize]
+                            .iter()
+                            .filter(|&id| self.argument_type_matches(param, id)),
+                    );
+                }
+            }
+            Scope::Nearby { distance, others, sight: false } => {
+                let area = self.nearby_query_box(distance);
+                let mut seen = HashSet::default();
+                for id in self.atoms_in_view(mob, area, false, others, false) {
+                    if seen.insert(id) && self.argument_type_matches(param, id) {
+                        out.push(id);
+                    }
+                }
+            }
+            Scope::Nearby { distance, others, sight: true } => {
+                let mut menu = Menu::new(self, client, mob);
+                let mut ids: Vec<_> = menu.world.union(&menu.screen).copied().collect();
+                ids.sort_by_key(|id| id.0);
+                out.extend(
+                    ids.into_iter().filter(|&id| {
+                        menu.visible(id) && self.argument_type_matches(param, id) && menu.allows(scope, id)
+                    }),
+                );
+                if param_may_match_area(param) {
+                    let area = self.nearby_query_box(distance);
+                    let mut seen = HashSet::default();
+                    for id in self.atoms_in_view(mob, area, false, others, true) {
+                        if self.obj(id).is_some_and(|o| o.kind == Kind::Area)
+                            && seen.insert(id)
+                            && self.argument_type_matches(param, id)
+                        {
+                            out.push(id);
+                        }
+                    }
+                }
+            }
+            Scope::Unsupported => {}
+        }
+        out
+    }
+
+    fn validate_entity_argument(
+        &self,
+        param: &Parameter,
+        client: ObjId,
+        mob: ObjId,
+        id: ObjId,
+    ) -> bool {
+        if !self.argument_type_matches(param, id) {
+            return false;
+        }
+        let Some(scope) = parameter_scope(param) else { return false };
+        match scope {
+            Scope::User => id == mob,
+            Scope::Client => id == client,
+            Scope::Inventory => self.obj(id).and_then(|o| o.loc) == Some(mob),
+            Scope::Location => self.obj(mob).and_then(|m| m.loc) == Some(id),
+            Scope::LocationContents => {
+                let user_loc = self.obj(mob).and_then(|m| m.loc);
+                user_loc.is_some() && self.obj(id).and_then(|o| o.loc) == user_loc
+            }
+            Scope::Group => self.obj(mob).and_then(|m| m.vars.get(&self.syms, "group")).is_some_and(|v| {
+                matches!(v, Value::List(l) if l.borrow().items.iter().any(|item| item.as_ref() == Some(id)))
+            }),
+            Scope::World => self.obj(id).is_some_and(|o| o.kind.is_atom()),
+            Scope::Nearby { distance, others, sight: false } => {
+                let area = self.nearby_query_box(distance);
+                self.atoms_in_view(mob, area, false, others, false).contains(&id)
+            }
+            Scope::Nearby { distance, others, sight: true } => {
+                if self.obj(id).is_some_and(|o| o.kind == Kind::Area) {
+                    let area = self.nearby_query_box(distance);
+                    self.atoms_in_view(mob, area, false, others, true).contains(&id)
+                } else {
+                    let mut menu = Menu::new(self, client, mob);
+                    menu.visible(id) && menu.allows(scope, id)
+                }
+            }
+            Scope::Unsupported => false,
+        }
+    }
+
+    fn collect_param_options(
+        &mut self,
+        frame: &mut Frame,
+        param: &'static Parameter,
+        client: ObjId,
+        mob: ObjId,
+    ) -> RtResult<Option<Vec<Value>>> {
+        let source = param.in_list.as_deref().map(|e| Scope::parse(e, SettingMode::In));
+        if let Some(expr) = param.in_list.as_deref().filter(|_| source == Some(Scope::Unsupported)) {
+            let Value::List(list) = self.eval(frame, expr)? else { return Ok(Some(Vec::new())) };
+            return Ok(Some(
+                self.list_items_vec(&list)
+                    .into_iter()
+                    .filter(|value| value.as_ref().is_none_or(|id| self.argument_type_matches(param, id)))
+                    .collect(),
+            ));
+        }
+        if let Some(scope) = parameter_scope(param) {
+            return Ok(Some(
+                self.collect_scope_candidates(param, scope, client, mob)
+                    .into_iter()
+                    .map(Value::Ref)
+                    .collect(),
+            ));
+        }
+        Ok(None)
+    }
+
+    fn resolve_supplied_argument(
+        &mut self,
+        frame: &mut Frame,
+        param: &'static Parameter,
+        raw: &str,
+        client: ObjId,
+        mob: ObjId,
+    ) -> RtResult<Option<Value>> {
+        if let Some(options) = self.collect_param_options(frame, param, client, mob)? {
+            if let Some(matched) = options
+                .iter()
+                .find(|v| self.flat(v).as_ref() == raw)
+                .or_else(|| options.iter().find(|v| self.flat(v).eq_ignore_ascii_case(raw)))
+            {
+                return Ok(Some(matched.clone()));
+            }
+            // If an entity parameter without an `in` list also accepts free text/num/anything
+            // (e.g. `as mob|text`), fall back to parsing the supplied text before failing.
+            if param.in_list.is_none() {
+                if let Some(t) = param.input_type {
+                    if t.contains(InputType::NUM) {
+                        if let Some(n) = parse_finite_num(raw) {
+                            return Ok(Some(Value::Num(n)));
+                        }
+                    }
+                    if t.intersects(InputType::TEXT | InputType::MESSAGE | InputType::ANYTHING) {
+                        return Ok(Some(Value::str(raw)));
+                    }
+                }
+            }
+            return Ok(accepts_null(param).then_some(Value::Null));
+        }
+        if is_pure_num(param) {
+            return Ok(match parse_finite_num(raw) {
+                Some(n) => Some(Value::Num(n)),
+                None => accepts_null(param).then_some(Value::Null),
+            });
+        }
+        if is_num_and_text(param) {
+            return Ok(Some(match parse_finite_num(raw) {
+                Some(n) => Value::Num(n),
+                None => Value::str(raw),
+            }));
+        }
+        Ok(Some(Value::str(raw)))
+    }
+
+    /// Resolve supplied command-line arguments and, when `ask` is true, prompt for
+    /// any required missing ones. Returns `None` when a supplied argument is invalid,
+    /// the player backed out, or the player no longer has the verb.
+    pub(super) fn resolve_command_arguments(
         &mut self,
         client: ObjId,
         mob: ObjId,
         holder: ObjId,
         owner: NodeIndex,
         name: &str,
-        given: Vec<Value>,
+        raw_args: Vec<String>,
+        ask: bool,
     ) -> RtResult<Option<Vec<Value>>> {
-        let params = &self.active_proc(self.ty(owner).procs[name].value.last().unwrap()).parameters;
+        let Some(params) = self.verb_parameters(owner, name) else { return Ok(None) };
         let title = self.verb_settings(owner, name).display.clone().unwrap_or_else(|| name.replace('_', " "));
         let mut frame = Frame::new(Value::Ref(holder), Value::Ref(mob));
-        let mut args = given;
-        let filled = self.ask_arguments(&mut frame, params, &mut args, client, mob, &title, false)?;
-        let current = filled
-            && self.client_mob(client) == Some(mob)
-            && self.object_verbs(holder).iter().any(|(n, o)| n == name && *o == owner);
-        Ok(current.then_some(args))
+        let mut args = Vec::with_capacity(params.len());
+        let mut evaluated_expr = false;
+        for (param, raw) in params.iter().zip(raw_args.iter()) {
+            if param
+                .in_list
+                .as_deref()
+                .is_some_and(|e| Scope::parse(e, SettingMode::In) == Scope::Unsupported)
+            {
+                evaluated_expr = true;
+            }
+            let Some(val) = self.resolve_supplied_argument(&mut frame, param, raw, client, mob)? else {
+                return Ok(None);
+            };
+            self.gc_push_root(val.clone());
+            frame.insert_local(self.intern(&param.name), val.clone());
+            args.push(val);
+        }
+        if ask {
+            let filled = self.ask_arguments(&mut frame, params, &mut args, client, mob, &title, false)?;
+            let current = filled
+                && self.client_mob(client) == Some(mob)
+                && self.object_verbs(holder).iter().any(|(n, o)| n == name && *o == owner);
+            return Ok(current.then_some(args));
+        }
+        for param in &params[args.len()..] {
+            args.push(if accepts_null(param) { Value::Null } else { Value::str("") });
+        }
+        if evaluated_expr
+            && (self.client_mob(client) != Some(mob)
+                || !self.object_verbs(holder).iter().any(|(n, o)| n == name && *o == owner))
+        {
+            return Ok(None);
+        }
+        Ok(Some(args))
     }
 
     /// Ask the player for the arguments `args` lacks, for optional ones only on request.
@@ -436,23 +714,45 @@ impl Vm {
         title: &str,
         optional: bool,
     ) -> RtResult<bool> {
-        let given = args.len();
         for (i, param) in params.iter().enumerate() {
+            let later_needs_frame =
+                params[i + 1..].iter().any(|p| p.in_list.is_some() || p.default.is_some());
             if i == args.len() {
-                let value = if optional || !accepts_null(param) {
-                    self.context_argument(frame, param, client, mob, title)?
+                let (arg_val, frame_val) = if !can_prompt(param, optional) {
+                    let v = if accepts_null(param) { Value::Null } else { Value::str("") };
+                    let fv = if let Some(default) = param.default.as_ref().filter(|_| later_needs_frame) {
+                        self.eval(frame, default)?
+                    } else {
+                        v.clone()
+                    };
+                    (v, fv)
+                } else if optional || !accepts_null(param) {
+                    let Some(value) = self.context_argument(frame, param, client, mob, title)? else {
+                        return Ok(false);
+                    };
+                    if matches!(value, Value::Null) && !accepts_null(param) {
+                        return Ok(false);
+                    }
+                    (value.clone(), value)
                 } else {
-                    Value::Null
+                    let fv = if let Some(default) = param.default.as_ref().filter(|_| later_needs_frame) {
+                        self.eval(frame, default)?
+                    } else {
+                        Value::Null
+                    };
+                    (Value::Null, fv)
                 };
-                if matches!(value, Value::Null) && !accepts_null(param) {
-                    return Ok(false);
+                self.gc_push_root(arg_val.clone());
+                if param.default.is_some() && later_needs_frame {
+                    self.gc_push_root(frame_val.clone());
                 }
-                self.gc_push_root(value.clone());
-                args.push(value);
+                args.push(arg_val);
+                frame.insert_local(self.intern(&param.name), frame_val);
+            } else {
+                frame.insert_local(self.intern(&param.name), args[i].clone());
             }
-            frame.insert_local(self.intern(&param.name), args[i].clone());
         }
-        for (param, value) in params.iter().zip(&*args).skip(given) {
+        for (param, value) in params.iter().zip(&*args) {
             if matches!(value, Value::Null) {
                 continue;
             }
@@ -465,9 +765,13 @@ impl Vm {
                 if !self.list_items_vec(&list).iter().any(|entry| entry.dm_eq(value)) {
                     return Ok(false);
                 }
+                if let Some(arg) = value.as_ref() {
+                    if !self.argument_type_matches(param, arg) {
+                        return Ok(false);
+                    }
+                }
             } else if let Some(arg) = value.as_ref() {
-                let mut current = Menu::new(self, client, mob);
-                if !current.visible(arg) || !current.argument_matches(param, arg) {
+                if !self.validate_entity_argument(param, client, mob, arg) {
                     return Ok(false);
                 }
             }
@@ -482,63 +786,54 @@ impl Vm {
         client: ObjId,
         mob: ObjId,
         title: &str,
-    ) -> RtResult<Value> {
+    ) -> RtResult<Option<Value>> {
         let message = Value::str(&param.name);
         let title = Value::str(title);
-        let source = param.in_list.as_deref().map(|e| Scope::parse(e, SettingMode::In));
-        let entity = is_entity(param);
-        let options: Option<Vec<Value>> =
-            if let Some(expr) = param.in_list.as_deref().filter(|_| source == Some(Scope::Unsupported)) {
-                let Value::List(list) = self.eval(frame, expr)? else { return Ok(Value::Null) };
-                let menu = Menu::new(self, client, mob);
-                Some(
-                    self.list_items_vec(&list)
-                        .into_iter()
-                        .filter(|value| value.as_ref().is_none_or(|id| menu.argument_type_matches(param, id)))
-                        .collect(),
-                )
-            } else if entity || source.is_some() {
-                let mut menu = Menu::new(self, client, mob);
-                let mut ids: Vec<_> = menu.world.union(&menu.screen).copied().collect();
-                ids.sort_by_key(|id| id.0);
-                Some(
-                    ids.into_iter()
-                        .filter(|&id| menu.visible(id) && menu.argument_matches(param, id))
-                        .map(Value::Ref)
-                        .collect(),
-                )
-            } else {
-                None
-            };
+        let options = self.collect_param_options(frame, param, client, mob)?;
         let default = param
             .default
             .as_ref()
             .map(|e| self.eval(frame, e))
             .transpose()?
             .map(|v| self.flat(&v).to_string());
-        // Backing out of a required argument drops the verb.
+        // Backing out of a verb prompt always cancels the verb.
         let cancelable = true;
         let Some(options) = options else {
-            let kind = match param.input_type {
-                Some(t) if t.contains(InputType::NUM) => "num",
-                Some(t) if t.contains(InputType::MESSAGE) => "message",
-                _ => "text",
+            let kind = if is_pure_num(param) {
+                "num"
+            } else if param.input_type.is_some_and(|t| t.contains(InputType::MESSAGE)) {
+                "message"
+            } else {
+                "text"
             };
-            return self.prompt(&Value::Ref(client), kind, &message, &title, &[], default, cancelable);
+            let Some(answer) =
+                self.prompt_optional(&Value::Ref(client), kind, &message, &title, &[], default, cancelable)?
+            else {
+                return Ok(None);
+            };
+            if is_num_and_text(param) {
+                if let Value::Text(ref text) = answer {
+                    if let Some(n) = parse_finite_num(&text.flat()) {
+                        return Ok(Some(Value::Num(n)));
+                    }
+                }
+            }
+            return Ok(Some(answer));
         };
         if options.is_empty() {
-            return Ok(Value::Null);
+            return Ok(Some(Value::Null));
         }
         for value in &options {
             self.gc_push_root(value.clone());
         }
         let labels: Vec<_> = options.iter().map(|v| self.flat(v).to_string()).collect();
-        let picked = self.prompt(&Value::Ref(client), "list", &message, &title, &labels, default, cancelable)?;
-        if matches!(picked, Value::Null) {
-            return Ok(Value::Null);
-        }
+        let Some(picked) =
+            self.prompt_optional(&Value::Ref(client), "list", &message, &title, &labels, default, cancelable)?
+        else {
+            return Ok(None);
+        };
         let label = self.flat(&picked);
-        Ok(options.into_iter().zip(labels).find(|(_, s)| s == label.as_ref()).map_or(Value::Null, |(v, _)| v))
+        Ok(options.into_iter().zip(labels).find(|(_, s)| s == label.as_ref()).map(|(v, _)| v))
     }
 }
 
@@ -547,10 +842,32 @@ pub(super) fn accepts_null(param: &Parameter) -> bool {
     param.default.is_some() || param.input_type.is_some_and(|t| t.contains(InputType::NULL))
 }
 
-/// Can the player be asked for this argument? There is no dialog for files.
+/// Can the player be asked for this argument? There is no dialog for files,
+/// icons, sounds, keys, passwords (masked input), or validated colors yet.
 pub(super) fn has_prompt(param: &Parameter) -> bool {
-    const TYPED: [InputType; 5] = [InputType::TEXT, InputType::NUM, InputType::MESSAGE, InputType::PASSWORD, InputType::COLOR];
+    const TYPED: [InputType; 3] = [InputType::TEXT, InputType::NUM, InputType::MESSAGE];
     param.in_list.is_some() || is_entity(param) || param.input_type.is_some_and(|t| TYPED.iter().any(|&k| t.contains(k)))
+}
+
+fn can_prompt(param: &Parameter, optional: bool) -> bool {
+    has_prompt(param) || (optional && param.input_type.is_none() && param.default.is_some())
+}
+
+pub(super) fn is_pure_num(param: &Parameter) -> bool {
+    param.input_type.is_some_and(|t| {
+        t.contains(InputType::NUM)
+            && !t.intersects(InputType::TEXT | InputType::MESSAGE | InputType::ANYTHING | InputType::COMMAND_TEXT)
+    })
+}
+
+fn is_num_and_text(param: &Parameter) -> bool {
+    param
+        .input_type
+        .is_some_and(|t| t.contains(InputType::NUM) && t.intersects(InputType::TEXT | InputType::MESSAGE))
+}
+
+fn parse_finite_num(raw: &str) -> Option<f32> {
+    raw.trim().parse::<f32>().ok().filter(|n| n.is_finite())
 }
 
 fn is_entity(param: &Parameter) -> bool {
@@ -560,6 +877,55 @@ fn is_entity(param: &Parameter) -> bool {
             .type_path
             .first()
             .is_some_and(|p| matches!(p.as_str(), "atom" | "mob" | "obj" | "area" | "turf"))
+}
+
+fn is_area_only(param: &Parameter) -> bool {
+    if param.var_type.type_path.first().is_some_and(|p| p == "area") {
+        return true;
+    }
+    param.input_type.is_some_and(|m| {
+        m.contains(InputType::AREA)
+            && !m.intersects(InputType::MOB | InputType::OBJ | InputType::TURF | InputType::ANYTHING)
+    })
+}
+
+fn param_may_match_area(param: &Parameter) -> bool {
+    let path_ok = match param.var_type.type_path.first().map(String::as_str) {
+        None | Some("atom") | Some("area") | Some("datum") => true,
+        _ => false,
+    };
+    let mask_ok = param
+        .input_type
+        .is_none_or(|m| m.contains(InputType::AREA) || m.contains(InputType::ANYTHING));
+    path_ok && mask_ok
+}
+
+fn parameter_scope(param: &Parameter) -> Option<Scope> {
+    if let Some(expr) = param.in_list.as_deref() {
+        let scope = Scope::parse(expr, SettingMode::In);
+        return (scope != Scope::Unsupported).then_some(scope);
+    }
+    if is_entity(param) {
+        return Some(if is_area_only(param) {
+            Scope::World
+        } else {
+            Scope::Nearby { distance: None, others: false, sight: true }
+        });
+    }
+    None
+}
+
+fn world_kinds_for_param(param: &Parameter) -> &'static [Kind] {
+    match param.var_type.type_path.first().map(String::as_str) {
+        Some("mob") => &[Kind::Mob],
+        Some("obj") => &[Kind::Obj],
+        Some("area") => &[Kind::Area],
+        Some("turf") => &[Kind::Turf],
+        Some("atom") if param.var_type.type_path.get(1).map(String::as_str) == Some("movable") => {
+            &[Kind::Mob, Kind::Obj, Kind::Movable]
+        }
+        _ => &[Kind::Mob, Kind::Obj, Kind::Area, Kind::Turf, Kind::Movable, Kind::Atom],
+    }
 }
 
 #[cfg(test)]

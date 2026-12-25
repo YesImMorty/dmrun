@@ -72,7 +72,12 @@ impl Vm {
         let user_handler = world_ty
             .and_then(|w| tree[w].procs.get("Error"))
             .is_some_and(|p| p.value.iter().any(|v| self.active_proc(v).code.is_some()));
-        if user_handler && !self.in_error_handler {
+        let in_error = self.in_error_handler
+            || world_ty.is_some_and(|w| {
+                (ty == w && name == "Error")
+                    || self.call_stack.iter().any(|&(t, n)| t == w && n == "Error")
+            });
+        if user_handler && !in_error {
             self.in_error_handler = true;
             let ex = self.make_exception(e);
             let world = Value::Ref(self.world);
@@ -257,6 +262,138 @@ mod tests {
                 own("later in the handler"), vec!["handler slept".into()], own("in the handler"), own("later in the handler"),
             ].concat();
             assert_eq!(log, expected, "vm={vm_enabled}");
+        }
+    }
+
+    #[test]
+    fn world_error_spawn_callee_does_not_reenter_but_helper_spawn_does() {
+        let src = r#"
+/var/mode = 0
+/var/err_count = 0
+
+/proc/trigger(msg)
+    CRASH(msg)
+
+/proc/helper_fail()
+    CRASH("in helper_fail")
+
+/proc/helper_spawn()
+    spawn(0)
+        CRASH("in helper_spawn")
+
+/world/Error(exception/e)
+    err_count++
+    world.log << "ERR#[err_count] mode=[mode] name=[istype(e) ? e.name : e]"
+    if(err_count >= 5)
+        return
+    if(mode == 1)
+        spawn(0)
+            helper_fail()
+    else if(mode == 2)
+        spawn(0)
+            sleep(1)
+            helper_fail()
+    else if(mode == 3)
+        helper_spawn()
+
+/world/New()
+    mode = 1
+    trigger("trigger 1")
+    sleep(3)
+    mode = 2
+    trigger("trigger 2")
+    sleep(3)
+    mode = 3
+    trigger("trigger 3")
+    sleep(5)
+"#;
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("world_error_spawn.dme");
+            std::fs::write(&dme, src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            vm.gc_verify_override = Some((1, true));
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+            for _ in 0..16 {
+                vm.tick_start = std::time::Instant::now();
+                vm.tick();
+            }
+            let log = vm.log_sink.take().unwrap().into_inner();
+            let summary: Vec<&str> = log
+                .iter()
+                .map(String::as_str)
+                .filter(|l| l.starts_with("ERR#") || l.starts_with("runtime error:"))
+                .collect();
+            assert_eq!(
+                summary,
+                [
+                    "ERR#1 mode=1 name=trigger 1",
+                    "runtime error: in helper_fail",
+                    "ERR#2 mode=2 name=trigger 2",
+                    "runtime error: in helper_fail",
+                    "ERR#3 mode=3 name=trigger 3",
+                    "ERR#4 mode=3 name=in helper_spawn",
+                    "ERR#5 mode=3 name=in helper_spawn",
+                ],
+                "vm={vm_enabled}, full log={log:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn thrown_exception_stays_rooted_across_gc_in_world_error() {
+        let src = r#"
+/var/thrown_ref
+/datum/junk
+/world/Error(exception/e)
+    world.log << "handler [istype(e) ? e.name : e]"
+    e = null
+    for(var/i in 1 to 16)
+        var/datum/junk/J = new
+        J = null
+    world.log << "after_gc:[!isnull(locate(thrown_ref))]"
+/proc/throw_direct()
+    var/exception/ex = new /exception("fresh_direct")
+    thrown_ref = "\ref[ex]"
+    throw ex
+/proc/throw_spawn()
+    spawn(0)
+        var/exception/ex = new /exception("fresh_spawn")
+        thrown_ref = "\ref[ex]"
+        throw ex
+/world/New()
+    throw_direct()
+    throw_spawn()
+    sleep(2)
+"#;
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("thrown_gc.dme");
+            std::fs::write(&dme, src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            vm.gc_verify_override = Some((1, true));
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+            for _ in 0..5 {
+                vm.tick_start = std::time::Instant::now();
+                vm.tick();
+            }
+            let log = vm.log_sink.take().unwrap().into_inner();
+            assert_eq!(
+                log,
+                [
+                    "handler fresh_direct",
+                    "after_gc:1",
+                    "handler fresh_spawn",
+                    "after_gc:1",
+                ],
+                "vm={vm_enabled}: {log:?}"
+            );
         }
     }
 }

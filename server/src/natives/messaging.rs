@@ -628,7 +628,7 @@ impl Vm {
                     }
                 }
                 let shown = match (&panel, self.stat_client()) {
-                    (Some(p), Some(client)) => Value::bool(self.open_stat_panel(client) == *p),
+                    (Some(p), Some(client)) => Value::bool(self.is_open_stat_panel(client, p)),
                     _ => Value::bool(true),
                 };
                 if let Some(p) = panel {

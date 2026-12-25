@@ -1436,7 +1436,19 @@ impl Vm {
                     Op::WritePlace => {
                         let extra = lease.get();
                         let place = extra.places.pop().unwrap();
-                        vtry!(self.write(f, &place, stack.last().unwrap().clone()));
+                        let is_del_direct = pc + 1 < code_len
+                            && matches!(unsafe { *code_ptr.add(pc) }, Op::Pop)
+                            && matches!(unsafe { *code_ptr.add(pc + 1) }, Op::Del)
+                            && op_pc > 0
+                            && !matches!(
+                                unsafe { *code_ptr.add(op_pc - 1) },
+                                Op::PlaceIndex | Op::VarsPlace | Op::SrcVarsPlace
+                            );
+                        if is_del_direct {
+                            vtry!(self.clear_del_place(f, &place));
+                        } else {
+                            vtry!(self.write(f, &place, stack.last().unwrap().clone()));
+                        }
                     }
                     Op::IncrPlace(delta) => {
                         let extra = lease.get();
@@ -2858,6 +2870,7 @@ impl Vm {
                     }
                     Op::DelSrc => {
                         let v = stack.pop().unwrap();
+                        vtry!(self.check_del_operand(&v));
                         if let Value::Ref(id) = self.live(v) {
                             let usr = f.usr.clone();
                             vtry!(self.delete_with_usr(id, usr));

@@ -1078,17 +1078,18 @@ impl Vm {
     /// instead of suspending `resize_world` mid-cut, and any uncaught error (including
     /// `MAX_DEPTH`) is reported without aborting the remaining tiles.
     pub(crate) fn run_shrink_del_task(&mut self, id: ObjId) {
-        // An error inside the caller's `try` ends Del() silently
-        let try_depth = self.try_depth;
-        let res = self.run_task(move |vm| {
-            vm.try_depth = try_depth;
-            vm.call_proc(Value::Ref(id), "Del", Vec::new(), Value::Null)
+        let res = self.outside_try(|vm| {
+            vm.run_task(move |vm| vm.call_proc(Value::Ref(id), "Del", Vec::new(), Value::Null))
         });
-        if let Some(Err(e)) = res.filter(|_| try_depth == 0) {
-            if let Some(ty) = self.obj(id).map(|o| o.ty) {
-                self.runtime_error(&e, ty, "Del", &Value::Ref(id), &Value::Null);
-            } else {
-                self.report(&e);
+        if let Some(Err(e)) = res {
+            if !e.reported {
+                if let Some(ty) = self.obj(id).map(|o| o.ty) {
+                    self.outside_try(|vm| {
+                        vm.runtime_error(&e, ty, "Del", &Value::Ref(id), &Value::Null);
+                    });
+                } else {
+                    self.report(&e);
+                }
             }
         }
     }

@@ -391,6 +391,7 @@ impl Vm {
     pub(crate) fn detach_client(&mut self, client: ObjId) {
         let mob = self.client_mob(client).filter(|&m| self.mob_client(m) == Some(client));
         let Some(connection) = self.clients.remove(&client) else { return };
+        self.cancel_client_prompts(client);
         self.ext.rsc_cache.lock().unwrap().remove(&connection.cache_scope);
         connection.out.close_with_reason("dm_delete_client");
         if let Some(m) = mob {

@@ -1,7 +1,7 @@
 use serde_json::json;
 use crate::interp::*;
 use crate::value::*;
-use super::context_menu::{accepts_null, has_prompt};
+use super::context_menu::{accepts_null, has_prompt, is_pure_num};
 
 impl Vm {
     fn resolve_native_ref(&self, client: ObjId, mob: ObjId, spec: &serde_json::Value) -> Option<(Option<ObjId>, Value, Option<String>)> {
@@ -574,7 +574,7 @@ impl Vm {
         }
         let Some(mob) = self.client_mob(client) else { return };
         let usr = Value::Ref(mob);
-        let mut ask = false;
+        let mut resolve_cmd: Option<(Vec<String>, bool)> = None;
         // (target, owner, proc, args): the call runs as its own task.
         let call: (Value, Option<dm::objtree::NodeIndex>, String, Vec<(Option<String>, Value)>) = match msg["t"].as_str() {
             Some("move") => {
@@ -740,7 +740,7 @@ impl Vm {
                         );
                     }
                 }
-                let params = &self.active_proc(self.ty(owner).procs[verb.as_str()].value.last().unwrap()).parameters;
+                let Some(params) = self.verb_parameters(owner, &verb) else { return; };
                 // Words of the command line; "quoted text" is one word.
                 let mut words: Vec<String> = Vec::new();
                 let mut rest = text_arg.trim();
@@ -755,36 +755,37 @@ impl Vm {
                         rest = rest[end..].trim_start();
                     }
                 }
-                let given = match params.len() {
-                    1 if !params[0].input_type.is_some_and(|t| t.contains(dm::ast::InputType::NUM)) => usize::from(!text_arg.trim().is_empty()),
-                    n => words.len().min(n),
-                };
-                let missing = &params[given..];
-                ask = missing.iter().any(|p| !accepts_null(p) && has_prompt(p));
-                let mut args: Vec<(Option<String>, Value)> = match params.len() {
+                let args: Vec<(Option<String>, Value)> = if params.is_empty() {
                     // No declared parameters: the words still arrive in `args`
                     // (tg's structured verbs read them from there). Unquoted
                     // text is one argument.
-                    0 if text_arg.trim().is_empty() => Vec::new(),
-                    0 if !text_arg.trim_start().starts_with('"') => vec![(None, Value::str(text_arg.trim()))],
-                    0 => words.iter().map(|w| (None, Value::str(w))).collect(),
-                    _ if given == 0 && (ask || missing.iter().all(accepts_null)) => Vec::new(),
-                    // One text parameter takes the whole line.
-                    1 if !params[0].input_type.is_some_and(|t| t.contains(dm::ast::InputType::NUM)) => {
-                        vec![(None, Value::str(text_arg.trim().trim_matches('"')))]
+                    if text_arg.trim().is_empty() {
+                        Vec::new()
+                    } else if !text_arg.trim_start().starts_with('"') {
+                        vec![(None, Value::str(text_arg.trim()))]
+                    } else {
+                        words.iter().map(|w| (None, Value::str(w))).collect()
                     }
-                    _ => params
-                        .iter()
-                        .zip(words.iter())
-                        .map(|(p, w)| {
-                            let num = p.input_type.is_some_and(|t| t.contains(dm::ast::InputType::NUM));
-                            (None, if num { w.parse::<f32>().map(Value::Num).unwrap_or(Value::Null) } else { Value::str(w) })
-                        })
-                        .collect(),
+                } else {
+                    let raw_args: Vec<String> = match params.len() {
+                        // One non-pure-numeric parameter takes the whole line.
+                        1 if !is_pure_num(&params[0]) => {
+                            if text_arg.trim().is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![text_arg.trim().trim_matches('"').to_string()]
+                            }
+                        }
+                        n => words.into_iter().take(n).collect(),
+                    };
+                    let missing = &params[raw_args.len()..];
+                    let needs_prompt = missing.iter().any(|p| !accepts_null(p) && has_prompt(p));
+                    if needs_prompt && self.client_pending_prompts(client) > 0 {
+                        return;
+                    }
+                    resolve_cmd = Some((raw_args, needs_prompt));
+                    Vec::new()
                 };
-                if missing.iter().all(accepts_null) {
-                    args.extend(missing.iter().map(|_| (None, Value::Null)));
-                }
                 (target, Some(owner), verb, args)
             }
             Some(kind @ ("native_click" | "native_dblclick" | "native_mouse_down" | "native_mouse_up")) => {
@@ -1238,10 +1239,13 @@ impl Vm {
         };
         let (target, owner, proc_name, mut args) = call;
         self.top_level(move |vm| {
-            let _roots = ask.then(|| crate::gc::TemporaryRoots::new(vm));
-            if let (true, Some(holder), Some(owner)) = (ask, target.as_ref(), owner) {
-                let given = args.into_iter().map(|(_, v)| v).collect();
-                let Some(filled) = vm.ask_command_arguments(client, mob, holder, owner, &proc_name, given)? else {
+            let _roots = resolve_cmd.is_some().then(|| crate::gc::TemporaryRoots::new(vm));
+            if let (Some((raw_args, needs_prompt)), Some(holder), Some(owner)) =
+                (resolve_cmd, target.as_ref(), owner)
+            {
+                let Some(filled) =
+                    vm.resolve_command_arguments(client, mob, holder, owner, &proc_name, raw_args, needs_prompt)?
+                else {
                     return Ok(Value::Null);
                 };
                 args = filled.into_iter().map(|v| (None, v)).collect();
@@ -2230,7 +2234,9 @@ world/maxz = 1
         answer(&mut vm, "7");
         assert_eq!(read(&mut vm, item, "used"), 22.);
         invoke(&mut vm, item, "choose_amount");
-        vm.set_var(&Value::Ref(item), "verbs", Value::list(vec![])).unwrap();
+        if let Value::List(v) = vm.get_var(&Value::Ref(item), "verbs").unwrap() {
+            vm.set_list_len(&v, Value::Num(0.0)).unwrap();
+        }
         answer(&mut vm, "11"); // The verb was removed while the prompt was open.
         invoke(&mut vm, item, "in_pack");
         assert_eq!(read(&mut vm, item, "used"), 22.);
@@ -2392,12 +2398,473 @@ world/maxz = 1
         check("upload", &[], Some(""));
 
         vm.handle_input(client, r#"{"t":"command","text":"say"}"#);
-        vm.set_var(&Value::Ref(mob), "verbs", Value::list(vec![])).unwrap();
+        if let Value::List(v) = vm.get_var(&Value::Ref(mob), "verbs").unwrap() {
+            vm.set_list_len(&v, Value::Num(0.0)).unwrap();
+        }
         let id = vm.prompt_seq;
         vm.handle_input(client, &json!({"t": "prompt_reply", "id": id, "value": "late"}).to_string());
         vm.tick();
         vm.tick();
         assert_eq!(result(&mut vm), None);
+    }
+
+    #[test]
+    fn verb_prompts_cap_concurrency_and_evict_immediately_on_detach() {
+        let mut vm = test_vm(r#"
+/world
+    maxx = 5
+    maxy = 5
+    maxz = 1
+    mob = /mob/player
+/obj/button
+    icon = 'btn.dmi'
+    var/hits = 0
+    verb/ask_num(n as num)
+        set src in view()
+        hits += n
+/mob/player
+    icon = 'mob.dmi'
+    var/said = ""
+    Login()
+        loc = locate(2, 2, 1)
+    verb/say(msg as text)
+        said = msg
+"#);
+        vm.gc_verify_override = Some((1, true));
+        let (tx1, _rx1) = std::sync::mpsc::channel();
+        let alice = vm.connect(
+            &Login { key: "Alice".into(), locale: "en".into(), token: String::new(), cid: String::new(), address: "127.0.0.1".into(), view_delta: false },
+            crate::net::WsOut::from_channel(tx1),
+        );
+        let (tx2, _rx2) = std::sync::mpsc::channel();
+        let bob = vm.connect(
+            &Login { key: "Bob".into(), locale: "en".into(), token: String::new(), cid: String::new(), address: "127.0.0.1".into(), view_delta: false },
+            crate::net::WsOut::from_channel(tx2),
+        );
+        let btn = vm.instantiate(vm.find_type("/obj/button").unwrap()).unwrap();
+        vm.relocate(btn, vm.grid.get(&(3, 2, 1)).copied());
+        vm.send_views();
+
+        // Spamming 20 bare `say` commands creates at most 1 pending prompt and 1 coroutine.
+        for _ in 0..20 {
+            vm.handle_input(alice, r#"{"t":"command","text":"say"}"#);
+        }
+        assert_eq!(vm.client_pending_prompts(alice), 1);
+        assert_eq!(vm.prompts.len(), 1);
+        assert_eq!(vm.tasks.len(), 1);
+
+        // Context-menu prompt spam from the same client is also rejected while a prompt is open.
+        for _ in 0..5 {
+            vm.handle_input(alice, &json!({"t": "invoke_obj_verb", "id": btn.0, "proc": "ask_num"}).to_string());
+        }
+        assert_eq!(vm.client_pending_prompts(alice), 1);
+        assert_eq!(vm.tasks.len(), 1);
+
+        // A second client can still open its own prompt independently.
+        vm.handle_input(bob, r#"{"t":"command","text":"say"}"#);
+        assert_eq!(vm.client_pending_prompts(bob), 1);
+        assert_eq!(vm.prompts.len(), 2);
+
+        // Detaching Alice immediately evicts Alice's pending prompt without disturbing Bob's.
+        vm.detach_client(alice);
+        assert_eq!(vm.client_pending_prompts(alice), 0);
+        assert_eq!(vm.client_pending_prompts(bob), 1);
+        assert_eq!(vm.prompts.len(), 1);
+
+        // Answering Bob's prompt still completes normally, and ticking cleans up Alice's exited task.
+        let bob_prompt_id = *vm.prompts.keys().next().unwrap();
+        vm.handle_input(bob, &json!({"t": "prompt_reply", "id": bob_prompt_id, "value": "hi"}).to_string());
+        vm.tick();
+        vm.tick();
+        assert!(vm.prompts.is_empty());
+        assert!(vm.tasks.is_empty());
+        let bob_mob = vm.client_mob(bob).unwrap();
+        let bob_said = vm.get_var(&Value::Ref(bob_mob), "said").unwrap();
+        assert_eq!(vm.flat(&bob_said).as_ref(), "hi");
+    }
+
+    #[test]
+    fn verb_prompts_support_non_viewport_scopes_inventory_world_range_and_area() {
+        let mut vm = test_vm(r#"
+/world
+    maxx = 20
+    maxy = 20
+    maxz = 1
+    view = 2
+    mob = /mob/player
+/area/bridge
+    name = "Bridge"
+/turf/wall
+    icon = 'wall.dmi'
+    opacity = 1
+/obj/card
+    icon = 'card.dmi'
+    name = "Keycard"
+/obj/hidden_box
+    icon = 'box.dmi'
+    name = "HiddenBox"
+/obj/floor_item
+    icon = 'item.dmi'
+    name = "Wrench"
+/mob/npc
+    icon = 'mob.dmi'
+    name = "RemoteMob"
+/mob/player
+    icon = 'mob.dmi'
+    var/picked = null
+    Login()
+        loc = locate(3, 3, 1)
+    verb/drop_inv(obj/O in usr)
+        picked = O
+    verb/from_loc(obj/O in usr.loc.contents)
+        picked = O
+    verb/goto_mob(mob/M in world)
+        picked = M
+    verb/sense_range(obj/O in range(3))
+        picked = O
+    verb/sense_view(obj/O in view(3))
+        picked = O
+    verb/goto_area(A as area)
+        picked = A
+"#);
+        vm.gc_verify_override = Some((1, true));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = vm.connect(
+            &Login { key: "Tester".into(), locale: "en".into(), token: String::new(), cid: String::new(), address: "127.0.0.1".into(), view_delta: false },
+            crate::net::WsOut::from_channel(tx),
+        );
+        let mob = vm.client_mob(client).unwrap();
+
+        // Non-HUD inventory item inside mob.contents (NOT in client.screen).
+        let card = vm.instantiate(vm.find_type("/obj/card").unwrap()).unwrap();
+        vm.relocate(card, Some(mob));
+
+        // Item on mob.loc (same turf).
+        let mob_turf = *vm.grid.get(&(3, 3, 1)).unwrap();
+        let wrench = vm.instantiate(vm.find_type("/obj/floor_item").unwrap()).unwrap();
+        vm.relocate(wrench, Some(mob_turf));
+
+        // Opaque wall at (4, 3, 1) blocking LOS to HiddenBox at (5, 3, 1).
+        let wall = vm.instantiate(vm.find_type("/turf/wall").unwrap()).unwrap();
+        vm.grid.insert((4, 3, 1), wall);
+        vm.obj_mut(wall).unwrap().xyz = (4, 3, 1);
+        let behind_turf = *vm.grid.get(&(5, 3, 1)).unwrap();
+        let hidden_box = vm.instantiate(vm.find_type("/obj/hidden_box").unwrap()).unwrap();
+        vm.relocate(hidden_box, Some(behind_turf));
+
+        // Off-screen mob at (19, 19, 1), far outside view = 2.
+        let far_turf = *vm.grid.get(&(19, 19, 1)).unwrap();
+        let remote_mob = vm.instantiate(vm.find_type("/mob/npc").unwrap()).unwrap();
+        vm.relocate(remote_mob, Some(far_turf));
+
+        // Area in world_by_kind[Kind::Area].
+        let bridge = vm.instantiate(vm.find_type("/area/bridge").unwrap()).unwrap();
+
+        vm.send_views();
+        rx.try_iter().for_each(drop);
+
+        let take_picked = |vm: &mut Vm| -> Option<ObjId> {
+            let v = vm.get_var(&Value::Ref(mob), "picked").unwrap();
+            vm.set_var(&Value::Ref(mob), "picked", Value::Null).unwrap();
+            v.as_ref()
+        };
+        let prompt_and_pick = |vm: &mut Vm, cmd: &str, answer: &str| -> Option<ObjId> {
+            rx.try_iter().for_each(drop);
+            vm.handle_input(client, &json!({"t": "command", "text": cmd}).to_string());
+            let id = vm.prompt_seq;
+            assert!(vm.prompts.contains_key(&id), "{cmd} did not open a prompt");
+            vm.handle_input(client, &json!({"t": "prompt_reply", "id": id, "value": answer}).to_string());
+            vm.tick();
+            vm.tick();
+            assert!(vm.prompts.is_empty(), "{cmd} left a pending prompt");
+            take_picked(vm)
+        };
+
+        // 1. `in usr` (non-HUD inventory item): both prompted and supplied work.
+        assert_eq!(prompt_and_pick(&mut vm, "drop_inv", "Keycard"), Some(card));
+        vm.handle_input(client, r#"{"t":"command","text":"drop_inv Keycard"}"#);
+        assert_eq!(take_picked(&mut vm), Some(card));
+
+        // Re-validation rejects an inventory item dropped while the prompt is open.
+        vm.handle_input(client, r#"{"t":"command","text":"drop_inv"}"#);
+        let id = vm.prompt_seq;
+        vm.relocate(card, Some(mob_turf));
+        vm.handle_input(client, &json!({"t": "prompt_reply", "id": id, "value": "Keycard"}).to_string());
+        vm.tick();
+        vm.tick();
+        assert_eq!(take_picked(&mut vm), None);
+
+        // 2. `in usr.loc.contents`: picks item on mob's turf.
+        assert_eq!(prompt_and_pick(&mut vm, "from_loc", "Wrench"), Some(wrench));
+
+        // 3. `in world`: off-screen mob works both prompted and supplied.
+        assert_eq!(prompt_and_pick(&mut vm, "goto_mob", "RemoteMob"), Some(remote_mob));
+        vm.handle_input(client, r#"{"t":"command","text":"goto_mob RemoteMob"}"#);
+        assert_eq!(take_picked(&mut vm), Some(remote_mob));
+
+        // 4. `in range(3)` sees behind opaque wall; `in view(3)` still blocks it.
+        assert_eq!(prompt_and_pick(&mut vm, "sense_range", "HiddenBox"), Some(hidden_box));
+        vm.handle_input(client, r#"{"t":"command","text":"sense_range HiddenBox"}"#);
+        assert_eq!(take_picked(&mut vm), Some(hidden_box));
+        vm.handle_input(client, r#"{"t":"command","text":"sense_view HiddenBox"}"#);
+        assert_eq!(take_picked(&mut vm), None);
+
+        // 5. `as area` (without explicit `in`) enumerates world areas.
+        assert_eq!(prompt_and_pick(&mut vm, "goto_area", "Bridge"), Some(bridge));
+        vm.handle_input(client, r#"{"t":"command","text":"goto_area Bridge"}"#);
+        assert_eq!(take_picked(&mut vm), Some(bridge));
+    }
+
+    #[test]
+    fn command_arguments_validate_entities_numbers_and_compound_num_text() {
+        let mut vm = test_vm(r#"
+/world
+    maxx = 5
+    maxy = 5
+    maxz = 1
+    mob = /mob/player
+/mob/npc
+    icon = 'mob.dmi'
+    name = "Bob"
+/mob/player
+    icon = 'mob.dmi'
+    var/result = null
+    Login()
+        loc = locate(2, 2, 1)
+    verb/give(mob/M in view(), amount as num)
+        result = "[istype(M, /mob) ? "mob" : "other"]:[M]:[isnum(amount) ? "n" : "s"]:[amount]"
+    verb/v_num(n as num)
+        result = "n:[n]"
+    verb/v_numtext(a as num|text)
+        result = "[isnum(a) ? "num" : "txt"]:[a]"
+    verb/pick_one(x in list("one", "two"))
+        result = "pick:[x]"
+"#);
+        vm.gc_verify_override = Some((1, true));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = vm.connect(
+            &Login { key: "Tester".into(), locale: "en".into(), token: String::new(), cid: String::new(), address: "127.0.0.1".into(), view_delta: false },
+            crate::net::WsOut::from_channel(tx),
+        );
+        let mob = vm.client_mob(client).unwrap();
+        let bob = vm.instantiate(vm.find_type("/mob/npc").unwrap()).unwrap();
+        vm.relocate(bob, vm.grid.get(&(3, 2, 1)).copied());
+        vm.send_views();
+        rx.try_iter().for_each(drop);
+
+        let take_result = |vm: &mut Vm| -> Option<String> {
+            let v = vm.get_var(&Value::Ref(mob), "result").unwrap();
+            vm.set_var(&Value::Ref(mob), "result", Value::Null).unwrap();
+            (!matches!(v, Value::Null)).then(|| vm.flat(&v).to_string())
+        };
+
+        // `give Bob 5` & case-insensitive `give bob 5` resolve Bob to a /mob ref.
+        vm.handle_input(client, r#"{"t":"command","text":"give Bob 5"}"#);
+        assert_eq!(take_result(&mut vm).as_deref(), Some("mob:Bob:n:5"));
+        vm.handle_input(client, r#"{"t":"command","text":"give bob 9"}"#);
+        assert_eq!(take_result(&mut vm).as_deref(), Some("mob:Bob:n:9"));
+
+        // `give Bob` resolves Bob and prompts only for `amount`.
+        vm.handle_input(client, r#"{"t":"command","text":"give Bob"}"#);
+        let id = vm.prompt_seq;
+        assert!(vm.prompts.contains_key(&id));
+        vm.handle_input(client, &json!({"t": "prompt_reply", "id": id, "value": "3"}).to_string());
+        vm.tick();
+        vm.tick();
+        assert_eq!(take_result(&mut vm).as_deref(), Some("mob:Bob:n:3"));
+
+        // Unknown entity `Nobody` is rejected immediately without passing raw text or prompting.
+        vm.handle_input(client, r#"{"t":"command","text":"give Nobody 5"}"#);
+        assert_eq!(take_result(&mut vm), None);
+        vm.handle_input(client, r#"{"t":"command","text":"give Nobody"}"#);
+        assert!(vm.prompts.is_empty());
+        assert_eq!(take_result(&mut vm), None);
+
+        // `in list(...)` supplied args are validated against list membership.
+        vm.handle_input(client, r#"{"t":"command","text":"pick_one two"}"#);
+        assert_eq!(take_result(&mut vm).as_deref(), Some("pick:two"));
+        vm.handle_input(client, r#"{"t":"command","text":"pick_one bogus"}"#);
+        assert_eq!(take_result(&mut vm), None);
+
+        // Required `as num` rejects non-numeric text instead of calling with null.
+        vm.handle_input(client, r#"{"t":"command","text":"v_num abc"}"#);
+        assert_eq!(take_result(&mut vm), None);
+        vm.handle_input(client, r#"{"t":"command","text":"v_num NaN"}"#);
+        assert_eq!(take_result(&mut vm), None);
+        vm.handle_input(client, r#"{"t":"command","text":"v_num 42"}"#);
+        assert_eq!(take_result(&mut vm).as_deref(), Some("n:42"));
+
+        // Compound `as num|text` accepts both text and numbers (supplied & prompted).
+        vm.handle_input(client, r#"{"t":"command","text":"v_numtext hello world"}"#);
+        assert_eq!(take_result(&mut vm).as_deref(), Some("txt:hello world"));
+        vm.handle_input(client, r#"{"t":"command","text":"v_numtext 7"}"#);
+        assert_eq!(take_result(&mut vm).as_deref(), Some("num:7"));
+
+        for (reply, want) in [("hello", "txt:hello"), ("7", "num:7")] {
+            rx.try_iter().for_each(drop);
+            vm.handle_input(client, r#"{"t":"command","text":"v_numtext"}"#);
+            let prompt_msg = rx
+                .try_iter()
+                .filter_map(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .find(|m| m["t"] == "prompt")
+                .expect("v_numtext should send prompt");
+            assert_eq!(prompt_msg["kind"], "text");
+            let id = prompt_msg["id"].as_u64().unwrap();
+            vm.handle_input(client, &json!({"t": "prompt_reply", "id": id, "value": reply}).to_string());
+            vm.tick();
+            vm.tick();
+            assert_eq!(take_result(&mut vm).as_deref(), Some(want));
+        }
+    }
+
+    #[test]
+    fn verb_prompts_skip_unpromptable_types_abort_on_cancel_and_evaluate_defaults_for_in_list() {
+        let mut vm = test_vm(r#"
+/world
+    maxx = 5
+    maxy = 5
+    maxz = 1
+    mob = /mob/player
+/obj/panel
+    icon = 'panel.dmi'
+    var/last_text = null
+    var/calls = 0
+    verb/rename(t = "dflt" as text)
+        set src in view()
+        calls++
+        last_text = t
+    verb/choose_opt(x as null|text in list(null, "alpha"))
+        set src in view()
+        calls++
+        last_text = isnull(x) ? "explicit_null" : x
+    verb/lock_code(p as password)
+        set src in view()
+        calls++
+        last_text = p
+/mob/player
+    icon = 'mob.dmi'
+    var/result = null
+    Login()
+        loc = locate(2, 2, 1)
+    proc/choices(color)
+        if(color == "red")
+            return list("ruby", "apple")
+        return list("other")
+    verb/upload_and_say(f as file, msg as text)
+        result = "[f]|[msg]"
+    verb/secret(p as password)
+        result = "pw:[p]"
+    verb/paint(c as color)
+        result = "col:[c]"
+    verb/combo(a = "red" as text, b in choices(a))
+        result = "[a]:[b]"
+"#);
+        vm.gc_verify_override = Some((1, true));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = vm.connect(
+            &Login { key: "Tester".into(), locale: "en".into(), token: String::new(), cid: String::new(), address: "127.0.0.1".into(), view_delta: false },
+            crate::net::WsOut::from_channel(tx),
+        );
+        let mob = vm.client_mob(client).unwrap();
+        let panel = vm.instantiate(vm.find_type("/obj/panel").unwrap()).unwrap();
+        vm.relocate(panel, vm.grid.get(&(3, 2, 1)).copied());
+        vm.send_views();
+        rx.try_iter().for_each(drop);
+
+        let take_result = |vm: &mut Vm| -> Option<String> {
+            let v = vm.get_var(&Value::Ref(mob), "result").unwrap();
+            vm.set_var(&Value::Ref(mob), "result", Value::Null).unwrap();
+            (!matches!(v, Value::Null)).then(|| vm.flat(&v).to_string())
+        };
+
+        // MEDIUM-1: `upload_and_say(f as file, msg as text)` skips prompting `f` and asks only `msg`.
+        vm.handle_input(client, r#"{"t":"command","text":"upload_and_say"}"#);
+        let prompt_msg = rx
+            .try_iter()
+            .filter_map(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .find(|m| m["t"] == "prompt")
+            .expect("upload_and_say should prompt for msg");
+        assert_eq!(prompt_msg["message"], "msg");
+        let id = prompt_msg["id"].as_u64().unwrap();
+        vm.handle_input(client, &json!({"t": "prompt_reply", "id": id, "value": "hello"}).to_string());
+        vm.tick();
+        vm.tick();
+        assert!(vm.prompts.is_empty());
+        assert_eq!(take_result(&mut vm).as_deref(), Some("|hello"));
+
+        // MEDIUM-2: `as password` and `as color` NEVER open a cleartext/unvalidated prompt.
+        for cmd in ["secret", "paint"] {
+            rx.try_iter().for_each(drop);
+            vm.handle_input(client, &json!({"t": "command", "text": cmd}).to_string());
+            assert!(vm.prompts.is_empty(), "{cmd} must not open a prompt");
+            let prompted = rx
+                .try_iter()
+                .filter_map(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .any(|m| m["t"] == "prompt");
+            assert!(!prompted, "{cmd} must not send a prompt packet");
+            let _ = take_result(&mut vm);
+        }
+
+        // Context-menu `as password` also never opens a cleartext prompt.
+        rx.try_iter().for_each(drop);
+        vm.handle_input(client, &json!({"t": "invoke_obj_verb", "id": panel.0, "proc": "lock_code"}).to_string());
+        assert!(vm.prompts.is_empty());
+        assert!(!rx
+            .try_iter()
+            .filter_map(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .any(|m| m["t"] == "prompt"));
+        vm.set_var(&Value::Ref(panel), "calls", Value::Num(0.0)).unwrap();
+
+        // MEDIUM-3a: Clicking Cancel on a defaulted context-menu param aborts instead of using default.
+        vm.handle_input(client, &json!({"t": "invoke_obj_verb", "id": panel.0, "proc": "rename"}).to_string());
+        let id = vm.prompt_seq;
+        assert!(vm.prompts.contains_key(&id));
+        vm.handle_input(client, &json!({"t": "prompt_reply", "id": id, "value": null}).to_string());
+        vm.tick();
+        vm.tick();
+        assert_eq!(vm.get_var(&Value::Ref(panel), "calls").unwrap().as_num(), Some(0.0));
+
+        // Submitting a value still runs the context-menu verb.
+        vm.handle_input(client, &json!({"t": "invoke_obj_verb", "id": panel.0, "proc": "rename"}).to_string());
+        let id = vm.prompt_seq;
+        vm.handle_input(client, &json!({"t": "prompt_reply", "id": id, "value": "custom"}).to_string());
+        vm.tick();
+        vm.tick();
+        assert_eq!(vm.get_var(&Value::Ref(panel), "calls").unwrap().as_num(), Some(1.0));
+        let last_text = vm.get_var(&Value::Ref(panel), "last_text").unwrap();
+        assert_eq!(vm.flat(&last_text).as_ref(), "custom");
+
+        // Explicit `null` selection in a list is distinct from Cancel.
+        vm.handle_input(client, &json!({"t": "invoke_obj_verb", "id": panel.0, "proc": "choose_opt"}).to_string());
+        let id = vm.prompt_seq;
+        vm.handle_input(client, &json!({"t": "prompt_reply", "id": id, "value": null}).to_string());
+        vm.tick();
+        vm.tick();
+        assert_eq!(vm.get_var(&Value::Ref(panel), "calls").unwrap().as_num(), Some(1.0));
+
+        vm.handle_input(client, &json!({"t": "invoke_obj_verb", "id": panel.0, "proc": "choose_opt"}).to_string());
+        let id = vm.prompt_seq;
+        vm.handle_input(client, &json!({"t": "prompt_reply", "id": id, "value": ""}).to_string());
+        vm.tick();
+        vm.tick();
+        assert_eq!(vm.get_var(&Value::Ref(panel), "calls").unwrap().as_num(), Some(2.0));
+        let last_text = vm.get_var(&Value::Ref(panel), "last_text").unwrap();
+        assert_eq!(vm.flat(&last_text).as_ref(), "explicit_null");
+
+        // MEDIUM-3b: `verb/combo(a = "red" as text, b in choices(a))` sees `a == "red"` when skipped.
+        rx.try_iter().for_each(drop);
+        vm.handle_input(client, r#"{"t":"command","text":"combo"}"#);
+        let prompt_msg = rx
+            .try_iter()
+            .filter_map(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .find(|m| m["t"] == "prompt")
+            .expect("combo should prompt for b");
+        assert_eq!(prompt_msg["choices"], json!(["ruby", "apple"]));
+        let id = prompt_msg["id"].as_u64().unwrap();
+        vm.handle_input(client, &json!({"t": "prompt_reply", "id": id, "value": "ruby"}).to_string());
+        vm.tick();
+        vm.tick();
+        assert_eq!(take_result(&mut vm).as_deref(), Some("red:ruby"));
     }
 
     #[test]

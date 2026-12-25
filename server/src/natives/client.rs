@@ -4,10 +4,21 @@ use serde_json::{Map, Value as Json};
 use super::util::arg;
 use super::state::Flick;
 
+pub(crate) const MAX_CLIENT_PROMPTS: usize = 8;
+
 impl Vm {
-    /// alert()/input(): ask the target's client and suspend this task until it
-    /// answers (BYOND semantics). Returns null if the player is gone.
-    pub fn prompt(
+    pub(crate) fn client_pending_prompts(&self, client: ObjId) -> usize {
+        self.prompts.values().filter(|prompt| prompt.client == client).count()
+    }
+
+    pub(crate) fn cancel_client_prompts(&mut self, client: ObjId) {
+        self.prompts.retain(|_, prompt| prompt.client != client);
+    }
+
+    /// Ask the target's client and suspend this task until it answers.
+    /// Returns `Ok(None)` on cancellation, disconnect, eviction, or cap exhaustion,
+    /// distinguishing an explicit cancel from a submitted `Value::Null`.
+    pub(crate) fn prompt_optional(
         &mut self,
         target: &Value,
         kind: &str,
@@ -16,15 +27,18 @@ impl Vm {
         choices: &[String],
         default: Option<String>,
         cancelable: bool,
-    ) -> RtResult<Value> {
+    ) -> RtResult<Option<Value>> {
         let mut clients = Vec::new();
         self.collect_recipients(target, &mut clients, 0);
-        let Some(client) = clients.first().copied() else { return Ok(Value::Null) };
+        let Some(client) = clients.first().copied() else { return Ok(None) };
+        if self.client_pending_prompts(client) >= MAX_CLIENT_PROMPTS {
+            return Ok(None);
+        }
         let native = self.clients.get(&client).is_some_and(|conn| conn.native.is_some());
         if kind == "list" && native
             && (choices.is_empty() || choices.len() > u16::MAX as usize || choices.iter().any(|choice| choice.contains('\0'))
                 || choices.iter().map(|choice| choice.len() + 1).sum::<usize>() > (16 << 20) - 3) {
-            return Ok(Value::Null);
+            return Ok(None);
         }
         self.prompt_seq += 1;
         let id = self.prompt_seq;
@@ -41,21 +55,49 @@ impl Vm {
         loop {
             if !self.clients.contains_key(&client) {
                 self.prompts.remove(&id);
-                return Ok(Value::Null);
+                return Ok(None);
             }
-            if let Some(answer) = self.prompts.get_mut(&id).and_then(|prompt| prompt.answer.take()) {
+            let Some(prompt) = self.prompts.get_mut(&id) else {
+                return Ok(None);
+            };
+            if let Some(answer) = prompt.answer.take() {
                 self.prompts.remove(&id);
-                return Ok(match (kind, answer) {
-                    ("num", Value::Text(text)) => text.flat().trim().parse::<f32>().map(Value::Num).unwrap_or(Value::Null),
+                if matches!(answer, Value::Null) {
+                    return Ok(None);
+                }
+                return Ok(Some(match (kind, answer) {
+                    ("num", Value::Text(text)) => text
+                        .flat()
+                        .trim()
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|n| n.is_finite())
+                        .map(Value::Num)
+                        .unwrap_or(Value::Null),
                     (_, answer) => answer,
-                });
+                }));
             }
             if !self.sleep_task(1.0) {
                 // Not in a task (cannot wait): behave like an immediate cancel.
                 self.prompts.remove(&id);
-                return Ok(Value::Null);
+                return Ok(None);
             }
         }
+    }
+
+    /// alert()/input(): ask the target's client and suspend this task until it
+    /// answers (BYOND semantics). Returns null if the player is gone.
+    pub fn prompt(
+        &mut self,
+        target: &Value,
+        kind: &str,
+        message: &Value,
+        title: &Value,
+        choices: &[String],
+        default: Option<String>,
+        cancelable: bool,
+    ) -> RtResult<Value> {
+        Ok(self.prompt_optional(target, kind, message, title, choices, default, cancelable)?.unwrap_or(Value::Null))
     }
 
     pub fn client_query(&mut self, client: ObjId, msg: Json) -> Map<String, Json> {
@@ -855,5 +897,58 @@ window "panel_tpl"
             }
             _ => panic!("expected Flick::State for prop2"),
         }
+    }
+
+    #[test]
+    fn prompt_optional_enforces_per_client_cap_and_cancel_eviction() {
+        let (_dir, mut vm) = test_world();
+        let (client, _rx) = connect(&mut vm);
+        let outcomes: Rc<RefCell<Vec<Option<Value>>>> = Rc::new(RefCell::new(Vec::new()));
+
+        for _ in 0..MAX_CLIENT_PROMPTS {
+            let slot = outcomes.clone();
+            assert!(vm.run_task(move |vm| {
+                let res = vm.prompt_optional(
+                    &Value::Ref(client),
+                    "text",
+                    &Value::str("q"),
+                    &Value::str("t"),
+                    &[],
+                    None,
+                    true,
+                )?;
+                slot.borrow_mut().push(res);
+                Ok(Value::Null)
+            }).is_none());
+        }
+        assert_eq!(vm.client_pending_prompts(client), MAX_CLIENT_PROMPTS);
+
+        // One more prompt beyond MAX_CLIENT_PROMPTS immediately returns Ok(None) without suspending.
+        let overflow = vm.run_task(move |vm| {
+            let res = vm.prompt_optional(
+                &Value::Ref(client),
+                "text",
+                &Value::str("overflow"),
+                &Value::str("t"),
+                &[],
+                None,
+                true,
+            )?;
+            Ok(match res {
+                None => Value::Num(1.0),
+                Some(_) => Value::Num(0.0),
+            })
+        }).unwrap().unwrap();
+        assert_eq!(overflow.as_num(), Some(1.0));
+        assert_eq!(vm.client_pending_prompts(client), MAX_CLIENT_PROMPTS);
+
+        // Cancelling all prompts immediately empties `vm.prompts` and wakes tasks cleanly to None.
+        vm.cancel_client_prompts(client);
+        assert_eq!(vm.client_pending_prompts(client), 0);
+        assert!(vm.prompts.is_empty());
+        vm.tick();
+        vm.tick();
+        assert_eq!(outcomes.borrow().len(), MAX_CLIENT_PROMPTS);
+        assert!(outcomes.borrow().iter().all(Option::is_none));
     }
 }

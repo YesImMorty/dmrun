@@ -1,7 +1,12 @@
 // The operand of del() is cleared first, only a literal null is an error of its own
+/var/const/G_CONST_NUM = 7
+/var/const/G_CONST_NULL = null
+
 /datum/holder
 	var/value
 	var/list/items
+	var/const/C_NUM = 9
+	var/const/C_NULL = null
 
 /obj/noisy/Del()
 	world.log << "del [name]"
@@ -69,9 +74,20 @@
 			box.filters += filter(type = "blur", size = 1)
 			del(box.filters)
 			world.log << "[length(box.filters)]"
+		if("global const null")
+			del(G_CONST_NULL)
+		if("member const null")
+			del(H.C_NULL)
+		if("list vars")
+			del(L.vars)
+		if("list parent_type")
+			del(L.parent_type)
+		if("global vars const idx")
+			del(global.vars["G_CONST_NUM"])
 
 /world/New()
 	for(var/which in list("null", "null in parentheses", "null variable", "null argument", "null field", "null item", \
-			"safe navigation", "field of null", "nothing found", "out of bounds", "item", "args", "contents item", "list", "filters"))
+			"safe navigation", "field of null", "nothing found", "out of bounds", "item", "args", "contents item", "list", "filters", \
+			"global const null", "member const null", "list vars", "list parent_type", "global vars const idx"))
 		tries(which)
 	del(world)

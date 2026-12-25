@@ -269,7 +269,10 @@ impl Vm {
     }
 
     pub(crate) fn send_verbs(&mut self, client: ObjId) {
-        let Some(sent) = self.panel_verbs(client) else { return };
+        if self.clients.get(&client).is_none_or(|c| c.native.is_some()) {
+            return;
+        }
+        let sent = self.panel_verbs(client);
         self.send(client, json!({ "t": "verbs", "list": &sent.names }));
         if let Some(c) = self.clients.get_mut(&client) {
             c.sent_verbs = sent;
@@ -281,16 +284,15 @@ impl Vm {
         let changed: smallvec::SmallVec<[ObjId; 4]> = self
             .clients
             .iter()
-            .filter(|(id, c)| {
+            .filter(|(&id, c)| {
                 c.native.is_none()
-                    && self.client_mob(**id).is_some_and(|mob| {
-                        !self.verbs_from(mob, &c.sent_verbs.mob) || !self.verbs_from(**id, &c.sent_verbs.client)
-                    })
+                    && (!self.verbs_from(self.client_mob(id), &c.sent_verbs.mob)
+                        || !self.verbs_from(Some(id), &c.sent_verbs.client))
             })
-            .map(|(id, _)| *id)
+            .map(|(&id, _)| id)
             .collect();
         for client in changed {
-            let Some(now) = self.panel_verbs(client) else { continue };
+            let now = self.panel_verbs(client);
             if now.names != self.clients[&client].sent_verbs.names {
                 self.send(client, json!({ "t": "verbs", "list": &now.names }));
             }
@@ -300,18 +302,23 @@ impl Vm {
         }
     }
 
-    /// The verbs a client can type: its mob's and its own, without hidden ones.
-    fn panel_verbs(&self, client: ObjId) -> Option<SentVerbs> {
-        let mob = self.client_mob(client)?;
-        let mut names: Vec<String> = [mob, client]
+    /// The verbs a client can type: its mob's (if any) and its own, without hidden ones.
+    fn panel_verbs(&self, client: ObjId) -> SentVerbs {
+        let mob = self.client_mob(client);
+        let mut names: Vec<String> = mob
             .into_iter()
+            .chain(std::iter::once(client))
             .flat_map(|holder| self.object_verbs(holder))
             .filter(|(name, owner)| !self.verb_settings(*owner, name).hidden)
             .map(|(name, _)| name)
             .collect();
         names.sort();
         names.dedup();
-        Some(SentVerbs { mob: self.verb_source(mob), client: self.verb_source(client), names })
+        SentVerbs {
+            mob: mob.map_or(VerbSource::Unsent, |m| self.verb_source(m)),
+            client: self.verb_source(client),
+            names,
+        }
     }
 
     fn verb_source(&self, holder: ObjId) -> VerbSource {
@@ -323,8 +330,10 @@ impl Vm {
     }
 
     /// Whether the holder's verbs are still the same entries, compared by pointer.
-    fn verbs_from(&self, holder: ObjId, source: &VerbSource) -> bool {
-        let Some(obj) = self.obj(holder) else { return false };
+    fn verbs_from(&self, holder: Option<ObjId>, source: &VerbSource) -> bool {
+        let Some(obj) = holder.and_then(|id| self.obj(id)) else {
+            return matches!(source, VerbSource::Unsent);
+        };
         match (obj.vars.get_sym(sym::VERBS), source) {
             (Some(Value::List(l)), VerbSource::List(sent)) => {
                 let list = l.borrow();
@@ -379,14 +388,26 @@ impl Vm {
         }
     }
 
+    /// Validate and deduplicate entries assigned to `client.verbs = value`.
+    pub(crate) fn validate_verbs_assign(&self, value: &Value) -> RtResult<Vec<Value>> {
+        let (valid, only_verbs) = leading_verbs(self.verb_flatten_arg(value));
+        only_verbs?;
+        Ok(self.verb_dedup_values(valid))
+    }
+
     /// Prepend items from `value` to a `.verbs` list without introducing duplicates (BYOND LIFO order).
     /// The verbs in front of an entry that is not one are still added.
     pub(crate) fn verb_list_add_unique(&mut self, target: &ListRef, value: &Value) -> RtResult<()> {
         if matches!(value, Value::List(o) if Rc::ptr_eq(target, o)) {
             return Ok(());
         }
+        let entries = self.verb_flatten_arg(value);
+        self.verb_list_add_entries(target, entries)
+    }
+
+    fn verb_list_add_entries(&mut self, target: &ListRef, entries: Vec<Value>) -> RtResult<()> {
         let mode = self.gc_list_mode(target);
-        let (incoming, only_verbs) = leading_verbs(self.verb_flatten_arg(value));
+        let (incoming, only_verbs) = leading_verbs(entries);
         let mut to_add: Vec<Value> = {
             let existing = target.borrow();
             let mut acc: Vec<Value> = Vec::new();
@@ -400,16 +421,18 @@ impl Vm {
             }
             acc
         };
-        for item in &to_add {
-            self.gc_retain_in_mode(target, mode, item);
+        if !to_add.is_empty() {
+            for item in &to_add {
+                self.gc_retain_in_mode(target, mode, item);
+            }
+            to_add.reverse();
+            target.borrow_mut().items.insert_many(0, to_add);
         }
-        to_add.reverse();
-        target.borrow_mut().items.insert_many(0, to_add);
         only_verbs
     }
 
     /// Prepend items into a `.verbs` list without introducing duplicates (BYOND ignores insertion index).
-    /// Returns the 0-based index corresponding to the resulting length for `verbs.Insert()`.
+    /// Returns the resulting length of the `.verbs` list for `verbs.Insert()`.
     pub(crate) fn verb_list_insert_unique(&mut self, target: &ListRef, _at: usize, args: &[Value]) -> RtResult<usize> {
         let mode = self.gc_list_mode(target);
         let mut flattened = Vec::new();
@@ -430,13 +453,18 @@ impl Vm {
             }
             acc
         };
-        for item in &to_insert {
-            self.gc_retain_in_mode(target, mode, item);
-        }
-        to_insert.reverse();
-        let mut list = target.borrow_mut();
-        list.items.insert_many(0, to_insert);
-        only_verbs.map(|()| list.items.len().saturating_sub(1))
+        let len = if !to_insert.is_empty() {
+            for item in &to_insert {
+                self.gc_retain_in_mode(target, mode, item);
+            }
+            to_insert.reverse();
+            let mut list = target.borrow_mut();
+            list.items.insert_many(0, to_insert);
+            list.items.len()
+        } else {
+            target.borrow().items.len()
+        };
+        only_verbs.map(|()| len)
     }
 
     /// Remove all matching verb entries from a `.verbs` list. Returns whether any entry was removed.
@@ -495,28 +523,43 @@ impl Vm {
     }
 
     /// Toggle verb entries in `value` (`verbs ^= rhs`), preserving set uniqueness.
+    ///
+    /// Pass 1 removes any existing verb present in `rhs` (cancelling its last
+    /// occurrence in `rhs`, even past invalid items). Pass 2 prepends the
+    /// remaining `rhs` items via `verb_list_add_entries`, raising on the first
+    /// non-proc/verb entry after adding leading valid ones.
     pub(crate) fn verb_list_xor(&mut self, target: &ListRef, value: &Value) -> RtResult<()> {
-        let (rhs, only_verbs) = leading_verbs(self.verb_flatten_arg(value));
-        let rhs = self.verb_dedup_values(rhs);
-        let mut to_add = Vec::new();
-        let mut to_remove = Vec::new();
-        {
-            let existing = target.borrow();
-            for item in rhs {
-                if existing.items.iter().any(|e| self.verb_entry_eq(e, &item)) {
-                    to_remove.push(item);
-                } else {
-                    to_add.push(item);
+        let mut to_add = self.verb_flatten_arg(value);
+        if to_add.is_empty() {
+            return Ok(());
+        }
+        let mode = self.gc_list_mode(target);
+        let tracked = mode != crate::gc::GcListMode::None;
+        let current = target.borrow().items.to_vec();
+        let mut kept = Vec::with_capacity(current.len());
+        let mut released = Vec::new();
+        let mut removed_any = false;
+        for item in current {
+            if let Some(pos) = to_add.iter().rposition(|rhs| self.verb_entry_eq(&item, rhs)) {
+                to_add.remove(pos);
+                removed_any = true;
+                if tracked && item.is_gc() {
+                    released.push(item);
                 }
+            } else {
+                kept.push(item);
             }
         }
-        if !to_remove.is_empty() {
-            self.verb_list_remove_all(target, &Value::list(to_remove));
+        if removed_any {
+            target.borrow_mut().items = kept.into();
+            for old in released {
+                self.gc_release_in_mode(mode, &old);
+            }
         }
         if !to_add.is_empty() {
-            self.verb_list_add_unique(target, &Value::list(to_add))?;
+            self.verb_list_add_entries(target, to_add)?;
         }
-        only_verbs
+        Ok(())
     }
 }
 
@@ -648,6 +691,13 @@ mod tests {
         assert_eq!(items2[0].as_num(), Some(2.0));
         assert_eq!(items2[1].as_num(), Some(1.0));
         assert_eq!(items2[2].as_num(), Some(0.0));
+
+        // Assigning non-proc values to client.verbs rejects them without clobbering existing verbs.
+        let invalid_err = vm
+            .set_var(&Value::Ref(client), "verbs", Value::list(vec![Value::str("bad")]))
+            .unwrap_err();
+        assert_eq!(invalid_err.msg, "wrong type of value for list");
+        assert_eq!(vm.find_object_verb(client, "封禁面板").map(|(n, _)| n), Some("__avd_ban".to_string()));
     }
 
     #[test]
@@ -793,10 +843,15 @@ mod tests {
             verbs -= /mob/verb/walk
         if("hidden")
             verbs -= /mob/verb/secret
-        if("write entry")
-            verbs[1] = /mob/verb/walk
-        if("assign")
-            verbs = list(/mob/verb/walk, /mob/proc/fly)
+        if("insert")
+            verbs.Insert(1, /mob/verb/walk)
+        if("len cut")
+            verbs.len = 1
+        if("alias add")
+            var/list/V = verbs
+            V += /mob/proc/fly
+        if("client assign")
+            client.verbs = list(/client/proc/admin, /client/verb/chat)
         if("cut")
             verbs.Cut()
         if("switch")
@@ -830,10 +885,12 @@ mod tests {
                 ("client remove", Some("admin fly")),
                 ("add and remove", None),
                 ("hidden", None),
-                ("write entry", Some("admin walk")),
-                ("assign", Some("admin fly walk")),
-                ("cut", Some("admin")),
-                ("switch", Some("admin walk")),
+                ("insert", Some("admin fly walk")),
+                ("len cut", Some("admin walk")),
+                ("alias add", Some("admin fly walk")),
+                ("client assign", Some("admin chat fly walk")),
+                ("cut", Some("admin chat")),
+                ("switch", Some("admin chat walk")),
             ] {
                 let mob = vm.client_mob(client).unwrap();
                 vm.call_proc(Value::Ref(mob), "change", vec![(None, Value::str(step))], Value::Null).unwrap();
@@ -842,5 +899,77 @@ mod tests {
                 assert_eq!(lists(), Vec::from_iter(sent), "{step}, compiled {compiled}");
             }
         }
+    }
+
+    #[test]
+    fn losing_client_mob_clears_stale_mob_verbs_and_syncs_client_verbs() {
+        let mut vm = vm_for(r#"
+/mob/verb/walk()
+/client/verb/chat()
+/client/proc/admin()
+"#);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let login = crate::net::Login {
+            key: "Detached".into(), locale: "en".into(), address: "127.0.0.1".into(),
+            token: String::new(), cid: String::new(), view_delta: false,
+        };
+        let client = vm.connect(&login, crate::net::WsOut::from_channel(tx));
+        let lists = || -> Vec<String> {
+            rx.try_iter()
+                .filter_map(|msg: String| serde_json::from_str::<serde_json::Value>(&msg).ok())
+                .filter(|msg| msg["t"] == "verbs")
+                .map(|msg| msg["list"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" "))
+                .collect()
+        };
+        vm.tick();
+        assert_eq!(lists(), ["chat walk"]);
+
+        // Unlink and delete the mob while keeping the client connected: client_mob(client) becomes None.
+        let old_mob = vm.client_mob(client).unwrap();
+        vm.set_var(&Value::Ref(client), "mob", Value::Null).unwrap();
+        vm.delete(old_mob).unwrap();
+        assert!(vm.client_mob(client).is_none());
+        vm.tick();
+        vm.tick();
+        assert_eq!(lists(), ["chat"]);
+
+        // Client verbs continue to sync while client.mob is None.
+        let Value::List(client_verbs) = vm.get_var(&Value::Ref(client), "verbs").unwrap() else {
+            panic!("expected client verbs list");
+        };
+        let admin_ref = vm.declared_proc_ref(Some(vm.find_type("/client").unwrap()), "admin");
+        vm.verb_list_add_unique(&client_verbs, &admin_ref).unwrap();
+        vm.tick();
+        vm.tick();
+        assert_eq!(lists(), ["admin chat"]);
+
+        // Reattaching a mob brings mob verbs back.
+        let new_mob = vm.instantiate(vm.find_type("/mob").unwrap()).unwrap();
+        vm.set_var(&Value::Ref(client), "mob", Value::Ref(new_mob)).unwrap();
+        vm.tick();
+        vm.tick();
+        assert_eq!(lists(), ["admin chat walk"]);
+    }
+
+    #[test]
+    fn send_verbs_skips_native_clients() {
+        let mut vm = vm_for(r#"
+/mob/verb/walk()
+/client/verb/chat()
+"#);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let login = crate::net::Login {
+            key: "Native".into(), locale: "en".into(), address: "127.0.0.1".into(),
+            token: String::new(), cid: String::new(), view_delta: false,
+        };
+        let client = vm.connect(&login, crate::net::WsOut::from_native_channel(tx));
+        rx.try_iter().for_each(drop);
+        vm.send_verbs(client);
+        let json_verbs = rx
+            .try_iter()
+            .filter(|payload| matches!(payload, crate::net::WsPayload::Json(s) if s.contains("\"t\":\"verbs\"")))
+            .count();
+        assert_eq!(json_verbs, 0);
+        assert!(vm.clients[&client].sent_verbs.names.is_empty());
     }
 }

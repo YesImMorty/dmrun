@@ -39,6 +39,21 @@
 		result = e.name
 	world.log << "[op] [what]: [result], [length(O.verbs)][names(O.verbs)]"
 
+/proc/ordered_names(list/L)
+	var/list/out = list()
+	for(var/v in L)
+		out += "[v]"
+	return "\[[jointext(out, ", ")]]"
+
+/proc/test_xor_case(label, rhs)
+	var/obj/a/O = new
+	var/result = "ok"
+	try
+		O.verbs ^= rhs
+	catch(var/exception/e)
+		result = e.name
+	world.log << "xor [label]: [result], [length(O.verbs)] [ordered_names(O.verbs)]"
+
 /world/New()
 	var/list/values = list(
 		"text" = "ext", "empty text" = "", "number" = 5, "null" = null, "type" = /obj/b, "object" = new /obj/b,
@@ -50,4 +65,72 @@
 	for(var/op in list("+=", "|=", "^=", "Add", "Add after a verb", "Insert", "-=", "Remove", "&="))
 		for(var/what in values)
 			change(op, what, values[what])
+
+	// Two-pass ^= with invalid entries and duplicate RHS verbs.
+	test_xor_case("bad_then_one", list("bad", /obj/a/verb/one))
+	test_xor_case("ext_bad_one", list(/obj/b/verb/ext, "bad", /obj/a/verb/one))
+	test_xor_case("one_ext_bad_two_extp", list(/obj/a/verb/one, /obj/b/verb/ext, "bad", /obj/a/verb/two, /obj/b/proc/ext_p))
+	test_xor_case("ext_bad_extp_one", list(/obj/b/verb/ext, "bad", /obj/b/proc/ext_p, /obj/a/verb/one))
+	test_xor_case("one_one_bad", list(/obj/a/verb/one, /obj/a/verb/one, "bad"))
+	test_xor_case("one_ext_one", list(/obj/a/verb/one, /obj/b/verb/ext, /obj/a/verb/one))
+	test_xor_case("ext_one_one", list(/obj/b/verb/ext, /obj/a/verb/one, /obj/a/verb/one))
+	test_xor_case("one_one_ext", list(/obj/a/verb/one, /obj/a/verb/one, /obj/b/verb/ext))
+	test_xor_case("one_one_one", list(/obj/a/verb/one, /obj/a/verb/one, /obj/a/verb/one))
+	test_xor_case("one_bad_ext_one", list(/obj/a/verb/one, "bad", /obj/b/verb/ext, /obj/a/verb/one))
+	test_xor_case("one_ext_bad_one", list(/obj/a/verb/one, /obj/b/verb/ext, "bad", /obj/a/verb/one))
+
+	var/exception/e
+	var/res
+	var/obj/a/O = new
+	res = "ok"; try { O.verbs ^= O.verbs } catch(e) { res = e.name }
+	world.log << "xor self: [res], [length(O.verbs)] [ordered_names(O.verbs)]"
+
+	// .verbs.len growth rejected, shrink allowed.
+	O = new
+	res = "ok"; try { O.verbs.len = 5 } catch(e) { res = e.name }
+	world.log << "len 5: [res], [length(O.verbs)] [ordered_names(O.verbs)]"
+	res = "ok"; try { O.verbs.len = 1 } catch(e) { res = e.name }
+	world.log << "len 1: [res], [length(O.verbs)] [ordered_names(O.verbs)]"
+	res = "ok"; try { O.verbs.len = 2 } catch(e) { res = e.name }
+	world.log << "len 2: [res], [length(O.verbs)] [ordered_names(O.verbs)]"
+	res = "ok"; try { O.verbs.len = 0 } catch(e) { res = e.name }
+	world.log << "len 0: [res], [length(O.verbs)] [ordered_names(O.verbs)]"
+	res = "ok"; try { O.verbs.len = -1 } catch(e) { res = e.name }
+	world.log << "len -1: [res], [length(O.verbs)] [ordered_names(O.verbs)]"
+
+	// Indexed writes, non-numeric index reads/writes, direct assignment, Swap, Insert edge cases.
+	O = new
+	res = "ok"; try { O.verbs[1] = /obj/b/verb/ext } catch(e) { res = e.name }
+	world.log << "idx 1 valid: [res], [length(O.verbs)] [ordered_names(O.verbs)]"
+	res = "ok"; try { O.verbs[1] = "bad" } catch(e) { res = e.name }
+	world.log << "idx 1 bad: [res], [length(O.verbs)] [ordered_names(O.verbs)]"
+	res = "ok"; try { O.verbs["k"] = /obj/b/verb/ext } catch(e) { res = e.name }
+	world.log << "idx k write: [res], [length(O.verbs)] [ordered_names(O.verbs)]"
+	res = "ok"; try { var/x = O.verbs["k"]; res = "[x]" } catch(e) { res = e.name }
+	world.log << "idx k read: [res]"
+	res = "ok"; try { var/x = O.verbs[null]; res = "[x]" } catch(e) { res = e.name }
+	world.log << "idx null read: [res]"
+	res = "ok"; try { O.verbs[null] = /obj/b/verb/ext } catch(e) { res = e.name }
+	world.log << "idx null write: [res]"
+	res = "ok"; try { O:verbs = list(/obj/b/verb/ext) } catch(e) { res = e.name }
+	world.log << "assign colon: [res], [length(O.verbs)] [ordered_names(O.verbs)]"
+	res = "ok"; try { O.vars["verbs"] = list("bad") } catch(e) { res = e.name }
+	world.log << "assign vars: [res], [length(O.verbs)] [ordered_names(O.verbs)]"
+	res = "ok"; try { O.verbs.Swap(1, 2) } catch(e) { res = e.name }
+	world.log << "swap: [res], [length(O.verbs)] [ordered_names(O.verbs)]"
+	res = "ok"; try { res = "[O.verbs.Insert(99, /obj/b/verb/ext)]" } catch(e) { res = e.name }
+	world.log << "insert 99 ok: [res], [length(O.verbs)] [ordered_names(O.verbs)]"
+	res = "ok"; try { res = "[O.verbs.Insert(99, "bad")]" } catch(e) { res = e.name }
+	world.log << "insert 99 bad: [res], [length(O.verbs)] [ordered_names(O.verbs)]"
+	res = "ok"; try { res = "[O.verbs.Insert(0, /obj/b/proc/ext_p)]" } catch(e) { res = e.name }
+	world.log << "insert 0 ok: [res], [length(O.verbs)] [ordered_names(O.verbs)]"
+	res = "ok"; try { res = "[O.verbs.Insert(1)]" } catch(e) { res = e.name }
+	world.log << "insert no val: [res], [length(O.verbs)]"
+	res = "ok"; try { res = "[O.verbs.Insert()]" } catch(e) { res = e.name }
+	world.log << "insert 0 args: [res], [length(O.verbs)]"
+	O.verbs.Cut()
+	res = "ok"; try { res = "[O.verbs.Insert(1, list())]" } catch(e) { res = e.name }
+	world.log << "insert empty on empty: [res], [length(O.verbs)]"
+	res = "ok"; try { res = "[O.verbs.Insert(1, /obj/b/verb/ext)]" } catch(e) { res = e.name }
+	world.log << "insert one on empty: [res], [length(O.verbs)]"
 	del(world)

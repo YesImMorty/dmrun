@@ -59,21 +59,11 @@ impl Vm {
     /// Run one client's Stat() and send its panels if they changed.
     pub(super) fn refresh_stat(&mut self, client: ObjId) {
         let Some(mut panels) = self.run_stat(client) else { return };
-        if self.follow_stat_panels(client, &panels) {
+        let (moved, mut active) = self.follow_stat_panels(client, &panels);
+        if moved {
             let Some(again) = self.run_stat(client) else { return };
-            self.follow_stat_panels(client, &again);
+            active = self.follow_stat_panels(client, &again).1;
             panels = again;
-        }
-        let bare = Self::bare_panel_label(panels.iter().map(|(n, _)| n));
-        let mut active = self.open_stat_panel(client);
-        if let Some((name, _)) = panels.iter_mut().find(|(n, _)| n.is_empty()) {
-            *name = bare.to_string();
-            if active.is_empty() {
-                active = bare.to_string();
-            }
-        }
-        if crate::replay_visual::recording() && crate::replay_visual::include_statpanel_enabled() && !panels.is_empty() {
-            crate::replay_visual::record_stat_panels(Some(&active), panels.clone());
         }
         if self.clients.get(&client).is_some_and(|c| c.native.is_some()) {
             let tabs: Vec<String> = panels.iter().map(|(n, _)| n.clone()).collect();
@@ -116,17 +106,36 @@ impl Vm {
                 })
                 .collect();
             let nv = self.clients.get_mut(&client).unwrap().native.as_mut().unwrap();
-            if tabs.is_empty() && nv.last_native_stat.is_empty() {
-                return;
+            if !(tabs.is_empty() && nv.last_native_stat.is_empty()) {
+                let bytes = crate::byond_media::encode_statpanels(&tabs, active_idx, &rows);
+                if nv.last_native_stat != bytes {
+                    nv.last_native_stat = bytes.clone();
+                    self.clients[&client]
+                        .out
+                        .send_native(crate::byond_media::STATPANELS, bytes);
+                }
             }
-            let bytes = crate::byond_media::encode_statpanels(&tabs, active_idx, &rows);
-            if nv.last_native_stat != bytes {
-                nv.last_native_stat = bytes.clone();
-                self.clients[&client]
-                    .out
-                    .send_native(crate::byond_media::STATPANELS, bytes);
+            if crate::replay_visual::recording() && crate::replay_visual::include_statpanel_enabled() && !panels.is_empty() {
+                let bare = Self::bare_panel_label(panels.iter().map(|(n, _)| n));
+                if let Some((name, _)) = panels.iter_mut().find(|(n, _)| n.is_empty()) {
+                    *name = bare.to_string();
+                    if active.is_empty() {
+                        active = bare.to_string();
+                    }
+                }
+                crate::replay_visual::record_stat_panels(Some(&active), panels);
             }
             return;
+        }
+        let bare = Self::bare_panel_label(panels.iter().map(|(n, _)| n));
+        if let Some((name, _)) = panels.iter_mut().find(|(n, _)| n.is_empty()) {
+            *name = bare.to_string();
+            if active.is_empty() {
+                active = bare.to_string();
+            }
+        }
+        if crate::replay_visual::recording() && crate::replay_visual::include_statpanel_enabled() && !panels.is_empty() {
+            crate::replay_visual::record_stat_panels(Some(&active), panels.clone());
         }
         let msg = json!({ "t": "statpanels", "active": active, "panels": panels.iter().map(|(n, l)| json!({ "name": n, "lines": l })).collect::<Vec<_>>() }).to_string();
         let ids: crate::fast::HashSet<ObjId> = panels.iter().flat_map(|(_, l)| l.iter()).filter_map(|line| line.get(2).and_then(|v| v.as_u64())).map(|i| ObjId(i as u32)).collect();
@@ -150,20 +159,31 @@ impl Vm {
     }
 
     /// When the set of panels changed without the open one in it, open the first.
-    /// Returns true if that moved client.statpanel, BYOND then calls Stat() once more.
-    fn follow_stat_panels(&mut self, client: ObjId, panels: &[(String, Vec<serde_json::Value>)]) -> bool {
+    /// Returns `(moved, open)`: `moved` is true if `client.statpanel` changed
+    /// (BYOND then calls Stat() once more), and `open` is the resulting panel name.
+    fn follow_stat_panels(&mut self, client: ObjId, panels: &[(String, Vec<serde_json::Value>)]) -> (bool, String) {
         let open = self.open_stat_panel(client);
-        let Some(conn) = self.clients.get_mut(&client) else { return false };
+        let Some(conn) = self.clients.get_mut(&client) else { return (false, open) };
         if conn.stat_tabs.iter().eq(panels.iter().map(|(n, _)| n)) {
-            return false;
+            return (false, open);
         }
         conn.stat_tabs = panels.iter().map(|(n, _)| n.clone()).collect();
         if panels.iter().any(|(n, _)| *n == open) {
-            return false;
+            return (false, open);
         }
         let first = panels.first().map_or("", |(n, _)| n.as_str());
         self.select_stat_panel(client, first);
-        first != open
+        let moved = first != open;
+        (moved, first.to_owned())
+    }
+
+    /// Zero-allocation check whether `client.statpanel` matches `want` (null as `""`).
+    #[inline]
+    pub(crate) fn is_open_stat_panel(&self, client: ObjId, want: &str) -> bool {
+        match self.obj(client).and_then(|o| o.vars.get_sym(crate::interp::sym::STATPANEL)) {
+            Some(v) => self.flat(v).as_ref() == want,
+            None => want.is_empty(),
+        }
     }
 
     /// client.statpanel as text, "" when null.
@@ -719,5 +739,81 @@ mod adaptive_budget_tests {
             reserved > unreserved + 15.0,
             "expected higher tick_usage with 12ms map reserve: unreserved={unreserved} reserved={reserved}"
         );
+    }
+
+    #[test]
+    fn native_statpanels_keeps_unnamed_panel_raw_and_is_open_stat_panel_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("native_stat.dme");
+        std::fs::write(&dme, r#"
+/world
+    maxx = 1
+    maxy = 1
+    maxz = 1
+/client/Stat()
+    stat("bare", 1)
+    if(statpanel("Gear"))
+        stat("item", "wrench")
+"#).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+        vm.boot(&[]).unwrap();
+
+        let (ntx, nrx) = std::sync::mpsc::channel();
+        let native_client = vm.connect(
+            &crate::net::Login {
+                key: "NativeStat".into(),
+                locale: "en".into(),
+                token: String::new(),
+                cid: String::new(),
+                address: "127.0.0.1".into(),
+                view_delta: false,
+            },
+            crate::net::WsOut::from_native_channel(ntx),
+        );
+        nrx.try_iter().for_each(drop);
+        vm.refresh_stat(native_client);
+        assert!(vm.is_open_stat_panel(native_client, ""));
+        assert!(!vm.is_open_stat_panel(native_client, "Gear"));
+        let packet = nrx
+            .try_iter()
+            .find_map(|p| match p {
+                crate::net::WsPayload::Native(crate::byond_media::STATPANELS, bytes) => Some(bytes),
+                _ => None,
+            })
+            .expect("expected native STATPANELS packet");
+        let expected = crate::byond_media::encode_statpanels(
+            &[String::new(), "Gear".to_string()],
+            0,
+            &[crate::byond_media::StatRow {
+                label: "bare".to_string(),
+                value: crate::byond_media::StatValue::Text("1".to_string()),
+                index: 0,
+            }],
+        );
+        assert_eq!(packet, expected);
+
+        let (wtx, wrx) = std::sync::mpsc::channel();
+        let web_client = vm.connect(
+            &crate::net::Login {
+                key: "WebStat".into(),
+                locale: "en".into(),
+                token: String::new(),
+                cid: String::new(),
+                address: "127.0.0.1".into(),
+                view_delta: false,
+            },
+            crate::net::WsOut::from_channel(wtx),
+        );
+        wrx.try_iter().for_each(drop);
+        vm.refresh_stat(web_client);
+        let msg = wrx
+            .try_iter()
+            .filter_map(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .find(|m| m["t"] == "statpanels")
+            .expect("expected web statpanels json");
+        assert_eq!(msg["active"], "Stats");
+        assert_eq!(msg["panels"][0]["name"], "Stats");
+        assert_eq!(msg["panels"][1]["name"], "Gear");
     }
 }

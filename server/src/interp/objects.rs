@@ -554,14 +554,22 @@ impl Vm {
 
     /// The caller's `try` does not catch errors in `body`, it only keeps them out of the log
     pub(crate) fn outside_try<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
-        let (try_depth, outer_try, silent) = (self.try_depth, self.outer_try, self.silent_errors);
-        self.silent_errors |= try_depth > 0 || outer_try;
+        struct OutsideTryGuard(*mut Vm, usize, bool, bool);
+        impl Drop for OutsideTryGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    (*self.0).try_depth = self.1;
+                    (*self.0).outer_try = self.2;
+                    (*self.0).silent_errors = self.3;
+                }
+            }
+        }
+        let guard = OutsideTryGuard(self, self.try_depth, self.outer_try, self.silent_errors);
+        self.silent_errors |= self.try_depth > 0 || self.outer_try;
         self.try_depth = 0;
         self.outer_try = false;
         let result = body(self);
-        self.try_depth = try_depth;
-        self.outer_try = outer_try;
-        self.silent_errors = silent;
+        drop(guard);
         result
     }
 
@@ -1513,12 +1521,21 @@ impl Vm {
             return err("writing to read-only variable");
         }
         let is_src = matches!(target.as_term(), Some(Term::Ident(name)) if name == "src");
+        let is_index = matches!(
+            target,
+            Expression::Base { follow, .. }
+                if matches!(follow.last().map(|f| &f.elem), Some(Follow::Index(..)))
+        );
         if !is_src && is_del_clearable(f, self, target) {
             let place = self.place_of(f, target)?;
             if matches!(place, Place::Void) {
                 return Ok(false);
             }
-            self.write(f, &place, Value::Null)?;
+            if is_index {
+                self.write(f, &place, Value::Null)?;
+            } else {
+                self.clear_del_place(f, &place)?;
+            }
         }
         self.check_del_operand(&val)?;
         if let Value::Ref(id) = self.live(val) {
@@ -1529,14 +1546,112 @@ impl Vm {
         Ok(false)
     }
 
+    /// True if `sym` is a root `/var/const/...` global.
+    #[inline]
+    pub(crate) fn is_global_const_sym(&self, sym: Sym) -> bool {
+        self.tree
+            .root()
+            .get()
+            .vars
+            .get(self.sym_str(sym))
+            .and_then(|v| v.declaration.as_ref())
+            .is_some_and(|d| d.var_type.flags.is_const())
+    }
+
+    fn has_const_member(&self, ty: NodeIndex, sym: Sym) -> bool {
+        let name = self.sym_str(sym);
+        let root = self.tree.root().index();
+        let mut cur = Some(ty);
+        while let Some(t) = cur {
+            if t == root {
+                return false;
+            }
+            if let Some(decl) = self.ty(t).vars.get(name).and_then(|v| v.declaration.as_ref()) {
+                return decl.var_type.flags.is_const();
+            }
+            cur = self.ty(t).parent_type_index();
+        }
+        false
+    }
+
+    /// True when `del(place)` must not pre-clear `place` to `null` before validating
+    /// the operand (global/member `var/const` and built-in read-only prototype/world/turf/area
+    /// fields). Preserves write errors for `atom.verbs`, `savefile.dir`, `appearance.*`,
+    /// `args`, and indexed `vars["..."]`.
+    pub(crate) fn is_del_readonly_place(&mut self, place: &Place) -> bool {
+        match place {
+            Place::Global(sym) => *sym == sym::VARS || self.is_global_const_sym(*sym),
+            Place::Static(owner, sym) => self.is_const_member_sym(*sym) && self.has_const_member(*owner, *sym),
+            Place::Var(target, sym) => match target {
+                Value::Global => *sym == sym::VARS || self.is_global_const_sym(*sym),
+                Value::List(l) => {
+                    matches!(*sym, sym::TYPE | sym::PARENT_TYPE | sym::VARS)
+                        && l.borrow().filters_of().is_none()
+                }
+                Value::Ref(id) => {
+                    let Some((ty, kind)) = self.obj(*id).map(|o| (o.ty, o.kind)) else {
+                        return false;
+                    };
+                    if matches!(*sym, sym::VARS | sym::TYPE | sym::PARENT_TYPE) {
+                        return true;
+                    }
+                    if kind == Kind::World {
+                        return matches!(
+                            *sym,
+                            sym::CONTENTS
+                                | sym::TURF
+                                | sym::AREA
+                                | sym::BYOND_VERSION
+                                | sym::BYOND_BUILD
+                                | sym::SYSTEM_TYPE
+                                | sym::TIME
+                                | sym::REALTIME
+                                | sym::TIMEOFDAY
+                                | sym::TIMEZONE
+                                | sym::PROCESS
+                                | sym::CPU
+                                | sym::MAP_CPU
+                                | sym::PORT
+                                | sym::ADDRESS
+                                | sym::PARAMS
+                                | sym::REACHABLE
+                                | sym::ICON_SIZE
+                                | sym::MAP_FORMAT
+                                | sym::URL
+                                | sym::TICK_USAGE
+                                | sym::LOG
+                        );
+                    }
+                    if matches!(kind, Kind::Turf | Kind::Area)
+                        && matches!(*sym, sym::X | sym::Y | sym::Z | sym::LOC)
+                    {
+                        return true;
+                    }
+                    self.is_const_member_sym(*sym) && self.has_const_member(ty, *sym)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    pub(crate) fn clear_del_place(&mut self, f: &mut Frame, place: &Place) -> RtResult<()> {
+        if self.is_del_readonly_place(place) {
+            return Ok(());
+        }
+        self.write(f, place, Value::Null)
+    }
+
     /// `del()` takes objects and plain lists. BYOND clears the operand before it complains
     pub(crate) fn check_del_operand(&self, v: &Value) -> RtResult<()> {
         let bad = match v {
             Value::Num(_) | Value::Text(_) | Value::Path(_) | Value::ProcRef(_) | Value::Resource(_) | Value::WorldLog => true,
-            Value::Ref(id) => self.obj(*id).is_some_and(|o| o.kind == Kind::Appearance),
+            Value::Ref(id) => self.obj(*id).is_some_and(|o| {
+                o.kind == Kind::Appearance || self.has_type_flag(o.ty, tflags::CALLEE)
+            }),
             Value::List(l) => {
                 let l = l.borrow();
-                l.contents_of().or(l.vis_contents_of()).or(l.vars_of()).or(l.appearances()).is_some()
+                l.alist || l.global_vars || l.is_atom_view() || l.client_list().is_some()
             }
             _ => false,
         };
@@ -1561,9 +1676,13 @@ impl Vm {
             return self.delete_placed_turf(id, usr);
         }
         let Some(object) = self.obj(id) else { return Ok(()) };
-        let kind = object.kind;
+        let (ty, kind) = (object.ty, object.kind);
         let plain = !matches!(kind, Kind::Area | Kind::Client | Kind::Turf | Kind::World) && object.contents.is_empty();
-        if plain && !self.has_own_del(id) && self.mob_client(id).is_none() && !self.del_in_progress.contains(&id) {
+        if plain
+            && (kind != Kind::Mob || self.mob_client(id).is_none())
+            && !self.del_in_progress.contains(&id)
+            && !self.has_own_del_ty(ty)
+        {
             self.destroy_without_del(id);
             return Ok(());
         }
@@ -1578,12 +1697,12 @@ impl Vm {
             self.finalize_recordings()?;
             crate::exit_world(0, None);
         }
-        // An object without other references is collected, and the collector has no usr
+        // Unreferenced objects (collected) and non-atom datums receive null usr in Del() (BYOND 516).
         let collected = self.gc_unreferenced(id);
-        let usr = if collected { Value::Null } else { usr };
+        let usr = if collected || !kind.is_atom() { Value::Null } else { usr };
         let roots = crate::gc::TemporaryRoots::new(self);
         self.gc_push_id_root(id);
-        self.call_del(id, usr);
+        let del_res = self.call_del(id, usr);
         drop(roots);
         if collected || self.gc_unreferenced(id) {
             self.gc_keep_survivor(id);
@@ -1596,7 +1715,7 @@ impl Vm {
         if matches!(kind, Kind::Client | Kind::Turf) {
             self.destroy_without_del(id);
         }
-        Ok(())
+        del_res
     }
 
     /// True when calling `sym` (`"Del"` or `"New"`) on a placed `Kind::Turf` of type `ty`
@@ -1698,24 +1817,42 @@ impl Vm {
         Ok(())
     }
 
-    /// An error in Del() ends only Del(), also inside a `try`
-    fn call_del(&mut self, id: ObjId, usr: Value) {
-        let Some(object) = self.obj(id) else { return };
+    /// An error in Del() ends only Del(), also inside a `try`, while still invoking
+    /// `world.Error()`. Unrecoverable fiber aborts (`abort_fiber`) propagate.
+    fn call_del(&mut self, id: ObjId, usr: Value) -> RtResult<()> {
+        let Some(object) = self.obj(id) else { return Ok(()) };
         let (ty, is_client) = (object.ty, object.kind == Kind::Client);
-        let result = if is_client {
-            self.call_client_del(id)
-        } else {
-            self.call_proc(Value::Ref(id), "Del", Vec::new(), usr.clone())
-        };
-        if let Err(e) = result {
-            if self.try_depth == 0 && !e.reported {
-                self.runtime_error(&e, ty, "Del", &Value::Ref(id), &usr);
+        self.outside_try(|vm| {
+            let result = if is_client {
+                vm.call_client_del(id)
+            } else {
+                vm.call_proc(Value::Ref(id), "Del", Vec::new(), usr.clone())
+            };
+            if let Err(e) = result {
+                if e.abort_fiber {
+                    return Err(e);
+                }
+                if !e.reported {
+                    vm.runtime_error(&e, ty, "Del", &Value::Ref(id), &usr);
+                }
             }
-        }
+            Ok(())
+        })
     }
 
     /// The built-in Del(): the contents go first, one by one, then the object
     pub(crate) fn destroy_with_contents(&mut self, id: ObjId) {
+        if self.del_in_progress.contains(&id) {
+            return;
+        }
+        match self.obj(id) {
+            None => return,
+            Some(o) if o.contents.is_empty() => {
+                self.destroy_without_del(id);
+                return;
+            }
+            Some(_) => {}
+        }
         if let Some(_guard) = DelGuard::enter(self, id) {
             self.delete_contents(id, false);
             self.destroy_without_del(id);
@@ -1748,19 +1885,34 @@ impl Vm {
             };
             // Detach before child.Del() so child.loc reads null during Del(), matching BYOND 516.
             self.relocate(child, None);
-            let collected = self.gc_unreferenced(child);
-            self.gc_push_id_root(child);
             if !self.has_own_del(child) {
-                match DelGuard::enter(self, child) {
-                    Some(guard) => open.push((child, Some(guard), HashSet::default())),
-                    None => drop(attempted.insert(child)),
+                if self.del_in_progress.contains(&child) {
+                    attempted.insert(child);
+                } else if self.obj(child).is_some_and(|o| o.contents.is_empty()) {
+                    self.destroy_without_del(child);
+                } else {
+                    self.gc_push_id_root(child);
+                    if let Some(guard) = DelGuard::enter(self, child) {
+                        open.push((child, Some(guard), HashSet::default()));
+                    } else {
+                        attempted.insert(child);
+                    }
                 }
                 continue;
             }
+            let collected = self.gc_unreferenced(child);
+            self.gc_push_id_root(child);
             if isolated {
                 self.run_shrink_del_task(child);
-            } else {
-                self.call_del(child, Value::Null);
+            } else if let Err(e) = self.call_del(child, Value::Null) {
+                if !e.reported {
+                    if let Some(ty) = self.obj(child).map(|o| o.ty) {
+                        self.outside_try(|vm| vm.runtime_error(&e, ty, "Del", &Value::Ref(child), &Value::Null));
+                    } else {
+                        self.report(&e);
+                    }
+                }
+                break;
             }
             if self.obj(child).is_some() {
                 attempted.insert(child);
@@ -1788,19 +1940,25 @@ impl Vm {
             let _ = self.call_proc(Value::Ref(area), "New", Vec::new(), Value::Null);
         }
         for turf in turfs {
-            if self.obj(turf).is_some_and(|o| o.loc.is_none()) {
+            if self.obj(turf).is_some_and(|o| o.kind == Kind::Turf && o.loc.is_none()) {
                 self.relocate(turf, home);
             }
         }
     }
 
-    fn has_own_del(&mut self, id: ObjId) -> bool {
-        let Some(ty) = self.obj(id).map(|o| o.ty) else { return false };
+    #[inline]
+    fn has_own_del_ty(&mut self, ty: NodeIndex) -> bool {
         trace_active() || self.resolve_proc_dispatch(ty, sym::DEL_PROC, "Del").is_some_and(|proc_id| {
             self.refresh_entry(proc_id);
             let entry = &self.proc_entries[proc_id as usize];
             entry.has_code || entry.is_user_empty || entry.has_override
         })
+    }
+
+    #[inline]
+    fn has_own_del(&mut self, id: ObjId) -> bool {
+        let Some(ty) = self.obj(id).map(|o| o.ty) else { return false };
+        self.has_own_del_ty(ty)
     }
 
     /// Record that `list` (an `/alist`) holds `key` when `key` is a datum ref so
@@ -3442,7 +3600,7 @@ fn is_del_clearable(f: &Frame, vm: &Vm, e: &Expression) -> bool {
         None => match &term.elem {
             Term::Ident(name) => match name.as_str() {
                 "src" | "world" | "global" => false,
-                "callee" | "caller" => {
+                "callee" | "caller" | "vars" => {
                     vm.sym_opt(name.as_str()).is_some_and(|s| f.has_local(s) || f.has_static(s))
                 }
                 _ => true,
@@ -4044,6 +4202,346 @@ mod tests {
             vm.delete(k1).unwrap();
             assert_eq!(lr.borrow().items.len(), 1);
             assert_eq!(lr.borrow().items[0].as_ref(), Some(k2));
+        }
+    }
+
+    #[test]
+    fn del_operand_parity_for_del_src_proxies_consts_and_readonly_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("world.dme");
+        std::fs::write(&dme, r#"
+/world
+    maxx = 3
+    maxy = 3
+    maxz = 1
+
+/var/const/G_CONST_NUM = 7
+/var/const/G_CONST_NULL = null
+
+/obj/holder
+    var/const/C_NUM = 9
+    var/const/C_NULL = null
+
+    proc/del_reassigned_src(mode)
+        var/msg = "OK"
+        try
+            if(mode == "num")
+                src = 5
+                del(src)
+            else if(mode == "str")
+                src = "hi"
+                del(src)
+            else if(mode == "app")
+                src = appearance
+                del(src)
+        catch(var/exception/e)
+            msg = e.name
+        return msg
+
+    proc/test_unqualified()
+        var/list/out = list()
+        for(var/which in list("vars", "shadow_vars", "C_NUM", "C_NULL", "type", "parent_type"))
+            var/msg = "OK"
+            try
+                switch(which)
+                    if("vars")
+                        del(vars)
+                    if("shadow_vars")
+                        var/vars = 5
+                        try
+                            del(vars)
+                        catch(var/exception/se)
+                            msg = "[se.name]:[isnull(vars)]"
+                    if("C_NUM")
+                        del(C_NUM)
+                    if("C_NULL")
+                        del(C_NULL)
+                    if("type")
+                        del(type)
+                    if("parent_type")
+                        del(parent_type)
+            catch(var/exception/e)
+                msg = e.name
+            out += "[which]=[msg]"
+        out += "C_NUM_kept=[C_NUM]"
+        return jointext(out, "|")
+
+/proc/test_callee_caller()
+    var/list/out = list()
+    for(var/which in list("callee", "caller", "stored"))
+        var/msg = "OK"
+        try
+            if(which == "callee")
+                del(callee)
+            else if(which == "caller")
+                del(caller)
+            else
+                var/C = callee
+                try
+                    del(C)
+                catch(var/exception/se)
+                    msg = "[se.name]:[isnull(C)]"
+        catch(var/exception/e)
+            msg = e.name
+        out += "[which]=[msg]"
+    return jointext(out, "|")
+
+/world/New()
+    var/turf/T = locate(2, 2, 1)
+    var/obj/holder/H = new(T)
+    world.log << "delsrc:[H.del_reassigned_src("num")],[H.del_reassigned_src("str")],[H.del_reassigned_src("app")]"
+    world.log << "unq:[H.test_unqualified()]"
+    world.log << "cc:[test_callee_caller()]"
+
+    var/alist/AL = alist("a" = 1)
+    var/AL2 = AL
+    var/err = "OK"
+    try
+        del(AL)
+    catch(var/exception/e)
+        err = e.name
+    world.log << "alist:[err],[isnull(AL)],[AL2["a"]]"
+
+    var/obj/vis_h = new(T)
+    var/obj/vis_k = new(T)
+    vis_h.vis_contents += vis_k
+    var/VL = vis_k.vis_locs
+    err = "OK"
+    try
+        del(VL)
+    catch(var/exception/e)
+        err = e.name
+    var/err2 = "OK"
+    try
+        del(vis_k.vis_locs)
+    catch(var/exception/e)
+        err2 = e.name
+    world.log << "vis_locs:[err],[isnull(VL)],[err2],[length(vis_k.vis_locs)]"
+
+    var/GV = global.vars
+    err = "OK"
+    try
+        del(global.vars)
+    catch(var/exception/e)
+        err = e.name
+    err2 = "OK"
+    try
+        del(GV)
+    catch(var/exception/e)
+        err2 = e.name
+    world.log << "gvars:[err],[err2],[isnull(GV)]"
+
+    var/VB = H.verbs
+    err = "OK"
+    try
+        del(VB)
+    catch(var/exception/e)
+        err = e.name
+    world.log << "verbs_stored:[err],[isnull(VB)]"
+
+    var/savefile/S = new("del_test.sav")
+    var/SD = S.dir
+    err = "OK"
+    try
+        del(SD)
+    catch(var/exception/e)
+        err = e.name
+    err2 = "OK"
+    try
+        del(S.dir)
+    catch(var/exception/e)
+        err2 = e.name
+    world.log << "savedir:[err],[isnull(SD)],[err2]"
+
+    var/list/ro = list()
+    for(var/which in list("w_contents", "w_area", "g_const", "g_const_col", "g_const_glob", "g_const_null", "h_c_num", "h_c_null", "h_type", "h_ptype", "t_x", "o_x", "vars_idx_const", "gvars_idx_const"))
+        var/m = "OK"
+        try
+            switch(which)
+                if("w_contents") del(world.contents)
+                if("w_area") del(world.area)
+                if("g_const") del(G_CONST_NUM)
+                if("g_const_col") del(::G_CONST_NUM)
+                if("g_const_glob") del(global.G_CONST_NUM)
+                if("g_const_null") del(G_CONST_NULL)
+                if("h_c_num") del(H.C_NUM)
+                if("h_c_null") del(H.C_NULL)
+                if("h_type") del(H.type)
+                if("h_ptype") del(H.parent_type)
+                if("t_x") del(T.x)
+                if("o_x") del(H.x)
+                if("vars_idx_const") del(H.vars["C_NUM"])
+                if("gvars_idx_const") del(global.vars["G_CONST_NUM"])
+        catch(var/exception/e)
+            m = e.name
+        ro += "[which]=[m]"
+    world.log << "ro:[jointext(ro, "|")]"
+    world.log << "kept:G=[G_CONST_NUM],C=[H.C_NUM],Tx=[T.x],Hloc=[isnull(H.loc)]"
+"#).unwrap();
+        for compiled in [false, true] {
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.headless = true;
+            vm.vm_enabled = compiled;
+            vm.gc_verify_override = Some((1, true));
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+            let output = vm.log_sink.take().unwrap().into_inner();
+            assert_eq!(
+                output,
+                [
+                    "delsrc:bad del,bad del,bad del",
+                    "unq:vars=bad del|shadow_vars=bad del:1|C_NUM=bad del|C_NULL=OK|type=bad del|parent_type=bad del|C_NUM_kept=9",
+                    "cc:callee=bad del|caller=bad del|stored=bad del:1",
+                    "alist:bad del,1,1",
+                    "vis_locs:bad del,1,bad del,0",
+                    "gvars:bad del,bad del,1",
+                    "verbs_stored:bad del,1",
+                    "savedir:bad del,1,Cannot write to file.dir.",
+                    "ro:w_contents=bad del|w_area=bad del|g_const=bad del|g_const_col=bad del|g_const_glob=bad del|g_const_null=OK|h_c_num=bad del|h_c_null=OK|h_type=bad del|h_ptype=bad del|t_x=bad del|o_x=bad del|vars_idx_const=Cannot write to /obj/holder/var/const/C_NUM|gvars_idx_const=Cannot modify G_CONST_NUM.",
+                    "kept:G=7,C=9,Tx=2,Hloc=1",
+                ],
+                "compiled={compiled}"
+            );
+            // Also verify client.screen / client.images proxy lists are rejected by check_del_operand.
+            let mut screen = DmList::default();
+            screen.set_client_list(ObjId(1), ClientList::Screen);
+            assert!(vm.check_del_operand(&Value::List(ListCell::new_rc(screen))).is_err());
+            let mut images = DmList::default();
+            images.set_client_list(ObjId(1), ClientList::Images);
+            assert!(vm.check_del_operand(&Value::List(ListCell::new_rc(images))).is_err());
+        }
+    }
+
+    #[test]
+    fn del_inside_try_reports_world_error_propagates_abort_and_fixes_datum_usr_and_area() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("world.dme");
+        std::fs::write(&dme, r#"
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+
+/world/Error(exception/e)
+    world.log << "WORLD_ERROR:[istype(e) ? e.name : e]"
+
+/proc/boom()
+    CRASH("helper_boom")
+
+/obj/h/Del()
+    world.log << "h_start"
+    boom()
+    world.log << "h_after"
+    ..()
+
+/obj/t/Del()
+    world.log << "t_start"
+    throw "raw_throw"
+
+/obj/c/Del()
+    world.log << "c_start"
+    CRASH("direct_boom")
+
+/obj/rec/Del()
+    del(new /obj/rec)
+    ..()
+
+/datum/d_usr/Del()
+    world.log << "datum_usr:[isnull(usr) ? "null" : usr.name]"
+    ..()
+
+/obj/o_usr/Del()
+    world.log << "obj_usr:[isnull(usr) ? "null" : usr.name]"
+    ..()
+
+/area/custom
+    name = "custom"
+
+/var/list/pinned = list()
+
+/world/New()
+    try
+        var/obj/h/H = new
+        pinned += H
+        del(H)
+        world.log << "H_alive:[!isnull(pinned[1])]"
+
+        var/obj/t/T = new
+        pinned += T
+        del(T)
+        world.log << "T_alive:[!isnull(pinned[2])]"
+
+        var/obj/c/C = new
+        pinned += C
+        del(C)
+        world.log << "C_alive:[!isnull(pinned[3])]"
+
+        new /obj/c(locate(2, 2, 1))
+        world.maxy = 1
+        world.log << "after_shrink:[world.maxy]"
+    catch(var/e)
+        world.log << "CAUGHT:[e]"
+
+    usr = new /mob
+    usr.name = "Hero"
+    var/datum/d_usr/DU = new
+    var/list/keep = list(DU)
+    del(DU)
+    var/obj/o_usr/OU = new
+    keep[1] = OU
+    del(OU)
+    usr = null
+
+    // Recursive Del() abort_fiber must unwind cleanly without hanging.
+    var/obj/rec/R = new
+    del(R)
+    world.log << "not_reached_after_abort"
+"#).unwrap();
+        for compiled in [false, true] {
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.headless = true;
+            vm.vm_enabled = compiled;
+            vm.gc_verify_override = Some((1, true));
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+            let output = vm.log_sink.take().unwrap().into_inner();
+            assert_eq!(
+                output,
+                [
+                    "h_start",
+                    "WORLD_ERROR:helper_boom",
+                    "h_after",
+                    "H_alive:0",
+                    "t_start",
+                    "WORLD_ERROR:raw_throw",
+                    "T_alive:1",
+                    "c_start",
+                    "WORLD_ERROR:direct_boom",
+                    "C_alive:1",
+                    "c_start",
+                    "WORLD_ERROR:direct_boom",
+                    "after_shrink:1",
+                    "datum_usr:null",
+                    "obj_usr:Hero",
+                    "WORLD_ERROR:Maximum recursion level reached",
+                ],
+                "compiled={compiled}"
+            );
+
+            // Verify destroy_area() relocates turfs to world.area but leaves directly-contained movables in nullspace.
+            let area_ty = vm.find_type("/area/custom").unwrap();
+            let obj_ty = vm.find_type("/obj").unwrap();
+            let area = vm.instantiate(area_ty).unwrap();
+            let turf = *vm.grid.get(&(1, 1, 1)).unwrap();
+            let movable = vm.instantiate(obj_ty).unwrap();
+            vm.relocate(turf, Some(area));
+            vm.relocate(movable, Some(area));
+            vm.destroy_area(area);
+            let default_area = vm.default_area();
+            assert_eq!(vm.obj(turf).unwrap().loc, default_area, "compiled={compiled}");
+            assert_eq!(vm.obj(movable).unwrap().loc, None, "compiled={compiled}");
         }
     }
 }

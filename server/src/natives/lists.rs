@@ -833,14 +833,12 @@ impl Vm {
                     return Ok(Value::Null);
                 }
                 "Insert" => {
-                    let len = l.borrow().items.len();
-                    let index = num(&args, 0, 1.0) as i64;
-                    if index > len as i64 + 1 {
-                        return err("list index out of bounds");
+                    if args.len() < 2 {
+                        return err("not enough arguments");
                     }
-                    let at = if index <= 0 { len } else { index as usize - 1 };
-                    let pos = self.verb_list_insert_unique(l, at, &args[1..])?;
-                    return Ok(Value::Num((pos + 1) as f32));
+                    let index = num(&args, 0, 0.0) as i64;
+                    let len = self.verb_list_insert_unique(l, 0, &args[1..])?;
+                    return Ok(Value::Num(if index <= 0 { 0.0 } else { len as f32 }));
                 }
                 "Remove" => {
                     let mut any = false;
@@ -851,6 +849,7 @@ impl Vm {
                     }
                     return Ok(Value::bool(any));
                 }
+                "Swap" => return err("swap not allowed for this list"),
                 _ => {}
             }
         }

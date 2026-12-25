@@ -39,6 +39,8 @@ struct VarsProxyCache {
     type_index: HashMap<(usize, usize), Rc<VarsKeyIndex>>,
     /// Per-VM set of user-declared member `var/const` symbols for O(1) write checks.
     const_members: HashMap<VmCacheKey, Rc<HashSet<Sym>>>,
+    /// Per-VM set of global `var/const` symbols (including built-ins) for O(1) write checks.
+    global_consts: HashMap<VmCacheKey, Rc<HashSet<Sym>>>,
     /// Tagged lists keyed by `(vm_key, tag)` for `L.tag` + `locate(tag)`.
     list_tags: HashMap<(VmCacheKey, String), std::rc::Weak<ListCell>>,
 }
@@ -302,15 +304,6 @@ impl Initializer {
             }
         }
         f
-    }
-
-    fn place(&self, root: NodeIndex) -> Place {
-        match self.slot {
-            StaticSlot::Type(_) => unreachable!("type slot has no storage place"),
-            StaticSlot::Local(key) => Place::ProcStatic(key),
-            StaticSlot::Member(owner, sym) if owner == root => Place::Global(sym),
-            StaticSlot::Member(owner, sym) => Place::Static(owner, sym),
-        }
     }
 }
 
@@ -639,7 +632,7 @@ impl Vm {
                     let local_consts: Vec<_> = job.local_consts.iter().map(|&(_, v)| v).collect();
                     self.populate_proc_local_consts(&mut f, &local_consts);
                     if let Ok(value) = self.eval(&mut f, expr) {
-                        let _ = self.write(&mut f, &job.place(root), value);
+                        self.write_initializer_slot(job.slot, root, value);
                         job.expr = None;
                         pending_const.remove(&job.slot);
                         progressed = true;
@@ -656,7 +649,7 @@ impl Vm {
                 let local_consts: Vec<_> = job.local_consts.iter().map(|&(_, v)| v).collect();
                 self.populate_proc_local_consts(&mut f, &local_consts);
                 if let Ok(value) = self.eval(&mut f, expr) {
-                    let _ = self.write(&mut f, &job.place(root), value);
+                    self.write_initializer_slot(job.slot, root, value);
                     job.expr = None;
                 }
             }
@@ -684,14 +677,28 @@ impl Vm {
         }
     }
 
+    fn write_initializer_slot(&mut self, slot: StaticSlot, root: NodeIndex, v: Value) {
+        self.gc_retain(&v);
+        let old = match slot {
+            StaticSlot::Type(_) => unreachable!("type slot has no storage place"),
+            StaticSlot::Local(key) => self.proc_statics.insert(key, v),
+            StaticSlot::Member(owner, sym) if owner == root => self.globals.insert(sym, v),
+            StaticSlot::Member(owner, sym) => self.statics.insert((owner, sym), v),
+        };
+        if let Some(old) = old {
+            self.gc_release(&old);
+        }
+    }
+
     fn run_initializer(&mut self, job: &Initializer, root: NodeIndex) {
         let Some(expr) = job.expr else { return };
         let _roots = crate::gc::TemporaryRoots::new(self);
         let mut f = job.frame(root);
         let local_consts: Vec<_> = job.local_consts.iter().map(|&(_, v)| v).collect();
         self.populate_proc_local_consts(&mut f, &local_consts);
-        if let Err(e) = self.eval(&mut f, expr).and_then(|v| self.write(&mut f, &job.place(root), v)) {
-            self.report(&e);
+        match self.eval(&mut f, expr) {
+            Ok(v) => self.write_initializer_slot(job.slot, root, v),
+            Err(e) => self.report(&e),
         }
     }
 
@@ -1015,6 +1022,7 @@ impl Vm {
             cache.weak.retain(|(k, _), (_, w)| *k != key && w.strong_count() != 0);
             cache.global_proxy.remove(&key);
             cache.const_members.remove(&key);
+            cache.global_consts.remove(&key);
             cache.list_tags.retain(|(k, _), w| *k != key && w.strong_count() != 0);
             cache.list_vars.retain(|_, w| w.strong_count() != 0);
         });
@@ -1225,14 +1233,27 @@ impl Vm {
     }
 
     #[inline]
-    fn is_global_const(&self, sym: Sym) -> bool {
-        self.tree
-            .root()
-            .get()
-            .vars
-            .get(self.sym_str(sym))
-            .and_then(|v| v.declaration.as_ref())
-            .is_some_and(|d| d.var_type.flags.is_const())
+    pub(crate) fn is_global_const(&mut self, sym: Sym) -> bool {
+        let vm_key = self.vm_cache_key();
+        if let Some(hit) = VARS_CACHE.with_borrow(|c| c.global_consts.get(&vm_key).map(|set| set.contains(&sym))) {
+            return hit;
+        }
+        self.is_global_const_slow(vm_key, sym)
+    }
+
+    #[cold]
+    fn is_global_const_slow(&mut self, vm_key: VmCacheKey, sym: Sym) -> bool {
+        let mut set = HashSet::default();
+        for (name, var) in &self.tree.root().get().vars {
+            if var.declaration.as_ref().is_some_and(|d| d.var_type.flags.is_const()) {
+                set.insert(self.intern(name.as_str()));
+            }
+        }
+        let hit = set.contains(&sym);
+        VARS_CACHE.with_borrow_mut(|c| {
+            c.global_consts.insert(vm_key, Rc::new(set));
+        });
+        hit
     }
 
     #[inline]
@@ -2133,6 +2154,17 @@ impl Vm {
                     }
                     l
                 }
+            } else if sym == sym::VERBS {
+                if k != Kind::Client {
+                    return err("Cannot write to atom.verbs.");
+                }
+                let items = self.validate_verbs_assign(&v)?;
+                let copy = Value::list(items);
+                if let Value::List(r) = &copy {
+                    r.borrow_mut().set_verbs_of(id);
+                    r.mark_atom_view();
+                }
+                copy
             } else {
                 let l = match v {
                     Value::Null => Value::list(Vec::new()),
@@ -2142,17 +2174,6 @@ impl Vm {
                 if sym == sym::FILTERS {
                     let copy = self.assign_filters(&l)?;
                     if let Value::List(r) = &copy { r.borrow_mut().set_filters_of(id); }
-                    copy
-                } else if sym == sym::VERBS {
-                    let items = match &l {
-                        Value::List(r) => self.verb_dedup_values(r.borrow().items.iter().cloned()),
-                        _ => Vec::new(),
-                    };
-                    let copy = Value::list(items);
-                    if let Value::List(r) = &copy {
-                        r.borrow_mut().set_verbs_of(id);
-                        r.mark_atom_view();
-                    }
                     copy
                 } else { l }
             }
@@ -2587,13 +2608,16 @@ impl Vm {
             }
             Place::Var(t, n) => self.set_var_sym(t, *n, v)?,
             Place::Global(n) => {
+                if self.is_global_const(*n) {
+                    return err(format!("Cannot modify {}.", self.sym_str(*n)));
+                }
                 self.gc_retain(&v);
                 if let Some(old) = self.globals.insert(*n, v) {
                     self.gc_release(&old);
                 }
             }
             Place::ListIdx(l, i) => {
-                if l.borrow().client_list().is_some() {
+                if l.borrow().client_list().is_some() || l.borrow().verbs_of().is_some() {
                     return err(if matches!(i, Value::Num(_)) {
                         "cannot write to indexed value in this type of list"
                     } else {
@@ -2744,7 +2768,7 @@ impl Vm {
             if list.alist && raw_len > 0 {
                 return err("length of strict associative list can only be set to 0");
             }
-            if list.client_list().is_some() && raw_len > list.items.len() {
+            if (list.client_list().is_some() || list.verbs_of().is_some()) && raw_len > list.items.len() {
                 return err("list index out of bounds");
             }
         }
@@ -2871,7 +2895,7 @@ impl Vm {
             return self.get_var(&Value::Ref(id), name.as_str());
         }
         let lb = l.borrow();
-        if lb.client_list().is_some() && !matches!(i, Value::Num(_)) {
+        if (lb.client_list().is_some() || lb.verbs_of().is_some()) && !matches!(i, Value::Num(_)) {
             return err("bad index");
         }
         if let Some(frame) = lb.args_of() {
@@ -3522,5 +3546,40 @@ var/const/G_CONST = 7
         assert_eq!(err.msg, "list index out of bounds");
         assert!(!vm.out_of_memory_logged.get());
         assert_eq!(lr.borrow().items.len(), 1);
+
+        // verbs_of() lists also reject growing past len (including 1.#INF) before OOM without padding null.
+        let vlr = ListCell::new_rc({
+            let mut l = DmList::default();
+            l.items.push(Value::Num(1.0));
+            l.set_verbs_of(ObjId(1));
+            l
+        });
+        let verr = vm.set_list_len(&vlr, Value::Num(f32::INFINITY)).unwrap_err();
+        assert_eq!(verr.msg, "list index out of bounds");
+        assert!(!vm.out_of_memory_logged.get());
+        assert_eq!(vlr.borrow().items.len(), 1);
+    }
+
+    #[test]
+    fn direct_global_const_write_is_rejected_without_mutation() {
+        let src = r#"
+var/const/G_CONST = 7
+var/const/G_TXT = "keep"
+
+/world/New()
+	var/exception/E
+	var/e1 = ""
+	var/e2 = ""
+	var/e3 = ""
+	try { G_CONST = 99 } catch(E) { e1 = E.name }
+	try { G_CONST += 1 } catch(E) { e2 = E.name }
+	try { G_TXT = "drop" } catch(E) { e3 = E.name }
+	world.log << "[e1]|[e2]|[e3]|vals=[G_CONST],[G_TXT]"
+	del(world)
+"#;
+        assert_dm_vm_and_ast_gc(
+            src,
+            &["Cannot modify G_CONST.|Cannot modify G_CONST.|Cannot modify G_TXT.|vals=7,keep"],
+        );
     }
 }

@@ -634,47 +634,65 @@ impl<'a> CompProc<'a> {
                         match &term.elem {
                             Term::Ident(name)
                                 if !matches!(name.as_str(), "world" | "global")
-                                    && (!matches!(name.as_str(), "callee" | "caller")
+                                    && (!matches!(name.as_str(), "callee" | "caller" | "vars")
                                         || bctx.bound_locals.contains_key(&self.vm.intern(name.as_str()))
                                         || bctx.bound_statics.contains_key(&self.vm.intern(name.as_str()))
                                         || bctx.ambiguous.contains(&self.vm.intern(name.as_str()))) =>
                             {
                                 let sym = self.vm.intern(name.as_str());
-                                self.emit_expr(bctx, target)?;
-                                bctx.emit(Op::KeepExprRoot);
-                                bctx.emit(Op::LoadNull);
-                                if !bctx.ambiguous.contains(&sym) {
-                                    if let Some(&key) = bctx.bound_statics.get(&sym) {
-                                        let kidx = key_idx_or_push(&mut self.static_vars, sym, key);
-                                        bctx.emit(Op::StoreProcStatic(kidx));
-                                    } else if let Some(&slot) = bctx.bound_locals.get(&sym) {
-                                        bctx.emit(Op::StoreSlot(slot));
-                                    } else {
-                                        match sym {
-                                            sym::DOT => { bctx.emit(Op::StoreDotPop); }
-                                            sym::USR => { bctx.emit(Op::StoreUsrPop); }
-                                            sym if self.global_before_subtype_field(sym) => {
-                                                let si = self.intern_sym(name.as_str());
-                                                bctx.emit(Op::StoreGlobal(si));
-                                            }
-                                            _ => {
-                                                let si = self.intern_sym(name.as_str());
-                                                bctx.emit(Op::StoreIdent(si));
+                                let skip_global_const = !bctx.ambiguous.contains(&sym)
+                                    && !bctx.bound_statics.contains_key(&sym)
+                                    && !bctx.bound_locals.contains_key(&sym)
+                                    && !matches!(sym, sym::DOT | sym::USR)
+                                    && self.global_before_subtype_field(sym)
+                                    && self.vm.is_global_const_sym(sym);
+                                if skip_global_const {
+                                    self.emit_expr(bctx, target)?;
+                                    bctx.emit(Op::Del);
+                                } else {
+                                    self.emit_expr(bctx, target)?;
+                                    bctx.emit(Op::KeepExprRoot);
+                                    bctx.emit(Op::LoadNull);
+                                    if !bctx.ambiguous.contains(&sym) {
+                                        if let Some(&key) = bctx.bound_statics.get(&sym) {
+                                            let kidx = key_idx_or_push(&mut self.static_vars, sym, key);
+                                            bctx.emit(Op::StoreProcStatic(kidx));
+                                        } else if let Some(&slot) = bctx.bound_locals.get(&sym) {
+                                            bctx.emit(Op::StoreSlot(slot));
+                                        } else {
+                                            match sym {
+                                                sym::DOT => { bctx.emit(Op::StoreDotPop); }
+                                                sym::USR => { bctx.emit(Op::StoreUsrPop); }
+                                                sym if self.global_before_subtype_field(sym) => {
+                                                    let si = self.intern_sym(name.as_str());
+                                                    bctx.emit(Op::StoreGlobal(si));
+                                                }
+                                                _ => {
+                                                    let si = self.intern_sym(name.as_str());
+                                                    bctx.emit(Op::PlaceIdent(si));
+                                                    bctx.emit(Op::WritePlace);
+                                                    bctx.emit(Op::Pop);
+                                                }
                                             }
                                         }
+                                    } else {
+                                        let si = self.intern_sym(name.as_str());
+                                        bctx.emit(Op::PlaceIdent(si));
+                                        bctx.emit(Op::WritePlace);
+                                        bctx.emit(Op::Pop);
                                     }
-                                } else {
-                                    let si = self.intern_sym(name.as_str());
-                                    bctx.emit(Op::StoreIdent(si));
+                                    bctx.emit(Op::Del);
                                 }
-                                bctx.emit(Op::Del);
                             }
                             Term::GlobalIdent(name) => {
-                                let si = self.intern_sym(name.as_str());
+                                let sym = self.vm.intern(name.as_str());
                                 self.emit_expr(bctx, target)?;
-                                bctx.emit(Op::KeepExprRoot);
-                                bctx.emit(Op::LoadNull);
-                                bctx.emit(Op::StoreGlobal(si));
+                                if !self.vm.is_global_const_sym(sym) {
+                                    let si = self.intern_sym(name.as_str());
+                                    bctx.emit(Op::KeepExprRoot);
+                                    bctx.emit(Op::LoadNull);
+                                    bctx.emit(Op::StoreGlobal(si));
+                                }
                                 bctx.emit(Op::Del);
                             }
                             _ => {

@@ -23,6 +23,9 @@
 
 /obj/empty/Del()
 
+/proc/del_helper_boom()
+	CRASH("helper bang")
+
 /obj/o
 	New(loc, name)
 		src.name = name
@@ -40,6 +43,8 @@
 				return
 			if("crash")
 				CRASH("bang")
+			if("helper crash")
+				del_helper_boom()
 			if("throw")
 				throw "bang"
 			if("mover")
@@ -63,9 +68,6 @@
 				catch
 					world.log << "not reached"
 				world.log << "not reached"
-			if("sleeps")
-				sleep(1)
-				world.log << "woke [state(src)]"
 		..()
 
 	proc/suicide()
@@ -109,6 +111,12 @@
 /obj/user/Del()
 	world.log << "[name], usr [isnull(usr) ? "null" : usr.name]"
 	..()
+
+/datum/user
+	var/name
+	Del()
+		world.log << "[name], usr [isnull(usr) ? "null" : usr.name]"
+		..()
 
 /area/kept
 	name = "kept"
@@ -155,6 +163,10 @@
 			top = L[1]
 			top.name = "plain"
 			del(top)
+		L = make("helper crash")
+		top = L[1]
+		del(top)
+		world.log << states(L)
 	catch(var/e)
 		world.log << "caught [e]"
 	L = make("top")
@@ -232,6 +244,9 @@
 	L = list(U)
 	new /obj/user(U)
 	del(U)
+	var/datum/user/DU = new /datum/user{name = "referenced datum"}
+	L = list(DU)
+	del(DU)
 	usr = null
 
 	world.log << "== area"

@@ -1227,7 +1227,7 @@ impl Vm {
             self.gc_release(&f.dot);
             return match r {
                 Ok(_) => Ok(f.dot),
-                Err(error) => self.end_failed_proc(f, ty, pname, error),
+                Err(error) => self.end_failed_proc(&mut f, ty, pname, error),
             };
         }
         if !cp.param_has_code && pos.len() <= fixed_count {
@@ -1381,7 +1381,7 @@ impl Vm {
                                 guard.unregister();
                                 self.recycle_value_vec(std::mem::take(&mut f.slot_locals));
                                 self.recycle_value_vec(std::mem::take(&mut f.args));
-                                return self.end_failed_proc(f, ty, pname, error);
+                                return self.end_failed_proc(&mut f, ty, pname, error);
                             }
                         }
                     } else {
@@ -1408,7 +1408,7 @@ impl Vm {
         self.recycle_value_vec(std::mem::take(&mut f.args));
         match r {
             Ok(_) => Ok(f.dot),
-            Err(e) => self.end_failed_proc(f, ty, pname, e),
+            Err(e) => self.end_failed_proc(&mut f, ty, pname, e),
         }
     }
 
@@ -1548,7 +1548,7 @@ impl Vm {
                         Ok(value) => value,
                         Err(error) => {
                             frame_guard.unregister();
-                            return self.end_failed_proc(f, ty, pname, error);
+                            return self.end_failed_proc(&mut f, ty, pname, error);
                         }
                     }
                 }
@@ -1576,7 +1576,7 @@ impl Vm {
         self.depth -= 1;
         match r {
             Ok(_) => Ok(f.dot),
-            Err(e) => self.end_failed_proc(f, ty, pname, e),
+            Err(e) => self.end_failed_proc(&mut f, ty, pname, e),
         }
     }
 
@@ -1587,22 +1587,15 @@ impl Vm {
         if f.in_try && !e.abort_fiber && !e.deleted_src_return {
             return Err(e);
         }
-        let failed = std::mem::replace(f, Frame::new(Value::Null, Value::Null));
-        // A block that world/Error() itself spawned must not call it again
-        let nested = pname == "Error" && self.find_type("/world") == Some(ty);
-        let outer = self.in_error_handler;
-        self.in_error_handler |= nested;
-        let result = self.end_failed_proc(failed, ty, pname, e);
-        self.in_error_handler = outer;
-        result
+        self.end_failed_proc(f, ty, pname, e)
     }
 
     /// A runtime error ends only the failing proc, and the caller receives its `.`.
     /// An `abort_fiber` error (stack overflow) unwinds all intermediate frames up to
     /// the fiber/task boundary before reporting once so recursion loops never hang.
-    fn end_failed_proc(&mut self, f: Frame, ty: NodeIndex, pname: &'static str, mut e: Box<RtError>) -> RtResult<Value> {
+    fn end_failed_proc(&mut self, f: &mut Frame, ty: NodeIndex, pname: &'static str, mut e: Box<RtError>) -> RtResult<Value> {
         if e.deleted_src_return {
-            return Ok(f.dot);
+            return Ok(std::mem::replace(&mut f.dot, Value::Null));
         }
         if e.trace.is_empty() {
             // Innermost frame: remember the DM call stack for the report.
@@ -1626,10 +1619,13 @@ impl Vm {
             self.gc_push_expression_root(f.dot.clone());
             self.gc_push_expression_root(f.src.clone());
             self.gc_push_expression_root(f.usr.clone());
+            if let Some(thrown) = &e.thrown {
+                self.gc_push_expression_root(thrown.clone());
+            }
             self.runtime_error(&e, ty, pname, &f.src, &f.usr);
             drop(_roots);
         }
-        Ok(f.dot)
+        Ok(std::mem::replace(&mut f.dot, Value::Null))
     }
 
     pub fn call_global_pub(&mut self, f: &mut Frame, name: &str, args: Vec<(Option<String>, Value)>) -> RtResult<Value> {
