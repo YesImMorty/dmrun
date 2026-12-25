@@ -6,6 +6,8 @@ export interface Tab {
   path?: string;
   /** The open map behind a map tab, page and file tabs have none */
   map?: string;
+  /** The server of a server tab, without one the page says that there are none */
+  server?: string;
 }
 
 const FILES: readonly TabKind[] = ["dmi", "gags", "dmm"];
@@ -29,9 +31,10 @@ export class TabList {
       const maps = saved.tabs.filter((tab) => tab.kind === "map" && typeof tab.map === "string");
       if (maps.length) list.tabs = [];
       let active: Tab | undefined;
-      for (const [i, { kind, path, map }] of saved.tabs.slice(0, 32).entries()) {
+      for (const [i, { kind, path, map, server }] of saved.tabs.slice(0, 32).entries()) {
         const tab: Tab | undefined = kind === "map" ? maps.length && typeof map === "string" ? { kind, map } : undefined
           : ![...FILES, ...PAGES].includes(kind) ? undefined
+          : kind === "operator" && typeof server === "string" ? { kind, server }
           : typeof path === "string" && FILES.includes(kind) ? { kind, path }
           : { kind };
         if (!tab || list.has(tab)) continue;
@@ -54,9 +57,25 @@ export class TabList {
     const same = this.active.kind === kind && (!path || this.active.path === path) ? this.active : undefined;
     const found = same ?? this.tabs.find((tab) => tab.kind === kind && (!path || tab.path === path));
     if (found) return this.active = found;
-    const tab: Tab = path ? { kind, path } : { kind };
-    this.tabs.splice(this.tabs.indexOf(this.active) + 1, 0, tab);
-    return this.active = tab;
+    return this.active = this.add(path ? { kind, path } : { kind });
+  }
+
+  showServer(server?: string): Tab {
+    const found = this.tabs.find((tab) => tab.kind === "operator" && tab.server === server);
+    if (found) return this.active = found;
+    const empty = this.tabs.find((tab) => tab.kind === "operator" && !tab.server);
+    if (!empty) return this.active = this.add(server ? { kind: "operator", server } : { kind: "operator" });
+    empty.server = server;
+    return this.active = empty;
+  }
+
+  /** Returns false when the tab in front lost its server */
+  syncServers(known: readonly string[]): boolean {
+    const { active } = this;
+    for (const tab of [...this.tabs]) {
+      if (tab.server ? !known.includes(tab.server) : tab.kind === "operator" && known.length && tab !== active) this.close(tab);
+    }
+    return this.active === active;
   }
 
   close(tab: Tab): void {
@@ -80,13 +99,18 @@ export class TabList {
     if (this.active.kind === "map") this.active = this.lastMap;
   }
 
+  private add(tab: Tab): Tab {
+    this.tabs.splice(this.tabs.indexOf(this.active) + 1, 0, tab);
+    return tab;
+  }
+
   private lastMap?: Tab;
   private get mapTab(): Tab {
     if (this.active.kind === "map") return this.active;
     return this.lastMap && this.tabs.includes(this.lastMap) ? this.lastMap : this.tabs.find((tab) => tab.kind === "map")!;
   }
 
-  private has({ kind, path, map }: Tab): boolean {
-    return this.tabs.some((tab) => tab.kind === kind && tab.path === path && tab.map === map);
+  private has({ kind, path, map, server }: Tab): boolean {
+    return this.tabs.some((tab) => tab.kind === kind && tab.path === path && tab.map === map && tab.server === server);
   }
 }

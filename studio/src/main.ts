@@ -153,7 +153,7 @@ const canView = (v: View) =>
     : true;
 let desk: DeskShell | undefined;
 const app: DeskApp = {
-  banner, main, canView, unlock, preference, chooseLanguage, chooseTheme, styleField,
+  banner, main, canView, unlock, preference, chooseLanguage, chooseTheme, styleField, create,
   state: () => ({ view, tool: activeAtelierTool, status, info, instances, selected, themeMode }),
   open(next, tool, id) {
     activeAtelierTool = tool ?? activeAtelierTool;
@@ -167,7 +167,7 @@ function styleField() {
     let current = true;
     try {
       current = await setFlat(next);
-      if (current) preference("style", next ? "flat" : "default");
+      if (current) preference("style", desk ? "flat" : "default");
     } finally {
       if (current) look.value = desk ? "flat" : "default";
     }
@@ -181,6 +181,8 @@ async function setFlat(on: boolean): Promise<boolean> {
   const kit = on ? await loadDesk() : undefined;
   if (seq !== flatSeq || wantFlat !== on) return false;
   if (on !== !!desk) {
+    if ((await desk?.leave()) === false) return true;
+    if (seq !== flatSeq) return false;
     desk?.close();
     desk = kit?.open(app);
     render();
@@ -441,7 +443,7 @@ function render() {
     create,
     ...page?.ctx,
   };
-  run(() => views[view](ctx));
+  run(() => (page?.view ?? views[view])(ctx));
 }
 async function create(chosen?: string) {
   const preset = chosen ?? "nova";
