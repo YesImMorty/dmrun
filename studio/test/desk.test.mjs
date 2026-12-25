@@ -62,11 +62,34 @@ test("the map tab stays, other tabs open once per file and are remembered", () =
   assert.equal(again.tabs[0].kind, "map");
   while (again.tabs.length > 1) again.close(again.tabs[1]);
   assert.equal(again.active.kind, "map");
-  assert.deepEqual(TabList.parse('{"tabs":[{"kind":"map"},{"kind":"other"}],"active":1}').tabs, [{ kind: "map" }]);
+  const old = TabList.parse('{"tabs":[{"kind":"map"},{"kind":"other"},{"kind":"dmi","path":"a.dmi"}],"active":2}');
+  assert.deepEqual(old.tabs, [{ kind: "map", map: "" }, { kind: "dmi", path: "a.dmi" }]);
+  assert.equal(old.active.path, "a.dmi");
   for (const kind of ["map", "dmi", "gags", "dmm", "overview", "operator", "developer", "access"]) {
     const { view, tool } = tabView(kind);
     assert.equal(viewTab(view, tool), kind);
   }
+});
+
+test("every open map has a tab that comes and goes with it", () => {
+  const list = TabList.parse(null);
+  list.show("dmi", "a.dmi");
+  list.show("map");
+  list.sync(["", "m2"], "m2");
+  assert.deepEqual(list.tabs.map((tab) => tab.map ?? tab.kind), ["", "m2", "dmi"]);
+  assert.equal(list.active.map, "m2");
+  list.show("dmi", "a.dmi");
+  list.sync(["", "m2", "m3"], "m3");
+  assert.equal(list.active.kind, "dmi");
+  assert.equal(list.show("map").map, "m3");
+  const again = TabList.parse(String(list));
+  assert.deepEqual(again.tabs, list.tabs);
+  assert.equal(again.active.map, "m3");
+  list.sync(["m2"], "m2");
+  assert.deepEqual(list.tabs.map((tab) => tab.map ?? tab.kind), ["m2", "dmi"]);
+  assert.equal(list.active.map, "m2");
+  list.close(list.active);
+  assert.equal(list.tabs.length, 2);
 });
 
 test("the StrongDMM keys do what they do there", () => {

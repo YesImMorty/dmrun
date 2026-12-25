@@ -33,6 +33,7 @@ import {
 import {
   clonePrefab,
   cloneStack,
+  draftLevels,
   floodFillPoints,
   linePoints,
   makePrefab,
@@ -86,6 +87,8 @@ import { LiveMappingController } from "./live-mode";
 import { createDragGrip, makeFloatingPanelDraggable } from "./floating-panel";
 import { parseAllDmmZLevels } from "./dmm-client-parse";
 import { tr } from "./copy";
+import { DraftStore, tabStorage } from "./drafts";
+import { type MapSession, OpenMaps, type SelectionRect, sessionName } from "./sessions";
 import { createDeskView, type DeskView, type EditorHandle } from "./desk-view";
 import { DeskInspector } from "./desk-inspector";
 import { drawDeskThumb } from "./desk-look";
@@ -111,14 +114,6 @@ type ToolId =
 type LeftTab = "types" | "prefabs" | "lint";
 type RightTab = "inspector" | "live_vv";
 
-interface SelectionRect {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-
-const AUTOSAVE_KEY = "dmrun.world2.autosave";
 const LOCAL_PREFABS_KEY = "dmrun.world2.prefabs.local";
 const MINIMAP_POS_KEY = "dmrun.world2.minimap.pos.v1";
 const HOTBAR_POS_KEY = "dmrun.world2.hotbar.pos.v1";
@@ -219,6 +214,11 @@ function downloadDraftDoc(doc: MapDocument): void {
   downloadBlob(`${mapBasename(doc)}.draft.json`, JSON.stringify(snap, null, 2));
 }
 
+function downloadDraft(session: MapSession): void {
+  if (session.doc) downloadDraftDoc(session.doc);
+  else downloadBlob(`${sessionName(session).replace(/\.dmm$/i, "") || "map"}.draft.json`, maps.drafts.raw(session.id) ?? "");
+}
+
 function runLocalLint(doc: MapDocument, index?: ProjectIndexV2): LintIssue[] {
   const issues: LintIssue[] = [];
   const cap = 500;
@@ -258,33 +258,29 @@ function runLocalLint(doc: MapDocument, index?: ProjectIndexV2): LintIssue[] {
   return issues;
 }
 
-// Persist in-memory document, DME index, and camera across Atelier tab switches (World <-> DMI <-> GAGS)
-let sessionDoc: MapDocument | undefined;
+// Open maps, the DME index and unsaved edits outlive the editor when another page is shown
+const maps = new OpenMaps(new DraftStore(tabStorage()));
 let sessionIndex: ProjectIndexV2 | undefined;
-let sessionCamera: MapCamera | undefined;
 let noDmeBannerDismissed = false;
 
 api.worldDraft = {
-  confirmSwitch: () => !sessionDoc?.dirty || confirmModal(tr("discard"), { danger: true }),
+  confirmSwitch: () => !maps.unsaved.length || confirmModal(tr("discard"), { danger: true }),
   forget: () => {
-    sessionDoc = undefined;
+    maps.forget();
     delete document.documentElement.dataset.worldDirty;
-    try {
-      sessionStorage.removeItem(AUTOSAVE_KEY);
-    } catch {
-      // ignore
-    }
   },
-  recovery: () =>
-    sessionDoc?.dirty
-      ? action(tr("exportDraft"), () => {
-        if (sessionDoc) downloadDraftDoc(sessionDoc);
-      })
-      : undefined,
+  recovery: () => {
+    const { unsaved } = maps;
+    const buttons = unsaved.map((session) =>
+      action(unsaved.length > 1 ? `${tr("exportDraft")}: ${sessionName(session) || tr("untitled")}` : tr("exportDraft"), () => downloadDraft(session))
+    );
+    return buttons.length > 1 ? el("div", "stack", ...buttons) : buttons[0];
+  },
 };
 
 window.addEventListener("beforeunload", (e) => {
-  if (sessionDoc?.dirty) {
+  for (const session of maps.list) maps.keep(session);
+  if (maps.unsaved.length) {
     e.preventDefault();
     e.returnValue = true;
   }
@@ -350,9 +346,12 @@ async function pickOsPath(opts: OsPickRequest, signal?: AbortSignal): Promise<Os
 }
 
 function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
-  const hadSessionDoc = Boolean(sessionDoc);
-  let doc: MapDocument = sessionDoc ?? MapDocument.createStarterStation();
-  sessionDoc = doc;
+  const hadSessionDoc = Boolean(maps.active?.doc);
+  const recovered = api.desk && maps.recover();
+  const waiting = hadSessionDoc || !recovered ? undefined : recovered;
+  if (!hadSessionDoc) maps.active = waiting ? undefined : maps.add(MapDocument.createStarterStation(), true);
+  let session: MapSession = maps.active ?? maps.spare(MapDocument.createStarterStation());
+  let doc: MapDocument = session.doc!;
 
   let projectIndex: ProjectIndexV2 | undefined = sessionIndex;
   let filter: LayerFilterState = defaultLayerFilter();
@@ -390,7 +389,6 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   let lintIssues: LintIssue[] = [];
   let lintLoading = false;
   let lintDone = false;
-  let saving = false;
   let workspaceReadonly = false;
   const zhUi = () => Boolean(document.documentElement.lang?.toLowerCase().startsWith("zh"));
 
@@ -410,8 +408,8 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     };
   }
 
-  const camera: MapCamera = hadSessionDoc && sessionCamera
-    ? { ...sessionCamera }
+  const camera: MapCamera = hadSessionDoc && session.camera
+    ? { ...session.camera }
     : {
       x: doc.width / 2 + 0.5,
       y: doc.height / 2 + 0.5,
@@ -442,24 +440,11 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
 
   // --- Autosave helper ---
   const queueAutosave = () => {
+    session.touched = true;
     clearTimeout(autosaveTimer);
     autosaveTimer = window.setTimeout(() => {
-      if (!doc.dirty) {
-        try {
-          sessionStorage.removeItem(AUTOSAVE_KEY);
-        } catch {
-          // ignore
-        }
-        return;
-      }
-      try {
-        const json = JSON.stringify(doc.toDraftSnapshot());
-        if (json.length <= 262144) {
-          sessionStorage.setItem(AUTOSAVE_KEY, json);
-        }
-      } catch {
-        // Ignore storage quota errors
-      }
+      maps.keep(session);
+      updateStatusBar();
     }, 1200);
   };
 
@@ -683,13 +668,13 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
         void jumpToCoord(x, y, z);
       },
       onOpenWorkspaceMap: async (relPath) => {
-        if (doc.dirty && !(await confirmModal(tr("discard"), { danger: true, signal }))) return;
+        if (!(await mayReplace())) return;
         if (signal.aborted) return;
         await openWorkspaceMap(relPath, 1);
         fitCamera();
       },
       onAdoptVirtualDoc: async (vdoc) => {
-        if (doc.dirty && !(await confirmModal(tr("discard"), { danger: true, signal }))) return;
+        if (!(await mayReplace())) return;
         if (signal.aborted) return;
         adoptDocument(vdoc);
         fitCamera();
@@ -1275,8 +1260,12 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     state: () => ({
       doc, filter, camera, tool, clipboard, selection, lintDone, index: projectIndex, brush: activeBrush, stamp: activeStamp, tile: selectedTile,
       tileChosen: selectedTileExplicit, hover: hoverTile, readonly: workspaceReadonly, lint: lintIssues, lintBusy: lintLoading,
-      canSwitchProject: !api.demo && !workspaceReadonly,
+      canSwitchProject: !api.demo && !workspaceReadonly, draftFailed: session.draftFailed,
     }),
+    maps: () => maps.list.map((item) => ({
+      id: item.id, name: sessionName(item) || tr("untitled"), path: item.doc?.path ?? item.note.path ?? "", dirty: maps.dirty(item),
+      active: item === (maps.active ?? wanted), fixed: maps.list.length === 1 && maps.replaceable(item),
+    })),
     parts: {
       frame, connectBar, zSelect, workspace: workspaceEl, viewport: viewportEl, liveBar: liveMode.barEl, banner: noDmeBanner, prefabs: prefabsPane,
       live: liveMode.vvPanelEl, splitSash: liveMode.splitResizerEl, split: liveMode.splitPaneEl, undo: undoBtn, redo: redoBtn, save: saveBtn,
@@ -1314,9 +1303,17 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       },
       openMap: (path: string, at?: Crop) =>
         run(async () => {
-          if (doc.dirty && !(await confirmModal(tr("discard"), { danger: true, signal }))) return;
+          if (!(await mayReplace())) return;
           await openWorkspaceMap(path, at?.z ?? 1, at && { centerX: at.x + at.width / 2, centerY: at.y + at.height / 2, zoom: 32 });
         }),
+      showMap: (id: string) => {
+        const next = maps.list.find((item) => item.id === id);
+        if (next) void showSession(next);
+      },
+      closeMap: (id: string) => {
+        const target = maps.list.find((item) => item.id === id);
+        if (target) run(() => closeSession(target));
+      },
       openDialog: () => openMapDialog(),
       newDialog: () => openNewMapDialog(),
       exportDialog: () => openExportDialog(),
@@ -1603,6 +1600,8 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   // --- Lint Pane ---
   async function runLintCheck(): Promise<void> {
     if (lintLoading) return;
+    const target = session, doc = session.doc!;
+    let issues: LintIssue[] = [];
     lintLoading = true;
     if (desk) desk.showList("problems");
     else switchLeftTab("lint");
@@ -1625,13 +1624,18 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
             },
             signal,
           });
-          lintIssues = resp.issues ?? [];
+          issues = resp.issues ?? [];
         } catch {
-          lintIssues = runLocalLint(doc, projectIndex);
+          issues = runLocalLint(doc, projectIndex);
         }
       } else {
-        lintIssues = runLocalLint(doc, projectIndex);
+        issues = runLocalLint(doc, projectIndex);
       }
+      if (session !== target || session.doc !== doc) {
+        if (target.doc === doc) Object.assign(target, { lint: issues, lintDone: true });
+        return;
+      }
+      lintIssues = issues;
       applyLintHighlights();
       lintDone = true;
     } finally {
@@ -1867,7 +1871,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       fileInp.remove();
       if (pickedFiles.length === 0) return;
       try {
-        if (doc.dirty && !(await confirmModal(tr("discard"), { danger: true, signal }))) return;
+        if (!(await mayReplace())) return;
         if (pickedFiles.length === 1) {
           const f = pickedFiles[0];
           const text = await f.text();
@@ -1907,50 +1911,51 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   }
 
   // --- Map Loading, Switching Z, Multi-Z Merge, New Map, Save, Export ---
-  const loadingZPromises = new Map<number, Promise<boolean>>();
+  const loadingLevels = new WeakMap<MapDocument, Map<number, Promise<boolean>>>();
 
-  async function ensureZLoaded(targetZ: number): Promise<boolean> {
-    if (doc.hasZLoaded(targetZ)) return true;
-    if (!doc.zLevels.includes(targetZ) || api.demo) return false;
-    const inflight = loadingZPromises.get(targetZ);
+  async function requestMap(path: string, z: number): Promise<FullMapResponse> {
+    return api.request<FullMapResponse>("atelier/dmm/map", { method: "POST", body: { path, z }, signal });
+  }
+
+  async function ensureZLoaded(targetZ: number, target = doc): Promise<boolean> {
+    if (target.hasZLoaded(targetZ)) return true;
+    if (!target.zLevels.includes(targetZ) || api.demo) return false;
+    const loading = loadingLevels.get(target) ?? new Map<number, Promise<boolean>>();
+    loadingLevels.set(target, loading);
+    const inflight = loading.get(targetZ);
     if (inflight) return inflight;
 
-    const capturedDoc = doc;
-    const srcInfo = doc.zSources?.get(targetZ);
-    const reqPath = srcInfo ? srcInfo.path : doc.path;
+    const srcInfo = target.zSources?.get(targetZ);
+    const reqPath = srcInfo ? srcInfo.path : target.path;
     const reqZ = srcInfo ? srcInfo.sourceZ : targetZ;
     if (!reqPath) return false;
 
-    let job: Promise<boolean> | undefined;
-    job = (async () => {
+    const job = (async () => {
       try {
-        const resp = await api.request<FullMapResponse>("atelier/dmm/map", {
-          method: "POST",
-          body: { path: reqPath, z: reqZ },
-          signal,
-        });
-        if (signal.aborted || doc !== capturedDoc) return false;
+        const resp = await requestMap(reqPath, reqZ);
+        if (signal.aborted) return false;
+        // Levels of two versions of a file must not end up in one map
+        if (desk && !srcInfo && target.sha256 && resp.sha256 !== target.sha256) return false;
         if (srcInfo) {
-          doc.loadZLevelPadded(resp, targetZ, false);
+          target.loadZLevelPadded(resp, targetZ, false);
         } else {
-          doc.loadZLevel(resp, { switchTo: false, targetZ });
+          target.loadZLevel(resp, { switchTo: false, targetZ });
         }
-        scheduleRender(true);
+        if (target === doc) scheduleRender(true);
         return true;
       } catch {
         return false;
       } finally {
-        if (loadingZPromises.get(targetZ) === job) {
-          loadingZPromises.delete(targetZ);
-        }
+        loading.delete(targetZ);
       }
     })();
 
-    loadingZPromises.set(targetZ, job);
+    loading.set(targetZ, job);
     return job;
   }
 
   function ensureLowerZForPreview(): void {
+    const shown = doc;
     if (!multiZPreview || doc.z <= 1 || api.demo) return;
     const z1 = doc.z - 1;
     const z2 = doc.z - 2;
@@ -1962,6 +1967,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       void ensureZLoaded(z1).then((ok) => {
         if (
           ok &&
+          shown === doc &&
           multiZPreview &&
           doc.z === z1 + 1 && doc.z > 2 &&
           doc.zLevels.includes(z2) &&
@@ -1976,11 +1982,11 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     }
   }
 
-  async function ensureAllZLoaded(): Promise<void> {
+  async function ensureAllZLoaded(doc: MapDocument): Promise<void> {
     if (!doc.zSources || doc.zSources.size === 0) return;
     for (const zl of doc.zLevels) {
       if (!doc.hasZLoaded(zl)) {
-        const ok = await ensureZLoaded(zl);
+        const ok = await ensureZLoaded(zl, doc);
         if (!ok) {
           throw new Error(`Failed to load Z${zl}`);
         }
@@ -1993,22 +1999,27 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     z = 1,
     focusCoord?: { centerX: number; centerY: number; zoom?: number },
   ): Promise<void> {
-    const resp = await api.request<FullMapResponse>("atelier/dmm/map", {
-      method: "POST",
-      body: { path, z },
-      signal,
-    });
-    if (signal.aborted) return;
-    adoptDocument(MapDocument.fromFullMap(resp));
+    const open = desk && maps.byPath(path);
+    if (open) {
+      await showSession(open);
+    } else {
+      const resp = await requestMap(path, z);
+      if (signal.aborted) return;
+      const again = desk && maps.byPath(path);
+      if (again) await showSession(again);
+      else adoptDocument(MapDocument.fromFullMap(resp));
+    }
+    if (signal.aborted || doc.path !== path) return;
     if (focusCoord) {
+      if (doc.z !== z) await switchOrLoadZ(z);
       camera.x = Math.max(1, Math.min(doc.width, focusCoord.centerX));
       camera.y = Math.max(1, Math.min(doc.height, focusCoord.centerY));
       camera.zoom = focusCoord.zoom ?? 32;
       scheduleRender(true);
-    } else {
+    } else if (!open) {
       fitCamera();
     }
-    toast(`${path} (${doc.width}×${doc.height} · Z${doc.z})`);
+    if (!open) toast(`${path} (${doc.width}×${doc.height} · Z${doc.z})`);
   }
 
   async function openMergedWorkspaceMaps(
@@ -2039,11 +2050,12 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   }
 
   async function switchOrLoadZ(targetZ: number): Promise<void> {
+    const shown = doc;
     if (doc.hasZLoaded(targetZ)) {
       doc.switchZ(targetZ);
     } else if (!api.demo && (doc.zSources?.has(targetZ) || doc.path)) {
       const ok = await ensureZLoaded(targetZ);
-      if (signal.aborted) return;
+      if (signal.aborted || shown !== doc) return;
       if (!ok || !doc.switchZ(targetZ)) {
         toast(tr("error"), true);
         zSelect.value = String(doc.z);
@@ -2062,32 +2074,175 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     scheduleRender(true);
   }
 
+  /** Another map takes the place of the shown one, or its own tab where maps have tabs */
+  async function mayReplace(): Promise<boolean> {
+    return Boolean(desk) || !doc.dirty || await confirmModal(tr("discard"), { danger: true, signal });
+  }
+
   function adoptDocument(next: MapDocument): void {
-    loadingZPromises.clear();
-    doc = next;
-    sessionDoc = next;
-    multiZPreview = next.zLevels.length > 1;
-    selection = null;
-    selectedTile = { x: Math.ceil(doc.width / 2), y: Math.ceil(doc.height / 2) };
-    selectedTileExplicit = false;
-    lintIssues = [];
-    lintDone = false;
+    if (desk && maps.active && !maps.replaceable(session)) {
+      leaveSession();
+      enterSession(maps.add(next));
+      return;
+    }
+    if (maps.active) maps.replace(session, next);
+    enterSession(maps.active ?? maps.add(next));
+  }
+
+  let wanted: MapSession | undefined;
+  async function showSession(next: MapSession): Promise<void> {
+    wanted = next;
+    if (next === session && maps.active) {
+      setBusy("");
+      return;
+    }
+    if (!next.doc) {
+      setBusy(sessionName(next));
+      await loadSession(next);
+      if (wanted === next || !wanted) setBusy("");
+    }
+    if (signal.aborted || wanted !== next || !next.doc || !maps.list.includes(next)) return;
+    if (maps.active) leaveSession();
+    enterSession(next);
+    if (!next.camera) fitCamera();
+  }
+
+  function setBusy(name: string): void {
+    frame.inert = Boolean(name);
+    deskView?.busy(name);
+  }
+
+  /** Writes back everything that belongs to the shown map */
+  function leaveSession(): void {
+    settlePointer();
+    clearTimeout(autosaveTimer);
+    maps.keep(session);
+    Object.assign(session, {
+      camera: { ...camera }, selection, tile: selectedTile, tileChosen: selectedTileExplicit, multiZ: multiZPreview,
+      lint: lintIssues, lintDone, hits: searchModal.memo(),
+    });
+  }
+
+  function enterSession(next: MapSession): void {
+    wanted = undefined;
+    session = maps.active = next;
+    doc = next.doc!;
+    doc.markAllDirty();
+    if (next.camera) Object.assign(camera, next.camera);
+    multiZPreview = next.multiZ;
+    selection = next.selection;
+    selectedTile = next.tile ?? { x: Math.ceil(doc.width / 2), y: Math.ceil(doc.height / 2) };
+    selectedTileExplicit = next.tileChosen;
+    lintIssues = next.lint;
+    lintDone = next.lintDone;
+    if (next.hits) searchModal.recall(next.hits);
+    else searchModal.clearHighlights();
+    applyLintHighlights();
     deskView?.problems();
-    lintBadgeEl.hidden = true;
-    searchModal.clearHighlights();
     renderer.invalidateAll();
     syncTreeAndHotbar();
     inspectorPanel.setTile(selectedTile);
     liveMode.onTileSelected(selectedTile);
     updateUI();
     ensureLowerZForPreview();
+    if (desk) maps.remember();
     scheduleRender(true);
   }
 
+  // A second load would replace a document that may have edits already
+  const loadingSessions = new WeakMap<MapSession, Promise<void>>();
+  function loadSession(next: MapSession): Promise<void> {
+    const job = loadingSessions.get(next) ?? readSession(next).finally(() => loadingSessions.delete(next));
+    loadingSessions.set(next, job);
+    return job;
+  }
+
+  async function readSession(next: MapSession): Promise<void> {
+    const snap = maps.drafts.read(next.id);
+    try {
+      const loaded = snap ? await docFromDraft(snap) : MapDocument.fromFullMap(await requestMap(next.note.path!, next.note.z));
+      if (signal.aborted) return;
+      next.doc = loaded;
+      next.multiZ = loaded.zLevels.length > 1;
+      if (snap) toast(t(snap.sha256 !== loaded.sha256 ? "dk_fileChanged" : "dk_editsBack", { name: sessionName(next) }));
+    } catch (e) {
+      if (signal.aborted) return;
+      if (snap) {
+        modal(
+          sessionName(next), el("p", "", t("dk_draftKept")), el("p", "muted", (e as Error).message),
+          row(action(tr("exportDraft"), () => downloadDraft(next))),
+        );
+      } else toast(`${sessionName(next)}: ${(e as Error).message}`, true);
+    }
+  }
+
+  /** Every level with edits has to be there first, edits for a missing one would be dropped */
+  async function docFromDraft(snap: MapDraftSnapshot): Promise<MapDocument> {
+    if (!snap.path || api.demo) return MapDocument.fromDraft(snap);
+    const next = MapDocument.fromFullMap(await requestMap(snap.path, snap.z || 1));
+    for (const z of draftLevels(snap)) {
+      if (!next.hasZLoaded(z)) next.loadZLevel(await requestMap(snap.path, z), { switchTo: false, targetZ: z });
+    }
+    next.applyDraftSnapshot(snap);
+    return next;
+  }
+
+  async function closeSession(target: MapSession): Promise<void> {
+    if (maps.dirty(target)) {
+      if (target !== session) await showSession(target);
+      if (signal.aborted || (target.doc && target !== session)) return;
+      const answer = await askClose(target);
+      if (answer === "save") await saveCurrentMap();
+      if (signal.aborted || answer === "cancel" || (answer === "save" && maps.dirty(target))) return;
+    }
+    if (target === session) {
+      settlePointer();
+      clearTimeout(autosaveTimer);
+    }
+    const next = maps.close(target);
+    if (next && next === maps.active) {
+      maps.remember();
+      desk?.changed();
+      return;
+    }
+    if (next?.doc) enterSession(next);
+    else if (next) await showSession(next);
+    if (signal.aborted) return;
+    if (!maps.active) enterSession(maps.add(MapDocument.createStarterStation(), true));
+    if (!session.camera) fitCamera();
+  }
+
+  function askClose(target: MapSession): Promise<"save" | "drop" | "cancel"> {
+    const { doc } = target;
+    const inPlace = doc?.path && doc.sha256 && !doc.isMerged && !workspaceReadonly && !api.demo;
+    return new Promise((resolve) => {
+      const choice = (label: string, cls: string, answer: "save" | "drop" | "cancel") => {
+        const button = el("button", cls, label);
+        button.type = "button";
+        button.onclick = () => {
+          resolve(answer);
+          dialog.close();
+        };
+        return button;
+      };
+      const save = doc && choice(t(inPlace ? "dk_saveAndClose" : "dk_download"), "primary", "save");
+      const drop = choice(t("dk_closeWithoutSaving"), "danger", "drop"), cancel = choice(t("cancel"), "", "cancel");
+      const dialog = modal(
+        t("dk_closeAsk", { name: sessionName(target) || tr("untitled") }),
+        el("p", "muted", doc ? t("dk_tilesChanged", { n: doc.totalChangedTiles }) : t("dk_unsaved")),
+        el("div", "row dk-close-ask", save ?? "", drop, cancel),
+      );
+      dialog.addEventListener("close", () => resolve("cancel"), { once: true });
+      (save ?? cancel).focus();
+    });
+  }
+
   async function jumpToCoord(x: number, y: number, z: number): Promise<void> {
+    const shown = doc;
     if (z !== doc.z) {
       await switchOrLoadZ(z);
     }
+    if (shown !== doc) return;
     camera.x = x;
     camera.y = y;
     camera.zoom = Math.max(camera.zoom, 32);
@@ -2100,7 +2255,8 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   }
 
   async function saveCurrentMap(): Promise<void> {
-    if (saving) return;
+    const target = session, doc = session.doc!;
+    if (target.saving) return;
     if (workspaceReadonly || doc.isLiveSnapshot || !doc.path || !doc.sha256 || doc.isMerged || api.demo) {
       openExportDialog();
       return;
@@ -2110,9 +2266,9 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       return;
     }
 
-    saving = true;
-    saveBtn.disabled = true;
+    target.saving = saveBtn.disabled = true;
     try {
+      const tiles = doc.tilesNow();
       const payload = doc.buildSavePayload({
         sanitize: sanitizeOnSave,
         pruneUnusedKeys: pruneKeysOnSave,
@@ -2124,12 +2280,10 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
         signal,
       });
       if (signal.aborted) return;
-      doc.markSaved(resp.sha256);
-      try {
-        sessionStorage.removeItem(AUTOSAVE_KEY);
-      } catch {
-        // ignore
-      }
+      doc.markSaved(resp.sha256, tiles);
+      target.touched = true;
+      maps.keep(target);
+      if (desk) maps.remember();
       updateUI();
       inspectorPanel.refresh();
       scheduleRender(true);
@@ -2142,20 +2296,20 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       const status = (err as { status?: number }).status;
       if (status === 409) {
         toast(tr("saveConflict"), true);
-        openExportDialog(tr("saveConflict"));
+        if (target === session) openExportDialog(tr("saveConflict"));
       } else {
         toast((err as Error).message || tr("error"), true);
       }
     } finally {
-      saving = false;
-      saveBtn.disabled = false;
+      target.saving = false;
+      saveBtn.disabled = session.saving;
     }
   }
 
-  async function downloadFullDmm(): Promise<void> {
+  async function downloadFullDmm(doc: MapDocument): Promise<void> {
     if (api.demo || !doc.path || !doc.sha256 || doc.isMerged) {
       if (!api.demo && doc.isMerged) {
-        await ensureAllZLoaded();
+        await ensureAllZLoaded(doc);
       }
       downloadBlob(`${mapBasename(doc)}.dmm`, doc.serializeTgm());
       return;
@@ -2239,7 +2393,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
           );
           if (picked !== null) {
             if (picked.cancelled || !picked.path) return;
-            if (doc.dirty && !(await confirmModal(tr("discard"), { danger: true, signal }))) return;
+            if (!(await mayReplace())) return;
             if (!d.open || signal.aborted) return;
             if (picked.in_workspace && picked.relative_path) {
               await openWorkspaceMap(picked.relative_path, 1);
@@ -2349,7 +2503,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       mergeOpenBtn.type = "button";
       mergeOpenBtn.onclick = async () => {
         if (mergeQueue.length === 0) return;
-        if (doc.dirty && !(await confirmModal(tr("discard"), { danger: true, signal }))) return;
+        if (!(await mayReplace())) return;
         if (!d.open || signal.aborted) return;
         mergeOpenBtn.disabled = true;
         try {
@@ -2535,7 +2689,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
           btnEl.style.alignItems = "center";
           btnEl.style.gap = "6px";
           btnEl.onclick = async () => {
-            if (doc.dirty && !(await confirmModal(tr("discard"), { danger: true, signal }))) return;
+            if (!(await mayReplace())) return;
             if (!d.open || signal.aborted) return;
             btnEl.disabled = true;
             try {
@@ -2592,7 +2746,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
 
     openFullBtn.onclick = async () => {
       if (!selectedPath) return;
-      if (doc.dirty && !(await confirmModal(tr("discard"), { danger: true, signal }))) return;
+      if (!(await mayReplace())) return;
       if (!d.open || signal.aborted) return;
       openFullBtn.disabled = true;
       try {
@@ -2610,14 +2764,21 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       try {
         const snap = JSON.parse(await f.text()) as MapDraftSnapshot;
         if (snap.format !== "dmrun-world-doc-v2") throw new Error(tr("invalid_draft"));
-        if (doc.dirty && !(await confirmModal(tr("discard"), { danger: true, signal }))) return;
+        if (!(await mayReplace())) return;
         if (!d.open || signal.aborted) return;
-        if (snap.path && !api.demo) {
-          await openWorkspaceMap(snap.path, snap.z || 1);
+        const open = desk && snap.path ? maps.byPath(snap.path) : undefined;
+        if (open) {
+          await showSession(open);
+          if (doc !== open.doc) return;
+          for (const z of draftLevels(snap)) if (!(await ensureZLoaded(z))) throw new Error(`Z${z}: ${tr("error")}`);
+          doc.applyDraftSnapshot(snap);
         } else {
-          adoptDocument(MapDocument.createBlank(snap.width, snap.height, snap.z_levels?.length || 1));
+          const restored = await docFromDraft(snap);
+          if (signal.aborted) return;
+          adoptDocument(restored);
+          fitCamera();
         }
-        const n = doc.applyDraftSnapshot(snap);
+        const n = doc.totalChangedTiles;
         onDocMutated();
         toast(`${tr("resume")} (${n})`);
         d.close();
@@ -2682,7 +2843,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
           !api.demo && !workspaceReadonly && field(tr("saveToWorkspace"), row(pathInp, browseSaveBtn)),
         ],
         async () => {
-          if (doc.dirty && !(await confirmModal(tr("discard"), { danger: true, signal }))) return;
+          if (!(await mayReplace())) return;
           if (!d.open || signal.aborted) return;
           const w = Math.max(1, Math.min(512, Math.floor(wInp.valueAsNumber || 32)));
           const h = Math.max(1, Math.min(512, Math.floor(hInp.valueAsNumber || 32)));
@@ -2714,7 +2875,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
         },
       ),
       action(tr("demoStation"), async () => {
-        if (doc.dirty && !(await confirmModal(tr("discard"), { danger: true, signal }))) return;
+        if (!(await mayReplace())) return;
         if (!d.open || signal.aborted) return;
         adoptDocument(MapDocument.createStarterStation());
         fitCamera();
@@ -2725,6 +2886,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   }
 
   function openExportDialog(warningMsg?: string): void {
+    const target = session, doc = session.doc!;
     const sanChk = input("", "checkbox");
     sanChk.checked = sanitizeOnSave;
     sanChk.onchange = () => {
@@ -2795,8 +2957,8 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
             return;
           }
           const targetPath = ensureDmm(rawPath);
-          await ensureAllZLoaded();
-          const content = doc.serializeTgm();
+          await ensureAllZLoaded(doc);
+          const tiles = doc.tilesNow(), content = doc.serializeTgm();
           const resp = await api.request<SaveMergedResponse>("atelier/dmm/save-merged", {
             method: "POST",
             body: {
@@ -2812,12 +2974,10 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
           doc.zSources = undefined;
           doc.displayTitle = undefined;
           doc.suggestedSavePath = resp.path;
-          doc.markSaved(resp.sha256);
-          try {
-            sessionStorage.removeItem(AUTOSAVE_KEY);
-          } catch {
-            // ignore
-          }
+          doc.markSaved(resp.sha256, tiles);
+          target.touched = true;
+          maps.keep(target);
+          if (desk) maps.remember();
           updateUI();
           inspectorPanel.refresh();
           scheduleRender(true);
@@ -2851,7 +3011,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       el("label", "check", pruneChk, tr("pruneKeysOnSave")),
       row(
         action(tr("exportDmm"), async () => {
-          await downloadFullDmm();
+          await downloadFullDmm(doc);
           d.close();
         }, saveWsBlock ? "" : "primary"),
         action(tr("exportDraft"), () => {
@@ -3060,6 +3220,14 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   let drag: ActiveDrag | null = null;
   const activePointers = new Map<number, PointerEvent>();
   let pinchState: { dist: number; zoom: number; midX: number; midY: number } | null = null;
+
+  /** What was painted so far belongs to the map it was painted on */
+  function settlePointer(): void {
+    if (drag?.kind === "brush" || drag?.kind === "erase_free") doc.commitBatch();
+    drag = pinchState = hoverTile = null;
+    activePointers.clear();
+    releaseKeys();
+  }
 
   function clientToTile(clientX: number, clientY: number): { x: number; y: number } {
     const tPos = renderer.screenToTile(clientX, clientY, camera);
@@ -3588,7 +3756,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
 
   // --- Keyboard Shortcuts & Modifier States (Alt Eyedropper, X Quick Eraser, Space Pan) ---
   window.addEventListener("keydown", (e) => {
-    if (desk && (!desk.onMap || document.querySelector("dialog[open]"))) return;
+    if (desk && (!desk.onMap || frame.inert || document.querySelector("dialog[open]"))) return;
     const mod = e.ctrlKey || e.metaKey;
 
     // Global Ctrl shortcuts even if focus is in sidebars
@@ -3782,7 +3950,9 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     }
   }, { signal });
 
-  window.addEventListener("blur", () => {
+  window.addEventListener("blur", releaseKeys, { signal });
+
+  function releaseKeys(): void {
     altHeld = false;
     xHeld = false;
     spaceHeld = false;
@@ -3790,7 +3960,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     frame.classList.remove("wb2-panning");
     updateModifierBadge();
     scheduleRender(false);
-  }, { signal });
+  }
 
   // --- Ghost & Frame Rendering ---
   function buildHoverAndGhost(): { hover: HoverHighlight | null; ghost: GhostPreview | null } {
@@ -4143,7 +4313,8 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   window.addEventListener("dmrun-studio-lang-changed", refreshLocale, { signal });
 
   signal.addEventListener("abort", () => {
-    sessionCamera = { ...camera };
+    if (maps.active) leaveSession();
+    if (desk) maps.remember();
     clearTimeout(autosaveTimer);
     cancelAnimationFrame(renderRaf);
     resizeObserver.disconnect();
@@ -4154,44 +4325,33 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
 
   // Initial sync & boot
   deskView = deskHandle && createDeskView(deskHandle);
+  if (desk && hadSessionDoc) enterSession(session);
+  else {
+    selectedTile = { x: Math.ceil(doc.width / 2), y: Math.ceil(doc.height / 2) };
+    selectedTileExplicit = false;
+  }
   syncTreeAndHotbar();
-  selectedTile = { x: Math.ceil(doc.width / 2), y: Math.ceil(doc.height / 2) };
-  selectedTileExplicit = false;
   inspectorPanel.setTile(selectedTile);
   liveMode.onTileSelected(selectedTile);
   updateUI();
 
   // Check crash-safe autosave recovery on fresh boot
-  if (!crop && !doc.dirty) {
-    try {
-      const savedDraft = sessionStorage.getItem(AUTOSAVE_KEY);
-      if (savedDraft) {
-        const snap = JSON.parse(savedDraft) as MapDraftSnapshot;
-        if (snap.format === "dmrun-world-doc-v2" && snap.edits?.length > 0) {
-          run(async () => {
-            if (await confirmModal(tr("draftRecovered"), { signal })) {
-              if (signal.aborted) return;
-              if (snap.path && !api.demo) {
-                await openWorkspaceMap(snap.path, snap.z || 1);
-                if (signal.aborted) return;
-                doc.applyDraftSnapshot(snap);
-                onDocMutated();
-              } else {
-                adoptDocument(MapDocument.createBlank(snap.width, snap.height, snap.z_levels?.length || 1));
-                doc.applyDraftSnapshot(snap);
-                onDocMutated();
-              }
-            } else if (!signal.aborted) {
-              sessionStorage.removeItem(AUTOSAVE_KEY);
-            }
-          });
-        } else {
-          sessionStorage.removeItem(AUTOSAVE_KEY);
-        }
+  const draftId = desk || crop || doc.dirty ? undefined : maps.drafts.ids().find((id) => !maps.list.some((item) => item.id === id && item.doc));
+  const snap = draftId === undefined ? undefined : maps.drafts.read(draftId);
+  if (snap && draftId !== undefined) {
+    run(async () => {
+      if (await confirmModal(tr("draftRecovered"), { signal })) {
+        if (signal.aborted) return;
+        const restored = await docFromDraft(snap);
+        if (signal.aborted) return;
+        enterSession(maps.restore(draftId, restored));
+        fitCamera();
+        if (restored.path) toast(`${restored.path} (${doc.width}×${doc.height} · Z${doc.z})`);
+        onDocMutated();
+      } else if (!signal.aborted) {
+        maps.drafts.drop(draftId);
       }
-    } catch {
-      // ignore corrupted autosave
-    }
+    });
   }
 
   // Kick off automatic .dme indexing and Studio readonly capability check in background
@@ -4221,7 +4381,14 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
         zoom: 32,
       })
     );
-  } else if (!hadSessionDoc || !sessionCamera) {
+  } else if (waiting) {
+    run(async () => {
+      await showSession(waiting);
+      if (signal.aborted || maps.active) return;
+      enterSession(maps.add(MapDocument.createStarterStation(), true));
+      fitCamera();
+    });
+  } else if (!hadSessionDoc || !session.camera) {
     requestAnimationFrame(() => fitCamera());
   } else {
     requestAnimationFrame(() => scheduleRender(true));

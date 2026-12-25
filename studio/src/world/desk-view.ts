@@ -1,5 +1,5 @@
 import { el, form, input, t } from "../tools-host";
-import type { DeskBridge, MapSide } from "../desk/app";
+import type { DeskBridge, MapSide, MapTab } from "../desk/app";
 import { icon } from "../desk/icons";
 import { heldKey, type HeldKey, type KeyName, keyLabel, strongCommand } from "../desk/keys";
 import { clampSize, type LeftTab, type RightTab } from "../desk/layout";
@@ -36,6 +36,7 @@ export interface EditorState {
   lintDone: boolean;
   lintBusy: boolean;
   canSwitchProject: boolean;
+  draftFailed: boolean;
 }
 export interface EditorHandle {
   desk: DeskBridge;
@@ -43,6 +44,7 @@ export interface EditorHandle {
   atlas: AtlasManager;
   tr: (key: string) => string;
   state: () => EditorState;
+  maps: () => MapTab[];
   tree: TypeTreePanel;
   inspector: DeskInspector;
   hotbar: MappingHotbar;
@@ -65,6 +67,8 @@ export interface EditorHandle {
     openSearch(): void;
     showInTypes(path: string): void;
     openMap(path: string, crop?: { x: number; y: number; z: number; width: number; height: number }): void;
+    showMap(id: string): void;
+    closeMap(id: string): void;
     openDialog(): void;
     newDialog(): void;
     exportDialog(): void;
@@ -86,6 +90,7 @@ export interface EditorHandle {
 }
 export interface DeskView {
   sync(): void;
+  busy(name: string): void;
   status(): void;
   relabel(): void;
   problems(): void;
@@ -115,8 +120,10 @@ export function createDeskView(ed: EditorHandle): DeskView {
   const levels = el("div", "dk-row", parts.layers, parts.grid, parts.areaTint, parts.multiZ, parts.zSelect);
   const mapBar = el("div", "dk-mapbar", brush, slotHint, slots, pages, options, el("span", "dk-sep"), parts.smart, el("span", "dk-gap"), levels);
   const toolColumn = el("div", "dk-tools"), pickTool = el("button", "wb2-tool-btn", icon("pick"));
+  const loading = el("div", "dk-loading");
+  loading.hidden = true;
   const center = el(
-    "div", "dk-center", mapBar, parts.liveBar, parts.banner, el("div", "dk-map", toolColumn, parts.viewport),
+    "div", "dk-center", mapBar, parts.liveBar, parts.banner, el("div", "dk-map", toolColumn, parts.viewport, loading),
   );
   const minimapNote = el("span", "dk-count"), minimapHead = el("button", "dk-sec-head");
   const minimapBox = el("div", "dk-minimap", parts.minimap);
@@ -158,10 +165,10 @@ export function createDeskView(ed: EditorHandle): DeskView {
 
   const saveMore = deskIcon("down", "", act.exportDialog, 12);
   const side: MapSide = {
-    name: () => name(),
-    path: () => ed.state().doc.path ?? "",
+    maps: ed.maps,
+    showMap: act.showMap,
+    closeMap: act.closeMap,
     project: () => ed.state().index?.dme?.split(/[\\/]/).at(-1)?.replace(/\.dme$/i, "") ?? "",
-    dirty: () => ed.state().doc.dirty,
     lists: { problems: problems.root, search: hits.root },
     counts: () => ({ problems: problems.count(), search: hits.count() }),
     onList(id) {
@@ -222,6 +229,11 @@ export function createDeskView(ed: EditorHandle): DeskView {
       const at = topIndex(ed, tile.x, tile.y);
       act.selectTile(tile.x, tile.y, at);
       openMenu({ x, y }, objectMenu(ed, tile.x, tile.y, at), { width: 262, search: t("dk_search"), title: objectTitle(ed, tile.x, tile.y, at) });
+    },
+    busy(name) {
+      loading.textContent = name && t("dk_opening", { name });
+      loading.hidden = !name;
+      desk.changed();
     },
     get held() { return held; },
     get strong() { return strong(); },
@@ -372,7 +384,7 @@ export function createDeskView(ed: EditorHandle): DeskView {
   }
 
   function drawStatus() {
-    const { doc, hover, tile, camera, index, readonly } = ed.state();
+    const { doc, hover, tile, camera, index, readonly, draftFailed } = ed.state();
     const at = hover ?? tile;
     set(coords, at ? `${at.x}, ${at.y}` : `${doc.width} x ${doc.height}`);
     const zone = at && doc.getStack(at.x, at.y)?.find((item) => item.kind === "area");
@@ -384,6 +396,7 @@ export function createDeskView(ed: EditorHandle): DeskView {
     const changed = doc.totalChangedTiles;
     set(note, [
       changed ? t("dk_tilesChanged", { n: changed }) : "",
+      draftFailed ? t("dk_draftFailed") : "",
       doc.isLiveSnapshot ? t("dk_snapshot") : readonly ? t("dk_readonly") : "",
     ].filter(Boolean).join(", "));
     note.title = note.textContent ?? "";
@@ -398,11 +411,6 @@ export function createDeskView(ed: EditorHandle): DeskView {
     if (parts.frame.dataset.mod === "erase") return t("dk_held_delete");
     if (strong()) return t("dk_hintStrong");
     return ed.state().tool === "brush" ? t("dk_hintBrush", { pick: key("holdPick"), erase: key("holdErase") }) : "";
-  }
-
-  function name(): string {
-    const { doc } = ed.state();
-    return doc.displayTitle || doc.path?.split(/[\\/]/).at(-1) || ed.tr("untitled");
   }
 
   function typeName(path: string): string {

@@ -62,6 +62,11 @@ export interface MapDraftSnapshot {
   z_levels: number[];
   edits: SaveTileEdit[];
   updated_at: number;
+  title?: string;
+  suggested_path?: string;
+  z_names?: [number, string][];
+  z_sources?: [number, { path: string; sourceZ: number }][];
+  live?: { z?: number; x: number; y: number };
 }
 
 interface UndoEntry {
@@ -1833,12 +1838,23 @@ export class MapDocument implements MapRenderSource {
     return lines.join("\n") + "\n";
   }
 
-  markSaved(newSha256?: string): void {
+  /** The tiles as they are now, for a save that takes a while */
+  tilesNow(): ReadonlyMap<number, (PrefabDto[] | null)[]> {
+    return new Map([...this.layers].map(([z, layer]) => [z, layer === this.originals.get(z) ? layer : layer.slice()]));
+  }
+
+  markSaved(newSha256?: string, saved?: ReadonlyMap<number, (PrefabDto[] | null)[]>): void {
     if (newSha256) this.sha256 = newSha256;
     for (const [zl, diffSet] of this.diffByZ.entries()) {
       const layer = this.layers.get(zl);
-      if (layer) this.originals.set(zl, layer);
+      if (!layer) continue;
+      const base = saved?.get(zl) ?? layer;
+      this.originals.set(zl, base);
       diffSet.clear();
+      if (base === layer) continue;
+      for (let i = 0; i < layer.length; i++) if (layer[i] !== base[i] && !stacksEqual(layer[i], base[i])) diffSet.add(i);
+      // Equal levels share one array again, the next edit copies it
+      if (!diffSet.size) this.layers.set(zl, base);
     }
     this.savedRevision = this.revision;
     this.dirtyAll = true;
@@ -1878,7 +1894,38 @@ export class MapDocument implements MapRenderSource {
       z_levels: [...this.zLevels],
       edits: this.path && this.sha256 && !this.zSources ? this.buildDiffEdits(true) : this.buildAllEdits(),
       updated_at: Date.now(),
+      ...(this.displayTitle && { title: this.displayTitle }),
+      ...(this.suggestedSavePath && { suggested_path: this.suggestedSavePath }),
+      ...(this.zNames && { z_names: [...this.zNames] }),
+      ...(this.zSources?.size && { z_sources: [...this.zSources] }),
+      ...(this.isLiveSnapshot && { live: { z: this.liveZ, x: this.liveOriginX, y: this.liveOriginY } }),
     };
+  }
+
+  /** A map that has no file of its own, its draft holds every tile of the levels that were loaded */
+  static fromDraft(snap: MapDraftSnapshot): MapDocument {
+    const doc = MapDocument.createBlank(snap.width, snap.height, snap.z_levels?.length || 1);
+    doc.displayTitle = snap.title;
+    doc.suggestedSavePath = snap.suggested_path;
+    if (snap.z_names) doc.zNames = new Map(snap.z_names);
+    if (snap.z_sources) {
+      doc.zSources = new Map(snap.z_sources);
+      const drawn = draftLevels(snap);
+      for (const z of doc.zLevels) {
+        if (drawn.has(z)) continue;
+        doc.layers.delete(z);
+        doc.originals.delete(z);
+      }
+    }
+    if (snap.live) {
+      doc.isLiveSnapshot = true;
+      doc.liveZ = snap.live.z;
+      doc.liveOriginX = snap.live.x;
+      doc.liveOriginY = snap.live.y;
+    }
+    doc.applyDraftSnapshot(snap);
+    doc.switchZ(snap.z);
+    return doc;
   }
 
   applyDraftSnapshot(snap: MapDraftSnapshot): number {
@@ -1902,4 +1949,8 @@ export class MapDocument implements MapRenderSource {
     this.commitBatch();
     return applied;
   }
+}
+
+export function draftLevels(snap: MapDraftSnapshot): Set<number> {
+  return new Set(snap.edits.flatMap((edit) => [edit.z, ...(edit.repeat ?? []).map(([, , z]) => z)]));
 }

@@ -12,6 +12,16 @@ dk_access|访问与令牌|Access and tokens|存取與權杖|アクセスとト�
 dk_newTab|打开|Open|開啟|開く|열기|Открыть|Abrir
 dk_closeTab|关闭标签页|Close tab|關閉分頁|タブを閉じる|탭 닫기|Закрыть вкладку|Cerrar pestaña
 dk_unsaved|有未保存的更改|Unsaved changes|有未儲存的變更|未保存の変更あり|저장하지 않은 변경 사항|Есть несохранённые изменения|Cambios sin guardar
+dk_opening|正在打开 {name}|Opening {name}|正在開啟 {name}|{name} を開いています|{name} 여는 중|Открывается {name}|Abriendo {name}
+dk_closeAsk|保存对 {name} 的更改？|Save changes to {name}?|儲存對 {name} 的變更？|{name} の変更を保存しますか？|{name}의 변경 사항을 저장할까요?|Сохранить изменения в {name}?|¿Guardar los cambios de {name}?
+dk_saveAndClose|保存并关闭|Save and close|儲存並關閉|保存して閉じる|저장하고 닫기|Сохранить и закрыть|Guardar y cerrar
+dk_download|下载…|Download...|下載…|ダウンロード…|다운로드...|Скачать...|Descargar...
+dk_closeWithoutSaving|不保存并关闭|Close without saving|不儲存並關閉|保存せずに閉じる|저장하지 않고 닫기|Закрыть без сохранения|Cerrar sin guardar
+dk_editsBack|{name}：已恢复未保存的更改|{name}: unsaved changes are back|{name}：已還原未儲存的變更|{name}: 未保存の変更を復元しました|{name}: 저장하지 않은 변경 사항을 복원했습니다|{name}: несохранённые изменения восстановлены|{name}: se recuperaron los cambios sin guardar
+dk_fileChanged|{name} 在磁盘上已更改，你的更改已应用到新版本|{name} changed on disk. Your changes were put on the new version|{name} 在磁碟上已變更，你的變更已套用到新版本|{name} はディスク上で変更されています。変更は新しい版に適用しました|{name} 파일이 디스크에서 바뀌었습니다. 변경 사항을 새 버전에 적용했습니다|{name}: файл на диске изменился, ваши изменения наложены на новую версию|{name} cambió en el disco. Tus cambios se aplicaron a la versión nueva
+dk_draftKept|无法打开此地图。未保存的更改仍保留，可以下载。|This map could not be opened. Its unsaved changes are kept and can be downloaded.|無法開啟此地圖。未儲存的變更仍保留，可以下載。|このマップを開けませんでした。未保存の変更は残っており、ダウンロードできます。|이 지도를 열 수 없습니다. 저장하지 않은 변경 사항은 남아 있으며 다운로드할 수 있습니다.|Не удалось открыть карту. Несохранённые изменения остались, их можно скачать.|No se pudo abrir el mapa. Los cambios sin guardar se conservan y se pueden descargar.
+dk_draftFailed|更改过多，刷新页面后无法恢复|Too many changes to survive a page reload|變更過多，重新整理後無法還原|変更が多すぎるため、再読み込み後は復元できません|변경 사항이 너무 많아 새로고침하면 복원할 수 없습니다|Изменений слишком много, перезагрузку страницы они не переживут|Demasiados cambios para conservarlos al recargar
+dk_otherMapsKept|其他打开的地图仍保留，切换回扁平风格即可看到|Other open maps are kept. Switch back to the flat look to see them|其他開啟的地圖仍保留，切換回扁平風格即可看到|開いている他のマップは残っています。フラットに戻すと表示されます|열려 있는 다른 지도는 그대로 있습니다. 플랫으로 돌아가면 보입니다|Другие открытые карты не потеряны. Они появятся, если вернуть плоский вид|Los otros mapas abiertos se conservan. Vuelve al aspecto plano para verlos
 dk_settings|设置|Settings|設定|設定|설정|Настройки|Ajustes
 dk_account|账户|Account|帳號|アカウント|계정|Аккаунт|Cuenta
 dk_language|语言|Language|語言|言語|언어|Язык|Idioma

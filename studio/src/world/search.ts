@@ -21,6 +21,13 @@ export interface SearchHit {
   prefab: PrefabDto;
 }
 
+export interface SearchMemo {
+  hits: SearchHit[];
+  truncated: boolean;
+  page: number;
+  active: number;
+}
+
 const PAGE_SIZE = 100;
 
 function matchesPath(path: string, query: string, mode: PathMatchMode): boolean {
@@ -310,6 +317,19 @@ export class GlobalSearchModal {
     this.resultsEl.replaceChildren();
     this.pagerEl.replaceChildren();
     this.cb.onHighlightsChanged();
+  }
+
+  memo(): SearchMemo | undefined {
+    return this.hits.length ? { hits: this.hits, truncated: this.truncated, page: this.page, active: this.activeHitIdx } : undefined;
+  }
+
+  recall({ hits, truncated, page, active }: SearchMemo): void {
+    this.hits = hits;
+    this.truncated = truncated;
+    this.page = page;
+    this.activeHitIdx = active;
+    this.syncHighlightsForActiveZ();
+    this.renderResults();
   }
 
   syncHighlightsForActiveZ(): void {

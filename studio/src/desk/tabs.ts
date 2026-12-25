@@ -4,6 +4,8 @@ export type TabKind = "map" | Exclude<AtelierTool, "world"> | Exclude<View, "ate
 export interface Tab {
   kind: TabKind;
   path?: string;
+  /** The open map behind a map tab, page and file tabs have none */
+  map?: string;
 }
 
 const FILES: readonly TabKind[] = ["dmi", "gags", "dmm"];
@@ -17,18 +19,26 @@ export const viewTab = (view: View, tool?: AtelierTool): TabKind =>
   view !== "atelier" ? view : !tool || tool === "world" ? "map" : tool;
 
 export class TabList {
-  tabs: Tab[] = [{ kind: "map" }];
+  tabs: Tab[] = [{ kind: "map", map: "" }];
   active: Tab = this.tabs[0];
 
   static parse(raw: string | null): TabList {
     const list = new TabList();
     try {
       const saved = JSON.parse(raw ?? "") as { tabs: Tab[]; active: number };
-      for (const { kind, path } of saved.tabs.slice(0, 24)) {
-        if (![...FILES, ...PAGES].includes(kind) || list.has(kind, path)) continue;
-        list.tabs.push(typeof path === "string" && FILES.includes(kind) ? { kind, path } : { kind });
+      const maps = saved.tabs.filter((tab) => tab.kind === "map" && typeof tab.map === "string");
+      if (maps.length) list.tabs = [];
+      let active: Tab | undefined;
+      for (const [i, { kind, path, map }] of saved.tabs.slice(0, 32).entries()) {
+        const tab: Tab | undefined = kind === "map" ? maps.length && typeof map === "string" ? { kind, map } : undefined
+          : ![...FILES, ...PAGES].includes(kind) ? undefined
+          : typeof path === "string" && FILES.includes(kind) ? { kind, path }
+          : { kind };
+        if (!tab || list.has(tab)) continue;
+        list.tabs.push(tab);
+        if (i === saved.active) active = tab;
       }
-      list.active = list.tabs[saved.active] ?? list.tabs[0];
+      list.active = active ?? list.tabs[0];
     } catch {
       return new TabList();
     }
@@ -40,6 +50,7 @@ export class TabList {
   }
 
   show(kind: TabKind, path?: string): Tab {
+    if (kind === "map") return this.active = this.active.kind === "map" ? this.active : this.mapTab;
     const same = this.active.kind === kind && (!path || this.active.path === path) ? this.active : undefined;
     const found = same ?? this.tabs.find((tab) => tab.kind === kind && (!path || tab.path === path));
     if (found) return this.active = found;
@@ -50,12 +61,32 @@ export class TabList {
 
   close(tab: Tab): void {
     const at = this.tabs.indexOf(tab);
-    if (at < 1) return;
+    if (at < 0 || tab.kind === "map") return;
     this.tabs.splice(at, 1);
     if (this.active === tab) this.active = this.tabs[Math.min(at, this.tabs.length - 1)];
   }
 
-  private has(kind: TabKind, path?: string): boolean {
-    return this.tabs.some((tab) => tab.kind === kind && tab.path === path);
+  /** The editor owns the open maps, the tabs follow it */
+  sync(maps: readonly string[], shown: string): void {
+    if (!maps.length) return;
+    const before = this.mapTab;
+    for (const map of maps) {
+      if (this.tabs.some((tab) => tab.map === map)) continue;
+      const at = this.tabs.indexOf(before);
+      this.tabs.splice(at < 0 ? this.tabs.length : at + 1, 0, { kind: "map", map });
+    }
+    this.tabs = this.tabs.filter((tab) => tab.kind !== "map" || maps.includes(tab.map!));
+    this.lastMap = this.tabs.find((tab) => tab.map === shown) ?? this.tabs.find((tab) => tab.kind === "map")!;
+    if (this.active.kind === "map") this.active = this.lastMap;
+  }
+
+  private lastMap?: Tab;
+  private get mapTab(): Tab {
+    if (this.active.kind === "map") return this.active;
+    return this.lastMap && this.tabs.includes(this.lastMap) ? this.lastMap : this.tabs.find((tab) => tab.kind === "map")!;
+  }
+
+  private has({ kind, path, map }: Tab): boolean {
+    return this.tabs.some((tab) => tab.kind === kind && tab.path === path && tab.map === map);
   }
 }
