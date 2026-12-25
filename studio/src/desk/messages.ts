@@ -118,6 +118,7 @@ dk_check|检查地图|Check the map|檢查地圖|マップを検査|지도 검�
 dk_checking|正在检查|Checking|正在檢查|検査中|검사 중|Проверка|Revisando
 dk_clearMarks|清除标记|Clear the marks|清除標記|印を消す|표시 지우기|Убрать отметки|Quitar las marcas
 dk_notChecked|尚未检查这张地图|This map has not been checked yet|尚未檢查這張地圖|このマップは未検査です|아직 검사하지 않은 지도입니다|Карта ещё не проверялась|Este mapa aún no se ha revisado
+dk_lintSavedFile|检查的是已保存的文件，不包含未保存的更改|The check reads the saved file, unsaved changes are not included|檢查的是已儲存的檔案，不包含未儲存的變更|検査の対象は保存済みのファイルで、未保存の変更は含まれません|검사는 저장된 파일을 읽으며 저장하지 않은 변경은 포함되지 않습니다|Проверяется сохранённый файл, несохранённые изменения не учитываются|La revisión lee el archivo guardado, no incluye los cambios sin guardar
 dk_noProblems|未发现问题|No problems found|未發現問題|問題は見つかりません|문제 없음|Проблем не найдено|No se encontraron problemas
 dk_errors|错误 {n}|Errors: {n}|錯誤 {n}|エラー {n}|오류 {n}|Ошибки: {n}|Errores: {n}
 dk_warnings|警告 {n}|Warnings: {n}|警告 {n}|警告 {n}|경고 {n}|Предупреждения: {n}|Avisos: {n}

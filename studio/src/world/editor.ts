@@ -392,6 +392,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   let savedPrefabs: SavedPrefab[] = [];
   let lintIssues: LintIssue[] = [];
   let lintLoading = false;
+  let lintFellBack = false;
   let lintDone = false;
   let workspaceReadonly = false;
   const zhUi = () => Boolean(document.documentElement.lang?.toLowerCase().startsWith("zh"));
@@ -1265,6 +1266,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     state: () => ({
       doc, filter, camera, tool, clipboard, selection, lintDone, index: projectIndex, brush: activeBrush, stamp: activeStamp, tile: selectedTile,
       tileChosen: selectedTileExplicit, hover: hoverTile, readonly: workspaceReadonly, lint: lintIssues, lintBusy: lintLoading,
+      lintMissesEdits: doc.dirty && lintReadsFile(doc) && !lintFellBack,
       canSwitchProject: !api.demo && !workspaceReadonly, draftFailed: session.draftFailed,
     }),
     maps: () => maps.list.map((item) => ({
@@ -1603,6 +1605,11 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   }
 
   // --- Lint Pane ---
+  /** The server checks the file, a map without one is checked here with its edits */
+  function lintReadsFile(doc: MapDocument): boolean {
+    return Boolean(!api.demo && doc.path && doc.sha256 && !doc.isMerged);
+  }
+
   async function runLintCheck(): Promise<void> {
     if (lintLoading) return;
     const target = session, doc = session.doc!;
@@ -1617,7 +1624,8 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     renderLintPane();
 
     try {
-      if (!api.demo && doc.path && doc.sha256 && !doc.isMerged) {
+      lintFellBack = false;
+      if (lintReadsFile(doc)) {
         try {
           const resp = await api.request<LintResponse>("atelier/dmm/lint", {
             method: "POST",
@@ -1631,6 +1639,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
           });
           issues = resp.issues ?? [];
         } catch {
+          lintFellBack = true;
           issues = runLocalLint(doc, projectIndex);
         }
       } else {

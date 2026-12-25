@@ -8,13 +8,14 @@ import type { LintIssue } from "./project-types";
 const SHOWN = 500;
 const SIGNS = { error: "close", warning: "warning", info: "more" } as const;
 
-export function problemsList(ed: EditorHandle): { root: HTMLElement; count: () => string; refresh: () => void } {
+export function problemsList(ed: EditorHandle): { root: HTMLElement; count: () => string; refresh: () => void; warn: () => void } {
   const field = input("", "search"), rows = el("div", "dk-rows");
-  const bar = el("div", "dk-list-bar"), root = el("div", "dk-problems", bar, rows);
+  const bar = el("div", "dk-list-bar"), note = el("p", "dk-list-note");
+  const root = el("div", "dk-problems", bar, note, rows);
   field.spellcheck = false;
   field.oninput = drawRows;
   refresh();
-  return { root, refresh, count: () => ed.state().lintDone ? summary(ed.state().lint) : "" };
+  return { root, refresh, warn, count: () => ed.state().lintDone ? summary(ed.state().lint) : "" };
 
   function refresh() {
     const { lint, lintBusy } = ed.state();
@@ -28,7 +29,13 @@ export function problemsList(ed: EditorHandle): { root: HTMLElement; count: () =
       el("label", "dk-in", icon("search", 14), field), check, clear, el("span", "dk-gap"),
       deskIcon("close", t("dk_close"), () => ed.desk.showList(null)),
     );
+    warn();
     drawRows();
+  }
+
+  function warn() {
+    note.hidden = !ed.state().lintMissesEdits;
+    note.textContent = t("dk_lintSavedFile");
   }
 
   function drawRows() {
