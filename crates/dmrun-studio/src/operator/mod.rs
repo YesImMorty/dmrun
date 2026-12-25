@@ -67,14 +67,34 @@ enum SyncIntent {
 /// serving even when rollback confirmation failed, so its presence does
 /// not permit automatic sync to overwrite the outstanding review.
 fn automatic_sync_blocker(d: &store::DeploymentStatus) -> Option<&'static str> {
-    if d.blocked.as_deref() == Some("rollback_blocked") {
-        return Some("rollback awaiting operator");
+    match d.blocked.as_deref() {
+        Some("rollback_blocked") => return Some("rollback awaiting operator"),
+        Some("restart_limit") => return Some("crash restart limit awaiting operator"),
+        _ => {}
     }
     match d.phase.as_str() {
         "prepared_offline" => Some("offline candidate awaiting operator"),
         "interrupted" | "recovering" => Some("deployment recovery pending"),
         _ => None,
     }
+}
+
+fn automatic_runtime_sync_blocker(rt: &store::InstanceRuntime) -> Option<&'static str> {
+    // Once an operator manually recovers a crash-limited instance and it is
+    // running again, a stale `restart_limit` marker must not keep auto-pull wedged.
+    if rt.deployment.blocked.as_deref() == Some("restart_limit")
+        && matches!(rt.state.as_str(), "starting" | "running")
+        && rt.pid.is_some()
+    {
+        return None;
+    }
+    if let Some(reason) = automatic_sync_blocker(&rt.deployment) {
+        return Some(reason);
+    }
+    if rt.state == "crashed" {
+        return Some("instance crashed; awaiting operator");
+    }
+    None
 }
 
 /// Send an HTTP request directly to a loopback DMRun listener, explicitly
@@ -480,7 +500,7 @@ impl OperatorManager {
             let last = rec.runtime.last_pull_at_ms.unwrap_or(0);
             if rec.runtime.next_pull_at_ms.map_or(now.saturating_sub(last) < interval_ms, |at| now < at)
                 || rec.runtime.pending_deploy
-                || automatic_sync_blocker(&rec.runtime.deployment).is_some()
+                || automatic_runtime_sync_blocker(&rec.runtime).is_some()
             {
                 continue;
             }
@@ -493,7 +513,7 @@ impl OperatorManager {
             // scheduled a deployment or pinned an offline candidate.
             let Some(latest) = self.store.get(&id) else { continue };
             if latest.runtime.pending_deploy
-                || automatic_sync_blocker(&latest.runtime.deployment).is_some()
+                || automatic_runtime_sync_blocker(&latest.runtime).is_some()
                 || latest.runtime.last_pull_at_ms != rec.runtime.last_pull_at_ms
                 || latest.runtime.next_pull_at_ms != rec.runtime.next_pull_at_ms
                 || latest.config.auto_pull_interval_mins != rec.config.auto_pull_interval_mins
@@ -659,6 +679,7 @@ impl OperatorManager {
 
         let staged = intent != SyncIntent::Manual || self.supervisor.is_running(instance_id);
         let target = if staged { self.store.candidate_dir(&rec.config)? } else { live.clone() };
+        let seed_worktree = (staged && live.join(".git").exists()).then_some(live.as_path());
         self.supervisor.push_studio_log(instance_id, format!(
             "syncing {} ({} enabled test merges, isolated={staged})",
             rec.config.branch, rec.test_merges.iter().filter(|t| t.enabled).count()
@@ -667,7 +688,7 @@ impl OperatorManager {
         let _checkout = lock_checkout(&target, true)?;
         let sync = git::sync_worktree(
             &target, &rec.config.repo_url, &rec.config.branch, &rec.test_merges,
-            rec.runtime.git_commit.as_deref(), staged,
+            rec.runtime.git_commit.as_deref(), staged, seed_worktree,
         ).and_then(|mut result| {
             if result.commit.is_empty() || (staged && result.merge_results.iter().any(|m| m.enabled && m.status != "merged")) {
                 bail!("candidate revision or enabled test merge unavailable");
@@ -976,7 +997,7 @@ impl OperatorManager {
                 continue;
             };
             if current.runtime.pending_deploy
-                || automatic_sync_blocker(&current.runtime.deployment).is_some()
+                || automatic_runtime_sync_blocker(&current.runtime).is_some()
             {
                 continue;
             }
@@ -1077,7 +1098,7 @@ impl OperatorManager {
                 let lock = self.supervisor.deployment_lock(instance_id);
                 let _guard = lock.lock().unwrap();
                 let latest = self.store.get(instance_id).context("missing instance")?;
-                if let Some(reason) = automatic_sync_blocker(&latest.runtime.deployment) {
+                if let Some(reason) = automatic_runtime_sync_blocker(&latest.runtime) {
                     return Ok(serde_json::json!({"ok":true, "event":"push", "action":"ignored",
                         "instance_id":instance_id, "reason":reason}));
                 }
@@ -1125,7 +1146,7 @@ impl OperatorManager {
                 let lock = self.supervisor.deployment_lock(instance_id);
                 let _guard = lock.lock().unwrap();
                 let latest = self.store.get(instance_id).context("missing instance")?;
-                if let Some(reason) = automatic_sync_blocker(&latest.runtime.deployment) {
+                if let Some(reason) = automatic_runtime_sync_blocker(&latest.runtime) {
                     return Ok(serde_json::json!({"ok":true, "event":"pull_request", "action":"ignored",
                         "instance_id":instance_id, "reason":reason}));
                 }
@@ -1166,10 +1187,15 @@ mod tests {
             "test_merges":[{"pr_number":7, "enabled":true}]
         })).unwrap()).unwrap();
         for (phase, reason) in [
-            ("prepared_offline", None), ("recovering", None),
-            ("interrupted", Some("opening_unknown")), ("failed", Some("rollback_blocked")),
+            ("prepared_offline", None),
+            ("recovering", None),
+            ("interrupted", Some("opening_unknown")),
+            ("failed", Some("rollback_blocked")),
+            ("failed", Some("restart_limit")),
         ] {
             mgr.store.mutate_record(id, false, |rec| {
+                rec.runtime.state = "stopped".into();
+                rec.runtime.pid = None;
                 rec.runtime.deployment.transition(phase, reason);
                 rec.runtime.deployment.candidate_commit = Some("retained".into());
             }).unwrap();
@@ -1188,11 +1214,49 @@ mod tests {
             assert_eq!(rt.pull_failures, 0);
             assert!(rt.last_pull_at_ms.is_none() && !rt.pending_deploy);
         }
+
+        // Crashed state alone must also block background auto-pull & webhooks so
+        // manual start/restart cannot be wedged by an unexpected isolated clone.
+        mgr.store.mutate_record(id, false, |rec| {
+            rec.runtime.state = "crashed".into();
+            rec.runtime.pid = None;
+            rec.runtime.deployment.transition("active", None);
+            rec.runtime.deployment.candidate_commit = Some("retained".into());
+        }).unwrap();
+        mgr.run_due_auto_pulls();
+        for (event, payload) in [
+            ("push", json!({"ref":"refs/heads/main"})),
+            ("pull_request", json!({"number":7})),
+        ] {
+            let reply = mgr.handle_github_webhook_event(id, event, &payload).unwrap();
+            assert_eq!(reply["action"], "ignored", "crashed {event}: {reply}");
+        }
+        let crashed_rt = mgr.store.get(id).unwrap().runtime;
+        assert_eq!(crashed_rt.pull_failures, 0);
+        assert!(crashed_rt.last_pull_at_ms.is_none() && !crashed_rt.pending_deploy);
+
+        // Direct DeploymentStatus blocker checks.
         let mut d = store::DeploymentStatus::default();
+        d.transition("failed", Some("restart_limit"));
+        assert!(automatic_sync_blocker(&d).is_some());
         for (phase, reason) in [("active", None), ("failed", Some("sync_failed"))] {
             d.transition(phase, reason);
             assert_eq!(automatic_sync_blocker(&d), None);
         }
+
+        // Once an operator starts a crash-limited instance back up, a stale
+        // `restart_limit` marker must not keep auto-pull blocked, whereas
+        // `rollback_blocked` continues to require explicit operator review.
+        let mut recovered = store::InstanceRuntime {
+            state: "running".into(),
+            pid: Some(4242),
+            ..Default::default()
+        };
+        recovered.deployment.transition("failed", Some("restart_limit"));
+        assert_eq!(automatic_runtime_sync_blocker(&recovered), None);
+
+        recovered.deployment.transition("failed", Some("rollback_blocked"));
+        assert!(automatic_runtime_sync_blocker(&recovered).is_some());
     }
 
     #[test]

@@ -2,6 +2,8 @@
 
 use std::collections::HashSet;
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -13,6 +15,7 @@ use serde::Serialize;
 use super::store::TestMerge;
 
 const GIT_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
+const GIT_CLONE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Result of attempting to apply one PR test-merge during a sync.
 #[derive(Clone, Debug, Serialize)]
@@ -171,6 +174,19 @@ fn run_dated_git_with_timeout(
         });
     };
 
+    #[cfg(unix)]
+    unsafe {
+        // Place timed git invocations into their own process group so timeout
+        // cleanup kills helper subprocesses (`git-remote-https`, `git-upload-pack`,
+        // `git-index-pack`, etc.) immediately and cannot leave writers behind.
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
     let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn git {:?}", args))?;
@@ -196,16 +212,28 @@ fn run_dated_git_with_timeout(
         match child.try_wait()? {
             Some(st) => break st,
             None if Instant::now() >= deadline => {
+                #[cfg(unix)]
+                {
+                    let pid = child.id() as libc::pid_t;
+                    if pid > 0 {
+                        // SAFETY: child called `setpgid(0, 0)` in `pre_exec`, so `-pid`
+                        // targets only this git invocation's dedicated process group.
+                        unsafe {
+                            let _ = libc::kill(-pid, libc::SIGKILL);
+                        }
+                    }
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 // Detach reader threads so a lingering helper holding pipe fds cannot stall timeout exit.
                 drop(out_reader);
                 drop(err_reader);
-                bail!(
-                    "git {} timed out after {}s",
-                    args.join(" "),
-                    limit.as_secs()
-                );
+                let limit_label = if limit.as_secs() > 0 {
+                    format!("{}s", limit.as_secs())
+                } else {
+                    format!("{}ms", limit.as_millis())
+                };
+                bail!("git {} timed out after {limit_label}", args.join(" "));
             }
             None => thread::sleep(Duration::from_millis(25)),
         }
@@ -464,6 +492,30 @@ pub fn fast_forward_live_worktree(
         }
     }
 
+    // `git merge --ff-only` overwrites gitignored files by default; reject any
+    // incoming file addition that collides with an existing local untracked or
+    // ignored path (e.g. ignored `config/` overrides or local data).
+    let additions = run_git_checked(
+        Some(worktree),
+        &[
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "--diff-filter=A",
+            "-z",
+            &prev_commit,
+            "FETCH_HEAD",
+            "--",
+        ],
+    )?;
+    for path in additions.split('\0').filter(|p| !p.is_empty()) {
+        if worktree.join(path).symlink_metadata().is_ok() {
+            bail!(
+                "refusing to fast-forward because incoming addition would overwrite existing local path: {path}"
+            );
+        }
+    }
+
     run_git_checked(Some(worktree), &["merge", "--ff-only", "FETCH_HEAD"])?;
     let final_commit = rev_parse_head(worktree).unwrap_or(target_commit);
     let message = format!(
@@ -485,6 +537,40 @@ pub fn fast_forward_live_worktree(
     })
 }
 
+fn is_valid_seed_repo(seed: &Path) -> bool {
+    seed.join(".git").exists() && rev_parse_head(seed).is_some()
+}
+
+fn is_dir_empty(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .map(|mut entries| entries.next().is_none())
+        .unwrap_or(false)
+}
+
+fn clear_directory_contents(dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            std::fs::remove_dir_all(&path)?;
+        } else {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Clean up a partial clone on failure/timeout. Preserves the target directory
+/// inode when `existed_before` is true so an active `WorkspaceLock` remains valid.
+fn cleanup_partial_clone(worktree_dir: &Path, existed_before: bool) {
+    if existed_before {
+        let _ = clear_directory_contents(worktree_dir);
+    } else {
+        let _ = std::fs::remove_dir_all(worktree_dir);
+    }
+}
+
 /// Clone (if missing) or fetch+reset `worktree_dir` to `origin/<branch>`,
 /// then apply all enabled PR test-merges cleanly (auto-aborting conflicts).
 pub fn sync_instance(
@@ -494,7 +580,15 @@ pub fn sync_instance(
     test_merges: &[TestMerge],
     known_previous_commit: Option<&str>,
 ) -> anyhow::Result<GitSyncResult> {
-    sync_worktree(worktree_dir, repo_url, branch, test_merges, known_previous_commit, false)
+    sync_worktree(
+        worktree_dir,
+        repo_url,
+        branch,
+        test_merges,
+        known_previous_commit,
+        false,
+        None,
+    )
 }
 
 pub(super) fn sync_worktree(
@@ -504,23 +598,138 @@ pub(super) fn sync_worktree(
     test_merges: &[TestMerge],
     known_previous_commit: Option<&str>,
     isolated: bool,
+    seed_worktree: Option<&Path>,
+) -> anyhow::Result<GitSyncResult> {
+    sync_worktree_with_timeouts(
+        worktree_dir,
+        repo_url,
+        branch,
+        test_merges,
+        known_previous_commit,
+        isolated,
+        seed_worktree,
+        GIT_CLONE_TIMEOUT,
+        GIT_FETCH_TIMEOUT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_worktree_with_timeouts(
+    worktree_dir: &Path,
+    repo_url: &str,
+    branch: &str,
+    test_merges: &[TestMerge],
+    known_previous_commit: Option<&str>,
+    isolated: bool,
+    seed_worktree: Option<&Path>,
+    clone_timeout: Duration,
+    fetch_timeout: Duration,
 ) -> anyhow::Result<GitSyncResult> {
     let repo_url = repo_url.trim();
     let branch = branch.trim();
     validate_repo_url(repo_url)?;
     validate_branch_name(branch)?;
 
+    let has_git = worktree_dir.join(".git").exists();
+    // Self-heal an isolated Studio candidate left half-cloned (no valid HEAD) by a
+    // previous crash or kill, keeping the candidate directory inode intact for locks.
+    let broken_isolated_clone = isolated && has_git && rev_parse_head(worktree_dir).is_none();
+    if broken_isolated_clone {
+        clear_directory_contents(worktree_dir)
+            .with_context(|| format!("clean incomplete candidate dir {}", worktree_dir.display()))?;
+    }
+
     let before_commit: Option<String>;
-    if !worktree_dir.join(".git").exists() {
-        if let Some(parent) = worktree_dir.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("create parent dir {}", parent.display()))?;
+    if !has_git || broken_isolated_clone {
+        let existed_before = worktree_dir.exists();
+        let was_empty_before = !existed_before || is_dir_empty(worktree_dir);
+        if !existed_before {
+            if let Some(parent) = worktree_dir.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("create parent dir {}", parent.display()))?;
+            }
         }
         let dir_str = worktree_dir.to_string_lossy().into_owned();
-        run_git_checked(
-            None,
-            &["clone", "--no-hardlinks", "--branch", branch, "--", repo_url, &dir_str],
-        )?;
+        let valid_seed = seed_worktree
+            .filter(|seed| *seed != worktree_dir && is_valid_seed_repo(seed));
+
+        let clone_res = (|| -> anyhow::Result<()> {
+            let mut seeded = false;
+            if let Some(seed) = valid_seed {
+                let seed_canon = seed.canonicalize().unwrap_or_else(|_| seed.to_path_buf());
+                let seed_str = seed_canon.to_string_lossy().into_owned();
+                // Copy objects locally with `--no-hardlinks --no-checkout` (zero
+                // alternates fragility, works with detached HEAD / any branch), then
+                // repoint `origin` and fetch only the tiny delta over the network.
+                match run_git_checked_with_timeout(
+                    None,
+                    &[
+                        "clone",
+                        "--no-hardlinks",
+                        "--no-checkout",
+                        "--",
+                        &seed_str,
+                        &dir_str,
+                    ],
+                    clone_timeout,
+                ) {
+                    Ok(_) => seeded = true,
+                    Err(_) if was_empty_before => {
+                        cleanup_partial_clone(worktree_dir, existed_before);
+                        if !existed_before {
+                            if let Some(parent) = worktree_dir.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+
+            if seeded {
+                run_git_checked(
+                    Some(worktree_dir),
+                    &["remote", "set-url", "origin", "--", repo_url],
+                )?;
+                run_git_checked_with_timeout(
+                    Some(worktree_dir),
+                    &["fetch", "--no-tags", "origin", "--", branch],
+                    fetch_timeout,
+                )?;
+                run_git_checked(
+                    Some(worktree_dir),
+                    &[
+                        "checkout",
+                        "--no-overwrite-ignore",
+                        "-B",
+                        branch,
+                        "FETCH_HEAD",
+                    ],
+                )?;
+            } else {
+                run_git_checked_with_timeout(
+                    None,
+                    &[
+                        "clone",
+                        "--no-hardlinks",
+                        "--branch",
+                        branch,
+                        "--",
+                        repo_url,
+                        &dir_str,
+                    ],
+                    clone_timeout,
+                )?;
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = clone_res {
+            if was_empty_before {
+                cleanup_partial_clone(worktree_dir, existed_before);
+            }
+            return Err(err);
+        }
         before_commit = known_previous_commit.map(str::to_string);
     } else {
         require_clean(worktree_dir)?;
@@ -531,16 +740,32 @@ pub(super) fn sync_worktree(
         let current_origin = run_git_checked(Some(worktree_dir), &["remote", "get-url", "origin"])
             .ok()
             .map(|s| s.trim().to_string());
-        if current_origin.as_deref() != Some(repo_url) {
-            run_git_checked(Some(worktree_dir), &["remote", "set-url", "origin", "--", repo_url])?;
+        match current_origin.as_deref() {
+            None => {
+                run_git_checked(Some(worktree_dir), &["remote", "add", "origin", "--", repo_url])?;
+            }
+            Some(existing) if existing != repo_url => {
+                run_git_checked(
+                    Some(worktree_dir),
+                    &["remote", "set-url", "origin", "--", repo_url],
+                )?;
+            }
+            _ => {}
         }
 
-        run_git_checked(Some(worktree_dir), &["fetch", "origin", "--", branch])?;
+        run_git_checked_with_timeout(
+            Some(worktree_dir),
+            &["fetch", "--no-tags", "origin", "--", branch],
+            fetch_timeout,
+        )?;
         if let Some(before) = &before_commit {
             let target = run_git_checked(Some(worktree_dir), &["rev-parse", "FETCH_HEAD"])?;
             check_checkout(worktree_dir, before, target.trim(), isolated)?;
         }
-        run_git_checked(Some(worktree_dir), &["checkout", "--no-overwrite-ignore", "-B", branch, "FETCH_HEAD"])?;
+        run_git_checked(
+            Some(worktree_dir),
+            &["checkout", "--no-overwrite-ignore", "-B", branch, "FETCH_HEAD"],
+        )?;
     }
 
     let mut merge_results = Vec::with_capacity(test_merges.len());
@@ -570,7 +795,11 @@ pub(super) fn sync_worktree(
             continue;
         }
         let pr_ref = format!("refs/pull/{}/head", tm.pr_number);
-        let fetch_out = run_git(Some(worktree_dir), &["fetch", "origin", &pr_ref])?;
+        let fetch_out = run_git_with_timeout(
+            Some(worktree_dir),
+            &["fetch", "--no-tags", "origin", &pr_ref],
+            fetch_timeout,
+        )?;
         if fetch_out.status != 0 {
             let msg = if !fetch_out.stderr.trim().is_empty() {
                 fetch_out.stderr.trim().to_string()
@@ -721,9 +950,30 @@ pub(super) fn stage_rollback(live: &Path, dir: &Path, target: &str) -> anyhow::R
     let source = live.canonicalize()?;
     let source = source.to_str().context("invalid working directory")?;
     if !dir.join(".git").exists() {
-        run_git_checked(None, &["clone", "--no-hardlinks", "--", source, dir.to_str().context("invalid candidate path")?])?;
+        let existed = dir.exists();
+        let empty = !existed || is_dir_empty(dir);
+        if let Err(err) = run_git_checked_with_timeout(
+            None,
+            &[
+                "clone",
+                "--no-hardlinks",
+                "--",
+                source,
+                dir.to_str().context("invalid candidate path")?,
+            ],
+            GIT_CLONE_TIMEOUT,
+        ) {
+            if empty {
+                cleanup_partial_clone(dir, existed);
+            }
+            return Err(err);
+        }
     }
-    run_git_checked(Some(dir), &["fetch", "--no-tags", "--", source, target])?;
+    run_git_checked_with_timeout(
+        Some(dir),
+        &["fetch", "--no-tags", "--", source, target],
+        GIT_FETCH_TIMEOUT,
+    )?;
     let mut result = rollback_worktree(dir, target, true)?;
     result.changed_files = diff_name_only(live, &base, target);
     result.previous_commit = Some(base);
@@ -740,7 +990,11 @@ pub(super) fn install_first(live: &Path, staged: &Path, target: &str, origin: &s
     anyhow::ensure!(rev_parse_head(staged).as_deref() == Some(target), "staged checkout changed");
     let source = staged.to_str().context("invalid candidate path")?;
     let dir = live.to_str().context("invalid live path")?;
-    run_git_checked(None, &["clone", "--no-hardlinks", "--", source, dir])?;
+    run_git_checked_with_timeout(
+        None,
+        &["clone", "--no-hardlinks", "--", source, dir],
+        GIT_CLONE_TIMEOUT,
+    )?;
     run_git_checked(Some(live), &["remote", "set-url", "origin", "--", origin])?;
     check_switch(live, target, target)
 }
@@ -758,8 +1012,19 @@ pub(super) fn prepare_switch(live: &Path, staged: &Path, target: &str) -> anyhow
     if base != target {
         let source = staged.canonicalize()?;
         let source = source.to_str().context("invalid candidate path")?;
-        run_git_checked(Some(live), &["fetch", "--no-tags", "--no-recurse-submodules",
-            "--no-write-fetch-head", "--", source, target])?;
+        run_git_checked_with_timeout(
+            Some(live),
+            &[
+                "fetch",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--no-write-fetch-head",
+                "--",
+                source,
+                target,
+            ],
+            GIT_FETCH_TIMEOUT,
+        )?;
         check_switch(live, &base, target)?;
     }
     Ok(base)
@@ -1141,8 +1406,32 @@ mod tests {
             "SERVERNAME ProdLive\n"
         );
 
-        // Diverged local commit refuses cleanly.
+        // Gitignored local config file cannot be silently overwritten by `git merge --ff-only`
+        // if upstream force-adds the same path.
         git_in(&live, &["checkout", "--", "config/config.txt"]);
+        fs::write(seed.join(".gitignore"), "config/local_override.txt\n").unwrap();
+        git_in(&seed, &["add", ".gitignore"]);
+        git_in(&seed, &["commit", "-m", "v4 ignore local override"]);
+        let c4 = git_in(&seed, &["rev-parse", "HEAD"]);
+        git_in(&seed, &["push", "origin", "master"]);
+        let ff4 = fast_forward_live_worktree(&live, &bare_url, "master").unwrap();
+        assert_eq!(ff4.commit, c4);
+
+        fs::write(live.join("config/local_override.txt"), "PROD_SECRET=1\n").unwrap();
+        fs::write(seed.join("config/local_override.txt"), "TEMPLATE_OVERWRITE\n").unwrap();
+        git_in(&seed, &["add", "-f", "config/local_override.txt"]);
+        git_in(&seed, &["commit", "-m", "v5 force-add ignored config"]);
+        git_in(&seed, &["push", "origin", "master"]);
+        let err = fast_forward_live_worktree(&live, &bare_url, "master").unwrap_err();
+        assert!(err.to_string().contains("config/local_override.txt"), "{err:#}");
+        assert_eq!(git_in(&live, &["rev-parse", "HEAD"]), c4);
+        assert_eq!(
+            fs::read_to_string(live.join("config/local_override.txt")).unwrap(),
+            "PROD_SECRET=1\n"
+        );
+        fs::remove_file(live.join("config/local_override.txt")).unwrap();
+
+        // Diverged local commit refuses cleanly.
         fs::write(live.join("code/local_only.dm"), "// local commit\n").unwrap();
         git_in(&live, &["add", "code/local_only.dm"]);
         git_in(&live, &["commit", "-m", "local diverge"]);
@@ -1153,5 +1442,268 @@ mod tests {
             "{err:#}"
         );
         assert_eq!(git_in(&live, &["rev-parse", "HEAD"]), diverged_head);
+    }
+
+    #[test]
+    fn seeded_candidate_clone_reuses_live_objects_without_alternates_and_fetches_delta() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("origin.git");
+        let seed = tmp.path().join("seed");
+        let live = tmp.path().join("live");
+        let cand = tmp.path().join("cand");
+        fs::create_dir_all(&bare).unwrap();
+        fs::create_dir_all(&seed).unwrap();
+        fs::create_dir_all(&cand).unwrap();
+
+        git_in(&bare, &["init", "--bare"]);
+        git_in(&seed, &["init"]);
+        fs::write(seed.join("game.dm"), "// v1\n").unwrap();
+        git_in(&seed, &["add", "."]);
+        git_in(&seed, &["commit", "-m", "v1"]);
+        let c1 = git_in(&seed, &["rev-parse", "HEAD"]);
+        let bare_url = format!("file://{}", bare.display());
+        git_in(&seed, &["remote", "add", "origin", &bare_url]);
+        git_in(&seed, &["push", "origin", "master"]);
+
+        // Clone live at c1, then advance to detached HEAD at c2 (matching Studio's switch())
+        // and leave a local dirty file to verify seeding tolerates dirty live trees.
+        git_in(tmp.path(), &["clone", &bare_url, live.to_str().unwrap()]);
+        fs::write(seed.join("game.dm"), "// v2\n").unwrap();
+        git_in(&seed, &["add", "."]);
+        git_in(&seed, &["commit", "-m", "v2"]);
+        let c2 = git_in(&seed, &["rev-parse", "HEAD"]);
+        git_in(&seed, &["push", "origin", "master"]);
+        git_in(&live, &["fetch", "--no-tags", "origin", &c2]);
+        git_in(&live, &["checkout", "--detach", &c2]);
+        fs::write(live.join("game.dm"), "// dirty local edit\n").unwrap();
+
+        // Push a new upstream commit c3 that only exists in origin.
+        fs::write(seed.join("game.dm"), "// v3\n").unwrap();
+        fs::write(seed.join("delta.dm"), "// delta\n").unwrap();
+        git_in(&seed, &["add", "."]);
+        git_in(&seed, &["commit", "-m", "v3"]);
+        let c3 = git_in(&seed, &["rev-parse", "HEAD"]);
+        git_in(&seed, &["push", "origin", "master"]);
+
+        #[cfg(unix)]
+        let cand_ino_before = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&cand).unwrap().ino()
+        };
+
+        let res = sync_worktree(&cand, &bare_url, "master", &[], Some(&c2), true, Some(&live))
+            .unwrap();
+        assert!(res.ok);
+        assert_eq!(res.commit, c3);
+        assert_eq!(res.previous_commit.as_deref(), Some(c2.as_str()));
+        assert_eq!(
+            git_in(&cand, &["remote", "get-url", "origin"]),
+            bare_url,
+            "seeded clone must repoint origin to upstream repo_url"
+        );
+        assert_eq!(git_in(&cand, &["rev-parse", "--abbrev-ref", "HEAD"]), "master");
+        assert_eq!(fs::read_to_string(cand.join("game.dm")).unwrap(), "// v3\n");
+        assert!(cand.join("delta.dm").is_file());
+        assert!(
+            !cand.join(".git/objects/info/alternates").exists(),
+            "seeded clone must not rely on fragile objects/info/alternates"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                fs::metadata(&cand).unwrap().ino(),
+                cand_ino_before,
+                "candidate directory inode must stay intact for active workspace locks"
+            );
+        }
+
+        // Removing the live seed repository completely must leave the candidate 100% self-contained.
+        fs::remove_dir_all(&live).unwrap();
+        git_in(&cand, &["fsck", "--full"]);
+        assert_eq!(git_in(&cand, &["cat-file", "-t", &c1]), "commit");
+        assert_eq!(git_in(&cand, &["cat-file", "-t", &c2]), "commit");
+        assert_eq!(git_in(&cand, &["cat-file", "-t", &c3]), "commit");
+    }
+
+    #[test]
+    fn clone_and_fetch_enforce_timeouts_and_cleanup_partial_candidate() {
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        // Raw TCP tarpit speaking `git://` bypasses any HTTP_PROXY/HTTPS_PROXY env vars.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let tarpit = thread::spawn(move || {
+            let mut held = Vec::new();
+            while !stop_bg.load(Ordering::Relaxed) {
+                if let Ok((stream, _)) = listener.accept() {
+                    held.push(stream);
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            drop(held);
+        });
+        let tarpit_url = format!("git://127.0.0.1:{port}/hung-repo.git");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("origin.git");
+        let seed = tmp.path().join("seed");
+        let live = tmp.path().join("live");
+        fs::create_dir_all(&bare).unwrap();
+        fs::create_dir_all(&seed).unwrap();
+        git_in(&bare, &["init", "--bare"]);
+        git_in(&seed, &["init"]);
+        fs::write(seed.join("game.dm"), "// base\n").unwrap();
+        git_in(&seed, &["add", "."]);
+        git_in(&seed, &["commit", "-m", "v1"]);
+        let c1 = git_in(&seed, &["rev-parse", "HEAD"]);
+        let bare_url = format!("file://{}", bare.display());
+        git_in(&seed, &["remote", "add", "origin", &bare_url]);
+        git_in(&seed, &["push", "origin", "master"]);
+        git_in(tmp.path(), &["clone", &bare_url, live.to_str().unwrap()]);
+
+        let short_timeout = Duration::from_millis(250);
+
+        // 1. Direct clone into a non-existent dir times out quickly and removes any partial dir.
+        let fresh_cand = tmp.path().join("fresh-cand");
+        let start = Instant::now();
+        let err = sync_worktree_with_timeouts(
+            &fresh_cand,
+            &tarpit_url,
+            "master",
+            &[],
+            None,
+            true,
+            None,
+            short_timeout,
+            short_timeout,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(
+            !fresh_cand.exists(),
+            "partial directory created during timed-out clone must be removed"
+        );
+
+        // 2. Seeded clone into a pre-existing empty candidate dir populates `.git` locally
+        //    then times out on network `fetch`; cleanup must empty the dir while keeping its inode.
+        let seeded_cand = tmp.path().join("seeded-cand");
+        fs::create_dir_all(&seeded_cand).unwrap();
+        #[cfg(unix)]
+        let seeded_ino = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&seeded_cand).unwrap().ino()
+        };
+        let err = sync_worktree_with_timeouts(
+            &seeded_cand,
+            &tarpit_url,
+            "master",
+            &[],
+            None,
+            true,
+            Some(&live),
+            Duration::from_secs(10),
+            short_timeout,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        assert!(seeded_cand.is_dir());
+        assert!(
+            is_dir_empty(&seeded_cand),
+            "pre-existing candidate dir must be emptied after fetch timeout"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(fs::metadata(&seeded_cand).unwrap().ino(), seeded_ino);
+        }
+
+        // 3. Existing initialized repo enforces `fetch_timeout` without deleting the repo.
+        let existing = tmp.path().join("existing-cand");
+        sync_worktree(&existing, &bare_url, "master", &[], None, true, Some(&live)).unwrap();
+        let err = sync_worktree_with_timeouts(
+            &existing,
+            &tarpit_url,
+            "master",
+            &[],
+            Some(&c1),
+            true,
+            Some(&live),
+            Duration::from_secs(10),
+            short_timeout,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        assert_eq!(rev_parse_head(&existing).as_deref(), Some(c1.as_str()));
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = tarpit.join();
+    }
+
+    #[test]
+    fn failed_clone_cleans_partial_dir_and_self_heals_broken_isolated_candidate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("origin.git");
+        let seed = tmp.path().join("seed");
+        let live = tmp.path().join("live");
+        let cand = tmp.path().join("cand");
+        fs::create_dir_all(&bare).unwrap();
+        fs::create_dir_all(&seed).unwrap();
+        fs::create_dir_all(&cand).unwrap();
+
+        git_in(&bare, &["init", "--bare"]);
+        git_in(&seed, &["init"]);
+        fs::write(seed.join("game.dm"), "// base\n").unwrap();
+        git_in(&seed, &["add", "."]);
+        git_in(&seed, &["commit", "-m", "v1"]);
+        let c1 = git_in(&seed, &["rev-parse", "HEAD"]);
+        let bare_url = format!("file://{}", bare.display());
+        git_in(&seed, &["remote", "add", "origin", &bare_url]);
+        git_in(&seed, &["push", "origin", "master"]);
+        git_in(tmp.path(), &["clone", &bare_url, live.to_str().unwrap()]);
+
+        // A seeded clone targeting a missing branch fails during fetch and cleans `.git`
+        // so the next retry succeeds cleanly.
+        let err = sync_worktree(
+            &cand,
+            &bare_url,
+            "nonexistent-branch",
+            &[],
+            None,
+            true,
+            Some(&live),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("failed"), "{err:#}");
+        assert!(cand.is_dir());
+        assert!(
+            is_dir_empty(&cand),
+            "partial seeded clone must be wiped on fetch failure"
+        );
+
+        let retry = sync_worktree(&cand, &bare_url, "master", &[], None, true, Some(&live)).unwrap();
+        assert_eq!(retry.commit, c1);
+
+        // Simulate a half-cloned isolated candidate left behind by a hard crash (`.git` exists
+        // without a valid HEAD commit) and verify Studio self-heals on the next sync.
+        let broken = tmp.path().join("broken-cand");
+        fs::create_dir_all(broken.join(".git/objects")).unwrap();
+        fs::write(broken.join(".git/HEAD"), "ref: refs/heads/master\n").unwrap();
+        fs::write(broken.join("stale.tmp"), "partial").unwrap();
+
+        let healed =
+            sync_worktree(&broken, &bare_url, "master", &[], None, true, Some(&live)).unwrap();
+        assert_eq!(healed.commit, c1);
+        assert!(!broken.join("stale.tmp").exists());
+        assert_eq!(fs::read_to_string(broken.join("game.dm")).unwrap(), "// base\n");
     }
 }
