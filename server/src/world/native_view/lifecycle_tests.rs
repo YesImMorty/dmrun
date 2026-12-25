@@ -273,6 +273,26 @@ fn messages_about_a_movable_carry_its_serial_whichever_way_it_faces() {
     }
 }
 
+// DreamDaemon sends no type 240 for what it just removed, and a clear would bring back an empty object.
+#[test]
+fn an_animated_movable_that_leaves_is_only_removed() {
+    let (_root, mut vm) = room();
+    let (client, rx) = connect(&mut vm, "owner");
+    let near = *vm.grid.get(&(3, 1, 1)).unwrap();
+    let far = *vm.grid.get(&(25, 1, 1)).unwrap();
+    let token = create(&mut vm, "/obj/token");
+    vm.relocate(token, Some(near));
+    vm.ext.animations.insert(token, vec![pulse(vm.time)]);
+    assert_eq!(packets(&view(&mut vm, client, &rx)).len(), 1);
+    let reference = wire(&vm, client, token);
+    vm.relocate(token, Some(far));
+    let left = view(&mut vm, client, &rx);
+    assert_eq!(section(&left, T_OBJ_POSITION, 0), [(reference, 1, vec![])]);
+    assert!(packets(&left).is_empty());
+    vm.relocate(token, Some(near));
+    assert_eq!(packets(&view(&mut vm, client, &rx)).len(), 1);
+}
+
 fn pulse(start: f32) -> AnimTrack {
     AnimTrack {
         parallel: false,

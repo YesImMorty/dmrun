@@ -1826,7 +1826,6 @@ impl Vm {
                 &[],
             );
         }
-        animations.finish();
         let layer_count = encoder.layer_count;
         unsupported |= encoder.unsupported;
         let screen = hud::members(&rows, &mut wire);
@@ -1869,6 +1868,11 @@ impl Vm {
             (row.id, streams::Placed { kind, on_map, position, dir: row.dir, offset: row.offset, step: row.step, appearance: row.appearance })
         }).collect();
         current_movables.extend(anchor);
+        animations.finish(|id, (kind, reference)| match kind {
+            2 | 3 => current_movables.contains_key(&id),
+            13 => membership.handle(id) == Some(reference),
+            _ => true,
+        });
         for (&id, old) in prev.into_iter().flat_map(|v| &v.movables) {
             if current_movables.get(&id).is_none_or(|new| new.kind != old.kind) {
                 let id_on_wire = wire.wire(id);

@@ -97,9 +97,11 @@ impl Updates<'_> {
         }
     }
 
-    pub(super) fn finish(&mut self) {
-        for (&(atom_kind, atom_id), &(_, _, serial)) in self.previous {
-            if !self.current.contains_key(&(atom_kind, atom_id)) {
+    /// DreamSeeker creates an empty object for an unknown id, so only targets it still has are cleared.
+    pub(super) fn finish(&mut self, known: impl Fn(ObjId, Target) -> bool) {
+        for (&(atom_kind, atom_id), &(id, _, serial)) in self.previous {
+            let target = (atom_kind, atom_id);
+            if !self.current.contains_key(&target) && known(id, target) {
                 self.bodies.push(encode_animate(&AnimatePacket {
                     atom_kind,
                     atom_id,
