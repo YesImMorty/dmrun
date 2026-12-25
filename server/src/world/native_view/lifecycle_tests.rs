@@ -2574,3 +2574,72 @@ fn step_offsets_and_animations_keep_raw_pixel_offsets_without_folding_or_snappin
     let frames = view(&mut vm, client, &rx);
     assert_eq!(sec(&frames, sid, 7), Some(streams::tests::bytes("0000000000000042")));
 }
+
+#[test]
+fn camera_glides_with_eye_and_encodes_all_animate_movement_and_perspective_modes() {
+    let (_root, mut vm) = open_room("");
+    let (client, rx) = connect(&mut vm, "camglide");
+    let mob = vm.client_mob(client).unwrap();
+    let _ = view(&mut vm, client, &rx);
+
+    let eye_record = |frames: &[(u16, Vec<u8>)]| -> Option<(u8, [u8; 17])> {
+        let body = &frames.iter().find(|(k, _)| *k == T_MOB_POSITION)?.1;
+        let (header, _) = streams::tests::decode(T_MOB_POSITION, body);
+        let flags = header[0];
+        if flags & 6 == 0 {
+            return None;
+        }
+        let mut at = 1 + 4 * (flags & 6).count_ones() as usize;
+        at += if header[at] == 0 { 6 } else { 1 };
+        Some((flags, header[at..at + 17].try_into().unwrap()))
+    };
+
+    // 1. Stationary glide_size change emits a type-7 camera record matching DreamDaemon 516.1689.
+    vm.set_var(&Value::Ref(mob), "glide_size", Value::Num(8.)).unwrap();
+    let frames = view(&mut vm, client, &rx);
+    let (flags, rec) = eye_record(&frames).expect("stationary glide_size must emit camera record");
+    assert_eq!(flags, 0x03);
+    assert_eq!(&rec[..5], &[0x03, 0x06, 0x00, 0x00, 0x00]);
+    assert_eq!(&rec[9..13], &8f32.to_le_bytes());
+    assert_eq!(&rec[13..17], &32f32.to_le_bytes());
+
+    // 2. All animate_movement values (0, 1, 2, 3) flow through native_motion -> encode_camera.
+    for (i, (am, expected_byte)) in [(0., 0xc4u8), (1., 0x00), (2., 0x40), (3., 0x80)].into_iter().enumerate() {
+        vm.set_var(&Value::Ref(mob), "animate_movement", Value::Num(am)).unwrap();
+        let target = *vm.grid.get(&(21 + i as i32, 20, 1)).unwrap();
+        vm.relocate(mob, Some(target));
+        let frames = view(&mut vm, client, &rx);
+        let (_, rec) = eye_record(&frames).expect("step must emit camera record");
+        assert_eq!(rec[0], 0x03);
+        assert_eq!(rec[1], 0x06);
+        assert_eq!(rec[2], expected_byte, "animate_movement={am} wire byte mismatch");
+        assert_eq!(&rec[9..13], &8f32.to_le_bytes());
+    }
+
+    // 3. Toggling EDGE_PERSPECTIVE (2) while stationary must emit a camera record with updated mode.
+    vm.set_var(&Value::Ref(mob), "animate_movement", Value::Num(1.)).unwrap();
+    vm.set_var(&Value::Ref(client), "perspective", Value::Num(2.)).unwrap();
+    let frames = view(&mut vm, client, &rx);
+    let (flags, rec) = eye_record(&frames).expect("enabling EDGE_PERSPECTIVE while stationary must resend camera");
+    assert_eq!(flags, 0x03);
+    assert_eq!(rec[0], 0x21);
+
+    vm.set_var(&Value::Ref(client), "perspective", Value::Num(0.)).unwrap();
+    let frames = view(&mut vm, client, &rx);
+    let (flags, rec) = eye_record(&frames).expect("disabling EDGE_PERSPECTIVE while stationary must resend camera");
+    assert_eq!(flags, 0x03);
+    assert_eq!(rec[0], 0x03);
+
+    // 4. Changing density alone while stationary does not resend the camera header.
+    vm.set_var(&Value::Ref(mob), "density", Value::Num(0.)).unwrap();
+    let frames = view(&mut vm, client, &rx);
+    assert_eq!(eye_record(&frames), None);
+
+    // 5. Pointing client.eye at a turf sets mode=4, flags=4, movement=0, glide=0.
+    let turf = *vm.grid.get(&(24, 21, 1)).unwrap();
+    vm.set_var(&Value::Ref(client), "eye", Value::Ref(turf)).unwrap();
+    let frames = view(&mut vm, client, &rx);
+    let (_, rec) = eye_record(&frames).expect("turf eye must emit camera record");
+    assert_eq!(&rec[..5], &[0x04, 0x04, 0x00, 0x00, 0x00]);
+    assert_eq!(&rec[9..13], &0f32.to_le_bytes());
+}
