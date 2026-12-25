@@ -15,6 +15,7 @@ mod proof;
 mod rows;
 mod tiles;
 
+pub(crate) use proof::AppearanceCache;
 use rows::{Budget, Handle, Placement, Rows};
 
 const BLIND: i32 = 1;

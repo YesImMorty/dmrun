@@ -33,12 +33,26 @@ fn has_contents(vm: &Vm, id: ObjId) -> bool {
 pub(super) fn appearance(
     vm: &mut Vm,
     id: ObjId,
-    cache: &mut HashMap<ObjId, Option<Rc<str>>>,
+    pass: &mut HashMap<ObjId, Option<Rc<str>>>,
 ) -> Option<Rc<str>> {
-    let raw = cache
-        .entry(id)
-        .or_insert_with(|| vm.appearance_json_str(&Value::Ref(id), None, 0))
-        .clone();
+    let mut cache = std::mem::take(&mut vm.caches.native_appearances);
+    let known = cache.get(vm, id);
+    #[cfg(test)]
+    if let Some(known) = &known {
+        assert_eq!(known, &serialize(vm, id), "stale appearance of {id:?}");
+    }
+    // Looks that depend on the clock are only shared within a pass.
+    let json = known.or_else(|| pass.get(&id).cloned()).unwrap_or_else(|| {
+        let fresh = serialize(vm, id);
+        if !cache.store(vm, id, &fresh) { pass.insert(id, fresh.clone()); }
+        fresh
+    });
+    vm.caches.native_appearances = cache;
+    json
+}
+
+fn serialize(vm: &mut Vm, id: ObjId) -> Option<Rc<str>> {
+    let raw = vm.appearance_json_str(&Value::Ref(id), None, 0);
     let has_visual = has_contents(vm, id);
     let obj = vm.obj(id)?;
     let layers = [sym::OVERLAYS, sym::UNDERLAYS].map(|k| match obj.vars.get_sym(k) {
@@ -135,7 +149,6 @@ pub(super) fn collect(
     rows: &mut Vec<DrawRow>,
 ) -> Scene {
     let mut scene = Scene::default();
-    let mut indices: HashMap<_, _> = rows.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
     // Owners pop from the end, so children reachable from the view are bound before ring-only ones.
     let mut owners: Vec<_> = rows
         .iter()
@@ -143,7 +156,10 @@ pub(super) fn collect(
         .chain(rows.iter().filter(|r| !r.ring))
         .map(|r| (r.id, r.ring))
         .chain(images.iter().map(|i| (i.id, false)))
+        .filter(|&(id, _)| has_contents(vm, id))
         .collect();
+    if owners.is_empty() { return scene; }
+    let mut indices: HashMap<_, _> = rows.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
     while let Some((owner, ring)) = owners.pop() {
         let ring = indices.get(&owner).map_or(ring, |&i| rows[i].ring);
         let mut children = children(vm, owner);

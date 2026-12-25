@@ -380,6 +380,68 @@ fn shared_particle_datum_reaches_map_and_secondary_hud_owners() {
 }
 
 #[test]
+fn unchanged_atoms_keep_their_appearance_until_any_input_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let dme = root.path().join("room.dme");
+    std::fs::write(root.path().join("equipment.dmi"), include_bytes!("../../../../tests/native/equipment.dmi")).unwrap();
+    std::fs::write(&dme, r#"
+/world
+    maxx = 3
+    maxy = 3
+    maxz = 1
+/turf/icon = 'equipment.dmi'
+/world/New()
+    ..()
+    new /obj/step(locate(1,1,1))
+/obj
+    icon = 'equipment.dmi'
+/obj/step
+    var/obj/held
+    var/image/badge
+    var/list/kept
+    New()
+        ..()
+        held = new
+        badge = image('equipment.dmi', "body")
+        kept = overlays
+        overlays += badge
+    proc/change(n)
+        switch(n)
+            if(1) icon_state = "body"
+            if(2) kept += image('equipment.dmi', "other")
+            if(3) vis_contents += held
+            if(4) held.icon_state = "deep"
+            if(5) held.overlays += badge
+            if(6) color = list(0,1,0, 1,0,0, 0,0,1)
+            if(7) color[1] = 0.5
+            if(8) transform = matrix(2, 0, 0, 0, 2, 0)
+            if(9) filters += filter(type="blur", size=2)
+            if(10) filters[1].size = 4
+            if(11)
+                var/area/a = loc.loc
+                a.overlays += badge
+            if(12) invisibility = 101
+"#).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, root.path().into(), Default::default());
+    vm.boot(&[]).unwrap();
+    let turf = *vm.grid.get(&(1, 1, 1)).unwrap();
+    let step = vm.obj(turf).unwrap().contents.iter().next().unwrap();
+    let held = vm.obj(step).unwrap().vars.get(&vm.syms, "held").and_then(Value::as_ref).unwrap();
+    let looks = |vm: &mut Vm| [step, held, turf].map(|id| visual::appearance(vm, id, &mut HashMap::default()));
+    let mut previous = looks(&mut vm);
+    for n in 1..=12 {
+        for (again, before) in looks(&mut vm).iter().zip(&previous) {
+            assert!(Rc::ptr_eq(again.as_ref().unwrap(), before.as_ref().unwrap()), "serialized again before change {n}");
+        }
+        vm.call_proc(Value::Ref(step), "change", vec![(None, Value::Num(n as f32))], Value::Null).unwrap();
+        let next = looks(&mut vm);
+        assert_ne!(next, previous, "change {n} was missed");
+        previous = next;
+    }
+}
+
+#[test]
 fn turf_membership_matches_the_stock_516_1689_bridge_capture() {
     // Same hello-room attach/detach records read by bridge::view's
     // stock_visual_contents_attach_and_detach_from_turf test.

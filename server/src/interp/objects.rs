@@ -340,6 +340,7 @@ impl Vm {
             self.atom_app_cache.clear();
             self.appearance_json_cache.clear();
             self.appearance_json_inherited_cache.clear();
+            self.caches.native_appearances = Default::default();
             self.opacity_rev = self.opacity_rev.wrapping_add(1);
             crate::interp::bump_light_rev();
         }

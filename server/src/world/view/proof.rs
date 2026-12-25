@@ -479,6 +479,51 @@ impl Dependencies {
     }
 }
 
+/// Serialized appearances native views reuse between passes while their inputs stand.
+#[derive(Default)]
+pub(crate) struct AppearanceCache {
+    entries: crate::fast::HashMap<ObjId, CachedAppearance>,
+    scratch: Vec<Input>,
+    settled: usize,
+}
+
+struct CachedAppearance {
+    proof: Proof,
+    json: Option<Rc<str>>,
+    used: u64,
+}
+
+impl AppearanceCache {
+    pub(in crate::world) fn get(&mut self, vm: &Vm, id: ObjId) -> Option<Option<Rc<str>>> {
+        let hit = self.entries.get_mut(&id)?;
+        let stamp = Stamp::of(vm, vm.obj(id)?);
+        if hit.proof.matches_revision_with_stamp(vm, id, stamp, &mut self.scratch) != Some(true) {
+            return None;
+        }
+        hit.used = vm.tick_count;
+        Some(hit.json.clone())
+    }
+
+    /// False when the look cannot outlive this pass.
+    pub(in crate::world) fn store(&mut self, vm: &mut Vm, id: ObjId, json: &Option<Rc<str>>) -> bool {
+        self.sweep(vm.tick_count);
+        let Some(proof) = Proof::capture(vm, id, &mut self.scratch).filter(Proof::is_timeless) else {
+            self.entries.remove(&id);
+            return false;
+        };
+        self.entries.insert(id, CachedAppearance { proof, json: json.clone(), used: vm.tick_count });
+        true
+    }
+
+    fn sweep(&mut self, now: u64) {
+        const SLACK: usize = 8192;
+        const IDLE_TICKS: u64 = 200;
+        if self.entries.len() <= self.settled * 2 + SLACK { return; }
+        self.entries.retain(|_, entry| now.saturating_sub(entry.used) < IDLE_TICKS);
+        self.settled = self.entries.len();
+    }
+}
+
 pub(super) enum Proof {
     Revision(Stamp, Option<Box<Dependencies>>),
     Graph(Box<[Input]>),
@@ -611,6 +656,12 @@ impl Proof {
             }
             Self::Graph(_) => false,
         }
+    }
+
+    /// Running animations also depend on the clock, and a graph has to be walked in full.
+    fn is_timeless(&self) -> bool {
+        matches!(self, Self::Revision(_, deps) if deps.as_ref()
+            .is_none_or(|d| d.animation.is_none() && d.child_animations.is_empty()))
     }
 
     /// Return the root `Stamp` if this proof is a simple dependency-free

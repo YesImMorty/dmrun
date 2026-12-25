@@ -21,7 +21,9 @@ pub(super) fn collect(
     let list = list.clone();
     let screen = list.borrow();
     if screen.items.is_empty() { return 0; }
-    let mut indices: HashMap<_, _> = rows.iter().enumerate().map(|(n, r)| (r.id, n)).collect();
+    let shown: crate::fast::HashSet<_> = screen.items.iter().filter_map(Value::as_ref).collect();
+    let mut indices: HashMap<_, _> = rows.iter().enumerate().filter(|(_, r)| shown.contains(&r.id))
+        .map(|(n, r)| (r.id, n)).collect();
     let mut omitted = 0;
     for (order, id) in screen.items.iter().filter_map(Value::as_ref).enumerate() {
         let Some(obj) = vm.obj(id) else { continue };
