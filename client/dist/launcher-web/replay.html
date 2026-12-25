@@ -565,12 +565,24 @@
   @keyframes shell-scale { from { scale: .98; } }
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
   .map-context { position:fixed; z-index:10000; min-width:min(10rem,100vw); max-width:min(24rem,100vw);
-    max-height:100vh; overflow:auto; box-sizing:border-box; padding:4px; background:#19212c; color:#f0f3f7;
-    border:1px solid #596b80; border-radius:4px; box-shadow:0 4px 18px #0009; }
-  .map-context button { display:block; width:100%; text-align:left; color:inherit; background:transparent;
-    border:0; padding:.35rem .55rem; font:inherit; overflow-wrap:anywhere; cursor:pointer; }
-  .map-context button:hover,.map-context button:focus-visible { background:#33485f; }
-  .map-context-category { padding:.35rem .55rem .15rem; color:#acc7df; font-size:.82em; }
+    max-height:100vh; overflow-y:auto; overflow-x:hidden; box-sizing:border-box; padding:4px;
+    background:var(--bg-2, #19212c); color:var(--fg, #f0f3f7);
+    border:1px solid var(--line-2, #596b80); border-radius:6px; box-shadow:var(--shadow-sm, 0 4px 18px #0009);
+    user-select:none; -webkit-user-select:none; }
+  .map-context-sub { z-index:10001; box-shadow:var(--shadow, 0 8px 26px #000b); }
+  .map-context button { display:flex; align-items:center; justify-content:space-between; gap:.75rem;
+    width:100%; text-align:left; color:inherit; background:transparent;
+    border:0; border-radius:4px; padding:.3rem .55rem; font:inherit; font-size:13px; line-height:1.35;
+    overflow-wrap:anywhere; cursor:pointer; }
+  .map-context button:hover,.map-context button:focus-visible,.map-context button.is-open { background:var(--hover, #33485f); }
+  .map-context-label { min-width:0; flex:1 1 auto; }
+  .map-context-arrow { flex:none; margin-inline-start:auto; opacity:.72; font-size:1.05em; line-height:1; }
+  .map-context button:hover .map-context-arrow,.map-context button:focus-visible .map-context-arrow,
+  .map-context button.is-open .map-context-arrow { opacity:1; color:var(--accent, #66e6dc); }
+  .map-context-sep { height:1px; margin:4px 6px; background:var(--line, #354759); pointer-events:none; }
+  .map-context-category { padding:.3rem .55rem .12rem; color:var(--accent, #acc7df); font-size:.78em;
+    font-weight:600; letter-spacing:.02em; user-select:none; }
+  .map-context-category:not(:first-child) { margin-top:3px; border-top:1px solid var(--line, #354759); padding-top:.35rem; }
 </style>
 </head>
 <body>

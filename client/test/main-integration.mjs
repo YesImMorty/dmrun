@@ -49,6 +49,12 @@ class Element extends EventTarget {
     this.parentElement = null;
   }
   get parentNode() { return this.parentElement ?? null; }
+  get textContent() {
+    if (this._text !== undefined) return this._text;
+    if (this.children.length) return this.children.map(c => c.textContent ?? '').join('');
+    return undefined;
+  }
+  set textContent(v) { this._text = v; }
   replaceWith(...nodes) {
     const parent = this.parentElement;
     if (!parent) return;
@@ -5368,27 +5374,213 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
   });
 });
 
-test('stacked popup navigates back, clamps both axes and dismisses outside', async t => {
+test('cascading hover flyout context menu folds categories, clamps/flips edges, and dismisses cleanly', async t => {
   const { ContextMenu } = await import('../dist/context-menu.js');
   const { get, event } = page(t, Promise.resolve({windows:{}}));
   const selected = [];
   const menu = new ContextMenu(get('view'), (...v) => selected.push(v));
-  const items = [4, 7].map(id => ({id, name:'Atom ' + id, verbs:[
-    {holder:id, proc:'use', name:'Use', cat:'Object'}]}));
-  const show = () => {
-    menu.show(menu.begin(), 799, 599, items);
-    return document.body.querySelector('.map-context');
+  const panels = () => document.body.querySelectorAll('.map-context');
+
+  // 1. Multi-object hover & click flyout keeps root panel alive and flips left near right edge.
+  const multiItems = [4, 7].map(id => ({
+    id,
+    name: 'Atom ' + id,
+    icon: null,
+    state: null,
+    verbs: [{ holder: id, proc: 'use', name: 'Use ' + id, cat: 'Object' }],
+  }));
+  menu.show(menu.begin(), 799, 599, multiItems);
+  assert.equal(panels().length, 1);
+  const root = panels()[0];
+  assert.ok(parseInt(root.style.left) + root.offsetWidth <= innerWidth);
+  assert.ok(parseInt(root.style.top) + root.offsetHeight <= innerHeight);
+  assert.equal(root.children.length, 2);
+  assert.match(root.children[0].textContent, /Atom 4/);
+  assert.match(root.children[1].textContent, /Atom 7/);
+  assert.equal(root.children[1].querySelector('.map-context-arrow').textContent, '›');
+
+  // Hovering sibling row opens flyout without replacing root and flips left when right edge overflows.
+  event(root.children[1], 'mouseenter');
+  assert.equal(panels().length, 2);
+  assert.equal(panels()[0], root);
+  assert.ok(panels()[1].classList.contains('map-context-sub'));
+  assert.equal(root.children[1].classList.contains('is-open'), true);
+  assert.equal(root.children[1].getAttribute('aria-expanded'), 'true');
+  assert.equal(root.children[0].classList.contains('is-open'), false);
+  const flippedSub = panels()[1];
+  assert.ok(parseInt(flippedSub.style.left) >= 0);
+  assert.ok(parseInt(flippedSub.style.left) + flippedSub.offsetWidth <= parseInt(root.style.left));
+  assert.ok(parseInt(flippedSub.style.top) + flippedSub.offsetHeight <= innerHeight);
+  assert.equal(flippedSub.children[0].textContent, 'Use 7');
+
+  // Moving hover to sibling row replaces deeper flyout and swaps active state.
+  event(root.children[0], 'mouseenter');
+  assert.equal(panels().length, 2);
+  assert.equal(root.children[0].classList.contains('is-open'), true);
+  assert.equal(root.children[0].getAttribute('aria-expanded'), 'true');
+  assert.equal(root.children[1].classList.contains('is-open'), false);
+  assert.equal(root.children[1].getAttribute('aria-expanded'), 'false');
+  assert.equal(panels()[1].children[0].textContent, 'Use 4');
+
+  // Click on object row also opens its flyout; clicking leaf verb invokes and closes ALL panels.
+  event(root.children[1], 'click');
+  assert.equal(panels().length, 2);
+  assert.equal(panels()[1].children[0].textContent, 'Use 7');
+  event(panels()[1].children[0], 'click');
+  assert.deepEqual(selected, [[7, 'use', 7]]);
+  assert.equal(panels().length, 0);
+
+  // 2. Single-verb / tiny-item fast path stays 1-click direct without category folder wrapping.
+  selected.length = 0;
+  menu.show(menu.begin(), 40, 40, [{
+    id: 12,
+    name: 'Table',
+    icon: null,
+    state: null,
+    verbs: [
+      { holder: 12, proc: 'examine', name: 'Examine', cat: 'Object' },
+      { holder: 12, proc: 'pull', name: 'Pull', cat: 'Object' },
+    ],
+  }]);
+  assert.equal(panels().length, 1);
+  assert.deepEqual(panels()[0].children.map(n => n.textContent), ['Examine', 'Pull']);
+  assert.equal(panels()[0].querySelectorAll('.map-context-sep').length, 0);
+  assert.equal(panels()[0].querySelectorAll('.map-context-arrow').length, 0);
+  event(panels()[0].children[0], 'click');
+  assert.deepEqual(selected, [[12, 'examine', 12]]);
+  assert.equal(panels().length, 0);
+
+  // 3. Two-stage category folding: uncategorized verbs stay direct, categorized verbs fold under folders,
+  // dot-prefixed categories (Admin.Game + Admin.Events + Admin) merge under Admin › with sub-headings.
+  selected.length = 0;
+  const richMob = {
+    id: 99,
+    name: 'Captain',
+    icon: null,
+    state: null,
+    verbs: [
+      { holder: 99, proc: 'examine', name: 'Examine', cat: '' },
+      { holder: 99, proc: 'point', name: 'Point to', cat: '' },
+      { holder: 1, proc: 'ahelp', name: 'Adminhelp', cat: 'Admin' },
+      { holder: 1, proc: 'rejuv', name: 'Rejuvenate', cat: 'Admin.Game' },
+      { holder: 1, proc: 'event', name: 'Spawn Event', cat: 'Admin.Events' },
+      { holder: 1, proc: 'vv', name: 'View Variables', cat: 'Debug.Inspect' },
+      { holder: 99, proc: 'pull', name: 'Pull', cat: 'Object' },
+    ],
   };
-  const popup = show();
-  assert.ok(parseInt(popup.style.left) + popup.offsetWidth <= innerWidth);
-  assert.ok(parseInt(popup.style.top) + popup.offsetHeight <= innerHeight);
-  event(popup.children[1], 'click');
-  assert.match(popup.children[0].textContent,/Atom 7/);
-  event(popup.children[0], 'click');
-  event(popup.children[0], 'click');
-  event(popup.children.at(-1), 'click');
-  assert.deepEqual(selected,[[4,'use',4]]);
-  show();
+  const floor = {
+    id: 100,
+    name: 'Floor',
+    icon: null,
+    state: null,
+    verbs: [{ holder: 100, proc: 'examine', name: 'Examine', cat: '' }],
+  };
+  menu.show(menu.begin(), 40, 40, [richMob, floor]);
+  assert.equal(panels().length, 1);
+  const objRoot = panels()[0];
+  assert.equal(parseInt(objRoot.style.left), 40);
+
+  // Open Captain's verb panel (depth 1 -> fits right of root: 40 + 300 = 340, 340 + 300 <= 800).
+  event(objRoot.children[0], 'mouseenter');
+  assert.equal(panels().length, 2);
+  const verbPanel = panels()[1];
+  assert.equal(parseInt(verbPanel.style.left), 340);
+  assert.equal(verbPanel.children[0].textContent, 'Examine');
+  assert.equal(verbPanel.children[1].textContent, 'Point to');
+  assert.equal(verbPanel.children[2].className, 'map-context-sep');
+  assert.match(verbPanel.children[3].textContent, /^Admin/);
+  assert.match(verbPanel.children[4].textContent, /^Debug\.Inspect/);
+  assert.match(verbPanel.children[5].textContent, /^Object/);
+
+  // Open Admin folder flyout (depth 2 -> overflows right 640 + 300 > 800, flips left cleanly).
+  event(verbPanel.children[3], 'mouseenter');
+  assert.equal(panels().length, 3);
+  const adminPanel = panels()[2];
+  assert.ok(adminPanel.classList.contains('map-context-sub'));
+  assert.equal(verbPanel.children[3].classList.contains('is-open'), true);
+  assert.equal(verbPanel.children[3].getAttribute('aria-expanded'), 'true');
+  assert.ok(parseInt(adminPanel.style.left) >= 0);
+  assert.ok(parseInt(adminPanel.style.left) + adminPanel.offsetWidth <= innerWidth);
+  assert.deepEqual(
+    adminPanel.querySelectorAll('.map-context-category').map(n => n.textContent),
+    ['Admin', 'Game', 'Events'],
+  );
+  assert.deepEqual(
+    adminPanel.querySelectorAll('button').map(n => n.textContent),
+    ['Adminhelp', 'Rejuvenate', 'Spawn Event'],
+  );
+
+  // outside() keeps all panels open when clicking inside any child flyout or branch label span.
+  menu.outside(adminPanel.querySelectorAll('button')[1]);
+  assert.equal(panels().length, 3);
+  menu.outside(verbPanel.children[3].children[0]);
+  assert.equal(panels().length, 3);
+
+  // Hovering a single-category folder (Object ›) opens flyout with no redundant heading.
+  event(verbPanel.children[5], 'mouseenter');
+  assert.equal(panels().length, 3);
+  assert.equal(verbPanel.children[3].classList.contains('is-open'), false);
+  assert.equal(verbPanel.children[5].classList.contains('is-open'), true);
+  assert.equal(panels()[2].querySelectorAll('.map-context-category').length, 0);
+  assert.deepEqual(panels()[2].querySelectorAll('button').map(n => n.textContent), ['Pull']);
+
+  // Hovering a direct verb closes the deeper category flyout while keeping object panel open.
+  event(verbPanel.children[0], 'mouseenter');
+  assert.equal(panels().length, 2);
+  assert.equal(verbPanel.children[5].classList.contains('is-open'), false);
+  assert.equal(verbPanel.children[5].getAttribute('aria-expanded'), 'false');
+
+  // Re-open Admin › and verify switching to sibling object closes BOTH deeper panels cleanly.
+  event(verbPanel.children[3], 'click');
+  assert.equal(panels().length, 3);
+  event(objRoot.children[1], 'mouseenter');
+  assert.equal(panels().length, 2);
+  assert.equal(objRoot.children[0].classList.contains('is-open'), false);
+  assert.equal(objRoot.children[1].classList.contains('is-open'), true);
+  assert.equal(panels()[1].children[0].textContent, 'Examine');
+
+  // Re-open Captain -> Admin › and click a leaf verb -> invokes and closes all 3 panels.
+  event(objRoot.children[0], 'mouseenter');
+  event(panels()[1].children[3], 'click');
+  assert.equal(panels().length, 3);
+  event(panels()[2].querySelectorAll('button')[2], 'click');
+  assert.deepEqual(selected, [[99, 'event', 1]]);
+  assert.equal(panels().length, 0);
+
+  // 4. outside() closes all open panels when clicking outside, and escape() closes all panels + focuses map.
+  menu.show(menu.begin(), 40, 40, [richMob, floor]);
+  event(panels()[0].children[0], 'mouseenter');
+  event(panels()[1].children[3], 'mouseenter');
+  assert.equal(panels().length, 3);
   menu.outside(document.body);
-  assert.equal(document.body.querySelector('.map-context'),null);
+  assert.equal(panels().length, 0);
+
+  menu.show(menu.begin(), 40, 40, [richMob, floor]);
+  event(panels()[0].children[0], 'mouseenter');
+  event(panels()[1].children[3], 'mouseenter');
+  assert.equal(panels().length, 3);
+  assert.equal(menu.escape(), true);
+  assert.equal(panels().length, 0);
+  assert.equal(document.activeElement, get('view'));
+  assert.equal(menu.escape(), false);
+
+  // 5. Fallback placement when getBoundingClientRect() returns zeros and offsetWidth is 0 (JSDOM).
+  const origRect = Element.prototype.getBoundingClientRect;
+  const origWidthDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'offsetWidth');
+  Element.prototype.getBoundingClientRect = () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 });
+  Object.defineProperty(Element.prototype, 'offsetWidth', { configurable: true, get: () => 0 });
+  try {
+    menu.show(menu.begin(), 50, 60, multiItems);
+    const jsdomRoot = panels()[0];
+    assert.equal(parseInt(jsdomRoot.style.left), 50);
+    assert.equal(parseInt(jsdomRoot.style.top), 60);
+    event(jsdomRoot.children[0], 'mouseenter');
+    const jsdomSub = panels()[1];
+    assert.equal(parseInt(jsdomSub.style.left), 50 + 160);
+    assert.equal(parseInt(jsdomSub.style.top), 60);
+    menu.close();
+  } finally {
+    Element.prototype.getBoundingClientRect = origRect;
+    Object.defineProperty(Element.prototype, 'offsetWidth', origWidthDesc);
+  }
 });

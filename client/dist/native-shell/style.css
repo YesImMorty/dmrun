@@ -5160,7 +5160,8 @@ body:is(.splitting, .floating-drag, .map-dragging) iframe { pointer-events: none
   min-width: min(10rem, 100vw);
   max-width: min(24rem, 100vw);
   max-height: 100vh;
-  overflow: auto;
+  overflow-y: auto;
+  overflow-x: hidden;
   box-sizing: border-box;
   padding: 4px;
   background: var(--bg-2);
@@ -5168,22 +5169,70 @@ body:is(.splitting, .floating-drag, .map-dragging) iframe { pointer-events: none
   border: 1px solid var(--line-2);
   border-radius: 6px;
   box-shadow: var(--shadow-sm);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.map-context-sub {
+  z-index: 10001;
+  box-shadow: var(--shadow);
 }
 .map-context button {
-  display: block;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
   width: 100%;
   text-align: left;
   color: inherit;
   background: transparent;
   border: 0;
-  padding: .35rem .55rem;
+  border-radius: 4px;
+  padding: .3rem .55rem;
   font: inherit;
+  font-size: 13px;
+  line-height: 1.35;
   overflow-wrap: anywhere;
   cursor: pointer;
 }
 .map-context button:hover,
-.map-context button:focus-visible { background: var(--hover); }
-.map-context-category { padding: .35rem .55rem .15rem; color: var(--accent); font-size: .82em; }
+.map-context button:focus-visible,
+.map-context button.is-open { background: var(--hover); }
+.map-context-label {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.map-context-arrow {
+  flex: none;
+  margin-inline-start: auto;
+  opacity: .72;
+  font-size: 1.05em;
+  line-height: 1;
+}
+.map-context button:hover .map-context-arrow,
+.map-context button:focus-visible .map-context-arrow,
+.map-context button.is-open .map-context-arrow {
+  opacity: 1;
+  color: var(--accent);
+}
+.map-context-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--line);
+  pointer-events: none;
+}
+.map-context-category {
+  padding: .3rem .55rem .12rem;
+  color: var(--accent);
+  font-size: .78em;
+  font-weight: 600;
+  letter-spacing: .02em;
+  user-select: none;
+}
+.map-context-category:not(:first-child) {
+  margin-top: 3px;
+  border-top: 1px solid var(--line);
+  padding-top: .35rem;
+}
 
 #toast {
   position: fixed;
