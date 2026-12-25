@@ -1,10 +1,11 @@
 use serde_json::json;
 use crate::interp::*;
 use crate::value::*;
-use super::context_menu::{accepts_null, has_prompt, is_pure_num};
+use super::context_menu::{accepts_null, has_prompt, is_pure_num, must_be_listed};
+use super::native_questions::NativeCall;
 
 impl Vm {
-    fn resolve_native_ref(&self, client: ObjId, mob: ObjId, spec: &serde_json::Value) -> Option<(Option<ObjId>, Value, Option<String>)> {
+    pub(super) fn resolve_native_ref(&self, client: ObjId, mob: ObjId, spec: &serde_json::Value) -> Option<(Option<ObjId>, Value, Option<String>)> {
         match spec["kind"].as_str()? {
             "null" => Some((None, Value::Null, None)),
             "text" => {
@@ -39,6 +40,11 @@ impl Vm {
                     return None;
                 }
                 Some((Some(turf), Value::Ref(turf), None))
+            }
+            "turf_number" => {
+                let turf = self.turf_by_number(u32::try_from(spec["id"].as_u64()?).ok()?)?;
+                let in_view = self.clients.get(&client).is_some_and(|c| c.view_contains(turf));
+                (in_view && self.visible_to(mob, turf)).then_some((Some(turf), Value::Ref(turf), None))
             }
             _ => None,
         }
@@ -580,6 +586,9 @@ impl Vm {
             }
             return;
         }
+        if msg["t"] == "native_question" {
+            return self.answer_native_question(client, &msg);
+        }
         let Some(mob) = self.client_mob(client) else { return };
         let usr = Value::Ref(mob);
         let mut resolve_cmd: Option<(Vec<String>, bool)> = None;
@@ -602,143 +611,21 @@ impl Vm {
                 return;
             }
             Some("native_verb") => {
-                use dm::ast::{InputType, SettingMode};
-                use super::context_menu::Scope;
-                const TEXT_MASK: u32 = InputType::TEXT.bits()
-                    | InputType::MESSAGE.bits()
-                    | InputType::COMMAND_TEXT.bits()
-                    | InputType::PASSWORD.bits()
-                    | InputType::COLOR.bits()
-                    | InputType::KEY.bits()
-                    | InputType::ANYTHING.bits();
                 let Some(id) = msg["id"].as_u64().and_then(|v| u16::try_from(v).ok()) else { return };
-                let src_kind = msg["src_kind"].as_u64().unwrap_or(0);
-                let (verb, holder, is_atom_target) = {
-                    let Some(native) = self.clients.get(&client).and_then(|c| c.native.as_ref()) else { return };
-                    let Some(verb) = id
-                        .checked_sub(super::native_view::FIRST_VERB)
-                        .and_then(|i| native.verbs.get(usize::from(i)))
-                        .cloned()
-                    else {
-                        return;
-                    };
-                    match src_kind {
-                        2 if native.wire_id(mob).is_some_and(|wire| msg["src"].as_u64() == Some(u64::from(wire))) => {
-                            if !native.mob_verb_ids.contains(&id) {
-                                return;
-                            }
-                            (verb, mob, false)
-                        }
-                        8 => {
-                            if !native.client_verb_ids.contains(&id) {
-                                return;
-                            }
-                            (verb, client, false)
-                        }
-                        1..=4 => {
-                            let Some((Some(holder), _, _)) = self.resolve_native_ref(client, mob, &msg["src_ref"]) else { return };
-                            if !super::context_menu::VerbAccess::new(self, client, mob).has_verb(holder, &verb.proc, verb.owner) {
-                                return;
-                            }
-                            (verb, holder, true)
-                        }
-                        _ => return,
-                    }
-                };
-                let Some(exec_owner) = self.resolve_verb_owner(holder, &verb.proc, verb.owner) else { return };
+                let Some(NativeCall { verb, holder, exec_owner, is_atom_target }) = self.native_verb_call(client, mob, id, &msg) else { return };
                 let Some(raw_args) = msg["args"].as_array() else { return };
                 let Some(params) = self.verb_parameters(exec_owner, &verb.proc) else { return };
                 if raw_args.len() != verb.args.len() || raw_args.len() != params.len() { return; }
-                let mut args = Vec::with_capacity(raw_args.len());
-                let mut check_in_list = false;
-                for ((raw, &(mask, _)), param) in raw_args.iter().zip(verb.args.iter()).zip(params) {
-                    let scope = param.in_list.as_deref().map(|e| Scope::parse(e, SettingMode::In));
-                    let expr_list = scope == Some(Scope::Unsupported);
-                    let val = match raw["kind"].as_str() {
-                        Some("null") => {
-                            if !accepts_null(param) && mask & InputType::ANYTHING.bits() == 0 {
-                                return;
-                            }
-                            if param.in_list.is_some() && !accepts_null(param) {
-                                if !expr_list {
-                                    return;
-                                }
-                                check_in_list = true;
-                            }
-                            Value::Null
-                        }
-                        Some("text") => {
-                            if !param.var_type.type_path.is_empty() {
-                                return;
-                            }
-                            match scope {
-                                None => {
-                                    if mask & TEXT_MASK == 0 {
-                                        return;
-                                    }
-                                }
-                                Some(Scope::Unsupported) => {
-                                    if param.input_type.is_some_and(|t| t.bits() & TEXT_MASK == 0) {
-                                        return;
-                                    }
-                                    check_in_list = true;
-                                }
-                                Some(_) => return,
-                            }
-                            let Some(s) = raw["v"].as_str() else { return };
-                            Value::str(s)
-                        }
-                        Some("num") => {
-                            if !param.var_type.type_path.is_empty() {
-                                return;
-                            }
-                            match scope {
-                                None => {
-                                    if mask & (InputType::NUM.bits() | InputType::ANYTHING.bits()) == 0 {
-                                        return;
-                                    }
-                                }
-                                Some(Scope::Unsupported) => {
-                                    if param.input_type.is_some_and(|t| !t.intersects(InputType::NUM | InputType::ANYTHING)) {
-                                        return;
-                                    }
-                                    check_in_list = true;
-                                }
-                                Some(_) => return,
-                            }
-                            let Some(n) = raw["v"].as_f64().filter(|n| n.is_finite()) else { return };
-                            let n = n as f32;
-                            if !n.is_finite() {
-                                return;
-                            }
-                            Value::Num(n)
-                        }
-                        Some("ref" | "turf") => {
-                            let Some((Some(id), val, _)) = self.resolve_native_ref(client, mob, raw) else { return };
-                            match scope {
-                                None if mask & InputType::ANYTHING.bits() != 0 => {
-                                    if !self.argument_type_matches(param, id) {
-                                        return;
-                                    }
-                                }
-                                Some(Scope::Unsupported) => {
-                                    if !self.argument_type_matches(param, id) {
-                                        return;
-                                    }
-                                    check_in_list = true;
-                                }
-                                _ => {
-                                    if !self.validate_entity_argument(param, client, mob, id) {
-                                        return;
-                                    }
-                                }
-                            }
-                            val
-                        }
-                        _ => return,
-                    };
-                    args.push((None, val));
-                }
+                let Some(native) = self.clients.get(&client).and_then(|c| c.native.as_ref()) else { return };
+                let Some(args) = raw_args.iter().zip(params).enumerate()
+                    .map(|(i, (raw, param))| {
+                        self.native_verb_argument(client, mob, param, verb.args[i].0, native.list_index(id, i), raw).map(|value| (None, value))
+                    })
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return;
+                };
+                let check_in_list = args.iter().zip(params).any(|((_, value), param)| must_be_listed(param, value));
                 if check_in_list {
                     let proc_name = verb.proc;
                     let verb_owner = verb.owner;

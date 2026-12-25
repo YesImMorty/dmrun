@@ -641,34 +641,8 @@ impl Vm {
             return Ok(false);
         }
         let mut frame = Frame::new(Value::Ref(holder), Value::Ref(mob));
-        for (param, (_, val)) in params.iter().zip(args.iter()) {
-            let expr = param
-                .in_list
-                .as_deref()
-                .filter(|e| Scope::parse(e, SettingMode::In) == Scope::Unsupported);
-            if let Some(expr) = expr {
-                let skip_null = matches!(val, Value::Null) && accepts_null(param);
-                if !skip_null {
-                    let Value::List(list) = self.eval(&mut frame, expr)? else {
-                        return Ok(false);
-                    };
-                    let items = self.list_items_vec(&list);
-                    let matched = match val {
-                        Value::Null => items.iter().any(|opt| matches!(opt, Value::Null)),
-                        Value::Text(s) => {
-                            let want = s.flat();
-                            items.iter().any(|opt| matches!(opt, Value::Text(t) if t.flat().as_ref() == want.as_ref()))
-                        }
-                        Value::Num(n) => items.iter().any(|opt| matches!(opt, Value::Num(x) if *x == *n)),
-                        Value::Ref(id) => items.iter().any(|opt| opt.as_ref() == Some(*id)),
-                        _ => false,
-                    };
-                    if !matched {
-                        return Ok(false);
-                    }
-                }
-            }
-            frame.insert_local(self.intern(&param.name), val.clone());
+        if !self.bind_listed_arguments(&mut frame, params, args)? {
+            return Ok(false);
         }
         if self.client_mob(client) != Some(mob) {
             return Ok(false);
@@ -683,7 +657,39 @@ impl Vm {
         Ok(still_allowed)
     }
 
-    fn collect_param_options(
+    /// Fills the frame with the arguments, false when one is not in the list its parameter names.
+    pub(super) fn bind_listed_arguments(
+        &mut self,
+        frame: &mut Frame,
+        params: &'static [Parameter],
+        args: &[(Option<String>, Value)],
+    ) -> RtResult<bool> {
+        for (param, (_, val)) in params.iter().zip(args) {
+            if let Some(expr) = param.in_list.as_deref().filter(|_| must_be_listed(param, val)) {
+                let Value::List(list) = self.eval(frame, expr)? else {
+                    return Ok(false);
+                };
+                let items = self.list_items_vec(&list);
+                let matched = match val {
+                    Value::Null => items.iter().any(|opt| matches!(opt, Value::Null)),
+                    Value::Text(s) => {
+                        let want = s.flat();
+                        items.iter().any(|opt| matches!(opt, Value::Text(t) if t.flat().as_ref() == want.as_ref()))
+                    }
+                    Value::Num(n) => items.iter().any(|opt| matches!(opt, Value::Num(x) if *x == *n)),
+                    Value::Ref(id) => items.iter().any(|opt| opt.as_ref() == Some(*id)),
+                    _ => items.iter().any(|opt| opt.list_eq(val)),
+                };
+                if !matched {
+                    return Ok(false);
+                }
+            }
+            frame.insert_local(self.intern(&param.name), val.clone());
+        }
+        Ok(true)
+    }
+
+    pub(super) fn collect_param_options(
         &mut self,
         frame: &mut Frame,
         param: &'static Parameter,
@@ -948,6 +954,11 @@ impl Vm {
 /// May this argument be left out? A default value counts as `null` in the input type.
 pub(super) fn accepts_null(param: &Parameter) -> bool {
     param.default.is_some() || param.input_type.is_some_and(|t| t.contains(InputType::NULL))
+}
+
+pub(super) fn must_be_listed(param: &Parameter, value: &Value) -> bool {
+    param.in_list.as_deref().is_some_and(|e| Scope::parse(e, SettingMode::In) == Scope::Unsupported)
+        && !(matches!(value, Value::Null) && accepts_null(param))
 }
 
 /// Can the player be asked for this argument? There is no dialog for files,

@@ -14,6 +14,8 @@ pub const WINGET: u16 = 169;
 pub const WINCLONE: u16 = 177;
 pub const MEASURE_TEXT: u16 = 252;
 
+const CANCELLED: [u8; 5] = [0, 0xff, 0xff, 0, 0];
+
 fn string(bytes: &mut &[u8]) -> Option<String> {
     let end = bytes.iter().position(|&byte| byte == 0)?;
     let text = String::from_utf8_lossy(&bytes[..end]).into_owned();
@@ -127,7 +129,7 @@ pub fn decode_prompt(kind: u16, mut bytes: &[u8]) -> Option<(u32, Prompt, Value)
             let default = string(&mut bytes)?;
             let message = string(&mut bytes)?;
             let mask = word(&mut bytes)?;
-            let (prompt, name) = match mask {
+            let (prompt, name) = match mask & !0x80 {
                 0x40000000 => (Prompt::List(Vec::new()), "list"),
                 0 if bytes.len() == 6 && bytes.starts_with(&[0, 64]) => {
                     bytes = &bytes[2..];
@@ -297,17 +299,19 @@ pub fn encode_display(msg: &Value) -> Option<(u16, Vec<u8>)> {
             ALERT
         }
         "prompt" => {
-            let mask: u32 = match text("kind") {
-                "text" => 4,
-                "num" => 8,
-                "message" => 2048,
-                "list" => 0x40000000,
+            let (mask, tail): (u32, u16) = match text("kind") {
+                "text" => (4, 0),
+                "num" => (8, 0),
+                "message" => (2048, 0),
+                "list" => (0, 0x4000),
                 _ => return None,
             };
+            let mask = if msg["cancelable"] == true { mask | 0x80 } else { mask };
             for field in ["title", "default", "message"] {
                 put(&mut body, text(field));
             }
             body.extend(mask.to_le_bytes());
+            body.extend(tail.to_le_bytes());
             body.extend(id()?.to_le_bytes());
             INPUT
         }
@@ -331,6 +335,11 @@ pub fn decode_reply(kind: u16, mut bytes: &[u8]) -> Option<Value> {
                     number.to_string()
                 }
                 2 => string(&mut bytes)?,
+                0 => {
+                    bytes = bytes.strip_prefix(&CANCELLED)?;
+                    let id = word(&mut bytes)?;
+                    return bytes.is_empty().then(|| json!({"t":"prompt_reply", "id":id, "value":null}));
+                }
                 _ => return None,
             };
             (word(&mut bytes)?, value)
@@ -349,9 +358,32 @@ pub fn decode_reply(kind: u16, mut bytes: &[u8]) -> Option<Value> {
         .then(|| json!({"t":"prompt_reply", "id":id, "value":value}))
 }
 
+/// DreamSeeker writes the spaces of a name as dashes. True when `asked` is the whole name, false when it is the start.
+pub fn name_like(name: &str, asked: &str) -> Option<bool> {
+    let plain = |c: char| if c == '-' { ' ' } else { c };
+    let mut rest = name.chars().flat_map(char::to_lowercase).map(plain);
+    let same = asked.chars().flat_map(char::to_lowercase).map(plain).all(|c| rest.next() == Some(c));
+    same.then(|| rest.next().is_none())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn questions_carry_the_list_tail_and_cancel_answers_null() {
+        let ask = |kind: &str, cancelable: bool| {
+            let msg = json!({"t":"prompt", "id":7, "kind":kind, "title":"", "message":"", "default":"", "cancelable":cancelable, "choices":["a"]});
+            let body = encode_display(&msg).unwrap().1;
+            body[body.len() - 10..].to_vec()
+        };
+        assert_eq!(ask("text", false), [4, 0, 0, 0, 0, 0, 7, 0, 0, 0]);
+        assert_eq!(ask("num", true), [0x88, 0, 0, 0, 0, 0, 7, 0, 0, 0]);
+        assert_eq!(ask("list", false), [0, 0, 0, 0, 0, 0x40, 7, 0, 0, 0]);
+        assert_eq!(ask("list", true), [0x80, 0, 0, 0, 0, 0x40, 7, 0, 0, 0]);
+        assert_eq!(decode_reply(98, &[0, 0, 0, 0xff, 0xff, 0, 0, 7, 0, 0, 0]), None);
+        assert_eq!(decode_reply(98, &[0, 0, 0xff, 0xff, 0, 0, 7, 0, 0, 0]), Some(json!({"t":"prompt_reply", "id":7, "value":null})));
+    }
 
     #[test]
     fn stock_measure_text_request_and_reply() {
@@ -466,12 +498,7 @@ mod tests {
             assert_eq!(request_id, id);
             let (out_kind, out_body) = encode_display(&message).unwrap();
             assert_eq!(out_kind, kind);
-            if kind == INPUT {
-                assert_eq!(out_body.len() + 2, request.len());
-                assert_eq!(decode_prompt(kind, &out_body).unwrap().2, message);
-            } else {
-                assert_eq!(out_body, request);
-            }
+            assert_eq!(out_body, request);
             assert_eq!(dialog.reply(id, value), Some((kind, response.to_vec())));
             assert_eq!(
                 decode_reply(kind, response),

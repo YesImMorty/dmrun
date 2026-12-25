@@ -213,6 +213,9 @@ impl Census {
             self.value(location);
             self.value(control);
         }
+        for value in vm.clients.values().filter_map(|c| c.native.as_ref()).flat_map(|n| n.answers.values()) {
+            self.value(value);
+        }
         vm.ext.byond_api.visit_roots(|value| self.value(value));
         for generator in vm.ext.generators.values() {
             let mut inner = generator;
