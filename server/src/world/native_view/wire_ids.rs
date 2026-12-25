@@ -28,25 +28,20 @@ impl WireIds {
         let wire = match self.by_obj.get(&id) {
             Some(&wire) => wire,
             None => {
-                let recycled = self.free.pop_front().or_else(|| {
-                    (self.objs.len() > EMERGENCY_RECYCLE_LIMIT)
-                        .then(|| self.cooldown.pop_front().map(|(_, wire)| wire))
-                        .flatten()
-                });
-                let wire = match recycled {
-                    Some(wire) => {
-                        let serial = &mut self.serials[wire as usize];
-                        *serial = if *serial >= 0xfffe { 1 } else { *serial + 1 };
-                        wire
-                    }
-                    None => self.grow(),
-                };
+                let wire = self.fresh();
                 self.by_obj.insert(id, wire);
                 self.objs[wire as usize] = Some(id);
                 wire
             }
         };
         self.used[wire as usize] = true;
+        wire
+    }
+
+    /// A number for something the client does not have. It stays out of use for the usual cooldown.
+    pub(super) fn reserve(&mut self) -> u32 {
+        let wire = self.fresh();
+        self.cooldown.push_back((self.view_seq, wire));
         wire
     }
 
@@ -83,6 +78,22 @@ impl WireIds {
                     self.cooldown.push_back((seq, wire as u32));
                 }
             }
+        }
+    }
+
+    fn fresh(&mut self) -> u32 {
+        let recycled = self.free.pop_front().or_else(|| {
+            (self.objs.len() > EMERGENCY_RECYCLE_LIMIT)
+                .then(|| self.cooldown.pop_front().map(|(_, wire)| wire))
+                .flatten()
+        });
+        match recycled {
+            Some(wire) => {
+                let serial = &mut self.serials[wire as usize];
+                *serial = if *serial >= 0xfffe { 1 } else { *serial + 1 };
+                wire
+            }
+            None => self.grow(),
         }
     }
 

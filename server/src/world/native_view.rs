@@ -89,6 +89,9 @@ pub struct NativeView {
     reported: u32,
     pub(super) verbs: Vec<NativeVerb>,
     verb_ids: HashMap<NativeVerb, u16>,
+    /// Verb id and argument behind each number a list argument is advertised with.
+    lists: Vec<(u16, usize)>,
+    pub(crate) answers: super::native_questions::Answers,
     pub(super) mob_verb_ids: Vec<u16>,
     pub(super) client_verb_ids: Vec<u16>,
     client_app_id: Option<u32>,
@@ -118,6 +121,22 @@ impl NativeView {
 
     pub(crate) fn wire_object(&self, wire: u32) -> Option<ObjId> {
         self.wire.obj(wire)
+    }
+
+    pub(super) fn reserve_wire_id(&mut self) -> u32 {
+        self.wire.reserve()
+    }
+
+    pub(super) fn verb(&self, id: u16) -> Option<&NativeVerb> {
+        self.verbs.get(usize::from(id.checked_sub(FIRST_VERB)?))
+    }
+
+    pub(super) fn listed_argument(&self, list: usize) -> Option<(u16, usize)> {
+        self.lists.get(list).copied()
+    }
+
+    pub(super) fn list_index(&self, verb: u16, arg: usize) -> Option<u16> {
+        self.lists.iter().position(|&l| l == (verb, arg)).map(|list| list as u16)
     }
 }
 
@@ -191,7 +210,12 @@ pub(super) struct NativeVerb {
 }
 
 impl NativeVerb {
-    fn definition(&self, id: u16) -> Vec<u8> {
+    fn list_arguments(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.args.len()).filter(|&arg| self.args[arg].1 == LIST_ARGUMENT)
+    }
+
+    /// DreamSeeker names a list argument by the number in its tail, counted over the connection from `lists`.
+    fn definition(&self, id: u16, lists: usize) -> Vec<u8> {
         let mut out = id.to_le_bytes().to_vec();
         push_str(&mut out, &self.name);
         push_str(&mut out, &self.desc);
@@ -207,15 +231,22 @@ impl NativeVerb {
         }
         let argc = self.args.len().min(16);
         out.push(argc as u8);
+        let mut lists = lists;
         for &(mask, tail) in self.args.iter().take(argc) {
             push_u32(&mut out, mask);
-            out.extend(tail);
+            if tail == LIST_ARGUMENT {
+                push_u16(&mut out, 0x4000 | lists.min(0x0fff) as u16);
+                lists += 1;
+            } else {
+                out.extend(tail);
+            }
         }
         out
     }
 }
 
 pub(super) const FIRST_VERB: u16 = 5;
+const LIST_ARGUMENT: [u8; 2] = [0, 0x40];
 
 #[derive(Debug, Clone, Default)]
 pub struct NativeFilter {
@@ -1559,6 +1590,7 @@ impl Vm {
         let mut membership = std::mem::take(&mut native.images);
         let mut registered_verbs = std::mem::take(&mut native.verbs);
         let mut verb_id_map = std::mem::take(&mut native.verb_ids);
+        let mut lists = std::mem::take(&mut native.lists);
         let mut wire = std::mem::take(&mut native.wire);
         let mob_wire = wire.wire(mob);
         let camera = Camera {
@@ -1581,7 +1613,8 @@ impl Vm {
             }
             let offset = registered_verbs.len();
             let id = FIRST_VERB.checked_add(u16::try_from(offset).ok()?)?;
-            frames.push((17, verb.definition(id)));
+            frames.push((17, verb.definition(id, lists.len())));
+            lists.extend(verb.list_arguments().map(|arg| (id, arg)));
             verb_id_map.insert(verb.clone(), id);
             registered_verbs.push(verb);
             Some(id)
@@ -1923,6 +1956,7 @@ impl Vm {
             nv.turfs = Some(cells);
             nv.verbs = registered_verbs;
             nv.verb_ids = verb_id_map;
+            nv.lists = lists;
             nv.mob_verb_ids = mob_verb_ids;
             nv.client_verb_ids = client_verb_ids;
             nv.client_app_id = Some(client_app_id);
@@ -2011,7 +2045,7 @@ fn wire_range(scope: super::context_menu::Scope) -> [u8; 2] {
             };
             [range, kind]
         }
-        _ => [0, 0x40],
+        _ => LIST_ARGUMENT,
     }
 }
 
@@ -2386,31 +2420,31 @@ mod tests {
             proc: "ctx_atom".into(), name: "Ctx Atom".into(), desc: String::new(), category: String::new(),
             hidden: true, instant: false, popup_menu: true, src: [0xff, 0], args: vec![(0x0123, [0x7f, 0x10])],
         };
-        assert_eq!(ctx_atom.definition(30), hex_at(10, 17));
+        assert_eq!(ctx_atom.definition(30, 0), hex_at(10, 17));
 
         let mob_action = NativeVerb {
             owner: dummy_owner,
             proc: "mob_action".into(), name: "Mob Action".into(), desc: "Mob test".into(), category: "IC".into(),
             hidden: false, instant: false, popup_menu: true, src: [0xff, 0], args: vec![(0x04, [125, 1]), (0x08, [125, 1])],
         };
-        assert_eq!(mob_action.definition(26), hex_at(14, 17));
+        assert_eq!(mob_action.definition(26, 0), hex_at(14, 17));
 
         let no_popup = NativeVerb {
             owner: dummy_owner,
             proc: "no_popup".into(), name: "No Popup".into(), desc: String::new(), category: String::new(),
             hidden: false, instant: false, popup_menu: false, src: [0xff, 0], args: Vec::new(),
         };
-        assert_eq!(no_popup.definition(19), hex_at(21, 17));
+        assert_eq!(no_popup.definition(19, 0), hex_at(21, 17));
 
         let hid_nopopup = NativeVerb { hidden: true, name: "Hid NoPopup".into(), ..no_popup.clone() };
-        assert_eq!(hid_nopopup.definition(18), hex_at(22, 17));
+        assert_eq!(hid_nopopup.definition(18, 0), hex_at(22, 17));
 
         let vis_inst = NativeVerb {
             owner: dummy_owner,
             proc: "vis_inst".into(), name: "Vis Inst".into(), desc: String::new(), category: String::new(),
             hidden: false, instant: true, popup_menu: true, src: [0xff, 0], args: Vec::new(),
         };
-        assert_eq!(vis_inst.definition(17), hex_at(23, 17));
+        assert_eq!(vis_inst.definition(17, 0), hex_at(23, 17));
 
         let key_down = NativeVerb {
             owner: dummy_owner,
@@ -2418,7 +2452,7 @@ mod tests {
             hidden: true, instant: true, popup_menu: true, src: [0xff, 0],
             args: vec![(0x04, [125, 1]), (0x08, [125, 1]), (0x08, [125, 1]), (0x08, [125, 1]), (0x08, [125, 1])],
         };
-        assert_eq!(key_down.definition(12), hex_at(28, 17));
+        assert_eq!(key_down.definition(12, 0), hex_at(28, 17));
 
         let mut client_app = parse_appearance("{}");
         client_app.layer = 0.0;

@@ -768,6 +768,9 @@ impl Census {
             census.value(vm, b);
             census.value(vm, c);
         }
+        for value in vm.clients.values().filter_map(|c| c.native.as_ref()).flat_map(|n| n.answers.values()) {
+            census.value(vm, value);
+        }
         if let Some(dot) = &vm.suspend_dot {
             census.value(vm, dot);
         }

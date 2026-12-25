@@ -2243,7 +2243,7 @@ fn verb_definitions_match_dreamdaemon_masks_ranges_and_sources() {
         let dd: Vec<u8> = (0..dd.len()).step_by(2).map(|i| u8::from_str_radix(&dd[i..i + 2], 16).unwrap()).collect();
         let owner = vm.find_type(owner).unwrap();
         let native = vm.native_verb(verb.into(), owner, vm.kind_of_type(owner)).unwrap();
-        assert_eq!(native.definition(u16::from_le_bytes([dd[0], dd[1]])), dd, "{verb}");
+        assert_eq!(native.definition(u16::from_le_bytes([dd[0], dd[1]]), 0), dd, "{verb}");
     }
     let turf = vm.find_type("/turf").unwrap();
     let default_turf = vm.native_verb("t_default".into(), turf, Kind::Turf).unwrap();
@@ -2771,4 +2771,327 @@ fn camera_glides_with_eye_and_encodes_all_animate_movement_and_perspective_modes
     let (_, rec) = eye_record(&frames).expect("turf eye must emit camera record");
     assert_eq!(&rec[..5], &[0x04, 0x04, 0x00, 0x00, 0x00]);
     assert_eq!(&rec[9..13], &0f32.to_le_bytes());
+}
+
+const QUESTION_ROOM: &str = r#"
+/client/authenticate = 0
+/world
+    maxx = 60
+    maxy = 40
+    view = 7
+/var/log = ""
+/var/list/dyn = list("alpha","beta","gamma ray")
+/turf/icon = 'equipment.dmi'
+/obj/marker/icon = 'equipment.dmi'
+/mob/icon = 'equipment.dmi'
+/mob/npc/name = "Bob Smith"
+/obj/marker/verb/olist(x in list("o1","o2"))
+    set name = "Obj Pick"
+    set src in view()
+    log = "OBJPICK [x] [src.name]"
+/mob/player/verb/examine_it(atom/A as mob|obj|turf in view())
+    set name = "Examine"
+    log = "EXAMINE [A.name] [A.x],[A.y]"
+/client/verb/vv(datum/D in world)
+    set name = "View Variables"
+    log = "VV [D:name]"
+/client/verb/jump(mob/M in world)
+    set name = "Jump To Mob"
+    log = "JUMP [M.name]"
+/client/verb/list_a(x as anything in list("one","two"))
+    set name = "Pick A"
+    log = "PICKA [x]"
+/client/verb/list_dyn(x in dyn)
+    set name = "Pick Dyn"
+    log = "PICKDYN [x]"
+/client/verb/drop_beta()
+    set name = "Drop Beta"
+    dyn -= "beta"
+/client/verb/list_types(x in typesof(/obj/marker))
+    set name = "Pick Type"
+    log = "PICKTYPE [x]"
+/client/verb/slow(x in slow_list())
+    set name = "Pick Slow"
+    log = "PICKSLOW [x]"
+/client/verb/broken(x in broken_list())
+    set name = "Pick Broken"
+/client/verb/two(a as text, b in list("five","six"))
+    set name = "Two"
+    log = "TWO [a] [b]"
+/client/verb/three(a in list("p","q"), b in list("r","s"))
+    set name = "Three"
+    log = "THREE [a] [b]"
+/client/verb/mobs(mob/M in every_mob())
+    set name = "Pick Mob"
+    log = "PICKMOB [M.name]"
+/client/verb/keyDown(k as text)
+    log = "KEY [k]"
+/proc/slow_list()
+    sleep(1)
+    return list("late")
+/proc/broken_list()
+    var/datum/D
+    return D.vars
+/proc/every_mob()
+    . = list()
+    for(var/mob/M in world)
+        . += M
+/world/mob = /mob/player
+/mob/player/Login()
+    ..()
+    name = "Player"
+    loc = locate(20, 20, 1)
+"#;
+
+struct Questions {
+    _root: tempfile::TempDir,
+    vm: Vm,
+    client: ObjId,
+    rx: Receiver<WsPayload>,
+    verbs: HashMap<String, (u16, Vec<u8>)>,
+}
+
+impl Questions {
+    fn new() -> Self {
+        let (_root, mut vm) = room_from(QUESTION_ROOM);
+        let (client, rx) = connect(&mut vm, "asker");
+        let mut place = |path, name: &str, x, y| {
+            let id = create(&mut vm, path);
+            vm.set_var(&Value::Ref(id), "name", Value::str(name)).unwrap();
+            vm.relocate(id, vm.grid.get(&(x, y, 1)).copied());
+        };
+        place("/obj/marker", "red door", 21, 20);
+        place("/obj/marker", "far door", 50, 35);
+        place("/mob/npc", "Bob Smith", 19, 20);
+        place("/mob/npc", "far mob", 48, 35);
+        let verbs = view(&mut vm, client, &rx).into_iter().filter(|f| f.0 == 17).map(|(_, body)| {
+            let end = 2 + body[2..].iter().position(|&b| b == 0).unwrap();
+            (String::from_utf8(body[2..end].to_vec()).unwrap(), (u16::from_le_bytes([body[0], body[1]]), body[end + 1..].to_vec()))
+        }).collect();
+        Self { _root, vm, client, rx, verbs }
+    }
+
+    fn find(&self, name: &str) -> ObjId {
+        [Kind::Mob, Kind::Obj].into_iter().flat_map(|k| self.vm.world_by_kind[k as usize].iter().collect::<Vec<_>>())
+            .find(|&id| &*self.vm.view_name(id, None) == name).unwrap()
+    }
+
+    fn wire(&self, name: &str) -> u32 {
+        wire(&self.vm, self.client, self.find(name))
+    }
+
+    fn ask(&mut self, kind: u16, body: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        self.rx.try_iter().for_each(drop);
+        match crate::byond_native::client_input(kind, body) {
+            Some(msg) => self.vm.handle_input(self.client, &msg.to_string()),
+            None => return crate::byond_native::unanswered(kind).into_iter().collect(),
+        }
+        self.rx.try_iter().filter_map(|m| match m { WsPayload::NativeBatch(f) => Some(f), WsPayload::Native(k, b) => Some(vec![(k, b)]), _ => None })
+            .flatten().filter(|(k, _)| matches!(k, 57 | 63)).collect()
+    }
+
+    fn name(&mut self, mask: u32, text: &str) -> Vec<u8> {
+        let mut replies = self.ask(45, &[&mask.to_le_bytes()[..], text.as_bytes(), &[0]].concat());
+        assert_eq!(replies.len(), 1, "{text}");
+        assert_eq!(replies[0].0, 57);
+        replies.remove(0).1
+    }
+
+    fn list_body(&self, verb: &str, arg: usize, source: (u8, u32), args: &[u8], text: &str) -> Vec<u8> {
+        let tail = &self.verbs[verb].1;
+        let from = tail.len() - 6 * (usize::from(tail[tail.len() - 1] != 0x7d && verb == "Three") + 1) + 6 * arg;
+        let number = u16::from_le_bytes([tail[from + 4], tail[from + 5]]);
+        assert_eq!(number & 0xf000, 0x4000, "{verb}");
+        [&(number & 0xfff).to_le_bytes()[..], &tail[from..from + 4], &[source.0], &source.1.to_le_bytes(), args, text.as_bytes(), &[0]].concat()
+    }
+
+    fn pick(&mut self, verb: &str, text: &str) -> Vec<u8> {
+        let body = self.list_body(verb, 0, (8, 0x9d580c00), &[0], text);
+        let mut replies = self.ask(57, &body);
+        assert_eq!(replies.len(), 1, "{verb} {text}");
+        replies.remove(0).1
+    }
+
+    /// The verb with the answer's first five bytes as its argument, as DreamSeeker sends it.
+    fn call(&mut self, verb: &str, source: (u8, u32), args: &[&[u8]]) -> String {
+        let log = self.vm.intern("log");
+        self.vm.globals.insert(log, Value::str(""));
+        let mut body = [&[2, 0][..], &self.verbs[verb].0.to_le_bytes(), &[source.0], &source.1.to_le_bytes(), &[args.len() as u8]].concat();
+        for arg in args { body.extend(*arg); }
+        assert!(self.ask(2, &body).is_empty());
+        self.log()
+    }
+
+    fn log(&mut self) -> String {
+        let log = self.vm.intern("log");
+        let said = self.vm.get_global_sym(log).unwrap().unwrap();
+        self.vm.flat(&said).to_string()
+    }
+}
+
+fn argument(answer: &[u8]) -> Vec<u8> {
+    [&[0][..], &answer[..5]].concat()
+}
+
+const CLIENT: (u8, u32) = (8, 0);
+const NOTHING: [u8; 9] = [0, 0xff, 0xff, 0, 0, 0, 0, 0, 0];
+
+fn answered(kind: u8, id: u32) -> Vec<u8> {
+    [&[kind][..], &id.to_le_bytes(), &[0; 4]].concat()
+}
+
+fn refused(reference: u32) -> Vec<u8> {
+    [&NOTHING[..5], &reference.to_le_bytes()].concat()
+}
+
+// Question and answer forms from DreamDaemon 516.1689, ids are the connection's own.
+#[test]
+fn a_menu_pick_is_answered_and_its_verb_runs() {
+    let mut q = Questions::new();
+    let (door, bob, me) = (q.wire("red door"), q.wire("Bob Smith"), q.wire("Player"));
+    let door_ref = format!("red-door.{:#x}", 0x2000000 | door);
+    assert_eq!(q.name(0x123, &door_ref), answered(1, door));
+    assert_eq!(q.call("Examine", (2, me), &[&argument(&answered(1, door))]), "EXAMINE red door 21,20");
+    assert_eq!(q.name(0x123, &format!("Bob-Smith.{:#x}", 0x3000000 | bob)), answered(2, bob));
+    assert_eq!(q.call("View Variables", CLIENT, &[&argument(&answered(2, bob))]), "VV Bob Smith");
+    assert_eq!(q.name(0x123, "turf.0x1000487"), answered(7, 0x487));
+    assert_eq!(q.call("Examine", (2, me), &[&argument(&answered(7, 0x487))]), "EXAMINE turf 20,20");
+    let area = q.vm.world_by_kind[Kind::Area as usize].iter().next().unwrap().0;
+    assert_eq!(q.name(0x123, &format!("area.{:#x}", 0x4000000 | area)), answered(4, area));
+    assert_eq!(q.call("View Variables", CLIENT, &[&argument(&answered(4, area))]), "VV area");
+
+    assert_eq!(q.name(1, &door_ref), refused(0x2000000 | door));
+    assert_eq!(q.name(0x123, &format!("nonsense.{:#x}", 0x2000000 | door)), refused(0x2000000 | door));
+    for text in ["red-door.0x2000999", ".0xffffffff", "red-door.0x1ffffff", "red-door.0x0", "red-door.0xzz", "0x2000001", "red", "far", "zzz", ""] {
+        assert_eq!(q.name(0x123, text), NOTHING, "{text}");
+    }
+}
+
+#[test]
+fn a_typed_name_finds_the_only_thing_called_that() {
+    let mut q = Questions::new();
+    let (door, me) = (q.wire("red door"), q.wire("Player"));
+    for text in ["red-door", "red door"] {
+        assert_eq!(q.name(0x123, text), answered(1, door));
+    }
+    let far = q.name(1, "far-mob");
+    assert_eq!((far[0], &far[5..]), (2, &[0; 4][..]));
+    assert_eq!(q.vm.clients[&q.client].native.as_ref().unwrap().wire_object(u32::from_le_bytes(far[1..5].try_into().unwrap())), None);
+    view(&mut q.vm, q.client, &q.rx);
+    assert_eq!(q.call("Jump To Mob", CLIENT, &[&argument(&far)]), "JUMP far mob");
+    // The same answer does not reach past a verb's own range.
+    assert_eq!(q.call("Examine", (2, me), &[&argument(&far)]), "");
+}
+
+#[test]
+fn a_stale_menu_pick_is_refused() {
+    let mut q = Questions::new();
+    let (id, door) = (q.find("red door"), q.wire("red door"));
+    let far = q.vm.grid.get(&(55, 5, 1)).copied();
+    q.vm.relocate(id, far);
+    view(&mut q.vm, q.client, &q.rx);
+    // The view that removes it still knows the number, and it is still the same door.
+    assert_eq!(q.name(0x123, &format!("red-door.{:#x}", 0x2000000 | door)), answered(1, door));
+    let near = q.vm.grid.get(&(21, 20, 1)).copied();
+    for n in 0..wire_ids::COOLDOWN_VIEWS + 2 {
+        let new = create(&mut q.vm, "/obj/marker");
+        q.vm.set_var(&Value::Ref(new), "name", Value::str(&format!("new {n}"))).unwrap();
+        q.vm.relocate(new, near);
+        view(&mut q.vm, q.client, &q.rx);
+        assert!(matches!(q.name(0x123, &format!("red-door.{:#x}", 0x2000000 | door))[..5], [0, 0xff, 0xff, 0, 0]), "view {n}");
+    }
+}
+
+#[test]
+fn list_arguments_are_told_apart_and_answered() {
+    let mut q = Questions::new();
+    let me = q.wire("Player");
+    let one = q.pick("Pick A", "one");
+    assert_eq!((one[0], &one[5..]), (6, &[0; 4][..]));
+    assert_eq!(q.call("Pick A", CLIENT, &[&argument(&one)]), "PICKA one");
+    for text in ["gamma-ray", "GAMMA ray"] {
+        let ray = q.pick("Pick Dyn", text);
+        assert_eq!(q.call("Pick Dyn", CLIENT, &[&argument(&ray)]), "PICKDYN gamma ray");
+        assert_eq!(q.call("Pick A", CLIENT, &[&argument(&ray)]), "");
+    }
+    for text in ["gam", "zz", ""] {
+        assert_eq!(q.pick("Pick Dyn", text), NOTHING);
+    }
+
+    let kind = q.pick("Pick Type", "/obj/marker");
+    assert_eq!(q.call("Pick Type", CLIENT, &[&argument(&kind)]), "PICKTYPE /obj/marker");
+    let beta = q.pick("Pick Dyn", "beta");
+    q.call("Drop Beta", CLIENT, &[]);
+    assert_eq!(q.call("Pick Dyn", CLIENT, &[&argument(&beta)]), "", "the list lost the entry after the answer");
+
+    let body = q.list_body("Two", 0, CLIENT, b"\x01\x02hello\0", "five");
+    let five = q.ask(57, &body).remove(0).1;
+    assert_eq!(q.call("Two", CLIENT, &[b"\x02hello\0", &argument(&five)]), "TWO hello five");
+    let p = q.pick("Three", "p");
+    let body = q.list_body("Three", 1, CLIENT, &[&[1][..], &argument(&p)].concat(), "r");
+    let r = q.ask(57, &body).remove(0).1;
+    assert_eq!(q.call("Three", CLIENT, &[&argument(&p), &argument(&r)]), "THREE p r");
+
+    let bob = q.wire("Bob Smith");
+    assert_eq!(q.pick("Pick Mob", "Bob-Smith"), answered(2, bob));
+    assert_eq!(q.call("Pick Mob", CLIENT, &[&argument(&answered(2, bob))]), "PICKMOB Bob Smith");
+    let far = q.pick("Pick Mob", "far-mob");
+    assert_eq!(q.call("Pick Mob", CLIENT, &[&argument(&far)]), "PICKMOB far mob");
+
+    let door = q.wire("red door");
+    let body = q.list_body("Obj Pick", 0, (1, door), &[0], "o1");
+    let o1 = q.ask(57, &body).remove(0).1;
+    assert_eq!(q.call("Obj Pick", (1, door), &[&argument(&o1)]), "OBJPICK o1 red door");
+    let body = q.list_body("Obj Pick", 0, (1, 0x7777), &[0], "o1");
+    assert_eq!(q.ask(57, &body), [(57, NOTHING.to_vec())]);
+    assert_eq!(q.call("keyDown", CLIENT, &[b"\x02W\0"]), "KEY W");
+    assert_eq!(q.call("Examine", (2, me), &[b"\x02W\0"]), "");
+}
+
+#[test]
+fn name_lists_are_filtered_by_their_start() {
+    let mut q = Questions::new();
+    let names = |q: &mut Questions, kind: u16, body: Vec<u8>| -> Vec<String> {
+        let replies = q.ask(kind, &body);
+        assert_eq!((replies.len(), replies[0].0), (1, 63));
+        crate::byond_ui::list_choices(&replies[0].1).unwrap()
+    };
+    let of = |mask: u32, text: &str| [&mask.to_le_bytes()[..], text.as_bytes(), &[0]].concat();
+    assert_eq!(names(&mut q, 124, of(1, "")).len(), 3);
+    assert_eq!(names(&mut q, 124, of(1, "Bob-S")), ["Bob Smith"]);
+    assert_eq!(names(&mut q, 124, of(0x123, "far")), ["far mob", "far door"]);
+    assert!(names(&mut q, 124, of(1, "zzz")).is_empty());
+    for (start, wanted) in [("", vec!["alpha", "beta", "gamma ray"]), ("g", vec!["gamma ray"]), ("zz", vec![])] {
+        let body = q.list_body("Pick Dyn", 0, CLIENT, &[0], start);
+        assert_eq!(names(&mut q, 63, body), wanted);
+    }
+}
+
+#[test]
+fn every_question_is_answered() {
+    let mut q = Questions::new();
+    for kind in [45, 57, 99] {
+        for body in [&b""[..], b"\0", b"\x01\0\0\0no end", b"\x23\x01\0\0\xff\xfe\0", b"\xff\x0f\0\0\0\0\x08\0\0\0\0\0a\0", b"\0\0\0\0\0\0\x09\0\0\0\0\0a\0"] {
+            assert_eq!(q.ask(kind, body), [(57, NOTHING.to_vec())], "{kind} {body:?}");
+        }
+    }
+    for kind in [63, 100, 124] {
+        for body in [&b""[..], b"\0", b"\xff\x0f\0\0\0\0\x08\0\0\0\0\0a\0"] {
+            assert_eq!(q.ask(kind, body), [(63, vec![0, 0])], "{kind} {body:?}");
+        }
+    }
+    assert_eq!(q.pick("Pick Broken", "a"), NOTHING);
+
+    let body = q.list_body("Pick Slow", 0, CLIENT, &[0], "late");
+    assert!(q.ask(57, &body).is_empty());
+    let mut replies = Vec::new();
+    for _ in 0..5 {
+        q.vm.tick();
+        replies.extend(q.rx.try_iter().filter_map(|m| match m { WsPayload::Native(57, b) => Some(b), _ => None }));
+    }
+    assert_eq!(replies.len(), 1);
+    // The list is made again for the check, so the verb waits for it too.
+    assert_eq!(q.call("Pick Slow", CLIENT, &[&argument(&replies[0])]), "");
+    for _ in 0..5 { q.vm.tick(); }
+    assert_eq!(q.log(), "PICKSLOW late");
 }

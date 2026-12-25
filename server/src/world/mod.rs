@@ -10,6 +10,7 @@ mod map;
 pub(crate) mod mapping_mode;
 pub(crate) use map::{check_startup_maps, StartupMaps};
 mod movement;
+mod native_questions;
 pub(crate) mod move_trace;
 pub(crate) use movement::player_pixel_movement_enabled;
 pub(crate) mod native_view;

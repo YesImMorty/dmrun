@@ -282,24 +282,12 @@ impl ListOffers {
         use crate::net::WsPayload;
         match kind {
             99 | 100 => {
-                let tail = data.iter().position(|&byte| byte == 0)? + 1;
-                if !matches!(data.len() - tail, 6 | 8) { return None; }
-                let id = u32::from_le_bytes(data[tail..tail+4].try_into().ok()?);
-                if data[tail+4..].iter().any(|&byte| byte != 0) { return None; }
-                let (choices, selected) = self.0.get_mut(&id)?;
-                if kind == 100 {
-                    if data[..tail] != [0] { return None; }
-                    let mut body = (choices.len() as u16).to_le_bytes().to_vec();
-                    for choice in choices { push_string(&mut body, choice); }
-                    return Some(WsPayload::Native(63, body));
-                }
-                let value = std::str::from_utf8(data[..tail].strip_suffix(b" \0")?).ok()?;
-                let index = choices.iter().position(|choice| choice == value)? as u32 + 1;
-                *selected = Some(index);
-                let mut body = vec![6];
-                body.extend(index.to_le_bytes());
-                body.extend(id.to_le_bytes());
-                Some(WsPayload::Native(57, body))
+                let (kind, body) = self.answer(kind, data).or_else(|| unanswered(kind))?;
+                Some(WsPayload::Native(kind, body))
+            }
+            98 if data.len() == 10 && data.starts_with(&[0, 0]) => {
+                self.0.remove(&u32::from_le_bytes(data[6..].try_into().ok()?));
+                None
             }
             98 if data.len() == 10 && data.starts_with(&[0,6]) => {
                 let id = u32::from_le_bytes(data[6..].try_into().ok()?);
@@ -313,6 +301,43 @@ impl ListOffers {
             }
             _ => None,
         }
+    }
+
+    fn answer(&mut self, kind: u16, mut data: &[u8]) -> Option<(u16, Vec<u8>)> {
+        use crate::byond_ui::name_like;
+        let asked = read_cstr(&mut data, MAX_FRAME)?;
+        if !matches!(data.len(), 6 | 8) { return None; }
+        let id = u32::from_le_bytes(data[..4].try_into().ok()?);
+        let (choices, selected) = self.0.get_mut(&id)?;
+        if kind == 100 {
+            let names: Vec<_> = choices.iter().filter(|choice| name_like(choice, asked).is_some()).collect();
+            let mut body = (names.len() as u16).to_le_bytes().to_vec();
+            for name in names { push_string(&mut body, name); }
+            return Some((LIST_NAMES, body));
+        }
+        let value = asked.strip_suffix(' ').unwrap_or(asked);
+        let index = choices.iter().position(|choice| choice == value)
+            .or_else(|| choices.iter().position(|choice| !value.is_empty() && name_like(choice, value) == Some(true)))? as u32 + 1;
+        *selected = Some(index);
+        Some(answer(6, index, id))
+    }
+}
+
+pub(crate) const LIST_NAMES: u16 = 63;
+
+pub(crate) fn answer(kind: u8, id: u32, reference: u32) -> (u16, Vec<u8>) {
+    let mut body = vec![kind];
+    body.extend(id.to_le_bytes());
+    body.extend(reference.to_le_bytes());
+    (57, body)
+}
+
+/// What DreamDaemon says when nothing fits. DreamSeeker sends no other command until a question is answered.
+pub(crate) fn unanswered(question: u16) -> Option<(u16, Vec<u8>)> {
+    match question {
+        45 | 57 | 99 => Some(answer(0, 0xffff, 0)),
+        LIST_NAMES | 100 | 124 => Some((LIST_NAMES, vec![0, 0])),
+        _ => None,
     }
 }
 
@@ -346,7 +371,13 @@ fn read_wire_arg(data: &mut &[u8], max_str: usize) -> Option<serde_json::Value> 
             let kind = data[0];
             let bytes = [data[1], data[2], data[3], data[4]];
             *data = &data[5..];
-            read_wire_ref(kind, bytes)
+            let named = |name: &str| Some(serde_json::json!({"kind": name, "id": u32::from_le_bytes(bytes)}));
+            match kind {
+                4 => named("area"),
+                6 => named("choice"),
+                7 => named("turf_number"),
+                _ => read_wire_ref(kind, bytes),
+            }
         }
         1 => {
             if data.len() < 4 { return None; }
@@ -367,29 +398,50 @@ fn read_wire_arg(data: &mut &[u8], max_str: usize) -> Option<serde_json::Value> 
 pub(crate) fn verb_invocation(data: &[u8]) -> Option<serde_json::Value> {
     if data.len() < 10 || data[..2] != [2, 0] || !matches!(data[4], 1..=4 | 8) { return None; }
     let id = u16::from_le_bytes(data[2..4].try_into().ok()?);
-    let src_kind = data[4];
-    let src = u32::from_le_bytes(data[5..9].try_into().ok()?);
+    let mut rest = &data[4..];
+    let mut msg = verb_source_and_arguments(&mut rest)?;
+    if !rest.is_empty() { return None; }
+    msg["t"] = "native_verb".into();
+    msg["id"] = id.into();
+    Some(msg)
+}
+
+/// A question the client asks to fill in a verb argument: 45 and 124 name an atom, 57 and 63 an entry of a list.
+fn argument_question(kind: u16, mut data: &[u8]) -> Option<serde_json::Value> {
+    let mut msg = serde_json::json!({});
+    let list = matches!(kind, 57 | LIST_NAMES);
+    let (head, rest) = data.split_at_checked(if list { 6 } else { 4 })?;
+    let (number, mask) = head.split_at(head.len() - 4);
+    data = rest;
+    if list {
+        msg = verb_source_and_arguments(&mut data)?;
+        msg["list"] = u16::from_le_bytes(number.try_into().ok()?).into();
+    }
+    msg["mask"] = u32::from_le_bytes(mask.try_into().ok()?).into();
+    msg["text"] = read_cstr(&mut data, MAX_FRAME)?.into();
+    msg["t"] = "native_question".into();
+    msg["kind"] = kind.into();
+    data.is_empty().then_some(msg)
+}
+
+fn verb_source_and_arguments(data: &mut &[u8]) -> Option<serde_json::Value> {
+    let (head, mut rest) = data.split_at_checked(6)?;
+    let src_kind = head[0];
+    let bytes: [u8; 4] = head[1..5].try_into().ok()?;
+    let src = u32::from_le_bytes(bytes);
     let src_ref = match src_kind {
         8 => serde_json::Value::Null,
         4 => serde_json::json!({"kind": "area", "id": src}),
-        kind => read_wire_ref(kind, data[5..9].try_into().ok()?)?,
+        kind => read_wire_ref(kind, bytes)?,
     };
-    let argc = usize::from(data[9]);
+    let argc = usize::from(head[5]);
     if argc > 16 { return None; }
-    let mut rest = &data[10..];
     let mut args = Vec::with_capacity(argc);
     for _ in 0..argc {
         args.push(read_wire_arg(&mut rest, 2048)?);
     }
-    if !rest.is_empty() { return None; }
-    Some(serde_json::json!({
-        "t": "native_verb",
-        "id": id,
-        "src_kind": src_kind,
-        "src": src,
-        "src_ref": src_ref,
-        "args": args,
-    }))
+    *data = rest;
+    Some(serde_json::json!({"src_kind": src_kind, "src": src, "src_ref": src_ref, "args": args}))
 }
 
 fn parse_mouse_params(tail: &str, msg: &mut serde_json::Value) -> Option<()> {
@@ -500,6 +552,19 @@ fn map_mouse_event(data: &[u8]) -> Option<serde_json::Value> {
             }
         }
         _ => None,
+    }
+}
+
+/// What a client message asks the world to do.
+pub(crate) fn client_input(kind: u16, data: &[u8]) -> Option<serde_json::Value> {
+    match (kind, data) {
+        (crate::byond_client::CLIENT_CMD, [0, 0, dir @ (1 | 2 | 4 | 8 | 5 | 6 | 9 | 10), reserved @ .., 255, 255, 0, 0, 0]) if reserved == [0; 2] || reserved == [0; 4] => {
+            Some(serde_json::json!({"t":"move", "dir":dir}))
+        }
+        (crate::byond_client::CLIENT_CMD, data) => verb_invocation(data).or_else(|| map_mouse_event(data)),
+        (45 | 57 | LIST_NAMES | 124, data) => argument_question(kind, data),
+        (58, data) => command_line(data),
+        _ => crate::byond_ui::decode_reply(kind, data),
     }
 }
 
@@ -924,15 +989,7 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
                         }
                         continue;
                     }
-                    let msg = match (packet.kind, packet.data.as_slice()) {
-                        (crate::byond_client::CLIENT_CMD, [0, 0, dir @ (1 | 2 | 4 | 8 | 5 | 6 | 9 | 10), reserved @ .., 255, 255, 0, 0, 0]) if reserved == [0; 2] || reserved == [0; 4] => {
-                            Some(serde_json::json!({"t":"move", "dir":dir}))
-                        }
-                        (crate::byond_client::CLIENT_CMD, data) => verb_invocation(data).or_else(|| map_mouse_event(data)),
-                        (58, data) => command_line(data),
-                        _ => crate::byond_ui::decode_reply(packet.kind, &packet.data),
-                    };
-                    if let Some(msg) = msg {
+                    if let Some(msg) = client_input(packet.kind, &packet.data) {
                         if msg["t"] == "command" {
                             if let Some(message) = crate::auth::get().and_then(|a| a.native_command(
                                 msg["text"].as_str()?, &parsed_auth, hub_verified, address)) {
@@ -942,6 +999,8 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
                             }
                         }
                         if !link_only && input_events.send(NetEvent::Input { conn, text: msg.to_string() }).is_err() { break; }
+                    } else if let Some((kind, body)) = unanswered(packet.kind) {
+                        if reply_tx.send(crate::net::WsPayload::Native(kind, body)).is_err() { break; }
                     }
                 }
                 Err(_) => break,
@@ -1336,7 +1395,19 @@ var/entered = 0
         lists.0.insert(7, (vec!["One".into(), "Two".into()], None));
         let Some(WsPayload::Native(63, body)) = lists.handle(100, b"\0\x07\0\0\0\0\0") else { panic!() };
         assert_eq!(body, b"\x02\0One\0Two\0");
-        assert!(lists.handle(99, b"No \0\x07\0\0\0\0\0").is_none());
+        let refused = |lists: &mut ListOffers, kind, data: &[u8]| {
+            let Some(WsPayload::Native(kind, body)) = lists.handle(kind, data) else { panic!() };
+            assert_eq!(Some((kind, body)), unanswered(if kind == LIST_NAMES { 100 } else { 99 }));
+        };
+        refused(&mut lists, 99, b"No \0\x07\0\0\0\0\0\0\0");
+        refused(&mut lists, 99, b"\0\x07\0\0\0\0\0\0\0");
+        refused(&mut lists, 99, b"One \0\x08\0\0\0\0\0\0\0");
+        refused(&mut lists, 99, b"One");
+        refused(&mut lists, 100, b"\0\x08\0\0\0\0\0\0\0");
+        refused(&mut lists, 100, b"");
+        let Some(WsPayload::Native(63, body)) = lists.handle(100, b"t\0\x07\0\0\0\0\0\0\0") else { panic!() };
+        assert_eq!(body, b"\x01\0Two\0");
+        let Some(WsPayload::Native(57, _)) = lists.handle(99, b"one\0\x07\0\0\0\0\0\0\0") else { panic!() };
         assert!(lists.handle(98, b"\0\x06\x02\0\0\0\x07\0\0\0").is_none());
         let Some(WsPayload::Native(57, body)) = lists.handle(99, b"Two \0\x07\0\0\0\0\0") else { panic!() };
         assert_eq!(body, b"\x06\x02\0\0\0\x07\0\0\0");
