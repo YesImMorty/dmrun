@@ -2875,8 +2875,10 @@ impl Vm {
                 self.gc_release_id(blocker);
                 guard
             });
-            let result = self.call_proc(Value::Ref(tile), "Enter",
-                vec![(None, Value::Ref(id)), (None, Value::Null)], usr.clone());
+            let result = self.outside_try(|vm| {
+                vm.call_proc(Value::Ref(tile), "Enter",
+                    vec![(None, Value::Ref(id)), (None, Value::Null)], usr.clone())
+            });
             if let Some(obstacle) = self.last_obstacle.take() {
                 self.gc_release_id(obstacle);
             }

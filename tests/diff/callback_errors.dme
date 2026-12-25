@@ -95,7 +95,7 @@
 		CRASH("own Entered")
 
 /turf/t/Exit()
-	. = 1
+	. = ..()
 	fail("Exit")
 
 /turf/t/Exited()
@@ -127,15 +127,40 @@
 	. = ..()
 	fail("Move")
 
+/area/target
+
 /proc/move(how, obj/mover/M)
 	var/turf/T = locate(3, 1, 1)
+	var/turf/cur = locate(2, 1, 1)
+	var/area/target/A
 	switch(how)
 		if("Move") . = M.Move(T) ? 1 : 0
 		if("step") . = step(M, EAST)
 		if("step_to") . = step_to(M, locate(5, 1, 1))
 		if("step_towards") . = step_towards(M, locate(5, 1, 1))
 		if("step_away") . = step_away(M, locate(1, 1, 1))
+		if("step_rand")
+			M.loc = locate(1, 1, 1)
+			M.dir = EAST
+			while(!.)
+				. = step_rand(M)
 		if("Enter") . = T.Enter(M)
+		if("Exit") . = cur.Exit(M)
+		if("area loc")
+			A = new
+			A.contents += locate(5, 1, 1)
+			M.loc = A
+			. = 1
+		if("area add")
+			A = new
+			A.contents += locate(5, 1, 1)
+			A.contents += M
+			. = 1
+		if("area new")
+			A = new
+			A.contents += locate(5, 1, 1)
+			var/obj/O = new /obj(A)
+			return "1 at [O.x]"
 	. = "[.] at [M.x]"
 
 /proc/setup(which)
@@ -197,13 +222,19 @@
 	for(var/which in list("Enter", "Entered", "Exit", "Exited", "Cross", "Crossed", "Uncross", "Uncrossed", "Bump", "Move"))
 		world.log << "== Move, [which]"
 		attempt("move", which, "Move")
-	for(var/how in list("step", "step_to", "step_towards", "step_away"))
+	for(var/how in list("step", "step_to", "step_towards", "step_away", "step_rand"))
 		world.log << "== [how]"
 		attempt("move", "Move", how)
 		attempt("move", "Enter", how)
 	world.log << "== direct Enter"
 	attempt("move", "Enter", "Enter")
 	attempt("move", "Cross", "Enter")
+	world.log << "== direct Exit"
+	attempt("move", "Exit", "Exit")
+	attempt("move", "Uncross", "Exit")
+	for(var/how in list("area loc", "area add", "area new"))
+		world.log << "== [how]"
+		attempt("move", "Enter", how)
 	for(var/which in list("Write", "Read", "New"))
 		world.log << "== saved, [which]"
 		attempt("save", which, 0)
