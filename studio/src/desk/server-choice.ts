@@ -11,7 +11,7 @@ export interface MainChoice {
 export function mainChoice({ allowed, review, prepared }: ServerStatus): MainChoice | undefined {
   if (allowed.start) return { action: "start", label: review ? "reviewStart" : prepared ? "activateOffline" : "start" };
   if (allowed.deploy) return { action: "deploy", label: "deploy" };
-  if (allowed.cancel) return { action: "cancel", label: "cancelDeploy" };
+  if (allowed.cancel) return { action: "cancel", label: "srv_do_cancel" };
 }
 
 export function powerChoices(status: ServerStatus, can: Can): PowerChoice[] {

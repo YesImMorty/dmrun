@@ -1,7 +1,7 @@
 import type { Context } from "../context";
 import { clock as clockIn, nextPull, type ServerStatus } from "../server-state";
 import type { Hot, Instance, Merge, Sync } from "../types";
-import { action, api, area, copy, el, host, input, numeric, run, select, t, toast } from "../tools-host";
+import { action, api, area, copy, el, host, input, numeric, run, select, t } from "../tools-host";
 import { applyHot, applyReplay } from "../views/rounds";
 import { icon } from "./icons";
 import { clampSize } from "./layout";
@@ -68,10 +68,13 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
   sections.merges.body.append(merges, addMerge);
   sections.webhook.body.prepend(address());
 
-  const state = el("p", "dk-srv-saved"), discard = button("discardChanges", () => {
+  const state = el("p", "dk-srv-saved"), discard = el("button", "dk-btn", t("discardChanges")), save = el("button", "dk-btn primary", t("dk_save"));
+  discard.type = save.type = "button";
+  discard.onclick = () => {
     edits.discard();
     showAll();
-  }), save = button("dk_save", saveAll, "dk-btn primary");
+  };
+  save.onclick = () => run(saveAll);
   state.setAttribute("role", "status");
   const fields = el("div", "dk-insp-scroll", ...SECTIONS.map((id) => sections[id].root), nothing);
   const fold = iconAction("dockRight", t("dk_foldPanel"), () => open(false));
@@ -136,7 +139,8 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
       const right = key === "watch_client" ? key in base && can("manage_hot_reload") ? "edit" : "hide" : access(setting, shown, can);
       row.hidden = right === "hide";
       row.classList.toggle("ch", edits.form.has(key));
-      for (const field of fields()) field.disabled = right === "read";
+      const buttons = setting.kind === "folder" ? row.querySelectorAll("button") : [];
+      for (const field of [...fields(), ...buttons]) field.disabled = right === "read";
     }
     drawSync();
     drawMerges();
@@ -182,7 +186,6 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
     if (hot && "watch_client" in saved) hot.watch_client = saved.watch_client as boolean;
     base = { ...base, ...saved };
     if (!signal.aborted) await ctx.refresh();
-    if (!edits.failed.size) toast(t("saved"));
   }
 
   function section(id: SectionId): Section {
@@ -419,10 +422,6 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
     };
     return form;
   }
-}
-
-function button(key: string, act: () => unknown, cls = "dk-btn") {
-  return action(t(key), act, cls);
 }
 
 function iconAction(name: string, title: string, act: () => unknown, text = "") {

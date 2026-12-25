@@ -33,7 +33,7 @@ test("the main action and the power menu follow the state and the role", () => {
   assert.equal(choices(server(), "owner"), "deploy,restart,stop,armUpgrade,reboot,remove");
   assert.equal(choices(server(), "operator"), "deploy,restart,stop,armUpgrade,reboot");
   assert.equal(choices(stopped, "owner"), "start,prepare,remove");
-  assert.equal(choices(waiting, "operator"), "cancelDeploy,restart,stop,armUpgrade,reboot");
+  assert.equal(choices(waiting, "operator"), "srv_do_cancel,restart,stop,armUpgrade,reboot");
   assert.equal(choices(prepared, "owner"), "activateOffline,cancel");
   assert.equal(choices(review, "owner"), "reviewStart");
   assert.equal(choices(server({ state: "deploying" }), "owner"), "");

@@ -154,7 +154,7 @@ export function serverPage(outer: Context, desk: ServerDesk) {
     if (!dock && rt.last_pull_at_ms) {
       const next = shown.auto_pull_interval_mins && nextPull(shown);
       rows.push(el("tr", "", el("th", "", t("lastPull")), cell(clock(rt.last_pull_at_ms) +
-        (next ? `, ${t("nextPull")} ${clock(next)}` : ""), 3)));
+        (next ? `, ${lower(t("nextPull"))} ${clock(next)}` : ""), 3)));
     }
     fill(versions, ["srv_version", "srv_commit", "srv_state", ""], rows);
     place("prewarm", prewarm, status.allowed.prewarm);

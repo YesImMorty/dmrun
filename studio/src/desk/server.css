@@ -32,7 +32,7 @@
   .dk-srv-table thead th { height: 26px; color: var(--faint); }
   .dk-srv-table tbody tr { border-top: 1px solid var(--gap); }
   .dk-srv-table tbody th { color: var(--fg); font-weight: 600; white-space: nowrap; }
-  .dk-srv-table td.mono { font-size: 12px; }
+  .dk-srv-table td.mono { font-size: 12px; white-space: nowrap; }
   .dk-srv-table:last-child :is(th, td):not(:first-child) { text-align: right; white-space: nowrap; }
   .dk-srv-act { width: 1px; }
   .dk-srv-act > .dk-btn { height: 24px; min-height: 24px; margin-left: auto; display: flex; }
@@ -133,11 +133,14 @@
   .dk-srv-files .record > .row { gap: 4px 8px; }
   .dk-srv-files .dk-srv-col > .stack { gap: 0; }
   .dk-srv-files .dk-srv-col > .stack > .muted { padding: 8px 12px; }
+  .dk-srv-files .record .primary { background: var(--btn); color: var(--fg); font-weight: 500; }
+  .dk-srv-files .record .primary:hover { background: var(--btn-h); }
   .dk-srv-editor { min-width: 0; padding: 10px 12px; overflow: auto; background: var(--panel); }
   .dk-srv-editor .stack { gap: 8px; }
   .dk-srv-editor > .stack > .stack > .field { display: grid; grid-template-columns: minmax(120px, 240px) minmax(0, 1fr); align-items: center; gap: 0 10px; margin: 0; overflow-wrap: anywhere; }
   .dk-srv-editor .segments { width: max-content; }
 
+  &:has(.dk-srv-dock:not([hidden])) .toasts { right: calc(var(--dk-right) + 14px); }
   .dk-srv-dock { display: flex; flex-direction: column; flex: 1; min-height: 0; }
   .dk-srv-dock .dk-dock-tab { display: flex; align-items: center; border-top-color: var(--accent); background: var(--panel); }
   .dk-srv-dock > .dk-insp-find { flex: none; border: 0; }
@@ -171,8 +174,8 @@
   .dk-merges:empty { display: none; }
   .dk-merge { display: flex; align-items: center; gap: 7px; min-height: 28px; padding: 0 3px 0 6px; }
   .dk-merge > .dk-cut { flex: 1; color: var(--fg); }
-  .dk-merge > .dk-check { flex: none; background: var(--panel); }
-  .dk-merge > .dk-check:checked { background: var(--accent); }
+  .dk-merge > input[type=checkbox].dk-check { flex: none; background: var(--btn); }
+  .dk-merge > input[type=checkbox].dk-check:checked { background: var(--accent); }
   .dk-merge.gone > .dk-cut { color: var(--faint); text-decoration: line-through; }
   .dk-merge.ch > .dk-count { color: var(--warn); }
   .dk-merges > .dk-srv-hint { padding: 0 8px 4px 33px; }
