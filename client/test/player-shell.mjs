@@ -1031,6 +1031,19 @@ test('Web parity settings: UI scale, Fog of War, binary view, performance preset
   window.dispatchEvent(new window.StorageEvent('storage', { key: 'dmrun-web-launcher:themeMode', newValue: '"dark"' }));
   assert.equal(window.document.documentElement.dataset.theme, 'dark');
 
+  const root = window.document.documentElement;
+  window.localStorage.setItem('dmrun-web-launcher:themeStyle', '"default"');
+  assert.equal(shell.setShellStyle('flat'), 'flat');
+  assert.equal(root.dataset.style, 'flat');
+  assert.equal(window.localStorage.getItem('dmrun-themeStyle'), 'flat');
+  assert.equal(window.localStorage.getItem('dmrun-web-launcher:themeStyle'), '"flat"');
+  for (const [key, value, style] of [['dmrun-themeStyle', 'neon', undefined], ['dmrun-web-launcher:themeStyle', '"flat"', 'flat'], ['dmrun-themeStyle', null, undefined]]) {
+    if (value === null) window.localStorage.removeItem(key);
+    else window.localStorage.setItem(key, value);
+    window.dispatchEvent(new window.StorageEvent('storage', { key, newValue: value }));
+    assert.equal(root.dataset.style, style, `${key} ${value}`);
+  }
+
   window.localStorage.setItem('dmrun-web-launcher:locale', '"en"');
   window.dispatchEvent(new window.StorageEvent('storage', { key: 'dmrun-web-launcher:locale', newValue: '"en"' }));
   assert.equal(window.document.documentElement.lang, 'en');

@@ -376,6 +376,10 @@ test('native_init, native_status, native_mode, stage_rect, header actions and si
     ssoProviders: [],
     backends: { audio: 'Rodio', webview: 'WebView2', gpu: 'NVIDIA GeForce RTX 4070', gpuBackend: 'Dx12', gpuDeviceType: 'DiscreteGpu' },
   });
+  for (const [state, style] of [[{ themeStyle: 'flat' }, 'flat'], [{}, 'flat'], [{ themeStyle: 'neon' }, undefined]]) {
+    shell.handleHostMessage({ t: 'native_settings_state', ...state });
+    assert.equal(document.documentElement.dataset.style, style);
+  }
   assert.equal(document.getElementById('gtb-metrics').hidden, false);
   assert.match(document.getElementById('gtb-metrics').textContent, /Dx12 · 240 fps · 0\.8ms/);
 

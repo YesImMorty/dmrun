@@ -18,6 +18,7 @@ import type {
   SsoProviderConfig,
   SsoProviderKind,
   ThemeMode,
+  ThemeStyle,
   ToastSeverity,
   UpdaterStateMsg,
   UpdaterStatus,
@@ -98,6 +99,7 @@ export function normalizeUpdaterState(raw: UpdaterStateMsg | Record<string, unkn
 
 export interface SettingsOverlayState {
   themeMode: ThemeMode;
+  themeStyle: ThemeStyle;
   uiScale: number;
   locale: Locale;
   playerName: string;
@@ -165,6 +167,10 @@ const COPY = {
     tipThemeDark: '使用低眩光的深色界面主题。',
     tipThemeLight: '使用明亮温和的浅色界面主题。',
     tipThemeSystem: '自动跟随操作系统的深色或浅色外观设置。',
+    themeStyle: '风格',
+    styleDefault: '默认',
+    styleFlat: '扁平',
+    tipThemeStyle: '选择界面的外观风格，深色和浅色下均可使用。',
     uiScale: '界面缩放',
     tipUiScale: '调整启动器、侧边栏与设置面板的文字和控件缩放比例（90%–140%）。',
     language: '界面语言',
@@ -359,6 +365,10 @@ const COPY = {
     tipThemeDark: 'Use the low-glare dark slate theme.',
     tipThemeLight: 'Use the warm parchment light theme.',
     tipThemeSystem: 'Automatically follow your operating system appearance.',
+    themeStyle: 'Style',
+    styleDefault: 'Default',
+    styleFlat: 'Flat',
+    tipThemeStyle: 'Choose how the interface looks, in both the dark and the light theme.',
     uiScale: 'UI Scale',
     tipUiScale: 'Adjust text and control scaling for the launcher, sidebar, and settings drawer (90%–140%).',
     language: 'Language',
@@ -553,6 +563,10 @@ const COPY = {
     tipThemeDark: '使用低眩光的深色介面主題。',
     tipThemeLight: '使用明亮溫和的淺色介面主題。',
     tipThemeSystem: '自動跟隨作業系統的深色或淺色外觀設定。',
+    themeStyle: '風格',
+    styleDefault: '預設',
+    styleFlat: '扁平',
+    tipThemeStyle: '選擇介面的外觀風格，深色和淺色下均可使用。',
     uiScale: '介面縮放',
     tipUiScale: '調整啟動器、側邊欄與設定面板的文字和控制項縮放比例（90%–140%）。',
     language: '介面語言',
@@ -747,6 +761,10 @@ const COPY = {
     tipThemeDark: '目に優しいダークスレートテーマを使用します。',
     tipThemeLight: '明るく温かみのあるライトテーマを使用します。',
     tipThemeSystem: 'OS のダーク／ライト外観設定に自動で追従します。',
+    themeStyle: 'スタイル',
+    styleDefault: 'デフォルト',
+    styleFlat: 'フラット',
+    tipThemeStyle: '画面の見た目を選びます。ダークとライトのどちらでも使えます。',
     uiScale: 'UI スケール',
     tipUiScale: 'ランチャー、サイドバー、設定ドロワーの文字とコントロール倍率を調整します（90%–140%）。',
     language: '表示言語',
@@ -941,6 +959,10 @@ const COPY = {
     tipThemeDark: '눈부심이 적은 어두운 슬레이트 테마를 사용합니다.',
     tipThemeLight: '밝고 따뜻한 라이트 테마를 사용합니다.',
     tipThemeSystem: '운영체제의 다크/라이트 모드 설정을 자동으로 따릅니다.',
+    themeStyle: '스타일',
+    styleDefault: '기본',
+    styleFlat: '플랫',
+    tipThemeStyle: '화면의 모양을 선택합니다. 다크와 라이트 테마에서 모두 쓸 수 있습니다.',
     uiScale: 'UI 배율',
     tipUiScale: '런처, 사이드바 및 설정 서랍의 글자와 컨트롤 배율을 조절합니다 (90%–140%).',
     language: '표시 언어',
@@ -1135,6 +1157,10 @@ const COPY = {
     tipThemeDark: 'Тёмная графитовая тема со сниженной яркостью.',
     tipThemeLight: 'Светлая тёплая пергаментная тема.',
     tipThemeSystem: 'Автоматически следовать светлой или тёмной теме операционной системы.',
+    themeStyle: 'Стиль',
+    styleDefault: 'Обычный',
+    styleFlat: 'Плоский',
+    tipThemeStyle: 'Внешний вид интерфейса, работает и в тёмной, и в светлой теме.',
     uiScale: 'Масштаб интерфейса',
     tipUiScale: 'Масштабирование текста и элементов лаунчера, боковой панели и настроек (90%–140%).',
     language: 'Язык интерфейса',
@@ -1329,6 +1355,10 @@ const COPY = {
     tipThemeDark: 'Usa el tema oscuro de bajo deslumbramiento.',
     tipThemeLight: 'Usa el tema claro cálido.',
     tipThemeSystem: 'Sigue automáticamente la apariencia clara u oscura del sistema operativo.',
+    themeStyle: 'Estilo',
+    styleDefault: 'Predeterminado',
+    styleFlat: 'Plano',
+    tipThemeStyle: 'Elige el aspecto de la interfaz, tanto en el tema oscuro como en el claro.',
     uiScale: 'Escala de interfaz',
     tipUiScale: 'Ajusta el tamaño de texto y controles del lanzador, barra lateral y panel de ajustes (90%–140%).',
     language: 'Idioma',
@@ -1506,6 +1536,7 @@ type CopyKey = keyof typeof COPY.en;
 export function defaultSettingsState(locale: Locale = 'zh-Hans'): SettingsOverlayState {
   return {
     themeMode: 'dark',
+    themeStyle: 'default',
     uiScale: 1.0,
     locale,
     playerName: 'Spaceman',
@@ -1565,6 +1596,18 @@ export function applyThemeMode(doc: Document, mode: ThemeMode): 'dark' | 'light'
   doc.documentElement.dataset.theme = effective;
   doc.documentElement.style.colorScheme = effective;
   return effective;
+}
+
+export function applyThemeStyle(doc: Document, raw: unknown): ThemeStyle {
+  const style = normalizeThemeStyle(raw);
+  // The replay page is built from the game page and keeps its own look
+  if (style === 'flat' && !/[?&]replay=/.test(doc.location?.search ?? '')) doc.documentElement.dataset.style = style;
+  else delete doc.documentElement.dataset.style;
+  return style;
+}
+
+export function normalizeThemeStyle(raw: unknown): ThemeStyle {
+  return raw === 'flat' ? 'flat' : 'default';
 }
 
 /**
@@ -1718,6 +1761,7 @@ export class SettingsOverlay {
     const AbortCtor = (this.win as unknown as { AbortController?: typeof AbortController }).AbortController ?? AbortController;
     this.listeners = new AbortCtor();
     this.state = defaultSettingsState(normalizeLocale(options.locale, 'zh-Hans'));
+    this.state.themeStyle = normalizeThemeStyle(this.doc.documentElement.dataset.style);
 
     this.root = this.doc.createElement('div');
     this.root.id = 'dm-settings-overlay';
@@ -2027,6 +2071,7 @@ export class SettingsOverlay {
     const rawBackends = (msg.backends ?? {}) as Record<string, unknown>;
     const themeRaw = msg.themeMode ?? msg.theme_mode;
     const themeMode: ThemeMode = themeRaw === 'light' || themeRaw === 'system' || themeRaw === 'dark' ? themeRaw : this.state.themeMode;
+    const styleRaw = msg.themeStyle ?? msg.theme_style;
     const uiScaleRaw = Number(msg.uiScale ?? msg.ui_scale ?? this.state.uiScale);
     const uiScale = Number.isFinite(uiScaleRaw) ? Math.max(0.85, Math.min(1.6, uiScaleRaw)) : this.state.uiScale;
     const locRaw = msg.locale;
@@ -2063,6 +2108,7 @@ export class SettingsOverlay {
     };
     this.state = {
       themeMode,
+      themeStyle: styleRaw === undefined ? this.state.themeStyle : normalizeThemeStyle(styleRaw),
       uiScale,
       locale,
       playerName: typeof (msg.playerName ?? msg.player_name) === 'string'
@@ -2130,6 +2176,7 @@ export class SettingsOverlay {
       this.filter = 'all';
     }
     applyThemeMode(this.doc, this.state.themeMode);
+    applyThemeStyle(this.doc, this.state.themeStyle);
     this.applyUiScale(this.state.uiScale);
     if (this.openState) this.render({ resetScroll: forcedTabReset });
   }
@@ -2584,6 +2631,25 @@ export class SettingsOverlay {
       themeSeg.append(btn);
     }
     card.append(themeSeg);
+
+    const styleRow = this.attachTooltip(this.el('label', 'dm-setting-row'), this.t('tipThemeStyle'));
+    styleRow.append(this.el('span', '', this.t('themeStyle')));
+    const styleSel = this.el('select', 'dm-setting-select');
+    styleSel.id = 'dm-opt-theme-style';
+    for (const [style, key] of [['default', 'styleDefault'], ['flat', 'styleFlat']] as const) {
+      const opt = this.doc.createElement('option');
+      opt.value = style;
+      opt.textContent = this.t(key);
+      if (this.state.themeStyle === style) opt.selected = true;
+      styleSel.append(opt);
+    }
+    styleSel.addEventListener('change', () => {
+      const themeStyle = applyThemeStyle(this.doc, styleSel.value);
+      this.state = { ...this.state, themeStyle };
+      this.emitPatch({ themeStyle });
+    });
+    styleRow.append(styleSel);
+    card.append(styleRow);
 
     // UI Scale
     const scaleRow = this.attachTooltip(this.el('label', 'dm-setting-row'), this.t('tipUiScale'));

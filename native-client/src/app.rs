@@ -3828,6 +3828,7 @@ impl DmrunApp {
             .map_err(|e| format!("Failed starting loopback UiBridgeServer: {e}"))?;
             bridge.set_wake_callback(self.ui_wake_cb.clone());
             bridge.set_acoustic_hud(self.config.audio.acoustic_hud);
+            bridge.set_theme_style(self.config.theme_style);
             if let Some(ep) = self.active_endpoint.as_ref() {
                 let player = self
                     .last_connect_params
@@ -13533,6 +13534,7 @@ mod tests {
         app.apply_settings_patch(
             &serde_json::json!({
                 "themeMode": "light",
+                "themeStyle": "flat",
                 "uiScale": 1.25,
                 "locale": "en",
                 "playerName": "Captain",
@@ -13571,6 +13573,7 @@ mod tests {
         );
 
         assert_eq!(app.config.theme_mode, ThemeMode::Light);
+        assert_eq!(app.config.theme_style, crate::config::ThemeStyle::Flat);
         assert!((app.config.ui_scale - 1.25).abs() < 1e-4);
         assert_eq!(app.config.locale, "en");
         assert_eq!(app.config.player_name, "Captain");

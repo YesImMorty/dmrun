@@ -7,7 +7,7 @@ import {
   type SsoProviderConfig,
   type ThemeMode,
 } from './native-bridge.js';
-import { defaultSettingsState } from './settings-overlay.js';
+import { defaultSettingsState, normalizeThemeStyle } from './settings-overlay.js';
 import { normalizeLocale, resolveLocaleDict } from './i18n-locales.js';
 import { admissionPhase } from './launcher-stations.js';
 import { type LauncherApp } from './launcher-app.js';
@@ -738,12 +738,14 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
     }
 
     const savedTheme = this.loadJson<ThemeMode>('themeMode', 'dark');
+    const savedStyle = normalizeThemeStyle(this.loadJson<string>('themeStyle', 'default'));
     const savedLocale = normalizeLocale(this.loadJson<string>('locale', app.getLocale()), app.getLocale());
     const savedDevMode = this.loadJson<boolean>('developerMode', false);
     app.applySettingsState({
       ...defaultSettingsState(savedLocale),
       t: 'native_settings_state',
       themeMode: savedTheme,
+      themeStyle: savedStyle,
       locale: savedLocale,
       developerMode: Boolean(savedDevMode),
       directoryMirrors: this.mirrors,
@@ -1539,6 +1541,7 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
     if (patch.themeMode === 'dark' || patch.themeMode === 'light' || patch.themeMode === 'system') {
       this.saveJson('themeMode', patch.themeMode);
     }
+    if (patch.themeStyle !== undefined) this.saveJson('themeStyle', normalizeThemeStyle(patch.themeStyle));
     if (typeof patch.locale === 'string' && patch.locale.trim()) {
       this.saveJson('locale', normalizeLocale(patch.locale));
     }

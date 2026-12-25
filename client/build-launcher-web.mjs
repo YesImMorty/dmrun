@@ -16,6 +16,7 @@ const cssParts = await Promise.all([
   readFile(resolve(clientDir, 'src/launcher-app.css'), 'utf8'),
   readFile(resolve(clientDir, 'src/settings-overlay.css'), 'utf8'),
   readFile(resolve(clientDir, 'src/custom-select.css'), 'utf8'),
+  readFile(resolve(clientDir, 'src/flat-theme.css'), 'utf8'),
 ]);
 
 const baseCss = `
@@ -59,7 +60,7 @@ await Promise.all([
     tsconfig: resolve(clientDir, 'tsconfig.json'),
   }),
   copyFile(resolve(clientDir, 'src/launcher-web.html'), resolve(outdir, 'index.html')),
-  writeFile(resolve(outdir, 'style.css'), [cssParts[0], baseCss, cssParts[1], cssParts[2], cssParts[3]].join('\n\n'), 'utf8'),
+  writeFile(resolve(outdir, 'style.css'), [cssParts[0], baseCss, cssParts[1], cssParts[2], cssParts[3], cssParts[4]].join('\n\n'), 'utf8'),
   ...iconTasks,
 ]);
 

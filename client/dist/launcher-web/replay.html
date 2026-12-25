@@ -9,6 +9,11 @@
 <link rel="alternate icon" type="image/png" sizes="64x64" href="./brand/dmrun-icon.png">
 <title>DMRun</title>
 <link rel="modulepreload" href="./dist/entry.js">
+<script>
+try {
+  if (localStorage.getItem('dmrun-themeStyle') === 'flat' && !/[?&]replay=/.test(location.search)) document.documentElement.dataset.style = 'flat';
+} catch (_) {}
+</script>
 <style>
   * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--line-2) transparent; }
   *::-webkit-scrollbar { width: 7px; height: 7px; }
@@ -21,6 +26,8 @@
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   [hidden] { display: none !important; }
   .muted { color: var(--muted); }
+  /* The flat sheet comes with the entry bundle, so the login waits for it */
+  :root[data-style="flat"]:not([data-dm-cselect-css], :has(#client-load-error:not([hidden]))) #login { visibility: hidden; }
 
   /* ---------- Login ---------- */
   #login { position: fixed; inset: 0; display: flex; padding: clamp(14px,4vw,46px); overflow: auto;
@@ -729,6 +736,10 @@
                 <option value="dark" data-i18n="themeDark"></option>
                 <option value="light" data-i18n="themeLight"></option>
                 <option value="system" data-i18n="themeSystem"></option>
+              </select></label>
+              <label><span data-i18n="themeStyle"></span><select id="live-style" class="select">
+                <option value="default" data-i18n="styleDefault"></option>
+                <option value="flat" data-i18n="styleFlat"></option>
               </select></label>
               <label data-i18n-title="tipUiScale"><span data-i18n="uiScale"></span><select id="ui-scale" class="select">
                 <option value="90">90%</option>

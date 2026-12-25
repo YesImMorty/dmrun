@@ -89,6 +89,36 @@ impl ThemeMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeStyle {
+    #[default]
+    Default,
+    Flat,
+}
+
+impl ThemeStyle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Flat => "flat",
+        }
+    }
+
+    pub fn from_value(value: &serde_json::Value) -> Self {
+        match value.as_str() {
+            Some("flat") => Self::Flat,
+            _ => Self::Default,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ThemeStyle {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(Self::from_value(&serde_json::Value::deserialize(d)?))
+    }
+}
+
 /// Protocol kind for a configurable community SSO provider.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -396,6 +426,8 @@ pub struct AppConfig {
     pub ui_scale: f32,
     #[serde(default)]
     pub theme_mode: ThemeMode,
+    #[serde(default)]
+    pub theme_style: ThemeStyle,
     #[serde(default = "default_player_name")]
     pub player_name: String,
     #[serde(default = "default_locale")]
@@ -531,6 +563,7 @@ impl Default for AppConfig {
         Self {
             ui_scale: default_ui_scale(),
             theme_mode: ThemeMode::default(),
+            theme_style: ThemeStyle::default(),
             player_name: default_player_name(),
             locale: default_locale(),
             favorites: default_favorites(),
@@ -855,6 +888,7 @@ impl AppConfig {
             self.render = disk.render;
             self.audio = disk.audio;
             self.theme_mode = disk.theme_mode;
+            self.theme_style = disk.theme_style;
             self.locale = disk.locale;
             self.ui_scale = disk.ui_scale;
             self.player_name = disk.player_name;
@@ -1320,6 +1354,24 @@ mod tests {
     }
 
     #[test]
+    fn theme_style_survives_old_and_unknown_config_values() {
+        let old: AppConfig = serde_json::from_str(r#"{"theme_mode":"light"}"#).unwrap();
+        assert_eq!(old.theme_style, ThemeStyle::Default);
+        for raw in [serde_json::json!("glossy"), serde_json::json!(7), serde_json::json!(null)] {
+            let cfg: AppConfig =
+                serde_json::from_value(serde_json::json!({"theme_style": raw, "player_name": "Ada"})).unwrap();
+            assert_eq!(cfg.theme_style, ThemeStyle::Default);
+            assert_eq!(cfg.player_name, "Ada");
+        }
+        for style in [ThemeStyle::Default, ThemeStyle::Flat] {
+            let cfg = AppConfig { theme_style: style, ..AppConfig::default() };
+            let saved = serde_json::to_value(&cfg).unwrap();
+            assert_eq!(saved["theme_style"], style.as_str());
+            assert_eq!(serde_json::from_value::<AppConfig>(saved).unwrap().theme_style, style);
+        }
+    }
+
+    #[test]
     fn defaults_are_dark_and_neutral_without_hardcoded_sso() {
         let cfg = AppConfig::default();
         assert_eq!(cfg.theme_mode, ThemeMode::Dark);
@@ -1588,6 +1640,7 @@ mod tests {
                 cfg.audio.master = 0.55;
                 cfg.locale = "ja".into();
                 cfg.theme_mode = ThemeMode::System;
+                cfg.theme_style = ThemeStyle::Flat;
                 cfg.ui_scale = 1.15;
                 cfg.studio_workspace = "/tmp/ws".into();
                 cfg.hub_passport = Some("dmrp1.test_payload.test_sig".into());
@@ -1629,6 +1682,7 @@ mod tests {
         assert!((reloaded.audio.master - 0.55).abs() < 1e-4);
         assert_eq!(reloaded.locale, "ja");
         assert_eq!(reloaded.theme_mode, ThemeMode::System);
+        assert_eq!(reloaded.theme_style, ThemeStyle::Flat);
         assert!((reloaded.ui_scale - 1.15).abs() < 1e-4);
         assert_eq!(reloaded.studio_workspace, "/tmp/ws");
         assert_eq!(
