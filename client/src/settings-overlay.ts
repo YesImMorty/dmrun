@@ -2497,12 +2497,14 @@ export class SettingsOverlay {
         : focusTarget.attr
           ? this.drawer.querySelector<HTMLElement>(`[${focusTarget.attr[0]}="${focusTarget.attr[1]}"]`)
           : null;
-      if (candidate && this.drawer.contains(candidate) && !candidate.hidden && !candidate.closest?.('[hidden]')) {
-        this.restoringFocus = true;
-        try {
-          candidate.focus({ preventScroll: true });
-        } finally {
-          this.restoringFocus = false;
+      if (candidate && this.drawer.contains(candidate) && !candidate.hidden && !candidate.closest?.('[hidden], .dm-settings-miss')) {
+        if (candidate !== this.doc.activeElement) {
+          this.restoringFocus = true;
+          try {
+            candidate.focus({ preventScroll: true });
+          } finally {
+            this.restoringFocus = false;
+          }
         }
         this.bodyEl.scrollTop = prevScrollTop;
       }
@@ -2530,7 +2532,13 @@ export class SettingsOverlay {
         shown ||= match && !row.hidden;
       }
       if (shown) card.querySelector('.dm-form-grid')?.classList.remove('dm-settings-miss');
+      const rendererPref = card.querySelector('#renderer-pref');
+      if (rendererPref && !rendererPref.closest('.dm-settings-miss')) {
+        card.querySelector('#renderer-note')?.classList.remove('dm-settings-miss');
+        card.querySelector('#apply-renderer')?.classList.remove('dm-settings-miss');
+      }
       card.hidden = !shown || (card.dataset.section === 'telemetry' && !this.webGame && !this.state.developerMode);
+      if (card.hasAttribute('aria-hidden')) card.setAttribute('aria-hidden', String(card.hidden));
       found ||= !card.hidden;
     }
     if (found) return;

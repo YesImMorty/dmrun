@@ -4543,8 +4543,15 @@ function renderSettings() {
     select.value = quality[key];
   }
   for (const key of toggles) $<HTMLInputElement>(`quality-${key}`).checked = quality[key];
-  $('renderer-note').hidden = display.renderer === activeRenderer;
-  $<HTMLButtonElement>('apply-renderer').hidden = display.renderer === activeRenderer;
+  const rendererChanged = display.renderer !== activeRenderer;
+  const rendererNote = $('renderer-note');
+  const applyRenderer = $<HTMLButtonElement>('apply-renderer');
+  rendererNote.hidden = !rendererChanged;
+  applyRenderer.hidden = !rendererChanged;
+  if (rendererChanged && !$('renderer-pref').closest('.dm-settings-miss')) {
+    rendererNote.classList.remove('dm-settings-miss');
+    applyRenderer.classList.remove('dm-settings-miss');
+  }
   $('game').dataset.scaling = display.scaling;
   applyUiScale(display.uiScale);
   document.documentElement.classList.toggle('no-interface-motion', !display.interfaceMotion);

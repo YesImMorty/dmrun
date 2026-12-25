@@ -9,6 +9,7 @@ import {
   setLocale, store, STRINGS, text,
 } from '../dist/shell.js';
 import { guardShellInput } from '../dist/dom.js';
+import { SettingsOverlay } from '../dist/settings-overlay.js';
 
 function mockGlobal(t, name, value) {
   const original = Object.getOwnPropertyDescriptor(globalThis, name);
@@ -1066,7 +1067,7 @@ async function gameShellPage(t, fixture) {
   const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
   const { window } = new JSDOM(html, { url: 'http://localhost/', virtualConsole: new VirtualConsole() });
   t.after(() => window.close());
-  for (const name of ['document', 'Element', 'CustomEvent', 'MutationObserver', 'localStorage', 'location', 'innerWidth']) {
+  for (const name of ['document', 'Element', 'CustomEvent', 'MutationObserver', 'localStorage', 'location', 'history', 'innerWidth']) {
     mockGlobal(t, name, window[name]);
   }
   mockGlobal(t, 'window', window);
@@ -1128,9 +1129,49 @@ test('Web in-game settings open the shared drawer and persist gameplay and graph
   assert.ok(listed('renderer-pref'));
   assert.equal(listed('dm-opt-aa'), false);
   assert.equal(listed('quality-giQuality'), false);
+  assert.equal(get('apply-renderer').classList.contains('dm-settings-miss'), false);
+  assert.equal(get('renderer-note').classList.contains('dm-settings-miss'), false);
+  // When a URL renderer override makes #renderer-note/#apply-renderer visible mid-search, they stay listed.
+  window.history.replaceState(null, '', '/?renderer=canvas');
+  get('pixel-movement').click();
+  assert.equal(get('apply-renderer').hidden, false);
+  assert.equal(get('apply-renderer').classList.contains('dm-settings-miss'), false);
+  assert.ok(listed('apply-renderer'));
+  assert.ok(listed('renderer-note'));
+  // Changing #renderer-pref mid-search keeps companion controls free of .dm-settings-miss.
+  const renderer = get('renderer-pref');
+  renderer.value = 'webgl';
+  renderer.dispatchEvent(new window.Event('change'));
+  assert.equal(shell.playerSettings().display.renderer, 'webgl');
+  assert.equal(get('apply-renderer').classList.contains('dm-settings-miss'), false);
+  assert.equal(get('renderer-note').classList.contains('dm-settings-miss'), false);
   type('');
   assert.ok(listed('quality-giQuality'));
   assert.ok(listed('dm-opt-aa'));
   get('dm-settings-close').click();
   assert.equal(overlay.classList.contains('open'), false);
+
+  // Native SettingsOverlay telemetry card syncs aria-hidden when revealed/hidden by search under developerMode.
+  const nativeMount = window.document.createElement('div');
+  window.document.body.append(nativeMount);
+  const nativeOverlay = new SettingsOverlay({
+    doc: window.document,
+    mount: nativeMount,
+    isNative: true,
+    locale: 'en',
+    callbacks: { onUpdateSettings: () => {}, onSetTelemetryStream: () => {} },
+  });
+  t.after(() => { nativeOverlay.dispose(); nativeMount.remove(); });
+  nativeOverlay.applySettingsState({ developerMode: true });
+  nativeOverlay.open('general');
+  const nativeSearch = nativeMount.querySelector('#dm-settings-search');
+  nativeSearch.value = 'evictions';
+  nativeSearch.dispatchEvent(new window.Event('input'));
+  const telemetryCard = nativeMount.querySelector('[data-section="telemetry"]');
+  assert.equal(telemetryCard.hidden, false);
+  assert.equal(telemetryCard.getAttribute('aria-hidden'), 'false');
+  nativeSearch.value = 'vsync';
+  nativeSearch.dispatchEvent(new window.Event('input'));
+  assert.equal(telemetryCard.hidden, true);
+  assert.equal(telemetryCard.getAttribute('aria-hidden'), 'true');
 });
