@@ -141,6 +141,16 @@
   text-overflow: ellipsis;
 }
 
+.dm-settings-search {
+  flex: none;
+  padding: 8px 12px 0;
+  background: var(--bg-2);
+}
+
+.dm-settings-search input::placeholder {
+  color: var(--faint);
+}
+
 .dm-settings-nav {
   flex: none;
   display: flex;
@@ -197,6 +207,7 @@
 }
 
 .dm-settings-card[hidden],
+.dm-settings-miss,
 .dm-dev-only[hidden],
 .dm-settings-nav button[hidden] {
   display: none !important;
@@ -786,6 +797,10 @@
   width: 22px;
   height: 22px;
   flex: none;
+}
+
+@media (pointer: coarse) {
+  .dm-settings-search input { font-size: 16px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

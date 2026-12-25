@@ -2344,6 +2344,90 @@ test('SettingsOverlay preserves scrollTop on toggle/applySettingsState and reset
   assert.equal(bodyEl.scrollTop, 0, 'opening SettingsOverlay fresh from closed state must reset scrollTop to 0');
 });
 
+test('SettingsOverlay search looks through all sections and survives a rebuild', (t) => {
+  const { document } = setupDom(t);
+  const { Event, KeyboardEvent } = document.defaultView;
+  const overlay = new SettingsOverlay({
+    doc: document,
+    mount: document.getElementById('settings'),
+    isNative: true,
+    locale: 'en',
+    callbacks: { onUpdateSettings: () => {}, onSetTelemetryStream: () => {} },
+  });
+  t.after(() => overlay.dispose());
+  overlay.open('general');
+  const get = id => document.getElementById(id);
+  const search = get('dm-settings-search');
+  const type = value => {
+    search.value = value;
+    search.dispatchEvent(new Event('input'));
+  };
+  const listed = id => !get(id).closest('.dm-settings-miss, [hidden]');
+  const tab = () => document.querySelector('[data-settings-tab][aria-pressed="true"]')?.dataset.settingsTab;
+  const escape = () => search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  assert.ok(listed('dm-opt-ui-scale'));
+  assert.equal(listed('dm-opt-vsync'), false);
+
+  search.focus();
+  type(' vertical SYNC');
+  assert.ok(listed('dm-opt-vsync'));
+  assert.equal(listed('dm-opt-ui-scale'), false);
+  assert.equal(listed('dm-opt-aa'), false);
+  assert.equal(get('dm-opt-vol-master').closest('section').hidden, true);
+  assert.equal(tab(), undefined);
+  search.setSelectionRange(3, 5);
+  get('dm-opt-vsync').click();
+  assert.equal(document.activeElement, search);
+  assert.deepEqual([search.value, search.selectionStart, search.selectionEnd], [' vertical SYNC', 3, 5]);
+  assert.ok(listed('dm-opt-vsync'));
+  assert.equal(listed('dm-opt-aa'), false);
+
+  type('SMAA');
+  assert.ok(listed('dm-opt-aa'), 'a choice of the row');
+  type('muffle');
+  assert.ok(listed('dm-opt-occlusion'), 'the description of the row');
+  type('appearance');
+  assert.ok(listed('dm-opt-ui-scale') && listed('dm-opt-locale'), 'the title of the card');
+
+  type('rodio');
+  assert.ok(document.querySelector('.dm-settings-none'), 'a readout of developer mode stays hidden');
+  type('evictions');
+  assert.ok(document.querySelector('.dm-settings-none'), 'a card of developer mode stays hidden');
+  overlay.applySettingsState({ developerMode: true });
+  assert.equal(document.querySelector('.dm-settings-none'), null);
+  overlay.applySettingsState({ developerMode: false });
+
+  type('check for updates');
+  overlay.applyUpdaterState({ t: 'updater_state', status: 'up_to_date', currentVersion: '1.0.0' });
+  assert.ok(listed('dm-updater-check-btn'));
+  type('vertical');
+  overlay.applyUpdaterState({ t: 'updater_state', status: 'idle', currentVersion: '1.0.0' });
+  assert.equal(listed('dm-updater-check-btn'), false);
+
+  escape();
+  assert.equal(search.value, '');
+  assert.ok(overlay.isOpen);
+  assert.equal(tab(), 'general');
+  assert.ok(listed('dm-opt-ui-scale'));
+  assert.equal(listed('dm-opt-vsync'), false);
+  escape();
+  assert.equal(overlay.isOpen, false);
+
+  overlay.open();
+  type('vertical');
+  document.querySelector('[data-settings-tab="audio"]').click();
+  assert.equal(search.value, '');
+  assert.ok(listed('dm-opt-vol-master'));
+  for (const { code } of SUPPORTED_LOCALES) {
+    overlay.setLocale(code);
+    type('language');
+    assert.ok(listed('dm-opt-locale'), code);
+    type('qqq');
+    assert.ok(document.querySelector('.dm-settings-none').textContent, code);
+    type('');
+  }
+});
+
 test('LauncherApp hides Local Key auth when pubkey_auth is false, auto-switches tabs, and localizes 404/pubkey_disabled', (t) => {
   const { document } = setupDom(t);
   const mount = document.createElement('div');

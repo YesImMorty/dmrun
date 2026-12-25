@@ -165,6 +165,14 @@ async function nativeKeys(page, origin, width, locale) {
   await key('Tab');
   await expectFocus(page, '#dm-settings-close');
   await cancel('#dm-settings-close');
+  await key('Tab');
+  await tabTo(page, '#dm-settings-search');
+  const beforeSearch = packets.length;
+  await page.keyboard.type('wasd ');
+  assert.equal(await page.locator('#dm-settings-search').inputValue(), 'wasd ');
+  assert.deepEqual(packets.slice(beforeSearch).filter(m => m.t === 'map_key' || m.t === 'command'), []);
+  await key('Escape');
+  await expectFocus(page, '#dm-settings-search');
   await key('Escape');
   await expectFocus(page, '#gtb-settings');
   await tabTo(page, '#view');
