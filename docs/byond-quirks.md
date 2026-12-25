@@ -176,6 +176,8 @@ This quirk caused a real silent global-corruption bug in Skyrat / Kahraman equip
   - *Source*: [`server/src/interp/mod.rs`](../server/src/interp/mod.rs) (`map_preinit`), [`server/src/interp/vars.rs`](../server/src/interp/vars.rs) · *Diff tests*: [`tests/diff/init_order_compat.dme`](../tests/diff/init_order_compat.dme), [`tests/diff/init_goon_premap_list.dme`](../tests/diff/init_goon_premap_list.dme).
 - **Pronoun macros skip plain values and print nothing without a referent**: `\he`, `\his`, `\him`, `\himself` and `\hers` follow the last embedded atom, so `"[mob] hits [5] \he"` still uses the mob. Text, numbers and non-atom datums are skipped unless they follow an article: after `\the [value]` the value decides — a datum by its own `gender` var (except `/image`, `/mutable_appearance` and `appearance`, which ignore `gender` and resolve as neuter), and anything else as neuter, while `\the [null]` leaves no referent. `\icon[mob]`, `\ref[mob]`, `\roman[n]` and `[n]\th` never count. With no referent the macro prints nothing.
   - *Source*: [`server/src/text.rs`](../server/src/text.rs) (`pronoun_referent`) · *Diff test*: [`tests/diff/text_pronouns.dme`](../tests/diff/text_pronouns.dme).
+- **`\ref`, `\roman`, `\th` and `\icon` never call `operator""`**: `"\ref[D]"` is the reference of `D` also when `D` has its own text. `\the`, `\a` and the pronouns do call it
+  - *Source*: [`server/src/text.rs`](../server/src/text.rs) (`Template::shows_text`) · *Diff test*: [`tests/diff/ref_operator_text.dme`](../tests/diff/ref_operator_text.dme)
 
 ---
 

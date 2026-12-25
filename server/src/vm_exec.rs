@@ -3071,8 +3071,8 @@ impl Vm {
                         }
                         let base = stack.len() - spec.count;
                         let mut args = Vec::with_capacity(spec.count);
-                        for v in stack.drain(base..) {
-                            if self.any_op_stringify {
+                        for (i, v) in stack.drain(base..).enumerate() {
+                            if self.any_op_stringify && spec.template.shows_text(i) {
                                 if let Value::Ref(id) = v {
                                     if let Some(ty) = self.obj(id).map(|o| o.ty) {
                                         if let Some((pt, pidx)) = self.find_proc(ty, "operator\"\"") {

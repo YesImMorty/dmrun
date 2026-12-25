@@ -1,0 +1,41 @@
+// \ref, \roman, \th and \icon never ask an object for its operator""
+/datum/named/proc/operator""()
+	world.log << "asked"
+	return "named"
+
+/datum/number/proc/operator""()
+	world.log << "asked"
+	return "4"
+
+/obj/thing/name = "thing"
+
+/obj/thing/proc/operator""()
+	world.log << "asked"
+	return "shown"
+
+/proc/same(what, text, wanted)
+	world.log << "[what]: [text == wanted ? "same" : text]"
+
+/proc/give(x)
+	return x
+
+/world/New()
+	var/datum/named/D = new
+	var/datum/number/N = new
+	var/obj/thing/O = new
+	var/list/L = list(D)
+	same("datum", "\ref[D]", ref(D))
+	same("object", "\ref[O]", ref(O))
+	same("list item", "\ref[L[1]]", ref(D))
+	same("call", "\ref[give(D)]", ref(D))
+	same("located", locate("\ref[O]"), O)
+	same("one of two", "\ref[D] [D]", "[ref(D)] named")
+	same("other of two", "[D] \ref[D]", "named [ref(D)]")
+	same("text()", text("\ref[]", D), ref(D))
+	same("text() one of two", text("\ref[] []", D, O), "[ref(D)] the shown")
+	world.log << "roman '\roman[N]' '\Roman[N]'"
+	world.log << "ordinal [N]\th"
+	world.log << "pronoun [D] \his"
+	var/icon = "\icon[D]"
+	world.log << "icon [length(icon) > 0]"
+	del world

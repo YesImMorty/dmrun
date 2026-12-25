@@ -302,6 +302,7 @@ pub struct Template {
     pub key: Rc<str>,
     pub segs: Vec<Seg>,
     icon_args: Vec<usize>,
+    textless_args: Vec<usize>,
     uses_gender: bool,
 }
 
@@ -316,6 +317,7 @@ impl Template {
             parse_literal(tail, &mut segs, &mut key);
         }
         let mut icon_args = Vec::new();
+        let mut textless_args = Vec::new();
         let mut pending = PendingMacros::default();
         for (i, seg) in segs.iter().enumerate() {
             match seg {
@@ -323,19 +325,29 @@ impl Template {
                 Seg::Arg(a) => {
                     if matches!(segs.get(i + 1), Some(Seg::Macro(Macro::Th))) {
                         let _ = pending.take();
-                    } else if pending.take() == Some(Macro::Icon) {
-                        icon_args.push(*a);
+                        textless_args.push(*a);
+                        continue;
+                    }
+                    match pending.take() {
+                        Some(Macro::Icon) => icon_args.push(*a),
+                        Some(Macro::Ref | Macro::Roman { .. }) => textless_args.push(*a),
+                        _ => {}
                     }
                 }
                 Seg::Lit(_) => {}
             }
         }
         let uses_gender = segs.iter().any(|seg| matches!(seg, Seg::Macro(m) if m.uses_gender()));
-        Self { key: key.into(), segs, icon_args, uses_gender }
+        Self { key: key.into(), segs, icon_args, textless_args, uses_gender }
     }
 
     pub fn is_icon_arg(&self, index: usize) -> bool {
         self.icon_args.binary_search(&index).is_ok()
+    }
+
+    /// False under `\ref`, `\roman` and `\th`, those never ask an object for its `operator""`
+    pub fn shows_text(&self, index: usize) -> bool {
+        self.textless_args.binary_search(&index).is_err()
     }
 
     pub fn uses_gender(&self) -> bool {
