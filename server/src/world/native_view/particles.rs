@@ -279,6 +279,7 @@ pub(super) fn definition(p: &Json, slot: impl Fn(&str) -> Option<u32>) -> Option
 pub(super) fn update(
     previous: &Attachments,
     current: &Attachments,
+    wire: &mut wire_ids::WireIds,
     frames: &mut Vec<(u16, Vec<u8>)>,
 ) {
     let detach = 0xffffu32.to_le_bytes();
@@ -294,7 +295,7 @@ pub(super) fn update(
         )
     {
         let mut body = vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-        push_u32(&mut body, id.0);
+        push_u32(&mut body, wire.wire(id));
         push_u16(&mut body, 1);
         body.extend(data);
         body.push(0);
@@ -334,28 +335,30 @@ mod tests {
             attached.insert((8, ObjId(id)), def.clone());
         }
         let mut frames = Vec::new();
-        update(&empty, &attached, &mut frames);
+        let mut wire = wire_ids::WireIds::default();
+        update(&empty, &attached, &mut wire, &mut frames);
         assert_eq!(frames.len(), 2);
-        for ((kind, bytes), id) in frames.iter().zip([7u32, 9]) {
+        // Objects 7 and 9 go on the wire as connection ids 1 and 2.
+        for ((kind, bytes), id) in frames.iter().zip([1u32, 2]) {
             assert_eq!(*kind, 8);
             assert_eq!(&bytes[..11], &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
             assert_eq!(bytes[11..15], id.to_le_bytes());
             assert_eq!(&bytes[17..bytes.len() - 1], def);
         }
         frames.clear();
-        update(&attached, &attached, &mut frames);
+        update(&attached, &attached, &mut wire, &mut frames);
         assert!(frames.is_empty());
         let mut changed = p;
         changed["spawning"] = json!(2.);
         let mut after = attached.clone();
         after.insert((8, ObjId(7)), definition(&changed, |_| Some(1)).unwrap().0);
         after.remove(&(8, ObjId(9)));
-        update(&attached, &after, &mut frames);
+        update(&attached, &after, &mut wire, &mut frames);
         assert_eq!(frames.len(), 2);
         assert_eq!(&frames[0].1[17 + 12..17 + 16], 2f32.to_le_bytes());
         assert_eq!(
             frames[1].1,
-            hex("0100000000000000000001090000000100ffff000000")
+            hex("0100000000000000000001020000000100ffff000000")
         );
     }
 

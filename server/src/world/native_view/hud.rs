@@ -57,16 +57,16 @@ const SERIAL: u16 = 1; // Same generation used by this connection's movable upda
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Member {
     kind: u8,
-    id: ObjId,
+    id: u32,
     serial: u16,
     appearance: u32,
 }
 
-pub(super) fn members(rows: &[DrawRow]) -> Vec<Member> {
+pub(super) fn members(rows: &[DrawRow], wire: &mut wire_ids::WireIds) -> Vec<Member> {
     let mut ordered: Vec<_> = rows.iter().filter_map(|row| {
         let order = row.hud.as_ref()?.order;
         let kind = if row.kind == Kind::Mob { 3 } else { 2 };
-        Some((order, Member { kind, id: row.id, serial: SERIAL, appearance: row.appearance }))
+        Some((order, Member { kind, id: wire.wire(row.id), serial: SERIAL, appearance: row.appearance }))
     }).collect();
     ordered.sort_unstable_by_key(|&(order, _)| order);
     ordered.into_iter().map(|(_, member)| member).collect()
@@ -102,7 +102,7 @@ pub(super) fn update(previous: &[Member], current: &[Member], frames: &mut Vec<(
         push_u16(&mut body, end);
         if let Some(member) = member {
             body.push(member.kind);
-            push_u32(&mut body, member.id.0);
+            push_u32(&mut body, member.id);
             push_u16(&mut body, member.serial);
             push_u32(&mut body, member.appearance);
         } else {
@@ -162,15 +162,15 @@ mod tests {
         ]);
         // Toggle-only 516.1688 fixture. Stages 0/2/5 add the same object;
         // stages 1/4 remove the first and only list entry.
-        let member = Member { kind: 2, id: ObjId(2), serial: 5, appearance: 9 };
+        let member = Member { kind: 2, id: 2, serial: 5, appearance: 9 };
         assert_eq!(membership(&[], &[member]), (118, vec![2,14,0,2,2,0,0,0,5,0,9,0,0,0]));
         assert_eq!(membership(&[member], &[]), (118, vec![1,9,0,0,0,0,0,1,0]));
     }
 
     #[test]
     fn stock_two_indicator_membership() {
-        let a = Member { kind: 2, id: ObjId(2), serial: 5, appearance: 9 };
-        let b = Member { kind: 2, id: ObjId(3), serial: 6, appearance: 10 };
+        let a = Member { kind: 2, id: 2, serial: 5, appearance: 9 };
+        let b = Member { kind: 2, id: 3, serial: 6, appearance: 10 };
         // Stages 3, 4 and 5 of the stock two-HUD room. The second word in
         // each record points to its end relative to the start of this frame.
         assert_eq!(membership(&[b], &[a,b]), (118, vec![
@@ -188,7 +188,7 @@ mod tests {
     #[test]
     fn full_screen_replacement_resets_end_offsets_at_frame_boundary() {
         let previous: Vec<_> = (0..5000u32)
-            .map(|id| Member { kind: 2, id: ObjId(id), serial: SERIAL, appearance: 1 }).collect();
+            .map(|id| Member { kind: 2, id, serial: SERIAL, appearance: 1 }).collect();
         let current: Vec<_> = previous.iter().map(|m| Member { appearance: 2, ..*m }).collect();
         let mut frames = Vec::new();
         update(&previous, &current, &mut frames);
@@ -265,10 +265,11 @@ mod tests {
         assert_eq!(added.iter().filter(|(k, _)| *k == T_OBJ_POSITION).count(), 1);
         let definition = added.iter().position(|(k, b)| *k == T_APPEARANCE && b.ends_with(b"1,1\0\0")).unwrap();
         let app = u32::from_le_bytes(added[definition].1[..4].try_into().unwrap());
-        let member = Member { kind: 2, id, serial: SERIAL, appearance: app };
+        let wire = vm.clients[&owner].native.as_ref().unwrap().wire_id(id).unwrap();
+        let member = Member { kind: 2, id: wire, serial: SERIAL, appearance: app };
         let add = membership(&[], &[member]);
         let screen_frame = added.iter().position(|f| f == &add).unwrap();
-        let binding = added.iter().position(|f| f == &(T_OBJ_POSITION, position(id.0, SERIAL, app, 2))).unwrap();
+        let binding = added.iter().position(|f| f == &(T_OBJ_POSITION, position(wire, SERIAL, app, 2))).unwrap();
         assert!(definition < screen_frame && screen_frame < binding);
         assert!(view(&mut vm, owner, &first).is_empty());
         assert!(view(&mut vm, other, &second).is_empty());
@@ -281,7 +282,7 @@ mod tests {
         let removed = view(&mut vm, owner, &first);
         assert!(removed.contains(&membership(&[member], &[])));
         assert!(removed.iter().any(|(k, b)| *k == T_OBJ_POSITION
-            && b.starts_with(&[1, 1]) && b[2..6] == id.0.to_le_bytes()));
+            && b.starts_with(&[1, 1]) && b[2..6] == wire.to_le_bytes()));
         assert!(!vm.clients[&owner].view_ids.contains(&id));
 
         // Stock retains screen membership even before screen_loc is assigned.

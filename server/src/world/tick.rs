@@ -85,10 +85,10 @@ impl Vm {
                     let label = line.get(0).and_then(|v| v.as_str()).unwrap_or("").to_owned();
                     let text = line.get(1).and_then(|v| v.as_str()).unwrap_or("").to_owned();
                     let value = if let Some(obj) = line.get(2).and_then(|v| v.as_u64()) {
-                        if let Some((kind, dir, app_id)) = nv.movable_stat_info(ObjId(obj as u32)) {
+                        if let Some((kind, id, dir, app_id)) = nv.movable_stat_info(ObjId(obj as u32)) {
                             crate::byond_media::StatValue::Atom {
                                 kind,
-                                id: obj as u32,
+                                id,
                                 dir,
                                 app_id,
                             }
@@ -389,6 +389,7 @@ impl Vm {
             }
             let mut ws_msg: Option<std::sync::Arc<str>> = None;
             let obj = self.obj(id);
+            let is_movable = obj.is_some_and(|o| o.kind.is_movable());
             let atom_kind = if obj.is_some_and(|o| o.kind == Kind::Mob) { 1 } else { 2 };
             let dir = obj.and_then(|o| o.vars.get_sym(sym::DIR))
                 .and_then(Value::as_num).unwrap_or(2.0) as u16;
@@ -396,7 +397,13 @@ impl Vm {
                 if !client.view_contains(id) {
                     continue;
                 }
-                if client.native.is_some() {
+                if let Some(native) = &client.native {
+                    if !is_movable {
+                        continue;
+                    }
+                    let Some(atom_id) = native.wire_id(id) else {
+                        continue;
+                    };
                     let slot = |path| native_flick_icon_slot(
                         self.ext.native_resources.as_deref(), &client.out, &self.rsc_root, path,
                     );
@@ -404,13 +411,13 @@ impl Vm {
                         Flick::State { state, icon } => FlickTarget::State {
                             state: state.clone(),
                             atom_kind,
-                            atom_id: id.0,
+                            atom_id,
                             icon_slot: icon.as_deref().and_then(slot).unwrap_or(NULL_SLOT),
                             dir,
                         },
                         Flick::Icon(path) => {
                             let Some(icon_slot) = slot(path) else { continue };
-                            FlickTarget::Icon { icon_slot, atom_kind, atom_id: id.0, dir }
+                            FlickTarget::Icon { icon_slot, atom_kind, atom_id, dir }
                         }
                     };
                     client.out.send_native(FLICK, encode_flick(&target));
@@ -549,6 +556,7 @@ mod tests {
         announcement.push(crate::byond_resources::RESOURCE_ICON);
         for (client, slot, rx) in clients {
             assert!(vm.clients[&client].view_contains(atom));
+            let wire = vm.clients[&client].native.as_ref().unwrap().wire_id(atom).unwrap();
             let mut messages = rx.try_iter().filter(|msg| matches!(msg, WsPayload::BrowserResource(_) | WsPayload::Native(FLICK, _)));
             let Some(WsPayload::BrowserResource(Event::Announced(frames))) = messages.next() else {
                 panic!("expected a generated icon announcement before flick");
@@ -559,7 +567,7 @@ mod tests {
                 assert_eq!(decode_flick(&body), Some(FlickTarget::Icon {
                     icon_slot: slot,
                     atom_kind: 2,
-                    atom_id: atom.0,
+                    atom_id: wire,
                     dir: 2,
                 }));
             }
