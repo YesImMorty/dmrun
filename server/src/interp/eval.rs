@@ -1743,7 +1743,7 @@ impl Vm {
                     }
                 }
                 let mut args = Vec::with_capacity(slots.len());
-                for slot in slots {
+                for (i, slot) in slots.into_iter().enumerate() {
                     let v = match slot {
                         InterpSlot::Empty => {
                             args.push(Arg::Null(crate::interp::REF_NULL.into()));
@@ -1757,7 +1757,7 @@ impl Vm {
                     };
                     // operator"" overload: the object chooses its own text.
                     // Non-text return values fall back to default object formatting.
-                    if self.any_op_stringify {
+                    if self.any_op_stringify && tpl.shows_text(i) {
                         if let Value::Ref(id) = v {
                             if let Some(ty) = self.obj(id).map(|o| o.ty) {
                                 if let Some((pt, idx)) = self.find_proc(ty, "operator\"\"") {
@@ -2040,7 +2040,7 @@ impl Vm {
                     }
                 }
                 let mut args = Vec::with_capacity(slots.len());
-                for slot in slots {
+                for (i, slot) in slots.into_iter().enumerate() {
                     let v = match slot {
                         TextSlot::Icon(icon) => {
                             args.push(Arg::Text(icon));
@@ -2048,7 +2048,7 @@ impl Vm {
                         }
                         TextSlot::Val(v) => v,
                     };
-                    if self.any_op_stringify {
+                    if self.any_op_stringify && tpl.shows_text(i) {
                         if let Value::Ref(id) = v {
                             if let Some(ty) = self.obj(id).map(|o| o.ty) {
                                 if let Some((pt, idx)) = self.find_proc(ty, "operator\"\"") {
@@ -2185,6 +2185,33 @@ impl Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macros_that_show_no_text_never_call_the_text_operator() {
+        let src = r#"
+/datum/named/var/asked = 0
+/datum/named/proc/operator""()
+    asked++
+    return "named"
+/world/New()
+    var/datum/named/D = new
+    world.log << "[locate("\ref[D]") == D] [locate(text("\ref[]", D)) == D] [D.asked]"
+    world.log << "\roman[D][D]\th"
+    world.log << "[D.asked] [D] [D.asked]"
+"#;
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("ref_operator_text.dme");
+            std::fs::write(&dme, src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+            let log = vm.log_sink.take().unwrap().into_inner();
+            assert_eq!(log, ["1 1 0", "0th", "0 named 0"], "vm={vm_enabled}");
+        }
+    }
 
     #[test]
     fn initial_reads_declared_values_through_vars_in_vm_and_ast() {
