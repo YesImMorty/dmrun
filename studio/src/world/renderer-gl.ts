@@ -253,8 +253,17 @@ function lintRgba(sev: "error" | "warning" | "info"): RGBA {
   }
 }
 
-function minimapTileRgba(stack: readonly PrefabDto[] | null): [number, number, number, number] {
-  if (!stack || stack.length === 0) return [8, 15, 28, 255];
+const MINIMAP_COLORS = {
+  strongWall: [182, 198, 216], wall: [142, 162, 186], door: [222, 172, 74], window: [88, 192, 236], lava: [228, 78, 34], water: [34, 82, 138],
+  space: [10, 18, 34], plating: [44, 52, 64], mob: [96, 220, 140], object: [84, 108, 134], floor: [52, 66, 86],
+};
+const MINIMAP_NEUTRAL: typeof MINIMAP_COLORS = {
+  strongWall: [206, 206, 206], wall: [164, 164, 164], door: [150, 132, 98], window: [116, 130, 142], lava: [140, 76, 52], water: [58, 76, 96],
+  space: [20, 20, 20], plating: [46, 46, 46], mob: [132, 150, 132], object: [94, 94, 94], floor: [68, 68, 68],
+};
+
+function minimapTileRgba(stack: readonly PrefabDto[] | null, neutral: boolean): [number, number, number, number] {
+  if (!stack || stack.length === 0) return neutral ? [14, 14, 14, 255] : [8, 15, 28, 255];
 
   let areaPath = "";
   let turfPath = "";
@@ -308,31 +317,12 @@ function minimapTileRgba(stack: readonly PrefabDto[] | null): [number, number, n
     }
   }
 
-  let r = 52, g = 66, b = 86;
-  if (hasRWall) {
-    r = 182; g = 198; b = 216;
-  } else if (hasWall) {
-    r = 142; g = 162; b = 186;
-  } else if (hasDoor) {
-    r = 222; g = 172; b = 74;
-  } else if (hasWindow) {
-    r = 88; g = 192; b = 236;
-  } else if (isLava) {
-    r = 228; g = 78; b = 34;
-  } else if (isWater) {
-    r = 34; g = 82; b = 138;
-  } else if (isSpace || !turfPath) {
-    r = 10; g = 18; b = 34;
-  } else if (isPlating) {
-    r = 44; g = 52; b = 64;
-  } else if (hasMob) {
-    r = 96; g = 220; b = 140;
-  } else if (hasObject) {
-    r = 84; g = 108; b = 134;
-  }
+  const kind = hasRWall ? "strongWall" : hasWall ? "wall" : hasDoor ? "door" : hasWindow ? "window" : isLava ? "lava" : isWater ? "water"
+    : isSpace || !turfPath ? "space" : isPlating ? "plating" : hasMob ? "mob" : hasObject ? "object" : "floor";
+  let [r, g, b] = (neutral ? MINIMAP_NEUTRAL : MINIMAP_COLORS)[kind];
 
   // Subtle department tint on walkable interior floors so rooms stand out on minimap
-  if (areaPath && !isSpace && !hasWall && !hasDoor && !hasWindow && !isSpaceArea(areaPath)) {
+  if (!neutral && areaPath && !isSpace && !hasWall && !hasDoor && !hasWindow && !isSpaceArea(areaPath)) {
     const tint = areaHueRgba(areaPath, 1);
     const mix = 0.24;
     r = Math.round(r * (1 - mix) + tint[0] * 255 * mix);
@@ -385,6 +375,7 @@ export class WebGLMapRenderer {
     height: number;
     z: number;
     revision: number;
+    neutral: boolean;
   } | null = null;
 
   private disposed = false;
@@ -1677,7 +1668,8 @@ export class WebGLMapRenderer {
       this.minimapCache.width !== source.width ||
       this.minimapCache.height !== source.height ||
       this.minimapCache.z !== source.z ||
-      this.minimapCache.revision !== source.revision;
+      this.minimapCache.revision !== source.revision ||
+      this.minimapCache.neutral !== neutral;
 
     const key = [tw, th, viewportW, viewportH, camera.x, camera.y, camera.zoom, source.player?.x, source.player?.y].join(":");
     if (!needsRebuild && this.lastMinimap?.target === target && this.lastMinimap.key === key) return;
@@ -1699,7 +1691,7 @@ export class WebGLMapRenderer {
             const py = source.height - y;
             const rowOff = py * source.width;
             for (let x = 1; x <= source.width; x++) {
-              const rgba = minimapTileRgba(source.getStack(x, y));
+              const rgba = minimapTileRgba(source.getStack(x, y), neutral);
               const p = (rowOff + (x - 1)) * 4;
               data[p] = rgba[0];
               data[p + 1] = rgba[1];
@@ -1715,6 +1707,7 @@ export class WebGLMapRenderer {
             height: source.height,
             z: source.z,
             revision: source.revision,
+            neutral,
           };
         }
       }
@@ -1738,7 +1731,7 @@ export class WebGLMapRenderer {
       for (let y = 1; y <= source.height; y++) {
         const py = source.height - y;
         for (let x = 1; x <= source.width; x++) {
-          const rgba = minimapTileRgba(source.getStack(x, y));
+          const rgba = minimapTileRgba(source.getStack(x, y), neutral);
           ctx.fillStyle = `rgb(${rgba[0]},${rgba[1]},${rgba[2]})`;
           ctx.fillRect(ox + (x - 1) * scale, oy + py * scale, Math.ceil(scale), Math.ceil(scale));
         }
