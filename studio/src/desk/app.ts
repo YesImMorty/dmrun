@@ -28,7 +28,7 @@ export interface DeskApp {
   preference(key: string, value?: string): string | null;
   chooseLanguage(next: Locale): void;
   chooseTheme(next: ThemeMode): void;
-  setFlat(on: boolean): Promise<void>;
+  styleField(): HTMLElement;
 }
 
 export interface DeskShell {

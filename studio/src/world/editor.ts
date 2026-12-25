@@ -283,7 +283,7 @@ api.worldDraft = {
 };
 
 window.addEventListener("beforeunload", (e) => {
-  for (const session of maps.list) maps.keep(session);
+  if (api.desk) for (const session of maps.list) maps.keep(session);
   if (maps.unsaved.length) {
     e.preventDefault();
     e.returnValue = true;
@@ -2130,7 +2130,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   function leaveSession(): void {
     settlePointer();
     clearTimeout(autosaveTimer);
-    maps.keep(session);
+    if (desk) maps.keep(session);
     Object.assign(session, {
       camera: { ...camera }, selection, tile: selectedTile, tileChosen: selectedTileExplicit, multiZ: multiZPreview,
       lint: lintIssues, lintDone, hits: searchModal.memo(),

@@ -1,7 +1,4 @@
-export const deskMessages = `dk_look|界面风格|Look|介面風格|外観|화면 스타일|Вид|Aspecto
-dk_styleDefault|默认|Default|預設|デフォルト|기본|Обычный|Predeterminado
-dk_styleFlat|扁平|Flat|扁平|フラット|플랫|Плоский|Plano
-dk_map|地图|Map|地圖|マップ|지도|Карта|Mapa
+export const deskMessages = `dk_map|地图|Map|地圖|マップ|지도|Карта|Mapa
 dk_sprites|图标精灵|Sprites|圖示精靈|スプライト|스프라이트|Спрайты|Sprites
 dk_gags|GAGS 配色|GAGS colors|GAGS 配色|GAGS 配色|GAGS 색상|Цвета GAGS|Colores GAGS
 dk_regions|地图区块|Map regions|地圖區塊|マップの範囲|지도 구역|Участки карты|Partes del mapa

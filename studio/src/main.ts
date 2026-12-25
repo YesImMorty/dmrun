@@ -153,13 +153,25 @@ const canView = (v: View) =>
     : true;
 let desk: DeskShell | undefined;
 const app: DeskApp = {
-  banner, main, canView, unlock, preference, chooseLanguage, chooseTheme, setFlat,
+  banner, main, canView, unlock, preference, chooseLanguage, chooseTheme, styleField,
   state: () => ({ view, tool: activeAtelierTool, status, info, instances, selected, themeMode }),
   open(next, tool, id) {
     activeAtelierTool = tool ?? activeAtelierTool;
     navigate(next, id);
   },
 };
+function styleField() {
+  const look = select([["default", t("styleDefault")], ["flat", t("styleFlat")]], desk ? "flat" : "default");
+  look.onchange = () => run(async () => {
+    try {
+      await setFlat(look.value === "flat");
+      preference("style", look.value);
+    } finally {
+      look.value = desk ? "flat" : "default";
+    }
+  });
+  return field("look", look);
+}
 async function setFlat(on: boolean) {
   const kit = on ? await loadDesk() : undefined;
   if (on === !!desk) return;
@@ -488,8 +500,6 @@ function unlock() {
   const token = input(api.token, "password");
   token.autocomplete = "off";
   token.required = true;
-  const look = el("div");
-  run(async () => look.append((await loadDesk()).field(app)));
   const error = muted("");
   error.setAttribute("role", "alert");
   error.hidden = true;
@@ -502,7 +512,7 @@ function unlock() {
     "unlockTitle",
     muted(t("tokenHint")),
     api.worldDraft?.recovery(),
-    look,
+    embedded ? undefined : styleField(),
     form("lock", [field("token", token), error], async () => {
       const next = token.value.trim();
       const session = api.session;

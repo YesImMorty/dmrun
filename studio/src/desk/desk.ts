@@ -33,20 +33,9 @@ const LISTS: { id: ListId; icon: string }[] = [
   { id: "console", icon: "terminal" },
 ];
 
-(host as WorkbenchScript).desk = { open, field: styleField };
+(host as WorkbenchScript).desk = { open };
 
-export const desk = { open, field: styleField };
-
-function styleField(app: DeskApp): HTMLElement {
-  const look = select([["default", t("dk_styleDefault")], ["flat", t("dk_styleFlat")]], api.desk ? "flat" : "default");
-  look.onchange = () => run(async () => {
-    const maps = look.value === "flat" ? 0 : openMaps(api.desk?.maps());
-    await app.setFlat(look.value === "flat");
-    app.preference("style", look.value);
-    if (maps > 1) toast(t("dk_otherMapsKept"));
-  });
-  return field("dk_look", look);
-}
+export const desk = { open };
 
 function open(app: DeskApp): DeskShell {
   const life = new AbortController(), { signal } = life;
@@ -134,6 +123,7 @@ function open(app: DeskApp): DeskShell {
       return { host: mapHost, ctx: { signal: mapLife.signal, initialTool: "world", desk: page } satisfies Partial<Context> };
     },
     close() {
+      if (openMaps(bridge.maps()) > 1) toast(t("dk_otherMapsKept"));
       closeMenus();
       dropMap();
       life.abort();
@@ -428,7 +418,7 @@ function open(app: DeskApp): DeskShell {
       resetLayout();
     };
     box.append(
-      field("dk_language", languages), field("dk_theme", theme), field("dk_keys", preset), styleField(app), reset,
+      field("dk_language", languages), field("dk_theme", theme), field("dk_keys", preset), app.styleField(), reset,
     );
     const close = openPanel(settings, box);
   }
