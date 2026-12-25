@@ -14,15 +14,15 @@ const ROLES = {
 };
 const can = (role) => (permission) => !ROLES[role] || ROLES[role].includes(permission);
 const server = (runtime = {}, more = {}) => ({
-  id: "a", name: "A", repo_url: "https://example.org/a.git", branch: "master", auto_pull_interval_mins: 15, auto_deploy_mode: "round_end",
+  id: "a", name: "A", repo_url: "https://example.org/a.git", worktree_dir: null, branch: "master", auto_pull_interval_mins: 15, auto_deploy_mode: "round_end",
   webhook_secret: "s", http_port: 8400, bind_addr: "127.0.0.1", dme_path: "a.dme", defines: ["X"], extra_args: [], extra_env: { A: "1" },
   server_tags: [], replay_enabled: true, replay_max_disk_mib: 4096, replay_max_rounds: 50, hot_reload_watch: true, build_command: [],
   test_merges: [{ pr_number: 5, title: "Five", enabled: true, last_status: "merged", last_message: "" }],
-  runtime: { state: "running", telemetry: { online: true, ready: true, players: 1, sampled_at_ms: Date.now() }, ...runtime }, ...more,
+  runtime: { state: "running", telemetry: { online: true, ready: true, players: 1, sampled_at_ms: Date.now() }, last_pull_at_ms: 1, ...runtime }, ...more,
 });
 const choices = (instance, role) => {
   const status = serverStatus(instance, can(role));
-  return [mainChoice(status)?.label, ...powerChoices(status, can(role))].join();
+  return [mainChoice(instance, status, can(role))?.label, ...powerChoices(instance, status, can(role))].join();
 };
 
 test("the main action and the power menu follow the state and the role", () => {
@@ -39,6 +39,19 @@ test("the main action and the power menu follow the state and the role", () => {
   assert.equal(choices(server({ state: "deploying" }), "owner"), "");
   assert.equal(choices(server({}, { external_managed: true }), "owner"), ",armUpgrade,reboot,remove");
   for (const role of ["developer", "viewer"]) for (const item of [server(), stopped, waiting, prepared, review]) assert.equal(choices(item, role), "");
+});
+
+test("a server that was never synced offers the sync first and keeps the start", () => {
+  const fresh = { state: "stopped", last_pull_at_ms: undefined };
+  const noGit = (permission) => permission !== "manage_git";
+  assert.equal(choices(server(fresh), "owner"), "sync,start,prepare,remove");
+  assert.equal(choices(server(fresh), "operator"), "sync,start,prepare");
+  assert.equal(choices(server(fresh), "viewer"), "");
+  assert.equal(mainChoice(server(fresh), serverStatus(server(fresh), noGit), noGit).label, "start");
+  for (const item of [server({ ...fresh, git_commit: "8b27a4f" }), server(fresh, { worktree_dir: "/srv/station" }), server(fresh, { repo_url: "" })]) {
+    assert.match(choices(item, "owner"), /^start,/);
+  }
+  assert.equal(choices(server({ state: "orphaned", last_pull_at_ms: undefined }), "owner"), "reviewStart");
 });
 
 test("the lamp and the lock tell the state", () => {
