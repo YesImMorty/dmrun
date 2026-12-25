@@ -25,8 +25,8 @@ export function atelier(ctx: Context) {
   if (ctx.initialTool) current = ctx.initialTool;
   const tabs = el("div", ctx.embedded ? "embed-subtabs" : ""), work = el("div", "atelier-layout");
   const heading = !ctx.embedded ? el("h1", "", t("atelier")) : null;
-  const top = el("div","atelier-top row", heading, tabs);
-  ctx.root.append(top, work);
+  if (ctx.desk) ctx.root.append(work);
+  else ctx.root.append(el("div","atelier-top row", heading, tabs), work);
   let section = scoped(ctx.signal);
   window.addEventListener("dmrun-studio-lang-changed", () => {
     if (heading) heading.textContent = t("atelier");
@@ -55,10 +55,11 @@ export function atelier(ctx: Context) {
       asset = scoped(section.signal);
       editor.replaceChildren();
       chosen = last[key] = path;
+      ctx.desk?.opened(path);
       for (const b of tree.querySelectorAll("button")) {
         b.classList.toggle("current", b.dataset.path === path);
       }
-      run(() => key==="dmm" ? dmm(ctx,editor,path,asset.signal,crop=>show("world",crop))
+      run(() => key==="dmm" ? dmm(ctx,editor,path,asset.signal,crop=>ctx.desk ? ctx.desk.openMap(crop) : show("world",crop))
         : (key==="dmi" ? dmiEditor : gags)(ctx,editor,path,asset.signal));
     }
     async function load() {
@@ -82,7 +83,7 @@ export function atelier(ctx: Context) {
         tree.append(muted(t("noAssets")));
         return;
       }
-      if (!chosen) open(files.find((f) => f.path === last[key])?.path ?? files[0].path);
+      if (!chosen) open(ctx.desk?.path ?? files.find((f) => f.path === last[key])?.path ?? files[0].path);
     }
     if (key === "dmi") {
       rail.append(btn("newDmi", () =>

@@ -1,4 +1,5 @@
 import type { Info, Instance } from "./types";
+import type { Crop } from "./world/model";
 export type View = "overview" | "operator" | "developer" | "atelier" | "access";
 export type AtelierTool = "world" | "dmi" | "gags" | "dmm";
 export interface Context {
@@ -14,6 +15,12 @@ export interface Context {
   refresh: () => Promise<void>;
   sampleFleet: () => Promise<Instance[] | undefined>;
   create: (preset?: string) => void;
+  desk?: DeskPage;
+}
+export interface DeskPage {
+  path?: string;
+  opened: (path: string) => void;
+  openMap: (crop?: Crop) => void;
 }
 export const presets: Record<string, { name: string; repo: string }> = {
   nova: { name: "NovaSector", repo: "https://github.com/NovaSector/NovaSector.git" },

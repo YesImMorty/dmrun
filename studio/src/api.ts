@@ -63,6 +63,7 @@ export const api = {
     forget(): void;
     recovery(): HTMLElement | undefined;
   } | undefined,
+  desk: undefined as import("./desk/app").DeskBridge | undefined,
   async request<T>(path: string, options: Options = {}): Promise<T> {
     const { method = "GET", query, body, signal, wrap } = options;
     const session = this.session;

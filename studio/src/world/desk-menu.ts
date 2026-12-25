@@ -1,0 +1,120 @@
+import { t, toast } from "../tools-host";
+import { keyLabel } from "../desk/keys";
+import type { MenuItem } from "../desk/menu";
+import { deskThumb } from "./desk-look";
+import type { EditorHandle } from "./desk-view";
+import { isPrefabLocked, isPrefabVisible } from "./layers";
+import { clonePrefab, rotatePrefabCW } from "./map-doc";
+import type { PrefabDto } from "./project-types";
+
+export function topIndex(ed: EditorHandle, x: number, y: number): number {
+  const { doc, filter, index } = ed.state();
+  const stack = doc.getStack(x, y) ?? [];
+  const seen = (item: PrefabDto) => isPrefabVisible(item, filter, index?.types[item.path]);
+  const object = stack.map((item) => item.kind !== "turf" && item.kind !== "area" && seen(item)).lastIndexOf(true);
+  return object >= 0 ? object : Math.max(0, stack.findIndex((item) => item.kind === "turf"));
+}
+
+export function objectMenu(ed: EditorHandle, x: number, y: number, at: number): MenuItem[] {
+  const { doc, index, clipboard, brush, filter } = ed.state();
+  const stack = doc.getStack(x, y), prefab = stack?.[at];
+  if (!stack || !prefab) return [];
+  const meta = index?.types[prefab.path], keys = ed.desk.keys;
+  const ground = prefab.kind === "turf" || prefab.kind === "area";
+  const order = stack.map((_, i) => i).filter((i) => stack[i].kind !== "turf" && stack[i].kind !== "area");
+  const locked = isPrefabLocked(prefab, filter, meta);
+  const icon = /^'(.*)'$/.exec(prefab.vars.find((item) => item.key === "icon")?.value.trim() ?? "")?.[1] ?? meta?.icon;
+  const done = (changed: boolean, selected = at) => {
+    if (!changed) return;
+    ed.inspector.select(selected);
+    ed.act.mutated();
+  };
+  return [
+    { label: t("dk_useAsBrush"), icon: "pick", key: keyLabel(keys, "pick"), run: () => ed.act.setBrush(prefab) },
+    { label: t("dk_copyTile"), icon: "copy", key: keyLabel(keys, "copy"), run: () => ed.act.copyTile(x, y) },
+    { label: t("dk_paste"), icon: "paste", off: !clipboard, run: () => ed.act.pasteAt(x, y) },
+    { label: t("dk_duplicate"), icon: "duplicate", off: ground, run: () => done(doc.duplicateStackItem(x, y, at), at + 1) },
+    {
+      label: t("dk_delete"), icon: "trash", key: "Del",
+      off: ground && stack.filter((item) => item.kind === prefab.kind).length < 2,
+      run: () => done(doc.deleteStackItem(x, y, at), Math.max(0, at - 1)),
+    },
+    { line: true },
+    { label: t("dk_moveUp"), icon: "up", off: ground || at === order.at(-1), run: () => done(doc.reorderStack(x, y, at, at + 1), at + 1) },
+    { label: t("dk_moveDown"), icon: "arrowDown", off: ground || at === order[0], run: () => done(doc.reorderStack(x, y, at, at - 1), at - 1) },
+    {
+      label: t("dk_rotate"), icon: "rotate", run: () => {
+        const next = stack.map(clonePrefab);
+        next[at] = rotatePrefabCW(prefab, index);
+        done(doc.setTileStack(x, y, next));
+      },
+    },
+    { label: t("dk_clean"), icon: "clean", off: !prefab.vars.length, run: () => void clean(ed, x, y, [at]) },
+    { line: true },
+    { label: t("dk_findAll"), icon: "search", run: () => ed.act.findAll(prefab.path) },
+    {
+      label: t("dk_replaceAll"), icon: "replace",
+      off: locked || brush.kind !== prefab.kind || Boolean(ed.state().stamp),
+      run: () => replaceAll(ed, prefab.path, brush),
+    },
+    { label: t("dk_showInTypes"), icon: "tree", run: () => ed.act.showInTypes(prefab.path) },
+    { label: t("dk_openIcon"), icon: "image", off: !icon, run: () => icon && ed.desk.openSprite(icon) },
+    { line: true },
+    { label: t("dk_saveTile"), icon: "blocks", run: () => ed.act.saveTile(x, y) },
+  ];
+}
+
+export function objectTitle(ed: EditorHandle, x: number, y: number, at: number): MenuItem {
+  const { doc, index } = ed.state();
+  const prefab = doc.getStack(x, y)?.[at];
+  if (!prefab) return { label: "" };
+  return { label: index?.types[prefab.path]?.name || prefab.path.split("/").at(-1), icon: deskThumb(ed.atlas, prefab) };
+}
+
+export function tileMenu(ed: EditorHandle, x: number, y: number): MenuItem[] {
+  const { doc, clipboard } = ed.state();
+  const stack = doc.getStack(x, y) ?? [];
+  return [
+    { label: t("dk_tileAsBrush"), icon: "pick", run: () => ed.act.stampTile(x, y) },
+    { label: t("dk_copyTile"), icon: "copy", key: keyLabel(ed.desk.keys, "copy"), run: () => ed.act.copyTile(x, y) },
+    { label: t("dk_paste"), icon: "paste", off: !clipboard, run: () => ed.act.pasteAt(x, y) },
+    { label: t("dk_saveTile"), icon: "blocks", run: () => ed.act.saveTile(x, y) },
+    { line: true },
+    { label: t("dk_cleanTile"), icon: "clean", run: () => void clean(ed, x, y, stack.map((_, i) => i)) },
+  ];
+}
+
+async function clean(ed: EditorHandle, x: number, y: number, picked: number[]): Promise<void> {
+  const { doc } = ed.state();
+  const stack = doc.getStack(x, y);
+  if (!stack) return;
+  const defaults = await ed.inspector.defaultsFor(picked.map((i) => stack[i].path));
+  if (ed.state().doc !== doc || doc.getStack(x, y) !== stack) return;
+  let removed = 0;
+  doc.beginBatch("clean");
+  for (const i of picked) removed += doc.sanitizePrefab(x, y, i, defaults(stack[i].path) ?? {});
+  doc.commitBatch();
+  if (removed) ed.act.mutated();
+  toast(ed.tr(removed ? "sanitizedCount" : "sanitizeNone").replace("{n}", String(removed)));
+}
+
+function replaceAll(ed: EditorHandle, path: string, brush: PrefabDto): void {
+  const { doc } = ed.state();
+  let count = 0;
+  doc.beginBatch("replace_all");
+  for (let y = 1; y <= doc.height; y++) {
+    for (let x = 1; x <= doc.width; x++) {
+      const stack = doc.getStack(x, y);
+      if (!stack?.some((item) => item.path === path)) continue;
+      const next = stack.map((item) => {
+        if (item.path !== path) return clonePrefab(item);
+        count++;
+        return clonePrefab(brush);
+      });
+      doc.setTileStack(x, y, next);
+    }
+  }
+  doc.commitBatch();
+  if (count) ed.act.mutated();
+  toast(t("dk_replaced", { n: count }));
+}

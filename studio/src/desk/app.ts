@@ -1,0 +1,69 @@
+import type { AtelierTool, Context, View } from "../context";
+import type { Locale } from "../i18n";
+import type { Info, Instance } from "../types";
+import type { Crop } from "../world/model";
+import type { KeyPreset } from "./keys";
+import type { Layout, ListId } from "./layout";
+import type { MenuItem } from "./menu";
+
+export type ThemeMode = "system" | "light" | "dark";
+
+export interface AppState {
+  view: View;
+  tool?: AtelierTool;
+  status: string;
+  info: Info;
+  instances: Instance[];
+  selected: string;
+  themeMode: ThemeMode;
+}
+
+export interface DeskApp {
+  banner: HTMLElement;
+  main: HTMLElement;
+  state(): AppState;
+  canView(view: View): boolean;
+  open(view: View, tool?: AtelierTool, id?: string): void;
+  unlock(): void;
+  preference(key: string, value?: string): string | null;
+  chooseLanguage(next: Locale): void;
+  chooseTheme(next: ThemeMode): void;
+  setFlat(on: boolean): Promise<void>;
+}
+
+export interface DeskShell {
+  readonly onMap: boolean;
+  sync(): void;
+  page(): { host: HTMLElement; ctx: Partial<Context> } | null;
+  close(): void;
+}
+
+export interface MapSide {
+  name(): string;
+  path(): string;
+  project(): string;
+  dirty(): boolean;
+  lists: Record<Exclude<ListId, "console">, HTMLElement>;
+  counts(): Record<Exclude<ListId, "console">, string>;
+  onList(id: ListId | null): void;
+  top: { live: HTMLElement; history: HTMLElement; save: HTMLElement };
+  status: HTMLElement;
+  openMenu(): MenuItem[];
+  projectMenu(): MenuItem[];
+  find(query: string): MenuItem[];
+  commands(): MenuItem[];
+  openMap(crop: Crop): void;
+}
+
+export interface DeskBridge {
+  readonly onMap: boolean;
+  readonly layout: Layout;
+  readonly keys: KeyPreset;
+  saveLayout(change: Partial<Layout>): void;
+  resetLayout(): void;
+  attach(side: MapSide, signal: AbortSignal): void;
+  changed(): void;
+  showList(id: ListId | null): void;
+  openSprite(path: string): void;
+  showMap(): void;
+}

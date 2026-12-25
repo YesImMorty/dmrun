@@ -42,10 +42,20 @@ bundle("src/tools.ts", "tools.js", [
 ]);
 const toolsHash = await shortHash("dist/tools.js");
 
+bundle("src/desk/desk.css", "desk.css", ["--target=chrome100,safari15,firefox100"]);
+const deskCssHash = await shortHash("dist/desk.css");
+bundle("src/desk/desk.ts", "desk.js", [
+  "--format=iife",
+  "--target=es2022",
+  `--define:__DESK_CSS_VER__=${JSON.stringify(deskCssHash)}`,
+]);
+const deskHash = await shortHash("dist/desk.js");
+
 bundle("src/main.ts", "app.js", [
   "--format=iife",
   "--target=es2022",
   `--define:__TOOLS_ASSET_VER__=${JSON.stringify(toolsHash)}`,
+  `--define:__DESK_ASSET_VER__=${JSON.stringify(deskHash)}`,
 ]);
 const appHash = await shortHash("dist/app.js");
 
