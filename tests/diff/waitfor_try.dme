@@ -1,0 +1,128 @@
+// An error in a `waitfor = 0` proc reaches the `try` of its caller until the proc sleeps
+/world/Error(exception/e)
+	world.log << "handler [istype(e) ? e.name : e]"
+
+/proc/fail(name)
+	CRASH(name)
+
+/proc/direct()
+	set waitfor = 0
+	. = "dot"
+	CRASH("direct")
+
+/proc/called()
+	set waitfor = 0
+	. = "dot"
+	fail("called")
+	world.log << "called went on"
+	return "result"
+
+/proc/null_var()
+	set waitfor = 0
+	var/datum/D
+	D.tag = "x"
+
+/proc/bad_icon()
+	set waitfor = 0
+	. = "dot"
+	var/icon/I = new
+	I.Scale(0, 0)
+	world.log << "bad_icon went on"
+
+/proc/value()
+	set waitfor = 0
+	. = "dot"
+	throw 5
+
+/proc/nested()
+	set waitfor = 0
+	between()
+	world.log << "nested went on"
+
+/proc/between()
+	. = called()
+	world.log << "between went on [.]"
+
+/proc/slept()
+	set waitfor = 0
+	. = "before the sleep"
+	sleep(1)
+	world.log << "woke"
+	fail("slept, called")
+	. = called()
+	CRASH("slept [.]")
+
+/proc/slept_below()
+	set waitfor = 0
+	. = "dot"
+	sleeps()
+	CRASH("slept below")
+
+/proc/sleeps()
+	sleep(1)
+
+/proc/inner_slept()
+	set waitfor = 0
+	. = slept()
+	CRASH("the inner one slept, [.]")
+
+/proc/own_try()
+	set waitfor = 0
+	. = "dot"
+	try
+		called()
+		world.log << "not here"
+	catch(var/exception/e)
+		world.log << "own catch [e.name]"
+	CRASH("after the own try")
+
+/proc/own_try_slept()
+	set waitfor = 0
+	try
+		sleep(1)
+		direct()
+		world.log << "not here"
+	catch(var/exception/e)
+		world.log << "own catch [e.name]"
+	CRASH("after the own try and a sleep")
+
+/proc/rethrown()
+	set waitfor = 0
+	try
+		throw 6
+	catch(var/x)
+		throw x + 1
+
+/proc/in_block()
+	set waitfor = 0
+	spawn(-1)
+		called()
+		world.log << "block went on"
+	world.log << "in_block went on"
+
+/obj/made/New()
+	set waitfor = 0
+	fail("New")
+
+/proc/makes()
+	var/obj/made/O = new
+	return O.type
+
+/proc/attempt(p)
+	var/result = "unset"
+	try
+		result = call(p)()
+		world.log << "returned [isnull(result) ? "null" : result]"
+	catch(var/e)
+		var/exception/x = e
+		world.log << "caught [istype(x) ? x.name : e], [result]"
+
+/world/New()
+	for(var/p in list(/proc/direct, /proc/called, /proc/null_var, /proc/bad_icon, /proc/value, /proc/nested, /proc/slept, /proc/slept_below, /proc/inner_slept, /proc/own_try, /proc/own_try_slept, /proc/rethrown, /proc/in_block, /proc/makes))
+		world.log << "== [p]"
+		attempt(p)
+		sleep(3)
+	for(var/p in list(/proc/direct, /proc/called, /proc/bad_icon, /proc/value, /proc/nested))
+		world.log << "== [p] without a try"
+		world.log << "returned [call(p)()]"
+	del(world)
