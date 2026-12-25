@@ -615,7 +615,12 @@ impl Supervisor {
             );
         }
         workspace.verify(&worktree).context("managed checkout changed before build")?;
-        self.build_live(resume.as_ref().unwrap_or(&rec.config), &worktree)?;
+        let effective_cfg = resume.as_ref().unwrap_or(&rec.config);
+        if worktree.join(".git").exists() {
+            super::git::prepare_layout(&worktree, &super::git::Layout::of(effective_cfg), false)
+                .context("prepare checkout layout before build")?;
+        }
+        self.build_live(effective_cfg, &worktree)?;
 
         let ticket = format!("{:032x}", rand::random::<u128>());
         let lease = self.store.reserve_world(&rec.config, Some(&ticket))?;
@@ -2104,6 +2109,8 @@ mod tests {
             extra_args: vec!["--behind-proxy".into()],
             extra_env: BTreeMap::from([("CUSTOM_VAR".into(), "42".into())]),
             build_command: Vec::new(),
+            external_storage: BTreeMap::new(),
+            runtime_generated: Vec::new(),
         };
 
         let cmd = build_run_command(Path::new("/usr/bin/dmrun"), Path::new("/srv/nova"), &cfg);

@@ -81,6 +81,7 @@ pub(super) struct Plan {
     binary: Binary,
     checkout: Option<(String, String)>,
     live: PathBuf,
+    layout: git::Layout,
     pub(super) sent: Option<Instant>,
     /// True once `Operation::RoundEndDrain` has been sent to the running world so it
     /// cleanly hands off (`DRAINED`) on its next natural `world.Reboot()` while players are online.
@@ -237,12 +238,13 @@ impl Supervisor {
             "candidate executable changed after prewarm");
         let _workspace = self.live_workspace(&rec.config)?;
         let live = self.store.resolve_worktree_dir(&rec.config).canonicalize()?;
-        inspect_storage(&live, false).context("check live storage before scheduling a drain")?;
+        let layout = git::Layout::of(&rec.config);
+        inspect_storage(&live, &layout, false).context("check live storage before scheduling a drain")?;
         let checkout = if let Some(target) = d.candidate_commit.as_ref() {
             let dir = self.store.candidate_dir(&rec.config)?;
             let _candidate = lock_checkout(&dir, false)?;
-            inspect_storage(&dir, false).context("check candidate storage before scheduling a drain")?;
-            let base = git::prepare_switch(&live, &dir, target)?;
+            inspect_storage(&dir, &git::Layout::default(), false).context("check candidate storage before scheduling a drain")?;
+            let base = git::prepare_switch(&live, &dir, target, &layout)?;
             anyhow::ensure!(d.base_commit.as_ref() == Some(&base), "live revision changed since staging");
             Some((base, target.clone()))
         } else { None };
@@ -251,6 +253,7 @@ impl Supervisor {
             binary,
             checkout,
             live,
+            layout,
             sent: None,
             round_end_armed: false,
         };
@@ -339,10 +342,10 @@ impl Supervisor {
                             child.binary.verify()?;
                             plan.binary.verify()?;
                             plan.binary.check_protocol()?;
-                            inspect_storage(&plan.live, false)
+                            inspect_storage(&plan.live, &plan.layout, false)
                                 .context("check storage before arming round-end handoff")?;
                             if let Some((base, target)) = &plan.checkout {
-                                git::check_switch(&plan.live, base, target)?;
+                                git::check_switch(&plan.live, base, target, &plan.layout)?;
                             }
                             Ok::<_, anyhow::Error>(())
                         })();
@@ -391,9 +394,9 @@ impl Supervisor {
             child.binary.verify()?;
             plan.binary.verify()?;
             plan.binary.check_protocol()?;
-            inspect_storage(&plan.live, false).context("check storage again before draining")?;
+            inspect_storage(&plan.live, &plan.layout, false).context("check storage again before draining")?;
             if let Some((base, target)) = &plan.checkout {
-                git::check_switch(&plan.live, base, target)?;
+                git::check_switch(&plan.live, base, target, &plan.layout)?;
             }
             Ok::<_, anyhow::Error>(())
         })();
@@ -425,7 +428,8 @@ impl Supervisor {
 
 /// Compare local save generations across a failed, held startup. A change is
 /// a stop condition, never a reason to restore files over later progress.
-fn inspect_storage(dir: &Path, fingerprint: bool) -> anyhow::Result<Vec<(PathBuf, String)>> {
+/// Declared external storage is skipped: other writers may share it and it can be large.
+fn inspect_storage(dir: &Path, layout: &git::Layout, fingerprint: bool) -> anyhow::Result<Vec<(PathBuf, String)>> {
     let mut dirs = vec![dir.to_owned()];
     let mut out = Vec::new();
     while let Some(path) = dirs.pop() {
@@ -434,11 +438,23 @@ fn inspect_storage(dir: &Path, fingerprint: bool) -> anyhow::Result<Vec<(PathBuf
             let name = entry.file_name();
             let name = name.to_string_lossy().to_ascii_lowercase();
             if name == ".git" { continue; }
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
+            if entry.path().strip_prefix(dir).ok().and_then(Path::to_str)
+                .is_some_and(|rel| layout.is_external(&rel.replace('\\', "/"))) { continue; }
+            let meta = std::fs::symlink_metadata(entry.path())?;
+            if git::is_any_link(&meta) {
+                if git::storage_file(&name) {
+                    bail!("unsupported indirect storage");
+                }
+                if git::storage_component(&name)
+                    || entry.path().strip_prefix(dir)?.components().any(|p| git::storage_component(&p.as_os_str().to_string_lossy()))
+                    || !entry.path().is_file()
+                {
+                    bail!("external storage needs an independent rollback check");
+                }
+            } else if meta.is_dir() {
                 dirs.push(entry.path());
             } else if git::storage_file(&name) {
-                anyhow::ensure!(kind.is_file(), "unsupported indirect storage");
+                anyhow::ensure!(meta.is_file(), "unsupported indirect storage");
                 if !fingerprint { continue; }
                 let mut file = std::fs::File::open(entry.path())?;
                 let mut buf = [0; 16 * 1024];
@@ -449,10 +465,6 @@ fn inspect_storage(dir: &Path, fingerprint: bool) -> anyhow::Result<Vec<(PathBuf
                     hash.update(&buf[..n]);
                 }
                 out.push((entry.path(), format!("{:x}", hash.finalize())));
-            } else if kind.is_symlink() && (git::storage_component(&name)
-                || entry.path().strip_prefix(dir)?.components().any(|p| git::storage_component(&p.as_os_str().to_string_lossy()))
-                || !entry.path().is_file()) {
-                bail!("external storage needs an independent rollback check");
             }
         }
     }
@@ -485,7 +497,7 @@ mod tests {
         let image = temp.path().join("unused");
         fs::write(&image, b"never run").unwrap();
         let plan = Plan {
-            id: 7, binary: Binary::pin(&image).unwrap(), checkout: None, live,
+            id: 7, binary: Binary::pin(&image).unwrap(), checkout: None, live, layout: git::Layout::default(),
             sent: None, round_end_armed: false,
         };
         store.mutate_record("game", true, |r| r.runtime.deployment.plan = Some(plan.id)).unwrap();
@@ -547,14 +559,14 @@ mod tests {
         for name in ["Preferences.JSON", "preferences.json.pending", "preferences.json.updatebac.1",
                      "Save.SAV", "user.SAV.bak", "slot.dmrun-sidecar", "game.DB", "a.SQLITE",
                      "b.sqlite3", "game.db3", "game.db-wal", "b.db-shm", "state.sqlite3-journal"] {
-            let before = inspect_storage(dir.path(),true).unwrap();
+            let before = inspect_storage(dir.path(),&git::Layout::default(),true).unwrap();
             assert!(git::storage_file(name));
             let file = dir.path().join(name);
             fs::write(&file, b"before").unwrap();
-            let middle = inspect_storage(dir.path(),true).unwrap();
+            let middle = inspect_storage(dir.path(),&git::Layout::default(),true).unwrap();
             assert_ne!(before,middle);
             fs::write(&file, b"after").unwrap();
-            assert_ne!(middle,inspect_storage(dir.path(),true).unwrap());
+            assert_ne!(middle,inspect_storage(dir.path(),&git::Layout::default(),true).unwrap());
         }
     }
 
@@ -564,8 +576,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("ordinary.json"), b"{}").unwrap();
         std::os::unix::fs::symlink("ordinary.json", root.path().join("Preferences.JSON")).unwrap();
-        assert!(inspect_storage(root.path(),false).is_err());
-        assert!(inspect_storage(root.path(),true).is_err());
+        assert!(inspect_storage(root.path(),&git::Layout::default(),false).is_err());
+        assert!(inspect_storage(root.path(),&git::Layout::default(),true).is_err());
     }
 
     #[test]
@@ -576,8 +588,26 @@ mod tests {
         let data = root.path().join("data");
         fs::create_dir(&data).unwrap();
         std::os::unix::fs::symlink(external.path(),data.join("characters")).unwrap();
-        assert!(inspect_storage(root.path(),false).is_err());
-        assert!(inspect_storage(root.path(),true).is_err());
+        assert!(inspect_storage(root.path(),&git::Layout::default(),false).is_err());
+        assert!(inspect_storage(root.path(),&git::Layout::default(),true).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn declared_external_storage_is_left_to_its_owner() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        fs::create_dir(shared.path().join("player_saves")).unwrap();
+        fs::write(shared.path().join("player_saves/preferences.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), shared.path().join("asset-store")).unwrap();
+        std::os::unix::fs::symlink(shared.path(), root.path().join("data")).unwrap();
+        fs::write(root.path().join("local.sav"), "save").unwrap();
+        assert!(inspect_storage(root.path(), &git::Layout::default(), false).is_err());
+        let layout = git::Layout { external: vec![("data".into(), String::new())], generated: Vec::new() };
+        let seen = inspect_storage(root.path(), &layout, true).unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].0.ends_with("local.sav"));
     }
 }
 
@@ -721,31 +751,33 @@ impl Supervisor {
             "candidate executable changed after prewarm");
         binary.check_protocol()?;
         let live = self.store.resolve_worktree_dir(&rec.config);
+        let layout = git::Layout::of(&rec.config);
         let workspace = lock_checkout(&live, d.candidate_commit.is_some() && d.base_commit.is_none())?;
         let checkout = if let Some(target) = &d.candidate_commit {
             let dir = self.store.candidate_dir(&rec.config)?;
             let _candidate = lock_checkout(&dir, false)?;
-            inspect_storage(&dir, false).context("check candidate storage")?;
+            inspect_storage(&dir, &git::Layout::default(), false).context("check candidate storage")?;
             if d.base_commit.is_none() {
                 // Never replace an unversioned directory or an existing
                 // checkout that appeared after the first deployment.
-                git::install_first(&live, &dir, target, &rec.config.repo_url)?;
+                git::install_first(&live, &dir, target, &rec.config.repo_url, &layout)?;
                 self.store.mutate_record(id, true, |r| {
                     r.runtime.git_commit = Some(target.clone());
                     r.runtime.deployment.base_commit = Some(target.clone());
                 })?;
             }
-            let base = git::prepare_switch(&live, &dir, target)?;
+            let base = git::prepare_switch(&live, &dir, target, &layout)?;
             anyhow::ensure!(d.base_commit.as_ref().unwrap_or(target) == &base, "live revision changed since staging");
             Some((base, target.clone()))
         } else { None };
         let live = live.canonicalize()?;
-        inspect_storage(&live, false).context("check live storage")?;
+        inspect_storage(&live, &layout, false).context("check live storage")?;
         let plan = Plan {
             id: (rand::random::<u64>() >> 12).max(1),
             binary,
             checkout,
             live,
+            layout,
             sent: None,
             round_end_armed: false,
         };
@@ -779,9 +811,9 @@ impl Supervisor {
             // Revoke delayed launches from the previous generation. A process
             // exit alone does not rule out a legacy successor on the same ticket.
             self.check_unmanaged(&rec.config).context("world still active before activation")?;
-            snapshot = Some(inspect_storage(live, true)?);
+            snapshot = Some(inspect_storage(live, &plan.layout, true)?);
             if let Some((before, target)) = &plan.checkout {
-                git::switch(live, before, target)?;
+                git::switch(live, before, target, &plan.layout)?;
                 switched = true;
             }
             self.store.mutate_record(id, true, |r| r.runtime.deployment.transition("verifying", None))?;
@@ -894,14 +926,14 @@ impl Supervisor {
                 self.check_unmanaged(&rec.config).context("cannot confirm world exit before rollback")?;
                 if let Some(old) = old { old.verify()?; }
                 workspace.verify(live).context("managed checkout changed before rollback")?;
-                if launched && snapshot.as_ref() != Some(&inspect_storage(live, true)?) {
+                if launched && snapshot.as_ref() != Some(&inspect_storage(live, &plan.layout, true)?) {
                     bail!("persistent data changed during startup; rollback blocked");
                 }
                 if let Some((before, target)) = &plan.checkout {
                     if switched {
-                        git::switch(live, target, before)?;
+                        git::switch(live, target, before, &plan.layout)?;
                     } else {
-                        git::check_switch(live, before, before)?;
+                        git::check_switch(live, before, before, &plan.layout)?;
                     }
                 }
                 if let Some(old) = old.filter(|_| !self.shutdown.load(Ordering::Relaxed)) {
@@ -911,7 +943,7 @@ impl Supervisor {
                 Ok::<_, anyhow::Error>(())
             })();
             let no_previous = old.is_none() && !plan.checkout.as_ref().is_some_and(|(a,b)| a != b);
-            let observed = rollback.is_err().then(|| git::inspect_repo_status(live).commit);
+            let observed = rollback.is_err().then(|| git::inspect_repo_status(live, &plan.layout).commit);
             self.store.mutate_record(id, true, |r| {
                 let d = &mut r.runtime.deployment;
                 if rollback.is_ok() && no_previous {

@@ -38,7 +38,11 @@ impl Supervisor {
         if config.build_command.is_empty() {
             return Ok(());
         }
-        let stamp = build_stamp(git::inspect_repo_status(worktree).commit.as_deref(), &config.build_command);
+        let layout = git::Layout::of(config);
+        let stamp = build_stamp(
+            git::inspect_repo_status(worktree, &layout).commit.as_deref(),
+            &config.build_command,
+        );
         let current = self.store.get(&config.id).and_then(|r| r.runtime.build_stamp);
         if current.as_deref() == Some(stamp.as_str()) {
             return Ok(());
@@ -233,8 +237,13 @@ fn run_build(
     let dir = crate::strip_windows_verbatim_prefix(
         dir.canonicalize().context("resolve build directory")?,
     );
-    let status = git::inspect_repo_status(&dir);
-    let before = if status.initialized { git::tracked_changes(&dir)? } else { Vec::new() };
+    let layout = git::Layout::of(config);
+    let status = git::inspect_repo_status(&dir, &layout);
+    let before = if status.initialized {
+        git::tracked_changes(&dir, &layout)?
+    } else {
+        Vec::new()
+    };
     let mut env = vec![
         ("DMRUN_STUDIO_INSTANCE", config.id.clone()),
         ("DMRUN_STUDIO_CHECKOUT", dir.to_string_lossy().into_owned()),
@@ -258,7 +267,7 @@ fn run_build(
     let started = Instant::now();
     let hook_result = run_hook(&config.build_command, &dir, &env, hub, limit, shutdown);
     if status.initialized {
-        let added: Vec<String> = git::tracked_changes(&dir)?
+        let added: Vec<String> = git::tracked_changes(&dir, &layout)?
             .into_iter()
             .filter(|p| !before.contains(p))
             .collect();

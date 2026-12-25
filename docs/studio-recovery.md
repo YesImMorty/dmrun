@@ -330,7 +330,8 @@ coordinate ownership. Keep storage and checkout ownership explicit.
 Studio blocks Git changes to protected storage locations, including
 `data`, `saves`, `savefiles`, `.env`, savefiles, sidecars and SQLite files.
 It checks live and staged layouts before scheduling a drain. Directory
-symlinks and indirect storage need separate review. Before switching the
+symlinks and indirect storage need separate review unless they are declared
+as external storage, described below. Before switching the
 checkout, Studio hashes recognized local savefiles and database files,
 including SQLite WAL, SHM and journal files. The same Git and rollback guards
 cover files named `preferences.json` and dot-suffixed variants such as
@@ -339,6 +340,31 @@ A change after a failed held
 startup blocks automatic rollback. The hashes cannot restore data.
 Keep independent backups and verify compatibility separately for external
 databases, custom file formats and storage outside the checkout.
+
+### Storage kept outside the checkout
+
+Some installations keep configuration and game data in directories shared
+with another server manager or across reinstalls. Declare them per instance
+in `external_storage` with `PATCH /api/v1/instances/<id>`, mapping a
+relative checkout path such as `data` or `config` to an absolute directory.
+Only an Owner can change it or `runtime_generated` below. Studio
+excludes each path from the live checkout with Git sparse patterns, so
+upstream files under it are never written through the link and tracked
+files there do not count as local changes. Studio creates the link when the
+path is missing and refuses to continue when it points elsewhere or is a
+real directory. An empty target means the operator provides a link or
+mount. An existing link is adopted the first time. Unmount a mount once so
+Studio can exclude the path. Studio never copies, hashes or rolls back
+declared storage. Other writers may share it and it can hold millions of
+log files, so a fingerprint would be slow and would block rollback for
+changes the candidate did not make. Keep backups and handle migrations of
+that data separately.
+
+Some games rewrite tracked files during startup, for example generated map
+icons. List them in `runtime_generated`, as files or directories relative to
+the checkout. Their changes never make a checkout count as modified, and
+Studio restores them from the current revision before it switches, syncs or
+rolls back a stopped checkout. Never list hand-edited files there.
 
 See [the isolated release checks](release-gates.md) for the disposable
 controller-crash and reconnect fixture.
