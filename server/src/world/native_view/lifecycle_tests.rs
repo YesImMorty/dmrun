@@ -42,15 +42,7 @@ fn on_wire(vm: &Vm, client: ObjId, id: ObjId) -> u32 {
     vm.clients[&client].native.as_ref().unwrap().wire_id(id).unwrap_or(0)
 }
 fn room() -> (tempfile::TempDir, Vm) {
-    let root = tempfile::tempdir().unwrap();
-    let dme = root.path().join("room.dme");
-    std::fs::write(
-        root.path().join("equipment.dmi"),
-        include_bytes!("../../../../tests/native/equipment.dmi"),
-    )
-    .unwrap();
-    std::fs::write(
-        &dme,
+    room_from(
         r#"
 /var/global/obj/indicator/shared_hud = new
 /client/authenticate = 0
@@ -71,21 +63,6 @@ fn room() -> (tempfile::TempDir, Vm) {
     loc = locate(2,1,1)
 "#,
     )
-    .unwrap();
-    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
-    let mut vm = Vm::new(ctx, tree, root.path().into(), Default::default());
-    vm.ext.native_resources = Some(
-        crate::byond_resources::Resources::load(
-            root.path(),
-            vec!["equipment.dmi".into()],
-            &root.path().join("room.rsc"),
-            false,
-        )
-        .unwrap()
-        .into(),
-    );
-    vm.boot(&[]).unwrap();
-    (root, vm)
 }
 fn packets(frames: &[(u16, Vec<u8>)]) -> Vec<AnimatePacket> {
     frames
@@ -1648,16 +1625,7 @@ fn assert_seen_as_by_a_wider_view(vm: &mut Vm, client: ObjId, grid: &CachedGrid)
 }
 
 fn open_room(extra: &str) -> (tempfile::TempDir, Vm) {
-    let root = tempfile::tempdir().unwrap();
-    let dme = root.path().join("open.dme");
-    std::fs::write(
-        root.path().join("equipment.dmi"),
-        include_bytes!("../../../../tests/native/equipment.dmi"),
-    )
-    .unwrap();
-    std::fs::write(
-        &dme,
-        format!(r#"
+    room_from(&format!(r#"
 /client/authenticate = 0
 /client/var/clicks = 0
 /world
@@ -1680,16 +1648,25 @@ fn open_room(extra: &str) -> (tempfile::TempDir, Vm) {
     ..()
     loc = locate(20,20,1)
 {extra}
-"#),
+"#))
+}
+
+fn room_from(source: &str) -> (tempfile::TempDir, Vm) {
+    let root = tempfile::tempdir().unwrap();
+    let dme = root.path().join("room.dme");
+    std::fs::write(
+        root.path().join("equipment.dmi"),
+        include_bytes!("../../../../tests/native/equipment.dmi"),
     )
     .unwrap();
+    std::fs::write(&dme, source).unwrap();
     let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
     let mut vm = Vm::new(ctx, tree, root.path().into(), Default::default());
     vm.ext.native_resources = Some(
         crate::byond_resources::Resources::load(
             root.path(),
             vec!["equipment.dmi".into()],
-            &root.path().join("open.rsc"),
+            &root.path().join("room.rsc"),
             false,
         )
         .unwrap()
@@ -1873,4 +1850,382 @@ fn hook_room(hooks: &str) -> (tempfile::TempDir, Vm) {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+const VERB_ROOM: &str = r#"
+/client/authenticate = 0
+/world
+    maxx = 20
+    maxy = 20
+    view = 5
+/turf/icon = 'equipment.dmi'
+/obj/thing/icon = 'equipment.dmi'
+/mob/icon = 'equipment.dmi'
+/mob/other
+/mob/var/hits = ""
+/atom/verb/examine_ctx()
+    set name = "Examine"
+    set src in world
+    var/mob/M = usr
+    M.hits += "examine [name];"
+/atom/verb/secret()
+    set hidden = 1
+    set src in world
+    var/mob/M = usr
+    M.hits += "secret;"
+/obj/thing/verb/poke()
+    set src in view()
+    var/mob/M = usr
+    M.hits += "poke;"
+/mob/other/verb/hug()
+    set src in oview(1)
+    var/mob/M = usr
+    M.hits += "hug;"
+/mob/verb/greet(mob/A in oview(3))
+    hits += "greet [A.name];"
+/mob/Login()
+    ..()
+    loc = locate(10, 10, 1)
+    name = "ME"
+"#;
+
+fn verb_names(frames: &[(u16, Vec<u8>)]) -> HashMap<u16, String> {
+    frames.iter().filter(|(t, _)| *t == 17).map(|(_, b)| {
+        let end = 2 + b[2..].iter().position(|&c| c == 0).unwrap();
+        (u16::from_le_bytes([b[0], b[1]]), String::from_utf8(b[2..end].to_vec()).unwrap())
+    }).collect()
+}
+
+fn appearance_verbs(frames: &[(u16, Vec<u8>)], names: &HashMap<u16, String>) -> Vec<(String, Vec<String>)> {
+    fn take_cstr(s: &mut &[u8]) -> String {
+        let end = s.iter().position(|&b| b == 0).unwrap();
+        let out = String::from_utf8_lossy(&s[..end]).into_owned();
+        *s = &s[end + 1..];
+        out
+    }
+    frames.iter().filter(|(t, _)| *t == T_APPEARANCE).map(|(_, body)| {
+        let mut s = &body[4..];
+        let name = take_cstr(&mut s);
+        s = &s[5..];
+        for _ in 0..3 { take_cstr(&mut s); }
+        s = &s[20..];
+        let count = usize::from(u16::from_le_bytes([s[0], s[1]]));
+        let verbs = (0..count).map(|i| names[&u16::from_le_bytes([s[2 + 2 * i], s[3 + 2 * i]])].clone()).collect();
+        (name, verbs)
+    }).collect()
+}
+
+fn invoke(vm: &mut Vm, client: ObjId, wire: &[u8]) {
+    let msg = crate::byond_native::verb_invocation(wire).unwrap();
+    vm.handle_input(client, &msg.to_string());
+}
+
+fn verb_call(id: u16, src_kind: u8, src: [u8; 4], args: &[u8]) -> Vec<u8> {
+    let mut wire = vec![2, 0];
+    wire.extend(id.to_le_bytes());
+    wire.push(src_kind);
+    wire.extend(src);
+    wire.push(u8::from(!args.is_empty()));
+    wire.extend(args);
+    wire
+}
+
+#[test]
+fn verb_definitions_match_dreamdaemon_masks_ranges_and_sources() {
+    let (_root, vm) = room_from(r#"
+/obj/thing
+/mob/other
+/mob/verb/a_view(atom/A as mob|obj|turf in view())
+/mob/verb/b_plain(atom/A as mob|obj|turf)
+/mob/verb/c_world(atom/A as mob|obj|turf in world)
+/mob/verb/d_oview(atom/A as mob|obj|turf in oview())
+/mob/verb/e_view1(atom/A as mob|obj|turf in view(1))
+/mob/verb/f_range(atom/A as mob|obj|turf in range(7))
+/mob/verb/g_obj(A as obj)
+/mob/verb/h_list(A in list(1,2))
+/mob/verb/i_text(A as text)
+/mob/verb/j_typed(obj/A in view())
+/mob/verb/k_oview3(mob/A in oview(3))
+/obj/thing/verb/l_poke()
+    set src in view()
+/obj/thing/verb/m_poke1()
+    set src in oview(1)
+/mob/verb/n_hidden(atom/A as mob|obj|turf in view())
+    set popup_menu = 0
+/mob/verb/a_atom_world(var/atom/T in world)
+/mob/verb/b_mob_view(var/mob/T in view(3))
+/mob/verb/c_untyped_world(T in world)
+/mob/verb/d_noarg_type(var/atom/T)
+/mob/verb/f_obj_world(var/obj/T in world)
+/mob/verb/g_turf_world(var/turf/T in world)
+/mob/verb/h_movable_world(var/atom/movable/T in world)
+/atom/verb/examine_ctx()
+    set name = "Examine"
+    set src in world
+/obj/thing/verb/poke()
+    set src in view()
+/mob/other/verb/hug()
+    set src in oview(1)
+/turf/verb/t_default()
+"#);
+    // Type-17 bodies from DreamDaemon 516.1689 (ddcap rooms v6, y1, x5).
+    for (owner, verb, dd) in [
+        ("/mob", "n_hidden", "0f006e2068696464656e000000ff004401230000007d01"),
+        ("/mob", "k_oview3", "0e006b206f7669657733000000ff000401010000000302"),
+        ("/mob", "j_typed", "0d006a207479706564000000ff000401020000007d01"),
+        ("/mob", "i_text", "0c00692074657874000000ff000401040000007d01"),
+        ("/mob", "h_list", "0b0068206c697374000000ff000401000000000040"),
+        ("/mob", "g_obj", "090067206f626a000000ff000401020000007d01"),
+        ("/mob", "f_range", "0800662072616e6765000000ff000401230000000705"),
+        ("/mob", "e_view1", "070065207669657731000000ff000401230000000101"),
+        ("/mob", "d_oview", "060064206f76696577000000ff000401230000007d02"),
+        ("/mob", "c_world", "05006320776f726c64000000ff000401230000007f10"),
+        ("/mob", "b_plain", "04006220706c61696e000000ff000401230000007d01"),
+        ("/mob", "a_view", "0300612076696577000000ff000401230000007d01"),
+        ("/obj/thing", "m_poke1", "01006d20706f6b653100000001020400"),
+        ("/obj/thing", "l_poke", "00006c20706f6b650000007d010400"),
+        ("/mob", "h_movable_world", "060068206d6f7661626c6520776f726c64000000ff000401030000007f10"),
+        ("/mob", "g_turf_world", "050067207475726620776f726c64000000ff000401200000007f10"),
+        ("/mob", "f_obj_world", "040066206f626a20776f726c64000000ff000401020000007f10"),
+        ("/mob", "d_noarg_type", "030064206e6f6172672074797065000000ff000401230100007d01"),
+        ("/mob", "c_untyped_world", "02006320756e747970656420776f726c64000000ff000401230100007f10"),
+        ("/mob", "b_mob_view", "010062206d6f622076696577000000ff000401010000000301"),
+        ("/mob", "a_atom_world", "0000612061746f6d20776f726c64000000ff000401230100007f10"),
+        ("/atom", "examine_ctx", "03004578616d696e650000007f100400"),
+        ("/obj/thing", "poke", "0000706f6b650000007d010400"),
+        ("/mob/other", "hug", "010068756700000001020400"),
+    ] {
+        let dd: Vec<u8> = (0..dd.len()).step_by(2).map(|i| u8::from_str_radix(&dd[i..i + 2], 16).unwrap()).collect();
+        let owner = vm.find_type(owner).unwrap();
+        let native = vm.native_verb(verb.into(), owner, vm.kind_of_type(owner)).unwrap();
+        assert_eq!(native.definition(u16::from_le_bytes([dd[0], dd[1]])), dd, "{verb}");
+    }
+    let turf = vm.find_type("/turf").unwrap();
+    let default_turf = vm.native_verb("t_default".into(), turf, Kind::Turf).unwrap();
+    assert_eq!(default_turf.src, [0, 1]);
+}
+
+#[test]
+fn atoms_carry_their_usable_verbs_like_dreamdaemon() {
+    let (_root, mut vm) = room_from(VERB_ROOM);
+    let (client, rx) = connect(&mut vm, "viewer");
+    let thing = create(&mut vm, "/obj/thing");
+    vm.relocate(thing, vm.grid.get(&(11, 10, 1)).copied());
+    let other = create(&mut vm, "/mob/other");
+    vm.relocate(other, vm.grid.get(&(9, 10, 1)).copied());
+    let frames = view(&mut vm, client, &rx);
+    let names = verb_names(&frames);
+    let apps = appearance_verbs(&frames, &names);
+    let verbs_of = |name: &str| apps.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone()).unwrap();
+    // DD x5: thing 0,3 (poke, Examine), other 1,3 (hug, Examine), turf and area 3.
+    assert_eq!(verbs_of("thing"), ["poke", "Examine"]);
+    assert_eq!(verbs_of("other"), ["hug", "Examine"]);
+    assert_eq!(verbs_of("turf"), ["Examine"]);
+    assert_eq!(verbs_of("area"), ["Examine"]);
+    assert!(verbs_of("ME").contains(&"Examine".to_string()));
+
+    // DD 516.1689 also lists hug (oview(1)) from four tiles away and sends nothing new as it comes near.
+    vm.relocate(other, vm.grid.get(&(7, 10, 1)).copied());
+    assert!(!view(&mut vm, client, &rx).iter().any(|(t, _)| *t == T_APPEARANCE));
+}
+
+#[test]
+fn object_verb_calls_are_checked_against_source_range_hidden_and_argument_type() {
+    let (_root, mut vm) = room_from(VERB_ROOM);
+    let (client, rx) = connect(&mut vm, "viewer");
+    let mob = vm.client_mob(client).unwrap();
+    let thing = create(&mut vm, "/obj/thing");
+    vm.relocate(thing, vm.grid.get(&(11, 10, 1)).copied());
+    let other = create(&mut vm, "/mob/other");
+    vm.relocate(other, vm.grid.get(&(9, 10, 1)).copied());
+    let names = verb_names(&view(&mut vm, client, &rx));
+    let id = |name: &str| *names.iter().find(|(_, n)| n.as_str() == name).unwrap().0;
+    let hits = |vm: &mut Vm| {
+        let v = vm.get_var(&Value::Ref(mob), "hits").unwrap();
+        let text = vm.flat(&v).to_string();
+        vm.set_var(&Value::Ref(mob), "hits", Value::str("")).unwrap();
+        text
+    };
+    let wires = [mob, thing, other].map(|id| (id, wire(&vm, client, id).to_le_bytes()));
+    let obj_ref = |id: ObjId| wires.iter().find(|(o, _)| *o == id).unwrap().1;
+    let mob_arg = |id: ObjId| { let mut a = vec![0, 2]; a.extend(obj_ref(id)); a };
+    let obj_arg = |id: ObjId| { let mut a = vec![0, 1]; a.extend(obj_ref(id)); a };
+    let area = vm.grid.get(&(10, 10, 1)).and_then(|&t| vm.obj(t)).and_then(|t| t.loc).unwrap();
+
+    invoke(&mut vm, client, &verb_call(id("poke"), 1, obj_ref(thing), &[]));
+    invoke(&mut vm, client, &verb_call(id("hug"), 2, obj_ref(other), &[]));
+    invoke(&mut vm, client, &verb_call(id("Examine"), 3, [11, 0, 9, 0], &[]));
+    invoke(&mut vm, client, &verb_call(id("greet"), 2, obj_ref(mob), &mob_arg(other)));
+    invoke(&mut vm, client, &verb_call(id("Examine"), 4, area.0.to_le_bytes(), &[]));
+    assert_eq!(hits(&mut vm), "poke;hug;examine turf;greet other;examine area;");
+
+    invoke(&mut vm, client, &verb_call(id("secret"), 1, obj_ref(thing), &[]));
+    invoke(&mut vm, client, &verb_call(id("poke"), 2, obj_ref(other), &[]));
+    invoke(&mut vm, client, &verb_call(id("greet"), 2, obj_ref(other), &mob_arg(other)));
+    invoke(&mut vm, client, &verb_call(id("greet"), 2, obj_ref(mob), &obj_arg(thing)));
+    assert_eq!(hits(&mut vm), "", "hidden, foreign or usr-only verbs and wrong argument types are refused");
+
+    vm.relocate(other, vm.grid.get(&(7, 10, 1)).copied());
+    view(&mut vm, client, &rx);
+    invoke(&mut vm, client, &verb_call(id("hug"), 2, obj_ref(other), &[]));
+    invoke(&mut vm, client, &verb_call(id("greet"), 2, obj_ref(mob), &mob_arg(other)));
+    assert_eq!(hits(&mut vm), "greet other;");
+
+    vm.relocate(other, vm.grid.get(&(6, 10, 1)).copied());
+    view(&mut vm, client, &rx);
+    invoke(&mut vm, client, &verb_call(id("greet"), 2, obj_ref(mob), &mob_arg(other)));
+    invoke(&mut vm, client, &verb_call(id("Examine"), 2, obj_ref(other), &[]));
+    assert_eq!(hits(&mut vm), "examine other;", "greet needs oview(3)");
+}
+
+#[test]
+fn native_verb_enforces_in_list_nullability_typed_anything_and_subtype_overrides() {
+    let (_root, mut vm) = room_from(r#"
+/client/authenticate = 0
+/world
+    maxx = 20
+    maxy = 20
+    view = 5
+/turf/icon = 'equipment.dmi'
+/obj/base
+    name = "base"
+    icon = 'equipment.dmi'
+/obj/base/verb/poke(atom/A in view())
+    set src in view()
+    var/mob/M = usr
+    M.hits += "base [A.name];"
+/obj/base/secret_sub
+    name = "secret_sub"
+/obj/base/secret_sub/poke(atom/A in view())
+    set hidden = 1
+    var/mob/M = usr
+    M.hits += "secret_sub [A.name];"
+/obj/base/tight_sub
+    name = "tight_sub"
+/obj/base/tight_sub/poke(mob/M in view())
+    var/mob/U = usr
+    U.hits += "tight [M.name];"
+/atom/verb/examine_area()
+    set src in world
+    var/mob/M = usr
+    M.hits += "area [name];"
+/mob/icon = 'equipment.dmi'
+/mob/other
+    name = "other"
+/mob/var/hits = ""
+/mob/verb/pick(choice in list("a", "b"))
+    hits += "pick [choice];"
+/mob/verb/pick_num(n in list(1, 2))
+    hits += "pick_num [n];"
+/mob/verb/say_text(t as text)
+    hits += "say [t];"
+/mob/verb/opt_text(t as null|text)
+    hits += "opt [isnull(t) ? "null" : t];"
+/mob/verb/touch_mob(mob/M as anything)
+    hits += "touch [isnull(M) ? "null" : M.name];"
+/mob/Login()
+    ..()
+    loc = locate(10, 10, 1)
+    name = "ME"
+"#);
+    let (client, rx) = connect(&mut vm, "sec");
+    let mob = vm.client_mob(client).unwrap();
+    let base = create(&mut vm, "/obj/base");
+    let secret_sub = create(&mut vm, "/obj/base/secret_sub");
+    let tight_sub = create(&mut vm, "/obj/base/tight_sub");
+    let other = create(&mut vm, "/mob/other");
+    vm.relocate(base, vm.grid.get(&(11, 10, 1)).copied());
+    vm.relocate(secret_sub, vm.grid.get(&(12, 10, 1)).copied());
+    vm.relocate(tight_sub, vm.grid.get(&(9, 10, 1)).copied());
+    vm.relocate(other, vm.grid.get(&(10, 11, 1)).copied());
+
+    let frames = view(&mut vm, client, &rx);
+    let names = verb_names(&frames);
+    let apps = appearance_verbs(&frames, &names);
+    let verbs_of = |name: &str| apps.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone()).unwrap();
+    assert!(verbs_of("base").contains(&"poke".to_string()));
+    assert!(!verbs_of("secret_sub").contains(&"poke".to_string()), "subtype set hidden = 1 must not be advertised");
+    assert!(verbs_of("tight_sub").contains(&"poke".to_string()));
+
+    let verb_id_for = |vm: &Vm, owner_path: &str, proc_name: &str| -> u16 {
+        let owner = vm.find_type(owner_path).unwrap();
+        let native = vm.clients[&client].native.as_ref().unwrap();
+        native
+            .verbs
+            .iter()
+            .enumerate()
+            .find(|(_, v)| v.proc == proc_name && v.owner == owner)
+            .map(|(i, _)| FIRST_VERB + i as u16)
+            .unwrap()
+    };
+    let hits = |vm: &mut Vm| {
+        let v = vm.get_var(&Value::Ref(mob), "hits").unwrap();
+        let text = vm.flat(&v).to_string();
+        vm.set_var(&Value::Ref(mob), "hits", Value::str("")).unwrap();
+        text
+    };
+    let wires = [mob, base, secret_sub, tight_sub, other].map(|id| (id, wire(&vm, client, id).to_le_bytes()));
+    let obj_ref = |id: ObjId| wires.iter().find(|(o, _)| *o == id).unwrap().1;
+    let text_arg = |s: &str| { let mut a = vec![2]; a.extend(s.as_bytes()); a.push(0); a };
+    let num_arg = |n: f32| { let mut a = vec![1]; a.extend(n.to_le_bytes()); a };
+    let null_arg = || vec![0, 0, 0, 0, 0, 0];
+    let mob_arg = |id: ObjId| { let mut a = vec![0, 2]; a.extend(obj_ref(id)); a };
+    let obj_arg = |id: ObjId| { let mut a = vec![0, 1]; a.extend(obj_ref(id)); a };
+    let turf_arg = || vec![0, 3, 10, 0, 9, 0];
+
+    let pick_id = verb_id_for(&vm, "/mob", "pick");
+    let pick_num_id = verb_id_for(&vm, "/mob", "pick_num");
+    let say_id = verb_id_for(&vm, "/mob", "say_text");
+    let opt_id = verb_id_for(&vm, "/mob", "opt_text");
+    let touch_id = verb_id_for(&vm, "/mob", "touch_mob");
+    let base_poke_id = verb_id_for(&vm, "/obj/base", "poke");
+    let tight_poke_id = verb_id_for(&vm, "/obj/base/tight_sub", "poke");
+    let examine_area_id = verb_id_for(&vm, "/atom", "examine_area");
+    assert_ne!(base_poke_id, tight_poke_id);
+
+    // (a) Unlisted string/number rejected on in list(...), listed accepted.
+    invoke(&mut vm, client, &verb_call(pick_id, 2, obj_ref(mob), &text_arg("evil")));
+    invoke(&mut vm, client, &verb_call(pick_id, 2, obj_ref(mob), &num_arg(1.)));
+    invoke(&mut vm, client, &verb_call(pick_id, 2, obj_ref(mob), &null_arg()));
+    assert_eq!(hits(&mut vm), "");
+    invoke(&mut vm, client, &verb_call(pick_id, 2, obj_ref(mob), &text_arg("a")));
+    assert_eq!(hits(&mut vm), "pick a;");
+
+    invoke(&mut vm, client, &verb_call(pick_num_id, 2, obj_ref(mob), &num_arg(99.)));
+    invoke(&mut vm, client, &verb_call(pick_num_id, 2, obj_ref(mob), &text_arg("1")));
+    invoke(&mut vm, client, &verb_call(pick_num_id, 2, obj_ref(mob), &null_arg()));
+    assert_eq!(hits(&mut vm), "");
+    invoke(&mut vm, client, &verb_call(pick_num_id, 2, obj_ref(mob), &num_arg(2.)));
+    assert_eq!(hits(&mut vm), "pick_num 2;");
+
+    // (b) null rejected on non-nullable param, accepted on nullable param.
+    invoke(&mut vm, client, &verb_call(say_id, 2, obj_ref(mob), &null_arg()));
+    assert_eq!(hits(&mut vm), "");
+    invoke(&mut vm, client, &verb_call(opt_id, 2, obj_ref(mob), &null_arg()));
+    assert_eq!(hits(&mut vm), "opt null;");
+
+    // (c) Typed `mob/M as anything` rejects non-mob refs, turfs, text, and nums; accepts mob and null.
+    invoke(&mut vm, client, &verb_call(touch_id, 2, obj_ref(mob), &obj_arg(base)));
+    invoke(&mut vm, client, &verb_call(touch_id, 2, obj_ref(mob), &turf_arg()));
+    invoke(&mut vm, client, &verb_call(touch_id, 2, obj_ref(mob), &text_arg("ME")));
+    invoke(&mut vm, client, &verb_call(touch_id, 2, obj_ref(mob), &num_arg(1.)));
+    assert_eq!(hits(&mut vm), "");
+    invoke(&mut vm, client, &verb_call(touch_id, 2, obj_ref(mob), &mob_arg(other)));
+    invoke(&mut vm, client, &verb_call(touch_id, 2, obj_ref(mob), &null_arg()));
+    assert_eq!(hits(&mut vm), "touch other;touch null;");
+
+    // (d) Subtype hidden override refuses spoofed base verb ID; subtype tighter param enforces mob/M.
+    invoke(&mut vm, client, &verb_call(base_poke_id, 1, obj_ref(secret_sub), &mob_arg(other)));
+    invoke(&mut vm, client, &verb_call(tight_poke_id, 1, obj_ref(tight_sub), &obj_arg(base)));
+    invoke(&mut vm, client, &verb_call(base_poke_id, 1, obj_ref(tight_sub), &obj_arg(base)));
+    assert_eq!(hits(&mut vm), "");
+    invoke(&mut vm, client, &verb_call(tight_poke_id, 1, obj_ref(tight_sub), &mob_arg(other)));
+    assert_eq!(hits(&mut vm), "tight other;");
+
+    // Invisible area is rejected by resolve_native_ref("area").
+    let area = vm.grid.get(&(10, 10, 1)).and_then(|&t| vm.obj(t)).and_then(|t| t.loc).unwrap();
+    vm.set_var(&Value::Ref(area), "invisibility", Value::Num(50.)).unwrap();
+    view(&mut vm, client, &rx);
+    invoke(&mut vm, client, &verb_call(examine_area_id, 4, area.0.to_le_bytes(), &[]));
+    assert_eq!(hits(&mut vm), "");
 }

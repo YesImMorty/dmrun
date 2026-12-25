@@ -182,6 +182,7 @@ pub(super) struct NativeVerb {
     pub hidden: bool,
     pub instant: bool,
     pub popup_menu: bool,
+    pub src: [u8; 2],
     pub args: Vec<(u32, [u8; 2])>,
 }
 
@@ -191,7 +192,7 @@ impl NativeVerb {
         push_str(&mut out, &self.name);
         push_str(&mut out, &self.desc);
         push_str(&mut out, &self.category);
-        out.extend([255, 0]);
+        out.extend(self.src);
         let base = 0x04u8 | u8::from(self.hidden) | (u8::from(!self.popup_menu) << 6);
         if self.instant {
             out.push(0x80);
@@ -1226,30 +1227,34 @@ impl Vm {
     }
 
     fn build_native_verbs(&self, holder: ObjId) -> Vec<NativeVerb> {
-        self.object_verbs(holder).into_iter().filter_map(|(proc, owner)| {
-            let settings = self.verb_settings(owner, &proc);
-            let parameters = &self.active_proc(self.ty(owner).procs.get(proc.as_str())?.value.last()?).parameters;
-            if parameters.len() > 16 {
-                return None;
-            }
-            let args = parameters.iter().map(|p| {
-                let mask = p.input_type.map_or(dm::ast::InputType::TEXT.bits(), |m| m.bits());
-                let tail = if mask & 0x0123 != 0 { [0x7f, 0x10] } else { [0x7d, 0x01] };
-                (mask, tail)
-            }).collect();
-            Some(NativeVerb {
-                owner,
-                name: settings.display.clone().unwrap_or_else(|| proc.replace('_', " ")),
-                desc: settings.desc.clone().unwrap_or_default(),
-                category: settings.category.clone().unwrap_or_default(),
-                hidden: settings.hidden,
-                instant: settings.instant,
-                popup_menu: settings.popup_menu,
-                proc,
-                args,
-            })
+        let Some(obj) = self.obj(holder) else { return Vec::new() };
+        self.object_verbs(holder).into_iter().filter_map(|(proc, declared)| {
+            let owner = self.resolve_verb_owner(holder, &proc, declared)?;
+            self.native_verb(proc, owner, obj.kind)
         }).collect()
     }
+
+    fn native_verb(&self, proc: String, owner: dm::objtree::NodeIndex, kind: Kind) -> Option<NativeVerb> {
+        let settings = self.verb_settings(owner, &proc);
+        let parameters = &self.active_proc(self.ty(owner).procs.get(proc.as_str())?.value.last()?).parameters;
+        if parameters.len() > 16 {
+            return None;
+        }
+        let source = settings.source.unwrap_or_else(|| super::context_menu::Scope::default_for(kind));
+        Some(NativeVerb {
+            owner,
+            name: settings.display.clone().unwrap_or_else(|| proc.replace('_', " ")),
+            desc: settings.desc.clone().unwrap_or_default(),
+            category: settings.category.clone().unwrap_or_default(),
+            hidden: settings.hidden,
+            instant: settings.instant,
+            popup_menu: settings.popup_menu,
+            src: verb_source_range(source),
+            args: parameters.iter().map(native_argument).collect(),
+            proc,
+        })
+    }
+
     /// Native counterpart of `send_view`. Produces appearance, grid, camera and
     /// object-update bodies for the client’s current view.
     pub(super) fn send_native_view(&mut self, client: ObjId, appearances: &mut HashMap<ObjId, Option<Rc<str>>>) {
@@ -1396,6 +1401,9 @@ impl Vm {
                 row.kind == Kind::Area, (row.id == mob, glide.to_bits(), movement),
             ));
             (row.id.0, row.x, row.y, row.z, row.visual_only, row.ring, row.rank, row.revision).hash(&mut h);
+            if row.id != mob && obj.is_some_and(|o| matches!(o.vars.get_sym(sym::VERBS), Some(Value::List(_)))) {
+                self.object_verbs(row.id).hash(&mut h);
+            }
             if let Some(tracks) = self.ext.animations.get(&row.id) {
                 animation_fingerprint(tracks).hash(&mut h);
             }
@@ -1442,6 +1450,24 @@ impl Vm {
         };
         let mob_verb_ids: Vec<u16> = mob_verbs.into_iter().filter_map(|v| intern_verb(v, &mut frames)).collect();
         let client_verb_ids: Vec<u16> = client_verbs.into_iter().filter_map(|v| intern_verb(v, &mut frames)).collect();
+        let sight = self.obj(mob).and_then(|m| m.vars.get_sym(sym::SEE_INVISIBLE)).and_then(Value::as_num).unwrap_or(0.0);
+        let mut type_verb_ids: HashMap<dm::objtree::NodeIndex, Rc<[u16]>> = HashMap::default();
+        let mut object_verb_ids: HashMap<ObjId, Rc<[u16]>> = HashMap::default();
+        for row in rows.iter().filter(|r| r.id != mob) {
+            let Some(obj) = self.obj(row.id) else { continue };
+            let own_list = matches!(obj.vars.get_sym(sym::VERBS), Some(Value::List(_)));
+            let ids = match type_verb_ids.get(&obj.ty).filter(|_| !own_list) {
+                Some(ids) => ids.clone(),
+                None => {
+                    let ids: Rc<[u16]> = self.advertised_verbs(row.id, sight).into_iter()
+                        .filter_map(|(proc, owner)| intern_verb(self.native_verb(proc, owner, obj.kind)?, &mut frames))
+                        .collect();
+                    if !own_list { type_verb_ids.insert(obj.ty, ids.clone()); }
+                    ids
+                }
+            };
+            if !ids.is_empty() { object_verb_ids.insert(row.id, ids); }
+        }
         let sent_popup_menus_hidden = prev.and_then(|v| v.popup_menus_hidden);
         let perspective_changed = perspective != prev.map_or(0, |v| v.perspective);
         if perspective_changed || sent_popup_menus_hidden != Some(popup_menus_hidden) {
@@ -1497,7 +1523,9 @@ impl Vm {
         let mut attachments = particles::Attachments::default();
         for row in &mut rows {
             let key = (row.id, row.hud.is_some());
-            let verbs: &[u16] = if row.id == mob { &mob_verb_ids } else { &[] };
+            let verbs: &[u16] = if row.id == mob { &mob_verb_ids } else {
+                object_verb_ids.get(&row.id).map_or(&[], |ids| ids)
+            };
             let revision = foldhash::fast::FixedState::default().hash_one((row.revision, verbs));
             let animated = self.ext.animations.contains_key(&row.id);
             if let Some(hit) = cached_rows.get_mut(&key).filter(|r| !animated && r.revision == revision) {
@@ -1809,6 +1837,62 @@ fn word(v: i32) -> u16 {
     v.clamp(0, u16::MAX as i32) as u16
 }
 
+fn verb_source_range(scope: super::context_menu::Scope) -> [u8; 2] {
+    use super::context_menu::Scope;
+    match scope {
+        Scope::World | Scope::Nearby { .. } => wire_range(scope),
+        _ => [0xff, 0],
+    }
+}
+
+/// DreamSeeker builds popup menus from the argument's type mask and range.
+fn native_argument(param: &dm::ast::Parameter) -> (u32, [u8; 2]) {
+    use super::context_menu::Scope;
+    use dm::ast::InputType;
+    let scope = param.in_list.as_deref().map(|e| Scope::parse(e, dm::ast::SettingMode::In));
+    let tail = scope.map_or([0x7d, 1], wire_range);
+    let mask = param.input_type.map(InputType::bits)
+        .or_else(|| declared_atom_mask(&param.var_type.type_path))
+        .unwrap_or(match scope {
+            None => InputType::TEXT.bits(),
+            Some(Scope::World | Scope::Nearby { .. }) => InputType::ATOM.bits(),
+            Some(_) => 0,
+        });
+    (mask, tail)
+}
+
+fn wire_range(scope: super::context_menu::Scope) -> [u8; 2] {
+    use super::context_menu::Scope;
+    match scope {
+        Scope::World => [0x7f, 0x10],
+        Scope::Nearby { distance, others, sight } => {
+            let range = distance.map_or(0x7d, |d| d.clamp(0, 0x7c) as u8);
+            let kind = match (sight, others) {
+                (true, false) => 1,
+                (true, true) => 2,
+                (false, false) => 5,
+                (false, true) => 6,
+            };
+            [range, kind]
+        }
+        _ => [0, 0x40],
+    }
+}
+
+fn declared_atom_mask(path: &[dm::ast::Ident]) -> Option<u32> {
+    use dm::ast::InputType;
+    let mask = match (path.first()?.as_str(), path.get(1).map(String::as_str)) {
+        ("atom", Some("movable")) => InputType::MOVABLE,
+        ("atom", _) => InputType::ATOM,
+        ("mob", _) => InputType::MOB,
+        ("obj", _) => InputType::OBJ,
+        ("turf", _) => InputType::TURF,
+        ("area", _) => InputType::AREA,
+        _ => return None,
+    };
+    Some(mask.bits())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2086,21 +2170,21 @@ mod tests {
         let ctx_atom = NativeVerb {
             owner: dummy_owner,
             proc: "ctx_atom".into(), name: "Ctx Atom".into(), desc: String::new(), category: String::new(),
-            hidden: true, instant: false, popup_menu: true, args: vec![(0x0123, [0x7f, 0x10])],
+            hidden: true, instant: false, popup_menu: true, src: [0xff, 0], args: vec![(0x0123, [0x7f, 0x10])],
         };
         assert_eq!(ctx_atom.definition(30), hex_at(10, 17));
 
         let mob_action = NativeVerb {
             owner: dummy_owner,
             proc: "mob_action".into(), name: "Mob Action".into(), desc: "Mob test".into(), category: "IC".into(),
-            hidden: false, instant: false, popup_menu: true, args: vec![(0x04, [125, 1]), (0x08, [125, 1])],
+            hidden: false, instant: false, popup_menu: true, src: [0xff, 0], args: vec![(0x04, [125, 1]), (0x08, [125, 1])],
         };
         assert_eq!(mob_action.definition(26), hex_at(14, 17));
 
         let no_popup = NativeVerb {
             owner: dummy_owner,
             proc: "no_popup".into(), name: "No Popup".into(), desc: String::new(), category: String::new(),
-            hidden: false, instant: false, popup_menu: false, args: Vec::new(),
+            hidden: false, instant: false, popup_menu: false, src: [0xff, 0], args: Vec::new(),
         };
         assert_eq!(no_popup.definition(19), hex_at(21, 17));
 
@@ -2110,14 +2194,14 @@ mod tests {
         let vis_inst = NativeVerb {
             owner: dummy_owner,
             proc: "vis_inst".into(), name: "Vis Inst".into(), desc: String::new(), category: String::new(),
-            hidden: false, instant: true, popup_menu: true, args: Vec::new(),
+            hidden: false, instant: true, popup_menu: true, src: [0xff, 0], args: Vec::new(),
         };
         assert_eq!(vis_inst.definition(17), hex_at(23, 17));
 
         let key_down = NativeVerb {
             owner: dummy_owner,
             proc: "keyDown".into(), name: "keyDown".into(), desc: String::new(), category: String::new(),
-            hidden: true, instant: true, popup_menu: true,
+            hidden: true, instant: true, popup_menu: true, src: [0xff, 0],
             args: vec![(0x04, [125, 1]), (0x08, [125, 1]), (0x08, [125, 1]), (0x08, [125, 1]), (0x08, [125, 1])],
         };
         assert_eq!(key_down.definition(12), hex_at(28, 17));
