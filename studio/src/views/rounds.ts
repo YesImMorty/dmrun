@@ -2,6 +2,7 @@ import {
   action, api, badge, btn, buildApiUrl, confirmModal, copy, disclosure, el, grid, HttpError, input, mono,
   muted, numeric, panel, row, run, select, stack, t, toast, toggle, withBridgeToken,
 } from "../tools-host";
+import { hotInterval, joinDiskMib, splitDiskMib, whole } from "../setting-values.ts";
 import { byteSize, replayLinks, replaySummary, standbyKey } from "../replays";
 import type { Hot, Instance, Recording, ReplayArchive, ReplayConfig, ReplayStorage, Telemetry } from "../types";
 import { blackbox, roundError } from "./blackbox";
@@ -55,6 +56,8 @@ const RT_COPY: Record<string, [string, string]> = {
 };
 
 function rt(key: string, params?: Record<string, string | number>) {
+  const flat = api.desk && t("rt_" + key, params);
+  if (flat && flat !== "rt_" + key) return flat;
   const pair = RT_COPY[key];
   if (!pair) return t(key, params);
   const zh = (document.documentElement.lang || "").toLowerCase().startsWith("zh");
@@ -84,18 +87,8 @@ export interface RoundControlsOptions {
   embedded?: boolean;
   can?: (perm: string) => boolean;
   onInstanceUpdated?: () => Promise<void>;
-}
-
-function splitDiskMib(mib: number): [string, "GiB" | "MiB"] {
-  if (!Number.isFinite(mib) || mib <= 0) return ["0", "GiB"];
-  if (mib % 1024 === 0) return [String(mib / 1024), "GiB"];
-  return [String(mib), "MiB"];
-}
-
-function joinDiskMib(raw: string, unit: string): number {
-  const n = Number(raw);
-  if (!Number.isFinite(n) || n <= 0) return 0;
-  return Math.round(n * (unit === "GiB" ? 1024 : 1));
+  onArchives?: (count: number) => void;
+  onHot?: (status?: Hot) => void;
 }
 
 function setSelectValue(sel: HTMLSelectElement, val: string) {
@@ -124,6 +117,28 @@ function formatDuration(ms?: number) {
 }
 
 export function roundControls(
+  path: string,
+  game: string,
+  signal: AbortSignal,
+  opts: RoundControlsOptions = {},
+) {
+  const { standby, recording, archives, storage, replaySettings, hotReload, refresh, update } = roundParts(path, game, signal, opts);
+  const canHot = (opts.can ?? (() => true))("manage_hot_reload");
+  const card = stack(
+    panel(
+      "roundControls",
+      stack(standby, recording),
+      storage,
+      row(el("h4", "", t("archives")), btn("refresh", refresh, "text-btn")),
+      archives,
+      replaySettings,
+    ),
+    el("div", canHot ? "rounds-grid" : "stack", hotReload.panel, blackbox(path, signal)),
+  );
+  return { card, update };
+}
+
+export function roundParts(
   path: string,
   game: string,
   signal: AbortSignal,
@@ -232,10 +247,10 @@ export function roundControls(
     const publish = getCheckbox(cfgPublish);
     const includeChat = getCheckbox(cfgChat);
     const includeStat = getCheckbox(cfgStat);
-    const hz = Math.min(100, Math.max(1, Math.round(Number(cfgHz.value) || 2)));
-    const kf = Math.max(1, Math.round(Number(cfgKf.value) || 180));
+    const hz = whole(cfgHz.value, 2, 1, 100);
+    const kf = whole(cfgKf.value, 180, 1);
     const diskMib = joinDiskMib(cfgDiskVal.value, cfgDiskUnit.value);
-    const rounds = Math.max(0, Math.round(Number(cfgRounds.value) || 0));
+    const rounds = whole(cfgRounds.value, 0);
     cfgHz.value = String(hz);
     cfgKf.value = String(kf);
     cfgRounds.value = String(rounds);
@@ -253,26 +268,16 @@ export function roundControls(
         replay_max_rounds: rounds,
       },
     });
-    try {
-      await api.request(path + "/replay/config", {
-        method: "POST",
-        signal,
-        body: {
-          enabled,
-          publish_after_round_end: publish,
-          include_chat: includeChat,
-          include_statpanel: includeStat,
-          record_hz: hz,
-          keyframe_secs: kf,
-          max_disk_mib: diskMib,
-          max_rounds: rounds,
-          apply_now: true,
-        },
-      });
-    } catch (e) {
-      // Instance may be stopped; persisted config will apply on next start.
-      if (!(e instanceof HttpError) || ![404, 409, 502, 503].includes(e.status)) throw e;
-    }
+    await applyReplay(path, {
+      enabled,
+      publish_after_round_end: publish,
+      include_chat: includeChat,
+      include_statpanel: includeStat,
+      record_hz: hz,
+      keyframe_secs: kf,
+      max_disk_mib: diskMib,
+      max_rounds: rounds,
+    }, signal);
     replayDirty = false;
     await opts.onInstanceUpdated?.();
     toast(rt("replayConfigSaved"));
@@ -320,6 +325,7 @@ export function roundControls(
       const h = await api.request<Hot>(path + "/hot-reload/status", { signal });
       if (signal.aborted) return;
       hotEnabledLive = Boolean(h.enabled);
+      opts.onHot?.(h);
       hotBadge.className = "badge " + (h.enabled ? (h.watch ? "ok" : "amber") : "");
       hotBadge.textContent = h.enabled
         ? t("enabled") + " · " + t("watch") + " " + t(h.watch ? "enabled" : "disabled")
@@ -348,6 +354,7 @@ export function roundControls(
       reloadNowBtn.hidden = reloadClientBtn.hidden = !h.enabled;
     } catch {
       if (signal.aborted) return;
+      opts.onHot?.();
       hotBadge.className = "badge";
       hotBadge.textContent = t("stopped");
       hotMetrics.textContent = "";
@@ -362,7 +369,7 @@ export function roundControls(
     const bootEnabled = getCheckbox(hrBootEnabled);
     const watch = getCheckbox(hrWatch);
     const watchClient = getCheckbox(hrWatchClient);
-    const intervalMs = Math.min(10000, Math.max(250, Math.round(Number(hrInterval.value) || 500)));
+    const intervalMs = hotInterval(hrInterval.value);
     hrInterval.value = String(intervalMs);
     await api.request(path, {
       method: "PUT",
@@ -373,17 +380,7 @@ export function roundControls(
         hot_reload_interval_ms: intervalMs,
       },
     });
-    if (hotEnabledLive) {
-      try {
-        await api.request(path + "/hot-reload/config", {
-          method: "POST",
-          signal,
-          body: { watch, watch_client: watchClient, interval_ms: intervalMs },
-        });
-      } catch (e) {
-        if (!(e instanceof HttpError) || ![404, 409, 502, 503].includes(e.status)) throw e;
-      }
-    }
+    if (hotEnabledLive) await applyHot(path, { watch, watch_client: watchClient, interval_ms: intervalMs }, signal);
     hotDirty = false;
     await opts.onInstanceUpdated?.();
     toast(rt("hotReloadSaved"));
@@ -550,6 +547,7 @@ export function roundControls(
         );
       }));
       if (!merged.length) archives.append(muted(t("none")));
+      opts.onArchives?.(merged.length);
     } catch (e) {
       if (request === listing && !signal.aborted) {
         archives.replaceChildren(muted(e instanceof HttpError && e.status === 404 ?
@@ -602,7 +600,7 @@ export function roundControls(
   }
   async function send(action: string, body?: object) {
     if (busy) return;
-    busy = controls.inert = true;
+    busy = standbyRow.inert = recordRow.inert = true;
     ++version;
     try {
       const result = await api.request<{ message?: string }>(path + "/" + action,
@@ -618,7 +616,7 @@ export function roundControls(
       if (!signal.aborted) toast(message(e), true);
     } finally {
       if (!signal.aborted) await status();
-      busy = controls.inert = false;
+      busy = standbyRow.inert = recordRow.inert = false;
     }
   }
   const toggleRecord = btn("startReplay", () => send(bookmarks.hidden ? "replay/start" : "replay/stop"));
@@ -636,21 +634,10 @@ export function roundControls(
   toggleRecord.hidden = bookmarks.hidden = true;
   replaySettingsBox.hidden = !canManageReplay;
   hotReloadPanel.hidden = !canHot;
-  const controls = stack(
-    row(muted(t("standby")), warm, warmMeta, canOperate && btn("warmNext", () => send("prewarm-next-round"), "primary")),
-    row(muted(t("liveReplay")), recording, stats, toggleRecord, canManageReplay && recoverBtn, bookmarks),
+  const standbyRow = row(
+    muted(t("standby")), warm, warmMeta, canOperate && btn("warmNext", () => send("prewarm-next-round"), "primary"),
   );
-  const card = stack(
-    panel(
-      "roundControls",
-      controls,
-      storageMeter,
-      row(el("h4", "", t("archives")), btn("refresh", list, "text-btn")),
-      archives,
-      replaySettingsBox,
-    ),
-    el("div", canHot ? "rounds-grid" : "stack", hotReloadPanel, blackbox(path, signal)),
-  );
+  const recordRow = row(muted(t("liveReplay")), recording, stats, toggleRecord, canManageReplay && recoverBtn, bookmarks);
   function update(sample?: Telemetry) {
     const raw = sample?.raw_status;
     const obj = typeof raw?.warm_standby === "object" && raw.warm_standby ? raw.warm_standby : undefined;
@@ -678,5 +665,34 @@ export function roundControls(
     if (Date.now() - lastList > 30000) run(list);
     if (Date.now() - hotLastPoll > 5000) run(refreshHot);
   }
-  return { card, update };
+  return {
+    standby: standbyRow,
+    recording: recordRow,
+    archives,
+    storage: storageMeter,
+    replaySettings: replaySettingsBox,
+    hotReload: {
+      panel: hotReloadPanel, state: hotBadge, metrics: hotMetrics, hint: hotHint, errors: hotDiag,
+      buttons: [reloadNowBtn, reloadClientBtn],
+    },
+    refresh: list,
+    update,
+  };
+}
+
+export async function applyReplay(path: string, config: Omit<ReplayConfig, "dir" | "mode">, signal?: AbortSignal) {
+  await applyLive(path + "/replay/config", { ...config, apply_now: true }, signal);
+}
+
+export async function applyHot(path: string, config: { watch: boolean; watch_client?: boolean; interval_ms: number }, signal?: AbortSignal) {
+  await applyLive(path + "/hot-reload/config", config, signal);
+}
+
+async function applyLive(route: string, body: object, signal?: AbortSignal) {
+  try {
+    await api.request(route, { method: "POST", signal, body });
+  } catch (e) {
+    // Instance may be stopped; persisted config will apply on next start.
+    if (!(e instanceof HttpError) || ![404, 409, 502, 503].includes(e.status)) throw e;
+  }
 }

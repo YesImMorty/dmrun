@@ -1,30 +1,9 @@
-import type { Instance, Runtime } from "../types";
+import type { Instance } from "../types";
 import { language, t } from "../i18n";
+import { blockedKey, clock, live, needsReview, nextPull } from "../server-state";
 import { badge, el, mono, muted, row } from "../ui";
 
-export function needsReview(rt: Runtime) {
-  return rt.state === "orphaned" || rt.deployment?.phase === "interrupted" ||
-    rt.deployment?.blocked === "rollback_blocked";
-}
-
-export function live(rt: Runtime, now = Date.now()) {
-  const sample = rt.telemetry;
-  if (
-    needsReview(rt) || !sample || sample.online !== true ||
-    !Number.isSafeInteger(sample.sampled_at_ms) || sample.sampled_at_ms <= 0
-  ) return;
-  const age = now - sample.sampled_at_ms;
-  if (!Number.isSafeInteger(sample.players) || sample.players < 0 || age > 15000 || age < -30000) return;
-  return sample;
-}
-
-function time(ms?: number) {
-  if (!ms || !Number.isFinite(ms)) return "—";
-  const d = new Date(ms);
-  return d.toDateString() === new Date().toDateString()
-    ? d.toLocaleTimeString(language)
-    : d.toLocaleString(language, { dateStyle: "short", timeStyle: "short" });
-}
+const time = (ms?: number) => clock(language, ms);
 
 function revision(label: string, git?: string, sha?: string) {
   const cell = el("span", "revision", muted(t(label)), mono(git?.slice(0, 8) ?? "—"));
@@ -37,11 +16,7 @@ export function drawRelease(root: HTMLElement, instance: Instance) {
   const warning = (tele?.save_warnings ?? 0) > 0;
   const review = needsReview(rt);
   const phase = d?.phase === "waiting" ? "pendingDeploy" : d?.phase;
-  const blocked = warning
-    ? "volatile_saves"
-    : !tele && d?.phase === "waiting" && ["players", "confirming", "handshake"].includes(d.blocked ?? "")
-    ? "probe_missing"
-    : d?.blocked;
+  const blocked = blockedKey(rt, tele);
 
   const title = row(
     el("h3", "", t("release")),
@@ -49,26 +24,16 @@ export function drawRelease(root: HTMLElement, instance: Instance) {
     blocked && el(
       "span",
       warning ? "bad" : "muted",
-      t(
-        blocked === "players"
-          ? "occupied"
-          : /^(busy|changed|expired)$/.test(blocked)
-          ? "drain_deferred"
-          : blocked === "probe_missing"
-          ? "outdated"
-          : blocked,
-      ),
+      t(blocked),
     ),
     tele && badge(t("players") + " · " + tele.players, "ok"),
     tele && warning && badge(t("saveWarnings") + " · " + tele.save_warnings, "bad"),
     tele && Boolean(tele.runtime_errors) && badge(t("errorsSinceBoot") + " · " + tele.runtime_errors, "amber"),
-    !tele && rt.state === "running" && !review && blocked !== "probe_missing" && badge(t("outdated"), "amber"),
+    !tele && rt.state === "running" && !review && blocked !== "outdated" && badge(t("outdated"), "amber"),
     tele && muted(t("sampleAt") + " · " + time(tele.sampled_at_ms)),
   );
 
-  const next = rt.next_pull_at_ms ?? (rt.last_pull_at_ms && instance.auto_pull_interval_mins
-    ? rt.last_pull_at_ms + instance.auto_pull_interval_mins * 60000
-    : undefined);
+  const next = nextPull(instance);
 
   const revItems = [
     revision("currentVer", rt.git_commit, d?.active_sha256),

@@ -5,10 +5,15 @@ import * as ui from "./ui";
 import { imports } from "./views/overview";
 import { consoleView } from "./views/console";
 import { withBrowse } from "./browse";
+import { createWithBrowse, gameLink, removeServer, saveInstance, serverCommands } from "./views/server-actions";
+import { configEditor, configNames, listConfigs, tags } from "./views/settings";
 
 // Use a classic script for the optional workbench so file:// previews and
 // embedded WebViews can load it without module CORS or a second API session.
-const services = { ...ui, addMessages, t, api, buildApiUrl, HttpError, withBridgeToken, buildAtelierImageUrl, imports, withBrowse, consoleView };
+const services = {
+  ...ui, addMessages, t, api, buildApiUrl, HttpError, withBridgeToken, buildAtelierImageUrl, imports, withBrowse, consoleView,
+  createWithBrowse, gameLink, removeServer, saveInstance, serverCommands, configEditor, configNames, listConfigs, tags,
+};
 type ToolView = "developer" | "atelier" | "access";
 type Tools = Record<ToolView, (ctx: Context) => void> & {
   roundControls: typeof import("./views/rounds").roundControls;

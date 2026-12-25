@@ -24,6 +24,18 @@ interface Log {
   line?: string;
 }
 
+export interface ConsoleParts {
+  connection: HTMLElement;
+  filter: HTMLSelectElement;
+  levelFilter: HTMLSelectElement;
+  search: HTMLInputElement;
+  pause: HTMLButtonElement;
+  copyAll: HTMLButtonElement;
+  clear: HTMLButtonElement;
+  metrics: HTMLElement;
+  output: HTMLElement;
+}
+
 function formatUptime(secs: number) {
   const s = Math.max(0, Math.floor(secs));
   const h = Math.floor(s / 3600);
@@ -36,6 +48,7 @@ export async function consoleView(
   path: string,
   root: HTMLElement,
   signal: AbortSignal,
+  place?: (parts: ConsoleParts) => void,
 ) {
   signal.throwIfAborted();
   const filter = select(["all", "stdout", "build", "runtime.log"]),
@@ -172,22 +185,21 @@ export async function consoleView(
   search.oninput = () => schedule(true);
   levelFilter.onchange = () => schedule(true);
 
-  const toolbar = el(
-    "div",
-    "row log-toolbar",
-    row(connection, field("stream", filter), field("levelFilter", levelFilter), search),
-    row(
-      pause,
-      btn("copyLogs", () => copy(logs.map((l) => l.message).join("\n"))),
-      btn("clear", () => {
-        logs.length = 0;
-        sequences.clear();
-        schedule(true);
-      }),
-    ),
-  );
-
-  root.append(metrics, panel("logs", toolbar, output));
+  const copyAll = btn("copyLogs", () => copy(logs.map((l) => l.message).join("\n")));
+  const clear = btn("clear", () => {
+    logs.length = 0;
+    sequences.clear();
+    schedule(true);
+  });
+  if (place) place({ connection, filter, levelFilter, search, pause, copyAll, clear, metrics, output });
+  else {
+    root.append(metrics, panel("logs", el(
+      "div",
+      "row log-toolbar",
+      row(connection, field("stream", filter), field("levelFilter", levelFilter), search),
+      row(pause, copyAll, clear),
+    ), output));
+  }
   update(instance.runtime.telemetry);
 
   let previous: string[] = [], reading = false;
