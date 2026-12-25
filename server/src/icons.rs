@@ -1589,6 +1589,18 @@ pub(crate) fn generated_resource_name(path: &str) -> Option<&str> {
     path.strip_prefix(GENERATED_DIR)?.strip_prefix('/')
 }
 
+/// The digest always covers the file. Icons that only differ in a delay the export omits also need the render key.
+pub(crate) fn rendered_path(png: &[u8], private_delay_key: Option<&[u8; 32]>) -> String {
+    let digest = crate::natives::hash("md5", png).unwrap_or_default();
+    match private_delay_key {
+        Some(key) => {
+            let delays = crate::natives::hash("md5", key).unwrap_or_default();
+            format!("{GENERATED_DIR}/{digest}-delay-{delays}.dmi")
+        }
+        None => format!("{GENERATED_DIR}/icon-{digest}.dmi"),
+    }
+}
+
 /// An `/icon` datum's pixels: still just "that file (state, dir, frame)"
 /// until an operation needs pixels.
 #[derive(Clone)]
@@ -2257,14 +2269,7 @@ impl Vm {
                 self.ext.icons.get_mut(&id).unwrap().rendered = Some(Value::Null);
                 return Value::Null;
             };
-            // Objects with different latent delays can have identical export bytes.
-            let digest = if has_private_delay {
-                crate::natives::hash("md5", &key)
-            } else {
-                crate::natives::hash("md5", &png)
-            }
-            .unwrap_or_default();
-            let path = format!("{GENERATED_DIR}/icon-{digest}.dmi");
+            let path = rendered_path(&png, has_private_delay.then_some(&key));
             if !Path::new(&path).exists() {
                 if self.standby_mode && crate::standby::overlay_active() {
                     if let Some(staged) = crate::standby::overlay_write_path(Path::new(&path)) {

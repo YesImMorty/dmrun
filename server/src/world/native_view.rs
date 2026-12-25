@@ -887,7 +887,28 @@ pub(crate) fn native_flick_icon_slot(
     if resource_kind_for_path(path) != Some(RESOURCE_ICON) && !crate::byond_native::browser_resource::is_png(path) {
         return None;
     }
-    resources.and_then(|r| r.slot(path)).or_else(|| out.generated_icon_slot(root, path))
+    let slot = resources.and_then(|r| r.slot(path)).or_else(|| out.generated_icon_slot(root, path));
+    if slot.is_none() { report_missing_icon(path); }
+    slot
+}
+
+fn report_missing_icon(path: &str) {
+    const REPORTED: usize = 64;
+    const MAX_KEY_LEN: usize = 256;
+    thread_local! {
+        static MISSING: std::cell::RefCell<crate::fast::HashSet<String>> = Default::default();
+    }
+    let mut end = path.len().min(MAX_KEY_LEN);
+    while !path.is_char_boundary(end) {
+        end -= 1;
+    }
+    let key = &path[..end];
+    MISSING.with_borrow_mut(|missing| {
+        if missing.len() < REPORTED && !missing.contains(key) {
+            eprintln!("[byond] native map: no icon resource for {key:?}");
+            missing.insert(key.to_owned());
+        }
+    });
 }
 
 struct LayerEncoder<'a> {
