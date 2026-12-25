@@ -1806,3 +1806,71 @@ fn native_click(vm: &mut Vm, client: ObjId, target: ObjId, (x, y): (i32, i32)) -
     }).to_string());
     vm.get_var(&Value::Ref(client), "clicks").unwrap().as_num().unwrap()
 }
+
+#[test]
+fn client_settings_report_the_mouse_hooks_and_command_the_world_defines() {
+    // DD 516.1689 records for ddcap rooms v1, v2, v4, x1, x3 and an empty-bodied client pair.
+    for (hooks, head) in [
+        ("", "00000101000100000100000000210000"),
+        ("/atom/DblClick()\n    return\n/atom/Click()\n    return", "0101010100010000010000000c210000"),
+        ("/client/DblClick(o,l,c,p)\n    ..()", "00010101000100000100000008210000"),
+        ("/turf/DblClick()\n    return", "00010101000100000100000008210000"),
+        ("/client/Click()\n/client/DblClick()", "0101010100010000010000000c210000"),
+        ("/client/Command(t)\n    ..()", "00000101000100000100000000610000"),
+        ("/client/foo\n/client/foo/Command(t)\n    ..()", "00000101000100000100000000610000"),
+        ("/atom/MouseEntered()\n    ..()\n/atom/MouseWheel()\n    ..()\n/atom/MouseMove()\n    ..()", "00000101000100000100000000210000"),
+        (
+            "/atom/MouseEntered()\n    ..()\n/atom/Click()\n    ..()\n/atom/MouseWheel()\n    ..()\n/atom/MouseDrop()\n    ..()\n\
+             /client/MouseDown()\n    ..()\n/client/MouseUp()\n    ..()\n/client/MouseDrag()\n    ..()\n/client/MouseDrop()\n    ..()\n\
+             /client/Click()\n    ..()",
+            "0100010100010000010000000421e001",
+        ),
+        ("/client/show_popup_menus = 0", "00000101000100000100000000210010"),
+    ] {
+        let (_root, vm) = hook_room(hooks);
+        let settings = crate::byond_native::client_settings(1, 0, vm.native_client_caps());
+        assert_eq!(hex(&settings[..16]), head, "{hooks}");
+    }
+}
+
+#[test]
+fn runtime_show_popup_menus_resends_client_settings() {
+    // DD 516.1689 room c_popup_rt, resource count 0 here
+    let (_root, mut vm) = hook_room("/atom/DblClick()\n    return");
+    let (client, rx) = connect(&mut vm, "popup");
+    let settings = |frames: Vec<(u16, Vec<u8>)>| -> Vec<String> {
+        frames.into_iter().filter(|(t, _)| *t == crate::byond_native::T_CLIENT_SETTINGS).map(|(_, b)| hex(&b[..16])).collect()
+    };
+    assert!(settings(view(&mut vm, client, &rx)).is_empty());
+    vm.set_var(&Value::Ref(client), "show_popup_menus", Value::Num(0.)).unwrap();
+    assert_eq!(settings(view(&mut vm, client, &rx)), ["00010101000100000000000008210010"]);
+    assert!(settings(view(&mut vm, client, &rx)).is_empty());
+    vm.set_var(&Value::Ref(client), "show_popup_menus", Value::Num(1.)).unwrap();
+    assert_eq!(settings(view(&mut vm, client, &rx)), ["00010101000100000000000008210000"]);
+}
+
+#[test]
+fn compiled_show_popup_menus_is_not_resent_after_login() {
+    let (_root, mut vm) = hook_room("/client/show_popup_menus = 0");
+    let (client, rx) = connect(&mut vm, "popup");
+    let frames = view(&mut vm, client, &rx);
+    assert!(!frames.iter().any(|(t, _)| *t == crate::byond_native::T_CLIENT_SETTINGS));
+}
+
+fn hook_room(hooks: &str) -> (tempfile::TempDir, Vm) {
+    let root = tempfile::tempdir().unwrap();
+    let dme = root.path().join("room.dme");
+    std::fs::write(
+        &dme,
+        format!("/client/authenticate = 0\n/world\n    maxx = 5\n    maxy = 5\n    view = 2\n/mob/Login()\n    ..()\n    loc = locate(2,2,1)\n{hooks}\n"),
+    )
+    .unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, root.path().into(), Default::default());
+    vm.boot(&[]).unwrap();
+    (root, vm)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
