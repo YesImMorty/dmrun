@@ -96,7 +96,8 @@ export class ContextMenu {
   private pending = false;
 
   constructor(private readonly map: HTMLElement,
-    private readonly invoke: (id: number, proc: string, holder: number) => void) {}
+    private readonly invoke: (id: number, proc: string, holder: number) => void,
+    private readonly focusOnInvoke = true) {}
 
   get root(): HTMLElement | undefined { return this.panels[0]; }
 
@@ -173,7 +174,11 @@ export class ContextMenu {
     panel.setAttribute('role', 'group');
     panel.style.left = '0px';
     panel.style.top = '0px';
-    panel.addEventListener('keydown', moveFocus);
+    panel.addEventListener('mousedown', (e) => {
+      const target = e.target as { closest?: (selector: string) => Element | null } | null;
+      if (!target?.closest?.('button')) e.preventDefault();
+    });
+    panel.addEventListener('keydown', (e) => this.moveFocus(depth, e as KeyboardEvent));
     if (depth > 0) {
       panel.style.zIndex = String(10000 + depth);
       panel.addEventListener('keydown', (e) => {
@@ -288,7 +293,7 @@ export class ContextMenu {
     btn.append(text, arrow);
 
     btn.addEventListener('mouseenter', () => this.openSub(parent, depth, btn, populate, false));
-    btn.addEventListener('click', () => this.openSub(parent, depth, btn, populate, false));
+    btn.addEventListener('click', (e) => this.openSub(parent, depth, btn, populate, (e as MouseEvent).detail === 0));
     btn.addEventListener('keydown', (e) => {
       if ((e as KeyboardEvent).key === 'ArrowRight') {
         e.preventDefault();
@@ -308,7 +313,7 @@ export class ContextMenu {
     if (verb.pressed) btn.setAttribute('aria-pressed', 'true');
     btn.addEventListener('mouseenter', () => this.closeFrom(depth + 1));
     btn.addEventListener('click', () => {
-      this.close(true);
+      this.close(this.focusOnInvoke);
       this.invoke(itemId, verb.proc, verb.holder);
     });
     panel.append(btn);
@@ -364,14 +369,15 @@ export class ContextMenu {
       }
     }
   }
-}
 
-function moveFocus(event: KeyboardEvent) {
-  const buttons = [...(event.currentTarget as HTMLElement).querySelectorAll('button')];
-  const at = buttons.indexOf(event.target as HTMLButtonElement);
-  const next = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: -1 }[event.key];
-  if (next === undefined || !buttons.length) return;
-  event.preventDefault();
-  event.stopPropagation();
-  buttons.at(next % buttons.length)!.focus();
+  private moveFocus(depth: number, event: KeyboardEvent) {
+    const buttons = [...(event.currentTarget as HTMLElement).querySelectorAll('button')];
+    const at = buttons.indexOf(event.target as HTMLButtonElement);
+    const next = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: -1 }[event.key];
+    if (next === undefined || !buttons.length) return;
+    event.preventDefault();
+    event.stopPropagation();
+    this.closeFrom(depth + 1);
+    buttons.at(next % buttons.length)!.focus();
+  }
 }
