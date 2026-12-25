@@ -362,12 +362,18 @@ fn read_wire_arg(data: &mut &[u8], max_str: usize) -> Option<serde_json::Value> 
     }
 }
 
-/// Zero to sixteen typed arguments to an advertised mob (`2`) or client (`8`) verb.
-fn verb_invocation(data: &[u8]) -> Option<serde_json::Value> {
-    if data.len() < 10 || data[..2] != [2, 0] || !matches!(data[4], 2 | 8) { return None; }
+/// Zero to sixteen typed arguments to an advertised verb of an obj (`1`), mob (`2`),
+/// turf (`3`), area (`4`) or the client (`8`).
+pub(crate) fn verb_invocation(data: &[u8]) -> Option<serde_json::Value> {
+    if data.len() < 10 || data[..2] != [2, 0] || !matches!(data[4], 1..=4 | 8) { return None; }
     let id = u16::from_le_bytes(data[2..4].try_into().ok()?);
     let src_kind = data[4];
     let src = u32::from_le_bytes(data[5..9].try_into().ok()?);
+    let src_ref = match src_kind {
+        8 => serde_json::Value::Null,
+        4 => serde_json::json!({"kind": "area", "id": src}),
+        kind => read_wire_ref(kind, data[5..9].try_into().ok()?)?,
+    };
     let argc = usize::from(data[9]);
     if argc > 16 { return None; }
     let mut rest = &data[10..];
@@ -381,6 +387,7 @@ fn verb_invocation(data: &[u8]) -> Option<serde_json::Value> {
         "id": id,
         "src_kind": src_kind,
         "src": src,
+        "src_ref": src_ref,
         "args": args,
     }))
 }

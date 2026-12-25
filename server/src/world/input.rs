@@ -22,6 +22,12 @@ impl Vm {
                 }
                 Some((Some(id), Value::Ref(id), None))
             }
+            "area" => {
+                let id = ObjId(u32::try_from(spec["id"].as_u64()?).ok()?);
+                let seen = self.obj(id).is_some_and(|o| o.kind == Kind::Area)
+                    && self.clients.get(&client).is_some_and(|c| c.view_contains(id));
+                seen.then_some((Some(id), Value::Ref(id), None))
+            }
             "turf" => {
                 let (_, _, z) = self.coords(mob)?;
                 let x = i32::try_from(spec["x"].as_i64()?).ok()?;
@@ -599,12 +605,16 @@ impl Vm {
                 let src_kind = msg["src_kind"].as_u64().unwrap_or(0);
                 let (verb, target) = {
                     let Some(native) = self.clients.get(&client).and_then(|c| c.native.as_ref()) else { return };
+                    let Some(verb) = id
+                        .checked_sub(super::native_view::FIRST_VERB)
+                        .and_then(|i| native.verbs.get(usize::from(i)))
+                        .cloned()
+                    else {
+                        return;
+                    };
                     let target = match src_kind {
-                        2 => {
-                            let Some(mob_wire) = native.wire_id(mob) else {
-                                return;
-                            };
-                            if msg["src"].as_u64() != Some(u64::from(mob_wire)) || !native.mob_verb_ids.contains(&id) {
+                        2 if native.wire_id(mob).is_some_and(|wire| msg["src"].as_u64() == Some(u64::from(wire))) => {
+                            if !native.mob_verb_ids.contains(&id) {
                                 return;
                             }
                             Value::Ref(mob)
@@ -615,49 +625,45 @@ impl Vm {
                             }
                             Value::Ref(client)
                         }
+                        1..=4 => {
+                            let Some((Some(holder), _, _)) = self.resolve_native_ref(client, mob, &msg["src_ref"]) else { return };
+                            if !super::context_menu::VerbAccess::new(self, client, mob).has_verb(holder, &verb.proc, verb.owner) {
+                                return;
+                            }
+                            Value::Ref(holder)
+                        }
                         _ => return,
-                    };
-                    let Some(verb) = id
-                        .checked_sub(super::native_view::FIRST_VERB)
-                        .and_then(|i| native.verbs.get(usize::from(i)))
-                        .cloned()
-                    else {
-                        return;
                     };
                     (verb, target)
                 };
                 let Some(raw_args) = msg["args"].as_array() else { return };
-                if raw_args.len() != verb.args.len() { return; }
+                let Some(params) = self.verb_parameters(verb.owner, &verb.proc) else { return };
+                if raw_args.len() != verb.args.len() || raw_args.len() != params.len() { return; }
                 let mut args = Vec::with_capacity(raw_args.len());
-                for (raw, &(mask, _)) in raw_args.iter().zip(verb.args.iter()) {
+                for ((raw, &(mask, tail)), param) in raw_args.iter().zip(verb.args.iter()).zip(params) {
+                    let listed = (mask, tail) == (0, [0, 0x40]);
                     let val = match raw["kind"].as_str() {
                         Some("null") => Value::Null,
                         Some("text") => {
-                            if mask & (dm::ast::InputType::TEXT.bits() | dm::ast::InputType::ANYTHING.bits()) == 0 {
+                            if !listed && mask & (dm::ast::InputType::TEXT.bits() | dm::ast::InputType::ANYTHING.bits()) == 0 {
                                 return;
                             }
                             let Some(s) = raw["v"].as_str() else { return };
                             Value::str(s)
                         }
                         Some("num") => {
-                            if mask & (dm::ast::InputType::NUM.bits() | dm::ast::InputType::ANYTHING.bits()) == 0 {
+                            if !listed && mask & (dm::ast::InputType::NUM.bits() | dm::ast::InputType::ANYTHING.bits()) == 0 {
                                 return;
                             }
                             let Some(n) = raw["v"].as_f64() else { return };
                             Value::Num(n as f32)
                         }
-                        Some("ref") => {
-                            if mask & (0x1003 | dm::ast::InputType::ANYTHING.bits()) == 0 {
+                        Some("ref" | "turf") => {
+                            let Some((Some(id), val, _)) = self.resolve_native_ref(client, mob, raw) else { return };
+                            let anything = param.in_list.is_none() && mask & dm::ast::InputType::ANYTHING.bits() != 0;
+                            if !anything && !self.validate_entity_argument(param, client, mob, id) {
                                 return;
                             }
-                            let Some((_, val, _)) = self.resolve_native_ref(client, mob, raw) else { return };
-                            val
-                        }
-                        Some("turf") => {
-                            if mask & (dm::ast::InputType::TURF.bits() | dm::ast::InputType::ANYTHING.bits()) == 0 {
-                                return;
-                            }
-                            let Some((_, val, _)) = self.resolve_native_ref(client, mob, raw) else { return };
                             val
                         }
                         _ => return,

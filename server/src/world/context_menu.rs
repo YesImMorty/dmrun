@@ -255,7 +255,51 @@ impl<'a> Menu<'a> {
     }
 }
 
+/// Which verbs of an atom a mob may call with that atom as src.
+pub(super) struct VerbAccess<'a> {
+    menu: Menu<'a>,
+    sight: f32,
+}
+
+impl<'a> VerbAccess<'a> {
+    pub fn new(vm: &'a Vm, client: ObjId, mob: ObjId) -> Self {
+        let sight = vm.obj(mob).and_then(|m| m.vars.get_sym(sym::SEE_INVISIBLE)).and_then(Value::as_num).unwrap_or(0.0);
+        let menu = Menu { vm, client, mob, world: HashSet::default(), screen: HashSet::default(), ranges: HashMap::default() };
+        Self { menu, sight }
+    }
+
+    pub fn has_verb(&mut self, holder: ObjId, name: &str, declared: NodeIndex) -> bool {
+        self.menu.vm.object_verbs(holder).iter().any(|(n, o)| n == name && *o == declared)
+            && self.allows(holder, name, declared)
+    }
+
+    fn allows(&mut self, holder: ObjId, name: &str, declared: NodeIndex) -> bool {
+        let vm = self.menu.vm;
+        let Some(obj) = vm.obj(holder) else { return false };
+        let ty = if vm.is_subtype(obj.ty, declared) { obj.ty } else { declared };
+        let Some((owner, _)) = vm.find_proc(ty, name) else { return false };
+        let settings = vm.verb_settings(owner, name);
+        !settings.hidden
+            && f32::from(settings.invisibility) <= self.sight
+            && self.menu.allows(settings.source.unwrap_or(Scope::default_for(obj.kind)), holder)
+    }
+}
+
 impl Vm {
+    /// Verbs another atom offers, most derived first. Distance is left out: the client checks it from
+    /// the verb definition, and the server again on the call.
+    pub(super) fn advertised_verbs(&self, holder: ObjId, sight: f32) -> Vec<(String, NodeIndex)> {
+        let Some(kind) = self.obj(holder).map(|o| o.kind).filter(|k| k.is_atom()) else { return Vec::new() };
+        let mut verbs = self.object_verbs(holder);
+        verbs.retain(|(name, owner)| {
+            let settings = self.verb_settings(*owner, name);
+            !settings.hidden
+                && f32::from(settings.invisibility) <= sight
+                && !matches!(settings.source.unwrap_or(Scope::default_for(kind)), Scope::User | Scope::Client)
+        });
+        verbs
+    }
+
     pub(crate) fn popup_menus_enabled(&self, client: ObjId) -> bool {
         self.obj(client).and_then(|c| c.vars.get_sym(sym::SHOW_POPUP_MENUS)).is_none_or(Value::truthy)
     }
@@ -534,7 +578,7 @@ impl Vm {
         out
     }
 
-    fn validate_entity_argument(
+    pub(super) fn validate_entity_argument(
         &self,
         param: &Parameter,
         client: ObjId,
