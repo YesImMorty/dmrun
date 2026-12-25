@@ -74,7 +74,7 @@ import {
   autologin, computerId, connection, enterReplay, focusGameControl, login, mapDisplaySize, nameRefused, nameToken,
   onLocaleChange, onPlayerSettingsChange, pendingRejoin, playerSettings, reconnectGame, rendererPreference, reloadClient,
   replacedElsewhere, resolveLoopbackAutoconnect, revealDockedPanel, saveNameToken, serverRebooting, setGameInputMode,
-  setLocale, showInitialStatusPanel, gameSettingsOpen, setPerformanceSample, setPlayerMetrics, setControlsReader, setSummaryReader, setSkinSidebarWidth, text, trackWorldEntry,
+  renderControls, setLocale, showInitialStatusPanel, gameSettingsOpen, setPerformanceSample, setPlayerMetrics, setControlsReader, setSummaryReader, setSkinSidebarWidth, text, trackWorldEntry,
   whenWorldOpens, type CanvasFallbackReason, type Locale, type PlayerSettings, type RendererPreference,
 } from './shell.js';
 import { $ } from './dom.js';
@@ -1610,6 +1610,7 @@ class Game extends InGameShellController {
       case 'popup_mode':
         this.popupMenusEnabled = m.enabled;
         if (!m.enabled) this.verbMenu.close();
+        renderControls();
         break;
       case 'context_menu':
         this.verbMenu.show(m.request, m.x, m.y, m.items);

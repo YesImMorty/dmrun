@@ -709,6 +709,7 @@ export class NativeShell extends InGameShellController {
             this.host.inspector?.setDeveloperMode(this.developerMode);
             if (!this.developerMode) this.f3Visible = false;
             this.renderStatus();
+            renderControls();
           }
           this.send({ t: 'native_action', action: 'update_settings', payload: patch });
         },
@@ -1233,6 +1234,7 @@ export class NativeShell extends InGameShellController {
       case 'popup_mode':
         this.popupMenusEnabled = msg.enabled;
         if (!msg.enabled) this.verbMenu.close();
+        renderControls();
         return;
       case 'map_cursor':
         void this.mapCursor.set(msg.cursor);
@@ -1874,6 +1876,7 @@ export class NativeShell extends InGameShellController {
       this.host.inspector?.setDeveloperMode(this.developerMode);
       if (!this.developerMode) this.f3Visible = false;
       this.renderStatus();
+      renderControls();
     }
     this.settingsOverlay.applySettingsState(m);
     this.launcher?.applySettingsState(m);
