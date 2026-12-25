@@ -2751,12 +2751,16 @@ export class LauncherApp {
     const artImg = this.doc.createElement('img');
     artImg.id = 'dm-hero-art-img';
     artImg.className = 'dm-hero-stage-img';
-    artImg.src = artUrl;
     artImg.alt = '';
+    const showArt = (url: string): void => {
+      artImg.src = url;
+      this.root.style.setProperty('--hero-art', `url(${JSON.stringify(artImg.src)})`);
+    };
+    showArt(artUrl);
     artImg.addEventListener('error', () => {
       if (artImg.dataset.fallbackApplied === 'true') return;
       artImg.dataset.fallbackApplied = 'true';
-      artImg.src = defaultArt;
+      showArt(defaultArt);
     });
     const scrim = this.doc.createElement('div');
     scrim.className = 'dm-hero-stage-scrim';
