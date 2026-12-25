@@ -2,7 +2,7 @@ import { studioPath } from "./paths.ts";
 import { api, HttpError, withBridgeToken } from "./api";
 import type { Info, Instance } from "./types";
 import { type AtelierTool, type Context, presets, type View } from "./context";
-import { LOCALE_NAMES, LOCALES, language, normalizeLanguage, setLanguage, t, type Locale } from "./i18n";
+import { browserLanguage, LOCALE_NAMES, LOCALES, language, matchLanguage, setLanguage, t, type Locale } from "./i18n";
 import {
   action,
   badge,
@@ -65,8 +65,7 @@ const parseView = (r?: string | null): View | undefined => {
     : undefined;
 };
 type ThemeMode = "system" | "light" | "dark";
-const parseLang = (r?: string | null): Locale | undefined =>
-  r && /^(?:zh|en|ja|jp|ko|kr|ru|es)/i.test(r.trim()) ? normalizeLanguage(r) : undefined;
+const parseLang = matchLanguage;
 const parseTheme = (r?: string | null): ThemeMode | undefined =>
   r === "light" || r === "dark" || r === "system" ? r : undefined;
 const personaView = parseView(q.get("persona"));
@@ -86,7 +85,7 @@ if (q.has("token") || q.has("dmrun_tok") || q.has("instance")) {
     location.replace(url.href);
   }
 }
-setLanguage(parseLang(q.get("lang")) ?? parseLang(preference("lang")) ?? "zh-Hans");
+setLanguage(parseLang(q.get("lang")) ?? parseLang(preference("lang")) ?? browserLanguage() ?? "zh-Hans");
 let themeMode: ThemeMode = parseTheme(q.get("theme")) ?? parseTheme(preference("theme")) ?? "dark";
 const mqLight = typeof matchMedia === "function" ? matchMedia("(prefers-color-scheme: light)") : null;
 const applyTheme = () => {

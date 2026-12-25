@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { gzipSync } from "node:zlib";
-import { DICT, setLanguage, t } from "../src/i18n.ts";
+import { browserLanguage, DICT, matchLanguage, normalizeLanguage, setLanguage, t } from "../src/i18n.ts";
 import { api, buildApiUrl, buildAtelierImageUrl, buildSseUrl, HttpError, withBridgeToken } from "../src/api.ts";
 import {
   bresenhamLine,
@@ -29,6 +29,21 @@ test("Chinese and English have identical non-empty keys and interpolation parame
   assert.equal(t("backup", { path: "config.txt.bak" }), "Backup written to config.txt.bak");
   setLanguage("zh");
   assert.equal(t("overview"), "生态总览");
+});
+test("browser language picks the first supported locale and leaves unknown ones to the caller", () => {
+  assert.equal(browserLanguage({ languages: ["de-DE", "ru-RU", "en-US"], language: "de-DE" }), "ru");
+  assert.equal(browserLanguage({ languages: [], language: "en-GB" }), "en");
+  assert.equal(browserLanguage({ languages: ["zh-TW"] }), "zh-Hant");
+  assert.equal(browserLanguage({ languages: ["de", "fr"], language: "de" }), undefined);
+  assert.equal(browserLanguage({}), undefined);
+  for (const tag of ["est", "kok-IN", "jav", "zha", "kri", "rup"]) {
+    assert.equal(browserLanguage({ languages: [tag, "en-US"] }), "en", tag);
+    assert.equal(matchLanguage(tag), undefined, tag);
+    assert.equal(normalizeLanguage(tag, "en"), "en", tag);
+  }
+  assert.equal(matchLanguage(/** @type {any} */ (42)), undefined);
+  assert.equal(matchLanguage(/** @type {any} */ ({})), undefined);
+  assert.equal(matchLanguage(null), undefined);
 });
 test("four-connected fill observes boundaries, alpha and same-color no-op", () => {
   const pixels = new Uint8ClampedArray(3 * 3 * 4);

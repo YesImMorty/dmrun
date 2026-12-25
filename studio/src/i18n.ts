@@ -7,13 +7,32 @@ export const LOCALE_NAMES: Record<Locale, string> = {
   ja: "日本語", ko: "한국어", ru: "Русский", es: "Español",
 };
 export function normalizeLanguage(raw?: string | null, fb: Locale = "zh-Hans"): Locale {
-  const n = (raw ?? "").trim().toLowerCase().replace(/_/g, "-");
-  if (/^zh-(?:hant|tw|hk|mo)/.test(n)) return "zh-Hant";
-  if (/^zh/.test(n)) return "zh-Hans";
-  for (const [re, c] of [[/^en/, "en"], [/^(?:ja|jp)/, "ja"], [/^(?:ko|kr)/, "ko"], [/^ru/, "ru"], [/^es/, "es"]] as const) {
+  const n = (typeof raw === "string" ? raw : "").trim().toLowerCase().replace(/_/g, "-");
+  if (/^zh-(?:hant|tw|hk|mo)(?:$|-)/.test(n)) return "zh-Hant";
+  if (/^zh(?:$|-)/.test(n)) return "zh-Hans";
+  for (const [re, c] of [
+    [/^en(?:$|-)/, "en"],
+    [/^(?:ja|jp)(?:$|-)/, "ja"],
+    [/^(?:ko|kr)(?:$|-)/, "ko"],
+    [/^ru(?:$|-)/, "ru"],
+    [/^es(?:$|-)/, "es"],
+  ] as const) {
     if (re.test(n)) return c;
   }
   return fb;
+}
+export function matchLanguage(raw?: string | null): Locale | undefined {
+  return typeof raw === "string" && /^(?:zh|en|ja|jp|ko|kr|ru|es)(?:$|[-_])/i.test(raw.trim())
+    ? normalizeLanguage(raw)
+    : undefined;
+}
+export function browserLanguage(nav: { languages?: readonly string[]; language?: string } | undefined =
+  typeof navigator === "undefined" ? undefined : navigator): Locale | undefined {
+  for (const raw of [...(nav?.languages ?? []), nav?.language]) {
+    const match = matchLanguage(raw);
+    if (match) return match;
+  }
+  return undefined;
 }
 // Each row contains key, simplified Chinese, English, traditional Chinese,
 // Japanese, Korean, Russian and Spanish. Omitted translations inherit English
