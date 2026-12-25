@@ -23,6 +23,7 @@ export interface RenderOptions {
   filter: LayerFilterState;
   grid: boolean;
   lightTheme?: boolean;
+  neutral?: boolean;
   multiZPreview?: boolean;
   selection?: { x: number; y: number; width: number; height: number } | null;
   hover?: HoverHighlight | null;
@@ -1117,7 +1118,9 @@ export class WebGLMapRenderer {
     const { camera } = opts;
 
     gl.viewport(0, 0, backingW, backingH);
-    if (opts.lightTheme) {
+    if (opts.neutral) {
+      gl.clearColor(0.063, 0.063, 0.063, 1);
+    } else if (opts.lightTheme) {
       gl.clearColor(0.84, 0.88, 0.93, 1);
     } else {
       gl.clearColor(0.03, 0.06, 0.11, 1);
@@ -1219,7 +1222,7 @@ export class WebGLMapRenderer {
 
     ctx.save();
     ctx.imageSmoothingEnabled = tilePx < 12;
-    ctx.fillStyle = opts.lightTheme ? "#d6e0ed" : "#08101c";
+    ctx.fillStyle = opts.neutral ? "#101010" : opts.lightTheme ? "#d6e0ed" : "#08101c";
     ctx.fillRect(0, 0, backingW, backingH);
 
     const drawSolid = (
@@ -1307,6 +1310,13 @@ export class WebGLMapRenderer {
       sink.solid(x, y, t, bh, 0, 0, color);
       sink.solid(x, y, t, bh, bw - t, 0, color);
     };
+    const strokeCorners = (x: number, y: number, t: number, color: RGBA) => {
+      const reach = Math.min(12, 8 * pxInIcon + t);
+      for (const [cx, cy] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+        sink.solid(x, y, reach, t, cx * (32 - reach), cy * (32 - t), color);
+        sink.solid(x, y, t, reach, cx * (32 - t), cy * (32 - reach), color);
+      }
+    };
 
     const strokeDashedBox = (
       x: number,
@@ -1357,7 +1367,9 @@ export class WebGLMapRenderer {
 
     // 2. Grid lines & map border
     if (opts.grid && camera.zoom >= 8 && minX <= maxX && minY <= maxY) {
-      const gridCol: RGBA = opts.lightTheme
+      const gridCol: RGBA = opts.neutral
+        ? [0, 0, 0, 0.34]
+        : opts.lightTheme
         ? [0.12, 0.18, 0.28, 0.18]
         : [0.62, 0.90, 1.0, 0.16];
       const lineW = backingPxInIcon;
@@ -1371,7 +1383,7 @@ export class WebGLMapRenderer {
       }
     }
     if (source.width > 0 && source.height > 0) {
-      strokeBox(1, 1, source.width, source.height, Math.max(1.5 * pxInIcon, 1), [0.36, 0.74, 0.94, 0.56]);
+      strokeBox(1, 1, source.width, source.height, Math.max(1.5 * pxInIcon, 1), opts.neutral ? [0.45, 0.45, 0.45, 1] : [0.36, 0.74, 0.94, 0.56]);
     }
 
     // 3. Diff tile highlights (teal)
@@ -1381,6 +1393,10 @@ export class WebGLMapRenderer {
         const x = (idx % source.width) + 1;
         const y = Math.floor(idx / source.width) + 1;
         if (x < minX || x > maxX || y < minY || y > maxY) continue;
+        if (opts.neutral) {
+          strokeBox(x, y, 1, 1, t, [0.94, 0.70, 0.29, 0.95]);
+          continue;
+        }
         sink.solid(x, y, 32, 32, 0, 0, [0.14, 0.88, 0.78, 0.26]);
         strokeBox(x, y, 1, 1, t, [0.32, 0.98, 0.88, 0.88]);
       }
@@ -1393,6 +1409,10 @@ export class WebGLMapRenderer {
         const x = (idx % source.width) + 1;
         const y = Math.floor(idx / source.width) + 1;
         if (x < minX || x > maxX || y < minY || y > maxY) continue;
+        if (opts.neutral) {
+          strokeBox(x, y, 1, 1, t, [1.0, 0.45, 0.92, 1]);
+          continue;
+        }
         sink.solid(x, y, 32, 32, 0, 0, [0.96, 0.28, 0.86, 0.28]);
         strokeBox(x, y, 1, 1, t, [1.0, 0.84, 0.24, 0.96]);
       }
@@ -1447,7 +1467,12 @@ export class WebGLMapRenderer {
     }
 
     // 8. Selection rectangle marquee
-    if (opts.selection && opts.selection.width > 0 && opts.selection.height > 0) {
+    if (opts.neutral && opts.selection && opts.selection.width > 0 && opts.selection.height > 0) {
+      const sel = opts.selection;
+      if (sel.width * sel.height > 1) sink.solid(sel.x, sel.y, sel.width * 32, sel.height * 32, 0, 0, [0.25, 0.51, 1, 0.12]);
+      strokeBox(sel.x, sel.y, sel.width, sel.height, 4 * pxInIcon, [0.04, 0.10, 0.22, 1]);
+      strokeBox(sel.x, sel.y, sel.width, sel.height, 3 * pxInIcon, [0.25, 0.51, 1, 1]);
+    } else if (opts.selection && opts.selection.width > 0 && opts.selection.height > 0) {
       const sel = opts.selection;
       sink.solid(sel.x, sel.y, sel.width * 32, sel.height * 32, 0, 0, [0.34, 0.80, 1.0, 0.14]);
       const outerT = Math.max(3 * pxInIcon, 2.5);
@@ -1461,15 +1486,20 @@ export class WebGLMapRenderer {
       const h = opts.hover;
       if (h.x >= minX && h.x <= maxX && h.y >= minY && h.y <= maxY) {
         const col = hoverBorderRgba(h.color);
-        const outerT = Math.max(3 * pxInIcon, 2.5);
-        const innerT = Math.max(1.5 * pxInIcon, 1.5);
-        strokeBox(h.x, h.y, 1, 1, outerT, [0.03, 0.08, 0.14, 0.85]);
-        strokeBox(h.x, h.y, 1, 1, innerT, col);
-        const tick = Math.max(4 * pxInIcon, 4);
-        sink.solid(h.x, h.y, tick, tick, -tick * 0.25, -tick * 0.25, col);
-        sink.solid(h.x, h.y, tick, tick, 32 - tick * 0.75, -tick * 0.25, col);
-        sink.solid(h.x, h.y, tick, tick, -tick * 0.25, 32 - tick * 0.75, col);
-        sink.solid(h.x, h.y, tick, tick, 32 - tick * 0.75, 32 - tick * 0.75, col);
+        if (opts.neutral) {
+          strokeCorners(h.x, h.y, 4 * pxInIcon, [0, 0, 0, 0.8]);
+          strokeCorners(h.x, h.y, 2 * pxInIcon, h.color === "pick" || h.color === "delete" ? col : [1, 1, 1, 1]);
+        } else {
+          const outerT = Math.max(3 * pxInIcon, 2.5);
+          const innerT = Math.max(1.5 * pxInIcon, 1.5);
+          strokeBox(h.x, h.y, 1, 1, outerT, [0.03, 0.08, 0.14, 0.85]);
+          strokeBox(h.x, h.y, 1, 1, innerT, col);
+          const tick = Math.max(4 * pxInIcon, 4);
+          sink.solid(h.x, h.y, tick, tick, -tick * 0.25, -tick * 0.25, col);
+          sink.solid(h.x, h.y, tick, tick, 32 - tick * 0.75, -tick * 0.25, col);
+          sink.solid(h.x, h.y, tick, tick, -tick * 0.25, 32 - tick * 0.75, col);
+          sink.solid(h.x, h.y, tick, tick, 32 - tick * 0.75, 32 - tick * 0.75, col);
+        }
       }
     }
 
@@ -1629,6 +1659,7 @@ export class WebGLMapRenderer {
     camera: MapCamera,
     viewportW: number,
     viewportH: number,
+    neutral = false,
   ): void {
     if (this.disposed || source.width <= 0 || source.height <= 0) return;
     const ctx = target.getContext("2d");
@@ -1690,7 +1721,7 @@ export class WebGLMapRenderer {
     }
 
     ctx.save();
-    ctx.fillStyle = "#050b14";
+    ctx.fillStyle = neutral ? "#0e0e0e" : "#050b14";
     ctx.fillRect(0, 0, tw, th);
 
     const scale = Math.min(tw / source.width, th / source.height);
@@ -1715,7 +1746,7 @@ export class WebGLMapRenderer {
     }
 
     // Subtle map boundary frame
-    ctx.strokeStyle = "rgba(110, 199, 232, 0.35)";
+    ctx.strokeStyle = neutral ? "transparent" : "rgba(110, 199, 232, 0.35)";
     ctx.lineWidth = 1;
     ctx.strokeRect(ox + 0.5, oy + 0.5, mapW - 1, mapH - 1);
 
@@ -1736,9 +1767,9 @@ export class WebGLMapRenderer {
     const rw = visTilesW * scale;
     const rh = visTilesH * scale;
 
-    ctx.fillStyle = "rgba(92, 242, 255, 0.14)";
+    ctx.fillStyle = neutral ? "transparent" : "rgba(92, 242, 255, 0.14)";
     ctx.fillRect(rx, ry, rw, rh);
-    ctx.strokeStyle = "#5cf2ff";
+    ctx.strokeStyle = neutral ? "#5c94ff" : "#5cf2ff";
     ctx.lineWidth = 1.5;
     ctx.strokeRect(rx, ry, rw, rh);
 
