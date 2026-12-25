@@ -22,6 +22,13 @@ impl Vm {
                 }
                 Some((Some(id), Value::Ref(id), None))
             }
+            "area" => {
+                let id = ObjId(u32::try_from(spec["id"].as_u64()?).ok()?);
+                let seen = self.obj(id).is_some_and(|o| o.kind == Kind::Area)
+                    && self.clients.get(&client).is_some_and(|c| c.view_contains(id))
+                    && self.visible_to(mob, id);
+                seen.then_some((Some(id), Value::Ref(id), None))
+            }
             "turf" => {
                 let (_, _, z) = self.coords(mob)?;
                 let x = i32::try_from(spec["x"].as_i64()?).ok()?;
@@ -595,28 +602,19 @@ impl Vm {
                 return;
             }
             Some("native_verb") => {
+                use dm::ast::{InputType, SettingMode};
+                use super::context_menu::Scope;
+                const TEXT_MASK: u32 = InputType::TEXT.bits()
+                    | InputType::MESSAGE.bits()
+                    | InputType::COMMAND_TEXT.bits()
+                    | InputType::PASSWORD.bits()
+                    | InputType::COLOR.bits()
+                    | InputType::KEY.bits()
+                    | InputType::ANYTHING.bits();
                 let Some(id) = msg["id"].as_u64().and_then(|v| u16::try_from(v).ok()) else { return };
                 let src_kind = msg["src_kind"].as_u64().unwrap_or(0);
-                let (verb, target) = {
+                let (verb, holder, is_atom_target) = {
                     let Some(native) = self.clients.get(&client).and_then(|c| c.native.as_ref()) else { return };
-                    let target = match src_kind {
-                        2 => {
-                            let Some(mob_wire) = native.wire_id(mob) else {
-                                return;
-                            };
-                            if msg["src"].as_u64() != Some(u64::from(mob_wire)) || !native.mob_verb_ids.contains(&id) {
-                                return;
-                            }
-                            Value::Ref(mob)
-                        }
-                        8 => {
-                            if !native.client_verb_ids.contains(&id) {
-                                return;
-                            }
-                            Value::Ref(client)
-                        }
-                        _ => return,
-                    };
                     let Some(verb) = id
                         .checked_sub(super::native_view::FIRST_VERB)
                         .and_then(|i| native.verbs.get(usize::from(i)))
@@ -624,45 +622,159 @@ impl Vm {
                     else {
                         return;
                     };
-                    (verb, target)
-                };
-                let Some(raw_args) = msg["args"].as_array() else { return };
-                if raw_args.len() != verb.args.len() { return; }
-                let mut args = Vec::with_capacity(raw_args.len());
-                for (raw, &(mask, _)) in raw_args.iter().zip(verb.args.iter()) {
-                    let val = match raw["kind"].as_str() {
-                        Some("null") => Value::Null,
-                        Some("text") => {
-                            if mask & (dm::ast::InputType::TEXT.bits() | dm::ast::InputType::ANYTHING.bits()) == 0 {
+                    match src_kind {
+                        2 if native.wire_id(mob).is_some_and(|wire| msg["src"].as_u64() == Some(u64::from(wire))) => {
+                            if !native.mob_verb_ids.contains(&id) {
                                 return;
+                            }
+                            (verb, mob, false)
+                        }
+                        8 => {
+                            if !native.client_verb_ids.contains(&id) {
+                                return;
+                            }
+                            (verb, client, false)
+                        }
+                        1..=4 => {
+                            let Some((Some(holder), _, _)) = self.resolve_native_ref(client, mob, &msg["src_ref"]) else { return };
+                            if !super::context_menu::VerbAccess::new(self, client, mob).has_verb(holder, &verb.proc, verb.owner) {
+                                return;
+                            }
+                            (verb, holder, true)
+                        }
+                        _ => return,
+                    }
+                };
+                let Some(exec_owner) = self.resolve_verb_owner(holder, &verb.proc, verb.owner) else { return };
+                let Some(raw_args) = msg["args"].as_array() else { return };
+                let Some(params) = self.verb_parameters(exec_owner, &verb.proc) else { return };
+                if raw_args.len() != verb.args.len() || raw_args.len() != params.len() { return; }
+                let mut args = Vec::with_capacity(raw_args.len());
+                let mut check_in_list = false;
+                for ((raw, &(mask, _)), param) in raw_args.iter().zip(verb.args.iter()).zip(params) {
+                    let scope = param.in_list.as_deref().map(|e| Scope::parse(e, SettingMode::In));
+                    let expr_list = scope == Some(Scope::Unsupported);
+                    let val = match raw["kind"].as_str() {
+                        Some("null") => {
+                            if !accepts_null(param) && mask & InputType::ANYTHING.bits() == 0 {
+                                return;
+                            }
+                            if param.in_list.is_some() && !accepts_null(param) {
+                                if !expr_list {
+                                    return;
+                                }
+                                check_in_list = true;
+                            }
+                            Value::Null
+                        }
+                        Some("text") => {
+                            if !param.var_type.type_path.is_empty() {
+                                return;
+                            }
+                            match scope {
+                                None => {
+                                    if mask & TEXT_MASK == 0 {
+                                        return;
+                                    }
+                                }
+                                Some(Scope::Unsupported) => {
+                                    if param.input_type.is_some_and(|t| t.bits() & TEXT_MASK == 0) {
+                                        return;
+                                    }
+                                    check_in_list = true;
+                                }
+                                Some(_) => return,
                             }
                             let Some(s) = raw["v"].as_str() else { return };
                             Value::str(s)
                         }
                         Some("num") => {
-                            if mask & (dm::ast::InputType::NUM.bits() | dm::ast::InputType::ANYTHING.bits()) == 0 {
+                            if !param.var_type.type_path.is_empty() {
                                 return;
                             }
-                            let Some(n) = raw["v"].as_f64() else { return };
-                            Value::Num(n as f32)
+                            match scope {
+                                None => {
+                                    if mask & (InputType::NUM.bits() | InputType::ANYTHING.bits()) == 0 {
+                                        return;
+                                    }
+                                }
+                                Some(Scope::Unsupported) => {
+                                    if param.input_type.is_some_and(|t| !t.intersects(InputType::NUM | InputType::ANYTHING)) {
+                                        return;
+                                    }
+                                    check_in_list = true;
+                                }
+                                Some(_) => return,
+                            }
+                            let Some(n) = raw["v"].as_f64().filter(|n| n.is_finite()) else { return };
+                            let n = n as f32;
+                            if !n.is_finite() {
+                                return;
+                            }
+                            Value::Num(n)
                         }
-                        Some("ref") => {
-                            if mask & (0x1003 | dm::ast::InputType::ANYTHING.bits()) == 0 {
-                                return;
+                        Some("ref" | "turf") => {
+                            let Some((Some(id), val, _)) = self.resolve_native_ref(client, mob, raw) else { return };
+                            match scope {
+                                None if mask & InputType::ANYTHING.bits() != 0 => {
+                                    if !self.argument_type_matches(param, id) {
+                                        return;
+                                    }
+                                }
+                                Some(Scope::Unsupported) => {
+                                    if !self.argument_type_matches(param, id) {
+                                        return;
+                                    }
+                                    check_in_list = true;
+                                }
+                                _ => {
+                                    if !self.validate_entity_argument(param, client, mob, id) {
+                                        return;
+                                    }
+                                }
                             }
-                            let Some((_, val, _)) = self.resolve_native_ref(client, mob, raw) else { return };
-                            val
-                        }
-                        Some("turf") => {
-                            if mask & (dm::ast::InputType::TURF.bits() | dm::ast::InputType::ANYTHING.bits()) == 0 {
-                                return;
-                            }
-                            let Some((_, val, _)) = self.resolve_native_ref(client, mob, raw) else { return };
                             val
                         }
                         _ => return,
                     };
                     args.push((None, val));
+                }
+                if check_in_list {
+                    let proc_name = verb.proc;
+                    let verb_owner = verb.owner;
+                    self.top_level(move |vm| {
+                        let _roots = crate::gc::TemporaryRoots::new(vm);
+                        for (_, v) in &args {
+                            vm.gc_push_root(v.clone());
+                        }
+                        if !vm.validate_native_verb_in_lists(client, mob, holder, exec_owner, verb_owner, &proc_name, is_atom_target, &args)? {
+                            return Ok(Value::Null);
+                        }
+                        if crate::replay_visual::capturing_inputs() {
+                            let first_arg = args.first().and_then(|(_, v)| match v {
+                                Value::Text(t) => Some(t.flat().to_string()),
+                                _ => None,
+                            });
+                            crate::replay_visual::record_input_verb(
+                                vm.replay_tick_ms(),
+                                mob.0,
+                                &proc_name,
+                                first_arg.as_deref(),
+                                None,
+                            );
+                        }
+                        let target = Value::Ref(holder);
+                        let target_ty = vm.obj(holder).map(|o| o.ty);
+                        if let Some((ty, idx)) = target_ty
+                            .filter(|&t| !vm.is_subtype(t, exec_owner))
+                            .and_then(|_| vm.find_proc(exec_owner, &proc_name))
+                        {
+                            vm.invoke(ty, idx, &proc_name, target, usr, args)
+                        } else {
+                            vm.call_proc(target, &proc_name, args, usr)
+                        }
+                    });
+                    return;
                 }
                 if crate::replay_visual::capturing_inputs() {
                     let first_arg = args.first().and_then(|(_, v)| match v {
@@ -677,7 +789,7 @@ impl Vm {
                         None,
                     );
                 }
-                (target, Some(verb.owner), verb.proc, args)
+                (Value::Ref(holder), Some(exec_owner), verb.proc, args)
             }
             Some(kind @ ("cmd" | "command")) => 'arm: {
                 track_early_view = true;

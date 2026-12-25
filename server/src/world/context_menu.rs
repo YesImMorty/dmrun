@@ -64,7 +64,7 @@ impl Scope {
         }
     }
 
-    fn default_for(kind: Kind) -> Self {
+    pub(super) fn default_for(kind: Kind) -> Self {
         match kind {
             Kind::Client => Self::Client,
             Kind::Mob => Self::User,
@@ -255,7 +255,57 @@ impl<'a> Menu<'a> {
     }
 }
 
+/// Which verbs of an atom a mob may call with that atom as src.
+pub(super) struct VerbAccess<'a> {
+    menu: Menu<'a>,
+    sight: f32,
+}
+
+impl<'a> VerbAccess<'a> {
+    pub fn new(vm: &'a Vm, client: ObjId, mob: ObjId) -> Self {
+        let sight = vm.obj(mob).and_then(|m| m.vars.get_sym(sym::SEE_INVISIBLE)).and_then(Value::as_num).unwrap_or(0.0);
+        let menu = Menu { vm, client, mob, world: HashSet::default(), screen: HashSet::default(), ranges: HashMap::default() };
+        Self { menu, sight }
+    }
+
+    pub fn has_verb(&mut self, holder: ObjId, name: &str, declared: NodeIndex) -> bool {
+        self.menu.vm.object_verbs(holder).iter().any(|(n, o)| {
+            n == name && self.menu.vm.resolve_verb_owner(holder, n, *o) == Some(declared)
+        }) && self.allows(holder, name, declared)
+    }
+
+    fn allows(&mut self, holder: ObjId, name: &str, declared: NodeIndex) -> bool {
+        let vm = self.menu.vm;
+        let Some(obj) = vm.obj(holder) else { return false };
+        let Some(owner) = vm.resolve_verb_owner(holder, name, declared) else { return false };
+        let settings = vm.verb_settings(owner, name);
+        !settings.hidden
+            && f32::from(settings.invisibility) <= self.sight
+            && self.menu.allows(settings.source.unwrap_or(Scope::default_for(obj.kind)), holder)
+    }
+}
+
 impl Vm {
+    pub(super) fn resolve_verb_owner(&self, holder: ObjId, name: &str, declared: NodeIndex) -> Option<NodeIndex> {
+        let obj = self.obj(holder)?;
+        let ty = if self.is_subtype(obj.ty, declared) { obj.ty } else { declared };
+        self.find_proc(ty, name).map(|(owner, _)| owner)
+    }
+
+    /// Verbs another atom offers, most derived first. Distance is left out: the client checks it from
+    /// the verb definition, and the server again on the call.
+    pub(super) fn advertised_verbs(&self, holder: ObjId, sight: f32) -> Vec<(String, NodeIndex)> {
+        let Some(kind) = self.obj(holder).map(|o| o.kind).filter(|k| k.is_atom()) else { return Vec::new() };
+        self.object_verbs(holder).into_iter().filter_map(|(name, declared)| {
+            let owner = self.resolve_verb_owner(holder, &name, declared)?;
+            let settings = self.verb_settings(owner, &name);
+            (!settings.hidden
+                && f32::from(settings.invisibility) <= sight
+                && !matches!(settings.source.unwrap_or(Scope::default_for(kind)), Scope::User | Scope::Client))
+                .then_some((name, owner))
+        }).collect()
+    }
+
     pub(crate) fn popup_menus_enabled(&self, client: ObjId) -> bool {
         self.obj(client).and_then(|c| c.vars.get_sym(sym::SHOW_POPUP_MENUS)).is_none_or(Value::truthy)
     }
@@ -401,7 +451,7 @@ impl Vm {
         Some(&self.active_proc_at(ty, index, name)?.parameters)
     }
 
-    fn argument_type_matches(&self, param: &Parameter, id: ObjId) -> bool {
+    pub(super) fn argument_type_matches(&self, param: &Parameter, id: ObjId) -> bool {
         let Some(obj) = self.obj(id) else { return false };
         let ty = obj.ty;
         let path = &param.var_type.type_path;
@@ -534,7 +584,7 @@ impl Vm {
         out
     }
 
-    fn validate_entity_argument(
+    pub(super) fn validate_entity_argument(
         &self,
         param: &Parameter,
         client: ObjId,
@@ -573,6 +623,64 @@ impl Vm {
             }
             Scope::Unsupported => false,
         }
+    }
+
+    pub(super) fn validate_native_verb_in_lists(
+        &mut self,
+        client: ObjId,
+        mob: ObjId,
+        holder: ObjId,
+        exec_owner: NodeIndex,
+        verb_owner: NodeIndex,
+        name: &str,
+        is_atom_target: bool,
+        args: &[(Option<String>, Value)],
+    ) -> RtResult<bool> {
+        let Some(params) = self.verb_parameters(exec_owner, name) else { return Ok(false) };
+        if params.len() != args.len() {
+            return Ok(false);
+        }
+        let mut frame = Frame::new(Value::Ref(holder), Value::Ref(mob));
+        for (param, (_, val)) in params.iter().zip(args.iter()) {
+            let expr = param
+                .in_list
+                .as_deref()
+                .filter(|e| Scope::parse(e, SettingMode::In) == Scope::Unsupported);
+            if let Some(expr) = expr {
+                let skip_null = matches!(val, Value::Null) && accepts_null(param);
+                if !skip_null {
+                    let Value::List(list) = self.eval(&mut frame, expr)? else {
+                        return Ok(false);
+                    };
+                    let items = self.list_items_vec(&list);
+                    let matched = match val {
+                        Value::Null => items.iter().any(|opt| matches!(opt, Value::Null)),
+                        Value::Text(s) => {
+                            let want = s.flat();
+                            items.iter().any(|opt| matches!(opt, Value::Text(t) if t.flat().as_ref() == want.as_ref()))
+                        }
+                        Value::Num(n) => items.iter().any(|opt| matches!(opt, Value::Num(x) if *x == *n)),
+                        Value::Ref(id) => items.iter().any(|opt| opt.as_ref() == Some(*id)),
+                        _ => false,
+                    };
+                    if !matched {
+                        return Ok(false);
+                    }
+                }
+            }
+            frame.insert_local(self.intern(&param.name), val.clone());
+        }
+        if self.client_mob(client) != Some(mob) {
+            return Ok(false);
+        }
+        let still_allowed = if is_atom_target {
+            VerbAccess::new(self, client, mob).has_verb(holder, name, verb_owner)
+        } else {
+            self.object_verbs(holder)
+                .iter()
+                .any(|(n, o)| n == name && self.resolve_verb_owner(holder, n, *o) == Some(exec_owner))
+        };
+        Ok(still_allowed)
     }
 
     fn collect_param_options(
