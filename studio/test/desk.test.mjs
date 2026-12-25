@@ -15,6 +15,8 @@ test("the flat style is off unless it is asked for", async () => {
   const [html, main, css] = await Promise.all([file("../dist/index.html"), file("../src/main.ts"), file("../dist/desk.css")]);
   assert.doesNotMatch(html, /desk\.(?:js|css)|data-style/);
   assert.match(main, /if \(!embedded && \(q\.get\("style"\) \|\| preference\("style"\)\) === "flat"\) await setFlat\(true\)/);
+  // The connect dialog must not need another file, an older server may not have it
+  assert.equal(main.match(/loadDesk\(\)/g).length, 1);
   const plain = css.replace(/\/\*[\s\S]*?\*\//g, "").replace(/@container[^{]*\{/g, "").replace(/"[^"]*"/g, '""');
   const selectors = [...plain.matchAll(/([^{}]+)\{[^{}]*\}/g)].map((match) => match[1].trim()).filter(Boolean);
   assert.ok(selectors.length > 200);

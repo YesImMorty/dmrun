@@ -13,6 +13,9 @@ close|关闭|Close|關閉|閉じる|닫기|Закрыть|Cerrar
 lock|解锁|Unlock|解鎖|解除|잠금 해제|Открыть|Desbloquear
 unlocked|令牌|Token||トークン|토큰|Токен
 token|访问令牌|Access token||||Токен доступа
+look|界面风格|Look|介面風格|外観|화면 스타일|Вид|Aspecto
+styleDefault|默认|Default|預設|デフォルト|기본|Обычный|Predeterminado
+styleFlat|扁平|Flat|扁平|フラット|플랫|Плоский|Plano
 unlockTitle|连接到 Studio|Connect to Studio|連接到 Studio|||Подключение к Studio
 tokenHint|输入 Studio 启动时输出的访问令牌。|Enter the access token printed when Studio started.|输入 Studio 啟動時输出的访问令牌。|||Введите токен доступа, который выводится при запуске Studio.
 theme|切换明暗主题|Switch theme|切換明暗主题|テーマ|테마|Тема|Tema
