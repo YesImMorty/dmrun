@@ -21,10 +21,20 @@ pub fn safe_join(root: &Path, rel: &str, allow_root_links: bool) -> Option<PathB
     canon.starts_with(root.canonicalize().ok()?).then_some(canon)
 }
 
+fn is_md5_hex(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub fn generated_icon(name: &str) -> bool {
-    name.strip_prefix("icon-")
+    if let Some(hash) = name
+        .strip_prefix("icon-")
         .and_then(|s| s.strip_suffix(".dmi").or_else(|| s.strip_suffix(".png")))
-        .is_some_and(|hash| hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return is_md5_hex(hash);
+    }
+    name.strip_suffix(".dmi")
+        .and_then(|s| s.split_once("-delay-"))
+        .is_some_and(|(digest, delays)| is_md5_hex(digest) && is_md5_hex(delays))
 }
 
 pub fn generated_sound(name: &str) -> bool {
@@ -51,6 +61,18 @@ mod tests {
     fn generated_icon_matches_md5_names_only() {
         assert!(generated_icon("icon-0123456789abcdef0123456789abcdef.dmi"));
         assert!(generated_icon("icon-0123456789abcdef0123456789abcdef.png"));
+        assert!(generated_icon(
+            "0123456789abcdef0123456789abcdef-delay-fedcba9876543210fedcba9876543210.dmi"
+        ));
+        assert!(!generated_icon(
+            "0123456789abcdef0123456789abcdef-delay-short.dmi"
+        ));
+        assert!(!generated_icon(
+            "short-delay-0123456789abcdef0123456789abcdef.dmi"
+        ));
+        assert!(!generated_icon(
+            "0123456789abcdef0123456789abcdef-delay-fedcba9876543210fedcba9876543210.png"
+        ));
         assert!(!generated_icon("icon-short.dmi"));
         assert!(!generated_icon("custom.dmi"));
     }
