@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { keyLabel, KEY_PRESETS, parseKeys, strongCommand } from "../src/desk/keys.ts";
 import { clampSize, defaultLayout, fitLayout, LIMITS, parseLayout } from "../src/desk/layout.ts";
 import { deskMessages } from "../src/desk/messages.ts";
+import { serverMessages } from "../src/desk/server-messages.ts";
 import { TabList, tabView, viewTab } from "../src/desk/tabs.ts";
 import { dmText, readText } from "../src/world/dm-text.ts";
 
@@ -136,7 +137,7 @@ test("text variables survive a round trip through the field", () => {
 });
 
 test("every string of the flat style is there in all languages", () => {
-  const rows = deskMessages.trim().split("\n").map((line) => line.split("|"));
+  const rows = [deskMessages, serverMessages].flatMap((text) => text.trim().split("\n")).map((line) => line.split("|"));
   assert.equal(new Set(rows.map(([key]) => key)).size, rows.length);
   for (const row of rows) {
     assert.equal(row.length, 8, row[0]);
@@ -209,6 +210,7 @@ function withDom(fn) {
     toast: () => {},
     withBridgeToken: (u) => u,
     consoleView: () => {},
+    poll: () => {},
   };
   const script = dom.window.document.createElement("script");
   script.services = services;

@@ -1,7 +1,12 @@
 import type { Context } from "../context";
 import type { WorkbenchScript } from "../load-tools";
 import { LOCALE_NAMES, LOCALES, type Locale } from "../i18n";
-import { addMessages, api, el, field, host, input, run, select, t, toast, withBridgeToken } from "../tools-host";
+import { serverStatus } from "../server-state";
+import { toolsMessages } from "../tools-messages";
+import {
+  addMessages, api, confirmModal, el, field, host, input, poll, run, select, t, toast, withBridgeToken,
+} from "../tools-host";
+import type { Instance } from "../types";
 import { DraftStore, tabStorage } from "../world/drafts";
 import type { Crop } from "../world/model";
 import type { DeskApp, DeskBridge, DeskShell, MapSide, MapTab, ThemeMode } from "./app";
@@ -11,11 +16,17 @@ import { clampSize, defaultLayout, fitLayout, type Layout, LIMITS, type ListId, 
 import { closeMenus, type MenuItem, openMenu, openPanel, toggles } from "./menu";
 import { deskMessages } from "./messages";
 import { sash } from "./sash";
+import { serverPage, type ServerDesk } from "./server";
+import { serverTone } from "./server-choice";
+import { serverMessages } from "./server-messages";
+import { ServerEdits } from "./server-settings";
 import { type Tab, type TabKind, TabList, tabView, viewTab } from "./tabs";
 
 declare const __DESK_CSS_VER__: string | undefined;
 
+addMessages(toolsMessages);
 addMessages(deskMessages);
+addMessages(serverMessages);
 
 const KIND: Record<TabKind, { icon: string; label: string }> = {
   map: { icon: "map", label: "dk_map" },
@@ -33,6 +44,9 @@ const LISTS: { id: ListId; icon: string }[] = [
   { id: "console", icon: "terminal" },
 ];
 
+// Outlives a switch of the style, so settings typed under another token stay
+const edits = new Map<string, ServerEdits>();
+
 (host as WorkbenchScript).desk = { open };
 
 export const desk = { open };
@@ -48,6 +62,7 @@ function open(app: DeskApp): DeskShell {
   let consoleLife: AbortController | undefined, consoleSession = -1;
   const isReady = (stateStatus: string) => stateStatus === "online" || stateStatus === "demo";
   let savedTabs = "";
+  let servers: Instance[] = [], listed: Instance[] | undefined, reachable = true;
   let shownLanguage = document.documentElement.lang;
 
   const project = el("button", "dk-project"), tabRow = el("div", "dk-tabs");
@@ -61,6 +76,7 @@ function open(app: DeskApp): DeskShell {
   const lists = el("section", "dk-lists");
   const listSash = sash("row", () => fit().bottom, (value) => saveLayout({ bottom: clampSize("bottom", value) }), () => showList(null));
   const status = el("footer", "dk-status"), statusLists = el("div", "dk-status-lists"), statusMap = el("div", "dk-slot dk-status-map");
+  const sampled = el("span", "dk-sampled");
   status.append(statusLists, el("span", "dk-gap"), statusMap);
   const root = el("div", "dk");
 
@@ -95,6 +111,19 @@ function open(app: DeskApp): DeskShell {
     showMap: () => activate(tabs.show("map")),
   };
 
+  const serverDesk: ServerDesk = {
+    get layout() { return layout; },
+    saveLayout,
+    edits: serverEdits,
+    changed: drawTabs,
+    sampled(items, note) {
+      reachable = !!items;
+      sampled.textContent = note;
+      if (items) servers = items;
+      drawTabs();
+    },
+  };
+
   const shell: DeskShell = {
     get onMap() {
       const { view, tool, status } = app.state();
@@ -113,16 +142,23 @@ function open(app: DeskApp): DeskShell {
       draw();
     },
     page() {
-      const { view, tool } = app.state();
-      const tab = tabs.show(viewTab(view, tool));
+      const { view, tool, selected } = app.state();
+      const tab = view === "operator" ? tabs.showServer(selected || undefined) : tabs.show(viewTab(view, tool));
       rememberTabs();
       drawTabs();
       const page = { path: tab.path, opened: (path: string) => rename(tab, path), openMap };
+      if (view === "operator") {
+        sampled.textContent = "";
+        return { host: app.main, ctx: { desk: page }, view: (ctx) => serverPage({ ...ctx, instances: servers }, serverDesk) };
+      }
       if (tab.kind !== "map") return { host: app.main, ctx: { initialTool: tabView(tab.kind).tool, desk: page } };
       if (mapLife) return null;
       mapLife = new AbortController();
       mapSession = api.session;
       return { host: mapHost, ctx: { signal: mapLife.signal, initialTool: "world", desk: page } satisfies Partial<Context> };
+    },
+    leave() {
+      return maySkip(servers.filter(({ id }) => unsaved(id)));
     },
     close() {
       if (openMaps(bridge.maps()) > 1) toast(t("dk_otherMapsKept"));
@@ -150,9 +186,15 @@ function open(app: DeskApp): DeskShell {
       openFinder();
     }
   }, { signal });
+  window.addEventListener("beforeunload", (e) => {
+    if ([...edits.values()].some((item) => item.unsaved)) e.preventDefault();
+  }, { signal });
+  poll(signal, 5000, sampleServers);
   if (!location.hash && !new URLSearchParams(location.search).has("persona")) {
     const { view, tool } = tabView(tabs.active.kind);
-    if (app.state().view === "overview") app.open(view, tool);
+    if (app.state().view === "overview") app.open(view, tool, tabs.active.server);
+  } else if (app.state().view === "operator" && !app.state().selected && tabs.active.server) {
+    app.open("operator", undefined, tabs.active.server);
   }
   applyLayout();
   return shell;
@@ -160,7 +202,7 @@ function open(app: DeskApp): DeskShell {
   function activate(tab: Tab) {
     tabs.active = tab;
     const { view, tool } = tabView(tab.kind);
-    app.open(view, tool);
+    app.open(view, tool, tab.server);
   }
 
   function rename(tab: Tab, path: string) {
@@ -187,11 +229,70 @@ function open(app: DeskApp): DeskShell {
       }
       return;
     }
+    if (tab.server) {
+      const server = servers.find(({ id }) => id === tab.server);
+      if (server && unsaved(server.id)) return run(async () => await maySkip([server]) && dropTab(tab));
+    }
+    dropTab(tab);
+  }
+
+  function dropTab(tab: Tab) {
     const wasActive = tabs.active === tab;
     tabs.close(tab);
     rememberTabs();
     if (wasActive) activate(tabs.active);
     else drawTabs();
+  }
+
+  // Settings typed under one token are never shown under another
+  function editsKey(id: string) {
+    return JSON.stringify([api.demo ? "demo" : api.token, id]);
+  }
+
+  function serverEdits(id: string) {
+    const key = editsKey(id);
+    if (!edits.has(key)) edits.set(key, new ServerEdits());
+    return edits.get(key)!;
+  }
+
+  function unsaved(id: string) {
+    return edits.get(editsKey(id))?.unsaved;
+  }
+
+  async function maySkip(list: Instance[]) {
+    if (!list.length) return true;
+    const names = list.map(({ name }) => name).join(", ");
+    const sure = await confirmModal(t("srv_discardAsk", { name: names }), { danger: true, signal, confirmLabel: t("discardChanges") });
+    if (sure) for (const { id } of list) edits.delete(editsKey(id));
+    return sure;
+  }
+
+  async function sampleServers() {
+    const { view, status } = app.state();
+    if (view === "operator" || !tabs.tabs.some((tab) => tab.server) || (status !== "online" && status !== "demo")) return;
+    try {
+      const items = await api.request<Instance[]>("instances", { wrap: "instances", signal });
+      if (!Array.isArray(items)) return;
+      servers = items;
+      reachable = true;
+    } catch {
+      reachable = false;
+    }
+    drawTabs();
+  }
+
+  function can(permission: string) {
+    const { principal } = app.state().info;
+    return !principal || principal.permissions.includes(permission);
+  }
+
+  function syncServers() {
+    const { instances, status, view } = app.state();
+    if (status !== "online" && status !== "demo") return;
+    if (instances !== listed) servers = listed = instances;
+    const known = servers.map(({ id }) => id);
+    for (const tab of tabs.tabs) if (tab.server && !known.includes(tab.server)) edits.delete(editsKey(tab.server));
+    if (!tabs.syncServers(known) && view === "operator") queueMicrotask(() => activate(tabs.active));
   }
 
   function rememberTabs() {
@@ -261,7 +362,7 @@ function open(app: DeskApp): DeskShell {
     live.replaceChildren(...onMapOnly(side?.top.live));
     history.replaceChildren(...onMapOnly(side?.top.history));
     save.replaceChildren(...onMapOnly(side?.top.save));
-    statusMap.replaceChildren(...onMapOnly(side?.status));
+    statusMap.replaceChildren(...app.state().view === "operator" ? [sampled] : onMapOnly(side?.status));
     drawMapState();
     drawLists();
   }
@@ -279,10 +380,12 @@ function open(app: DeskApp): DeskShell {
 
   function drawTabs() {
     const maps = bridge.maps();
+    syncServers();
     tabs.sync(maps.map((map) => map.id), maps.find((map) => map.active)?.id ?? "");
     tabRow.replaceChildren(...tabs.tabs.filter((tab) => app.canView(tabView(tab.kind).view)).map((tab) => {
       const kind = KIND[tab.kind], map = maps.find((item) => item.id === tab.map);
-      const name = map?.name || tab.path?.split("/").at(-1) || t(kind.label);
+      const server = servers.find(({ id }) => id === tab.server);
+      const name = map?.name || server?.name || tab.path?.split("/").at(-1) || t(kind.label);
       const button = el("button", "dk-tab-name", icon(kind.icon, 14), el("span", "dk-cut", name));
       button.type = "button";
       button.setAttribute("role", "tab");
@@ -290,6 +393,16 @@ function open(app: DeskApp): DeskShell {
       button.title = map?.path || tab.path || name;
       button.onclick = () => pick(tab);
       const item = el("div", "dk-tab" + (tab === tabs.active ? " on" : ""), button);
+      if (server) {
+        const status = serverStatus(server, can), tone = reachable ? serverTone(server, status) : "lost";
+        button.title = `${name}, ${t(status.review ? "interrupted" : tone === "lost" ? "outdated" : server.runtime.state)}`;
+        item.append(el("span", "dk-lamp " + tone));
+        if (unsaved(server.id)) {
+          const mark = el("span", "dk-unsaved", icon("pick", 12));
+          mark.title = t("dk_unsaved");
+          item.append(mark);
+        }
+      }
       if (map?.dirty) {
         const dot = el("span", "dk-dot");
         dot.title = t("dk_unsaved");
@@ -311,7 +424,7 @@ function open(app: DeskApp): DeskShell {
 
   function drawStatusLists() {
     const counts = side?.counts();
-    statusLists.replaceChildren(...LISTS.filter(({ id }) => id === "console" || side).map(({ id, icon: name }) => {
+    statusLists.replaceChildren(...LISTS.filter(({ id }) => id === "console" ? app.state().view !== "operator" : side).map(({ id, icon: name }) => {
       const button = el("button", "", icon(name, 14), el("span", "", t("dk_list_" + id)));
       const count = id !== "console" && counts?.[id];
       if (count) button.append(el("span", "dk-count", count));
@@ -323,8 +436,8 @@ function open(app: DeskApp): DeskShell {
   }
 
   function drawLists() {
-    const id = layout.list;
-    const { status } = app.state();
+    const { status, view } = app.state();
+    const id = layout.list === "console" && view === "operator" ? null : layout.list;
     const consoleReady = id === "console" && isReady(status);
     const node = id === "console" ? undefined : id && side?.lists[id];
     if (!consoleReady || (consoleLife && consoleSession !== api.session)) dropConsole();
@@ -363,10 +476,19 @@ function open(app: DeskApp): DeskShell {
     const page = (kind: TabKind): MenuItem => ({
       label: t(KIND[kind].label), icon: KIND[kind].icon, run: () => activate(tabs.show(kind)),
     });
-    const pages = (["overview", "operator", "developer", "access"] as const).filter((kind) => app.canView(kind)).map(page);
+    const pages = (["overview", "developer", "access"] as const).filter((kind) => app.canView(kind)).map(page);
+    pages.push({ line: true }, ...servers.map(({ id, name }): MenuItem => ({
+      label: name, icon: "server", run: () => activate(tabs.showServer(id)),
+    })));
+    if (!servers.length) pages.push(page("operator"));
+    if (can("manage_instances")) pages.push({ label: t("srv_new"), icon: "plus", run: createServer });
     if (!app.canView("atelier")) return pages;
     const maps = side?.openMenu() ?? [{ label: t("dk_map"), icon: "map", run: bridge.showMap }];
     return [...maps, { line: true }, page("dmi"), page("gags"), page("dmm"), { line: true }, ...pages];
+  }
+
+  function createServer() {
+    host.services.createWithBrowse({ create: app.create, info: app.state().info } as Context);
   }
 
   function openFinder() {
