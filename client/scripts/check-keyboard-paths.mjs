@@ -88,6 +88,7 @@ async function webKeys(page, origin, width) {
   await expectFocus(page, '#player-settings summary');
   await key('Escape');
   await expectFocus(page, '#view');
+  await gameButtonKeys(page, false);
   // The live Web client delegates its leave prompt to the browser.
   const pending = page.waitForEvent('dialog');
   await page.close({ runBeforeUnload: true });
@@ -218,6 +219,7 @@ async function nativeKeys(page, origin, width, locale) {
     assert.deepEqual(packets.slice(before).filter(m => m.t === 'map_key' && m.code === 'Tab').map(m => m.kind),
       ['down', 'up'], name);
   }
+  await gameButtonKeys(page, true);
   send({ t: 'confirm_exit' });
   await page.locator('#confirm-exit-modal').waitFor();
   await capture(page, 'native-exit-' + width);
@@ -240,6 +242,45 @@ async function nativeKeys(page, origin, width, locale) {
   await cancel('#dm-studio-embed-back', false);
   assert.equal(await frame.locator('html[data-world-dirty=true]').count(), 1);
   assert.equal(packets.filter(m => m.action === 'quit').length, 1);
+}
+
+async function gameButtonKeys(page, native) {
+  const key = k => page.keyboard.press(k);
+  const show = count => page.evaluate(({ native, count }) => {
+    const app = native ? window.dmrunNativeShell : window.dmrun;
+    window.buttonCommands = [];
+    app.runCommand = command => window.buttonCommands.push(command);
+    app.skin = { windows: { infobuttons: { elems: [{ id: 'infobuttons', type: 'MAIN' }, ...Array.from({ length: count }, (_, i) =>
+      ({ id: 'b' + i, type: 'BUTTON', text: 'Кнопка номер ' + i, command: 'press-' + i }))] } }, macros: {} };
+    app.renderSkinActionButtons();
+    const row = document.getElementById('skin-action-row');
+    return { height: row.offsetHeight, overflow: row.scrollWidth > row.clientWidth, more: !document.getElementById('skin-more').hidden };
+  }, { native, count });
+  const one = await show(1);
+  assert.equal(one.more, false);
+  assert.deepEqual(await show(12), { height: one.height, overflow: false, more: true });
+  const item = place => page.locator('.map-context button')[place]().evaluate(el => el === document.activeElement);
+  await page.locator('#skin-more').focus();
+  await page.evaluate(native => (native ? window.dmrunNativeShell : window.dmrun).fitSkinActions(), native);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await expectFocus(page, '#skin-more');
+  await key('Enter');
+  assert.ok(await item('first'));
+  await key('End');
+  assert.ok(await item('last'));
+  await key('ArrowDown');
+  assert.ok(await item('first'));
+  await key('ArrowUp');
+  await key('Escape');
+  await page.locator('.map-context').waitFor({ state: 'detached' });
+  await expectFocus(page, '#skin-more');
+  await key('Space');
+  await key('End');
+  await key('Enter');
+  await expectFocus(page, '#view');
+  assert.deepEqual(await page.evaluate(() => window.buttonCommands), ['press-11']);
+  await show(0);
+  await page.evaluate(native => delete (native ? window.dmrunNativeShell : window.dmrun).runCommand, native);
 }
 
 const browser = await chromium.launch({ executablePath: process.env.DMRUN_CHROMIUM || undefined, args: ['--mute-audio'] });

@@ -26,6 +26,7 @@ import {
   skinBrowserAliases, skinControlDefaults, skinFlag, skinMacroProperty, skinMacroWildcardProperties, skinTopActionButtons,
   skinWindowOptions, type MapControl, type Skin,
 } from './skin.js';
+import { skinActionRow } from './skin-action-row.js';
 import { SkinWindows } from './skin-windows.js';
 import {
   alphaAt, assetRevision, blendMode, failedIcon, flatten, frameIndex, icon, icons, opFrameIndex, TILE, tint, type DrawOp,
@@ -481,6 +482,8 @@ export abstract class InGameShellController {
     this.renderSkinActionButtons();
   }
 
+  private fitSkinActions?: () => void;
+
   protected renderSkinActionButtons(): void {
     const bar = this.maybeEl('skin-actions');
     if (!bar) return;
@@ -508,6 +511,8 @@ export abstract class InGameShellController {
       });
       return el;
     }));
+    const more = this.maybeEl('skin-more');
+    if (more && bar.parentElement) (this.fitSkinActions ??= skinActionRow(bar, more, () => this.focusMap()))();
   }
 
   protected refreshMacros(): void {
