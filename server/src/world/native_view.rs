@@ -1026,6 +1026,19 @@ struct Camera {
     center: [u16; 3],
     // None follows the player. A remote eye has its own typed wire reference.
     reference: Option<(u8, u32)>,
+    // The view glides with the eye, so it needs the eye's glide_size (as bits).
+    glide: u32,
+    look: Look,
+}
+
+/// How the client follows the eye. Stock DreamDaemon copies the eye atom's `flags` and `fixed0`
+/// appearance bytes into the type-7 eye record (`[mode, flags, movement, 0, 0]`); `flags` and
+/// `movement` changes alone do not trigger a camera update while stationary, whereas `mode` does.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct Look {
+    mode: u8,
+    flags: u8,
+    movement: u8,
 }
 
 /// What the mob can see. DreamSeeker hides tiles and objects by these.
@@ -1107,7 +1120,11 @@ fn encode_camera(
     senses: Senses, previous_senses: Option<Senses>,
 ) -> Option<Vec<u8>> {
     let (sense_flags, sight, extended) = senses.encode(previous_senses);
-    if previous == Some(camera) {
+    let same_camera = previous.is_some_and(|old| {
+        (old.body, old.center, old.reference, old.glide, old.look.mode)
+            == (camera.body, camera.center, camera.reference, camera.glide, camera.look.mode)
+    });
+    if same_camera {
         return (sense_flags != 0).then(|| [vec![1 | sense_flags], sight, extended].concat());
     }
     let [x, y, _] = camera.center.map(|n| n.saturating_sub(1));
@@ -1123,6 +1140,8 @@ fn encode_camera(
                 flags |= 2 << axis;
             }
         }
+        // The eye record needs a coordinate to follow, DD repeats x.
+        if flags & 6 == 0 { flags |= 2; }
     }
     for axis in 0..2 {
         if offsets[axis].is_some() {
@@ -1144,8 +1163,8 @@ fn encode_camera(
     } else {
         b.push(1);
     }
-    b.push(0x21);
-    for v in [6, 0, 0, 32f32.to_bits()] { push_u32(&mut b, v); }
+    b.extend([camera.look.mode, camera.look.flags, camera.look.movement, 0, 0]);
+    for v in [0, camera.glide, 32f32.to_bits()] { push_u32(&mut b, v); }
     push_u16(&mut b, x);
     push_u16(&mut b, y);
     // Scroll origins for the visible rectangle plus its two-cell margin.
@@ -1472,10 +1491,17 @@ impl Vm {
                 _ => None,
             }
         };
-        let camera = Camera { body, center, reference };
         let perspective = self.obj(client).and_then(|o| o.vars.get_sym(sym::PERSPECTIVE))
             .and_then(Value::as_num).unwrap_or(0.0) as i32 as u8;
         let popup_menus_hidden = !self.popup_menus_enabled(client);
+        let (glide, movement) = native_motion(self, eye);
+        let mode = match reference {
+            Some((1, _)) => 4,
+            _ if perspective & 2 != 0 => 0x21,
+            _ => 3,
+        };
+        let look = Look { mode, flags: native_flags(self, eye), movement };
+        let camera = Camera { body, center, reference, glide: glide.to_bits(), look };
         let mob_verbs = self.build_native_verbs(mob);
         let client_verbs = self.build_native_verbs(client);
         let client_mouse = self.obj(client)
@@ -2007,9 +2033,35 @@ fn declared_atom_mask(path: &[dm::ast::Ident]) -> Option<u32> {
 mod tests {
     use super::*;
 
+    const FOLLOW: Camera = Camera {
+        body: [1; 2], center: [1; 3], reference: None, glide: 0, look: Look { mode: 3, flags: 6, movement: 0 },
+    };
+
+    // DreamDaemon 516.1689: stationary glide_size update, step, animate_movement bits, EDGE_PERSPECTIVE toggle, and turf eye.
+    #[test]
+    fn the_camera_glides_with_its_eye() {
+        let still = Senses::default();
+        let frame = |camera, old, offsets| encode_camera(camera, Some(old), [60, 40], offsets, still, Some(still));
+        let hex = streams::tests::bytes;
+        let old = Camera { body: [20, 20], center: [20, 20, 1], ..FOLLOW };
+        let faster = Camera { glide: 8f32.to_bits(), ..old };
+        assert_eq!(frame(faster, old, [None; 2]).unwrap(), hex("031300130001030600000000000000000000410000004213001300"));
+        let step = Camera { body: [21, 20], center: [21, 20, 1], ..faster };
+        assert_eq!(frame(step, faster, [Some(12), None]).unwrap(), hex("0b14001400010306000000000000000000004100000042140013000c00"));
+        // Changing flags or movement alone while stationary does not emit a camera record.
+        let thinner = Camera { look: Look { flags: 4, ..step.look }, ..step };
+        assert_eq!(frame(thinner, step, [None; 2]), None);
+        // Toggling look.mode (e.g., EDGE_PERSPECTIVE) while stationary DOES emit a camera record.
+        let edge = Camera { look: Look { mode: 0x21, ..step.look }, ..step };
+        assert_eq!(frame(edge, step, [None; 2]).unwrap(), hex("031400140001210600000000000000000000410000004214001300"));
+        let turf = Camera { body: [33, 21], center: [30, 20, 1], reference: Some((1, 0x491)), glide: 0, look: Look { mode: 4, flags: 4, movement: 0 } };
+        assert_eq!(frame(turf, step, [Some(20), Some(10)]).unwrap(),
+                   hex("1f20001d001400130000019104000004040000000000000000000000000000421d00130014000a00"));
+    }
+
     #[test]
     fn stock_camera_room_scrolls_objects_even_without_position_updates() {
-        let home = Camera { body: [5, 6], center: [5, 6, 1], reference: None };
+        let home = Camera { body: [5, 6], center: [5, 6, 1], ..FOLLOW };
         let away = Camera { center: [18, 6, 1], reference: Some((3, 1)), ..home };
         let step = Camera { center: [17, 7, 1], ..away };
         let scroll = |new, old| encode_object_scroll(scroll_delta(new, old, [4, 4], false));
@@ -2024,7 +2076,7 @@ mod tests {
 
     #[test]
     fn camera_update_separates_body_position_and_remote_eye() {
-        let camera = Camera { body: [5, 6], center: [18, 6, 1], reference: Some((3, 41)) };
+        let camera = Camera { body: [5, 6], center: [18, 6, 1], reference: Some((3, 41)), ..FOLLOW };
         let frame = |camera, prev| encode_camera(camera, prev, [23, 11], scroll_delta(camera, prev, [4, 4], false), Senses::default(), prev.map(|_| Senses::default()));
         let initial = frame(camera, None).unwrap();
         assert_eq!(&initial[..15], &[0xef, 4,0, 17,0, 5,0, 5,0, 0,3, 41,0,0,0]);
@@ -2057,7 +2109,7 @@ mod tests {
         assert_eq!(sent(Senses { see_in_dark: 8, ..start }, start), [0x81, 1, 8]);
         assert_eq!(sent(Senses { see_invisible: 60, ..start }, start), [0x81, 2, 0x3c]);
 
-        let camera = Camera { body: [20, 20], center: [20, 20, 1], reference: None };
+        let camera = Camera { body: [20, 20], center: [20, 20, 1], ..FOLLOW };
         let first = Senses { sight: 1024 | 256 | 28, infrared: 1, see_in_dark: 0x40, see_invisible: 60 };
         let entry = encode_camera(camera, None, [40, 40], [Some(13); 2], first, None).unwrap();
         assert_eq!((entry[0], entry[1..].len()), (0xdf, 70));
