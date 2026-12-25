@@ -104,7 +104,7 @@ export interface DeskView {
   readonly strong: boolean;
 }
 
-const TOOL_GROUPS = [["brush", "line", "connect", "rect", "rect_outline", "fill"], ["erase"], ["select", "paste"], ["inspect", "pick", "pan"]];
+const TOOL_GROUPS = [["brush", "line", "connect", "rect", "rect_outline", "fill"], ["erase"], ["select", "move", "paste"], ["inspect", "pick", "pan"]];
 const LAYER_KEYS: LayerCategory[][] = [["area"], ["turf"], ["cables", "pipes", "disposals", "decals", "objects"], ["mobs"]];
 
 export function createDeskView(ed: EditorHandle): DeskView {
@@ -409,8 +409,11 @@ export function createDeskView(ed: EditorHandle): DeskView {
     if (held === "replace") return t("dk_held_replace");
     if (held === "pick" || parts.frame.dataset.mod === "pick") return t("dk_held_pick");
     if (parts.frame.dataset.mod === "erase") return t("dk_held_delete");
+    const { tool, selection } = ed.state();
+    if (tool === "move") return t("dk_hintMove");
+    if (tool === "select" && selection) return t("dk_hintSelection", { key: key("deselect") });
     if (strong()) return t("dk_hintStrong");
-    return ed.state().tool === "brush" ? t("dk_hintBrush", { pick: key("holdPick"), erase: key("holdErase") }) : "";
+    return tool === "brush" ? t("dk_hintBrush", { pick: key("holdPick"), erase: key("holdErase") }) : "";
   }
 
   function typeName(path: string): string {

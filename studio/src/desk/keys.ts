@@ -3,14 +3,14 @@ export const KEY_PRESETS: readonly KeyPreset[] = ["studio", "strongdmm"];
 export const parseKeys = (raw?: string | null): KeyPreset => raw === "strongdmm" ? raw : "studio";
 
 const STUDIO = {
-  brush: "B", line: "L", connect: "C", rect: "R", rect_outline: "", fill: "F", erase: "E", select: "S", paste: "V",
+  brush: "B", line: "L", connect: "C", rect: "R", rect_outline: "", fill: "F", erase: "E", select: "S", paste: "V", move: "M",
   inspect: "I", pick: "P", pan: "Space", rotate: "Q", mirrorH: "H", mirrorV: "J", grid: "G", fit: "0",
   open: "Ctrl O", save: "Ctrl S", undo: "Ctrl Z", redo: "Ctrl Y", copy: "Ctrl C", find: "Ctrl F", palette: "Ctrl K",
   slot: "", level: "", next: "", previous: "", goto: "", deselect: "Esc", reset: "", holdPick: "Alt", holdErase: "X",
 };
 export type KeyName = keyof typeof STUDIO;
 const STRONG: Partial<Record<KeyName, string>> = {
-  brush: "1", rect: "2", select: "3", slot: "Shift", level: "Ctrl Up", next: "F3", previous: "Shift F3", goto: "Ctrl G",
+  brush: "1", rect: "2", select: "3", move: "4", slot: "Shift", level: "Ctrl Up", next: "F3", previous: "Shift F3", goto: "Ctrl G",
   deselect: "Ctrl D", reset: "F5", holdPick: "S", holdErase: "D",
 };
 export const keyLabel = (preset: KeyPreset, name: KeyName): string =>
@@ -18,7 +18,7 @@ export const keyLabel = (preset: KeyPreset, name: KeyName): string =>
 
 export type HeldKey = "pick" | "delete" | "replace";
 export type StrongCommand =
-  | { do: "tool"; tool: "brush" | "rect" | "select" }
+  | { do: "tool"; tool: "brush" | "rect" | "select" | "move" }
   | { do: "hold"; held: HeldKey }
   | { do: "slot" | "layers"; index: number }
   | { do: "level"; step: 1 | -1 }
@@ -53,6 +53,7 @@ export function strongCommand(e: KeyLike): StrongCommand | undefined {
   if (digit === 1) return { do: "tool", tool: "brush" };
   if (digit === 2) return { do: "tool", tool: "rect" };
   if (digit === 3) return { do: "tool", tool: "select" };
+  if (digit === 4) return { do: "tool", tool: "move" };
   if (digit) return { do: "nothing" };
   const held = heldKey(e.code);
   return held && { do: "hold", held };

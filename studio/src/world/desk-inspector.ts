@@ -37,6 +37,8 @@ interface Subject {
 export class DeskInspector extends TileInspectorPanel {
   private scroller = el("div", "dk-insp-scroll");
   private foot = el("div", "dk-insp-foot");
+  /** The object somebody clicked, not the one the panel shows by itself */
+  chosen?: { x: number; y: number; index: number };
 
   constructor(atlas: AtlasManager, private desk: DeskInspectorCallbacks, signal: AbortSignal) {
     super(atlas, desk, signal);
@@ -46,6 +48,7 @@ export class DeskInspector extends TileInspectorPanel {
 
   select(index: number): void {
     this.selectedStackIdx = index;
+    this.chosen = this.selected;
     this.render();
   }
 
@@ -231,7 +234,7 @@ export class DeskInspector extends TileInspectorPanel {
 
   private change(done: boolean, selected: number): void {
     if (!done) return;
-    this.selectedStackIdx = Math.max(0, selected);
+    this.select(Math.max(0, selected));
     this.desk.onMutated();
   }
 

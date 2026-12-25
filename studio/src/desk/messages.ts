@@ -86,6 +86,7 @@ dk_tool_rect_outline|空心矩形|Box outline|空心矩形|矩形の枠|상자 �
 dk_tool_fill|填充|Fill|填充|塗りつぶし|채우기|Заливка|Rellenar
 dk_tool_erase|擦除|Erase|擦除|消去|지우기|Ластик|Borrar
 dk_tool_select|选区|Select|選取|選択|선택|Выделение|Seleccionar
+dk_tool_move|移动物件|Move objects|移動物件|オブジェクトを移動|객체 옮기기|Двигать объекты|Mover objetos
 dk_tool_paste|粘贴|Paste|貼上|貼り付け|붙여넣기|Вставка|Pegar
 dk_tool_inspect|检查|Inspect|檢查|調べる|살펴보기|Осмотр|Inspeccionar
 dk_tool_pick|取样|Pick from the map|取樣|マップから選ぶ|지도에서 고르기|Взять с карты|Tomar del mapa
@@ -107,6 +108,8 @@ dk_readonly|只读|Read only|唯讀|読み取り専用|읽기 전용|Тольк�
 dk_snapshot|实机快照，可下载|Copy from the server, download to keep|實機快照，可下載|サーバーのコピー、保存はダウンロード|서버 사본, 다운로드로 보관|Копия с сервера, можно скачать|Copia del servidor, descarga para guardar
 dk_hintBrush|Shift 直线，Ctrl 矩形，{pick} 取样，{erase} 擦除|Shift line, Ctrl box, {pick} pick, {erase} erase|Shift 直線，Ctrl 矩形，{pick} 取樣，{erase} 擦除|Shift 直線、Ctrl 矩形、{pick} 選ぶ、{erase} 消去|Shift 선, Ctrl 상자, {pick} 고르기, {erase} 지우기|Shift линия, Ctrl рамка, {pick} взять, {erase} стереть|Shift línea, Ctrl caja, {pick} tomar, {erase} borrar
 dk_hintStrong|S 取样，D 删除，R 替换，Alt 放置并替换|S pick, D delete, R replace, Alt place and replace|S 取樣，D 刪除，R 取代，Alt 放置並取代|S 選ぶ、D 削除、R 置換、Alt 置換して配置|S 고르기, D 삭제, R 교체, Alt 교체하며 놓기|S взять, D удалить, R заменить, Alt с заменой|S tomar, D eliminar, R reemplazar, Alt colocar y reemplazar
+dk_hintMove|拖动物件移动，按住 Shift 调整像素偏移|Drag an object to move it, hold Shift for the pixel offset|拖曳物件移動，按住 Shift 調整像素偏移|ドラッグで移動、Shift でピクセル単位の位置調整|객체를 끌어 옮기기, Shift는 픽셀 위치 조정|Потяните объект, с Shift меняется сдвиг в пикселях|Arrastra un objeto para moverlo, con Shift cambia el desplazamiento en píxeles
+dk_hintSelection|拖动选区移动内容，{key} 取消选区|Drag the selection to move it, {key} clears it|拖曳選取範圍移動內容，{key} 取消選取|選択範囲をドラッグで移動、{key} で解除|선택 영역을 끌어 옮기기, {key} 선택 해제|Потяните выделение, чтобы сдвинуть, {key} снимает его|Arrastra la selección para moverla, {key} la quita
 dk_held_pick|点击取样，Shift 取整格|Click to pick, Shift for the whole tile|點擊取樣，Shift 取整格|クリックで選択、Shift でタイル全体|클릭하여 고르기, Shift는 칸 전체|Щелчок берёт объект, Shift всю клетку|Clic para tomar, Shift toda la casilla
 dk_held_delete|点击或拖动删除|Click or drag to delete|點擊或拖曳刪除|クリックまたはドラッグで削除|클릭하거나 끌어서 삭제|Щелчок или протяжка удаляет|Clic o arrastra para eliminar
 dk_held_deleteTile|点击清空整格|Click to clear the whole tile|點擊清空整格|クリックでタイルを空にする|클릭하여 칸 비우기|Щелчок очищает всю клетку|Clic para vaciar la casilla
