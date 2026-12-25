@@ -965,4 +965,28 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn new_client_defaults_dir_to_north() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("world.dme");
+        std::fs::write(&dme, r#"
+/client/New()
+    world.log << "client dir=[dir] initial=[initial(dir)]"
+    ..()
+"#).unwrap();
+        let login = Login {
+            key: "NorthCheck".into(), locale: "en".into(), token: String::new(),
+            cid: String::new(), address: "127.0.0.1".into(), view_delta: false,
+        };
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.headless = true;
+        vm.log_sink = Some(Default::default());
+        vm.boot(&[]).unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let client = vm.connect(&login, WsOut::from_channel(tx));
+        assert_eq!(vm.get_var(&Value::Ref(client), "dir").unwrap().as_num(), Some(1.0));
+        assert_eq!(vm.log_sink.take().unwrap().into_inner(), ["client dir=1 initial=1"]);
+    }
 }

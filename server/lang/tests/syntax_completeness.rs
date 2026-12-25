@@ -3136,7 +3136,7 @@ var/const/HAS_IFDEF = 0
     // Verify safe BYOND 516.1689 builtin defaults.
     assert_eq!(tree.expect("/atom").get_value("layer").unwrap().constant, Some(Constant::Float(2.0)));
     assert_eq!(tree.expect("/atom/movable").get_value("layer").unwrap().constant, Some(Constant::Float(3.0)));
-    assert_eq!(tree.expect("/client").get_value("dir").unwrap().constant, Some(Constant::Float(2.0)));
+    assert_eq!(tree.expect("/client").get_value("dir").unwrap().constant, Some(Constant::Float(1.0)));
     assert_eq!(tree.expect("/sound").get_value("offset").unwrap().constant, Some(Constant::Null(None)));
     assert_eq!(tree.expect("/matrix").get_value("a").unwrap().constant, Some(Constant::Float(1.0)));
     assert_eq!(tree.expect("/matrix").get_value("b").unwrap().constant, Some(Constant::Float(0.0)));

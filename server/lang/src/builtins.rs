@@ -266,7 +266,8 @@ fn register_world_and_client(tree: &mut ObjectTreeBuilder) {
     ];
     for name in CLIENT_NULL { var(tree, &format!("client/var/{name}"), None); }
     const CLIENT_NUMBERS: &[(&str, f32)] = &[
-        ("authenticate", 1.0), ("control_freak", 0.0), ("dir", 2.0), ("fps", 0.0), ("glide_size", 0.0), ("perspective", 0.0),
+        // BYOND /client.dir defaults to NORTH (1) (screen-up direction), unlike /atom.dir = SOUTH (2).
+        ("authenticate", 1.0), ("control_freak", 0.0), ("dir", 1.0), ("fps", 0.0), ("glide_size", 0.0), ("perspective", 0.0),
         ("pixel_x", 0.0), ("pixel_y", 0.0), ("pixel_w", 0.0), ("pixel_z", 0.0), ("preload_rsc", 1.0),
         ("show_map", 1.0), ("show_popup_menus", 1.0), ("show_verb_panel", 1.0), ("tick_lag", 0.0),
     ];
