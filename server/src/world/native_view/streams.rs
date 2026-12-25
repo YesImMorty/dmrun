@@ -135,7 +135,10 @@ pub(super) mod tests {
             at += if flags & 0x40 != 0 { 9 } else { 0 };
             if flags & 0x80 != 0 {
                 let mask = body[at];
-                at += 1 + (mask & 3).count_ones() as usize + if mask & 0x70 != 0 { 20 } else { 0 };
+                at += 1
+                    + (mask & 3).count_ones() as usize
+                    + if mask & 4 != 0 { 4 } else { 0 }
+                    + if mask & 0x70 != 0 { 20 } else { 0 };
             }
         }
         let header = body[..at].to_vec();
@@ -214,6 +217,16 @@ pub(super) mod tests {
         let sent = sent(objects);
         assert_eq!(sent.iter().map(Vec::len).collect::<Vec<_>>(), [13262, 2662]);
         assert_eq!((sent[0][2], sent[1][2]), (250, 50));
+    }
+
+    #[test]
+    fn decode_handles_extended_sight_and_infrared() {
+        let mut mobs = Stream::new(T_MOB_POSITION, Some(bytes("810400010100")));
+        mobs.place(1, 2, None, &at(7, 5, 5, 2, 3));
+        let raw = sent(mobs).pop().unwrap();
+        let (header, records) = decode(T_MOB_POSITION, &raw);
+        assert_eq!(header, bytes("810400010100"));
+        assert_eq!(records[1].len(), 1);
     }
 
     #[test]

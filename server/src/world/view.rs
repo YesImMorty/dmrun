@@ -3040,47 +3040,67 @@ impl Vm {
         Some((mob, center, (rx, ry)))
     }
 
-    /// Turfs over the client's cached `buffer` and movables within `reach`, under the sight rules of the view.
-    pub(super) fn client_map_margin(&self, client: ObjId, buffer: [(i32, i32); 2], reach: (i32, i32), out: &mut Vec<ObjId>) {
+    /// Turfs over the client's cached `buffer` and movables within `reach` that are not in `atoms` yet.
+    ///
+    /// Always gates on `EyeSight::None` (pure `BLIND` or out-of-range/cross-Z `MOB_PERSPECTIVE` remote
+    /// eye) so blind clients never receive hidden map data. When `strict_los` is `false` (default,
+    /// matching stock DreamDaemon 516), sighted native clients receive outer turfs and occluded movables
+    /// within `reach` (DreamSeeker hides them visually while `view_ids` blocks input). When `strict_los`
+    /// is `true` (`DMRUN_NATIVE_STRICT_LOS=1`), outer-buffer turfs are still prefetched to avoid blank
+    /// tiles while scrolling, but wall-occluded movables are omitted so only server-side LOS-visible
+    /// movables (including `SEE_MOBS`/`SEE_OBJS`) are streamed.
+    pub(super) fn client_map_margin(
+        &self,
+        client: ObjId,
+        buffer: [(i32, i32); 2],
+        reach: (i32, i32),
+        strict_los: bool,
+        atoms: &mut Vec<ObjId>,
+    ) {
         let Some((mob, eye, center @ (cx, cy, cz), (rx, ry))) = self.view_window(client) else { return };
         let view_now = self.caches.view_time.unwrap_or(self.time);
         let shift @ (min_dx, max_dx, min_dy, max_dy) = self.client_eye_tile_shift(client, self.world_icon_size(), view_now);
         let (los_rx, los_ry) = expanded_los_extent((rx, ry), shift);
-        let ray = crate::appearance::render_pipeline() && self.clients.get(&client).is_some_and(|c| c.out.sight_shade());
-        let eye_step = self.eye_step(eye);
-        if matches!(self.eye_sight(client, mob, eye, center, los_rx, los_ry, ray, eye_step, [0, 0]), EyeSight::None) {
+        if self.eye_sight_blocked(client, mob, eye, center, los_rx, los_ry) {
             return;
         }
         let [(x0, x1), (y0, y1)] = buffer;
-        let wide_rx = (cx - x0).max(x1 - cx).max(reach.0).max(los_rx);
-        let wide_ry = (cy - y0).max(y1 - cy).max(reach.1).max(los_ry);
-        let sight = self.eye_sight(client, mob, eye, center, wide_rx, wide_ry, ray, eye_step, [0, 0]);
-        let in_view = |x: i32, y: i32| (cx - rx + min_dx..=cx + rx + max_dx).contains(&x) && (cy - ry + min_dy..=cy + ry + max_dy).contains(&y);
+        let wide_sight = strict_los.then(|| {
+            let ray = crate::appearance::render_pipeline() && self.clients.get(&client).is_some_and(|c| c.out.sight_shade());
+            let eye_step = self.eye_step(eye);
+            let wide_rx = (cx - x0).max(x1 - cx).max(reach.0).max(los_rx);
+            let wide_ry = (cy - y0).max(y1 - cy).max(reach.1).max(los_ry);
+            self.eye_sight(client, mob, eye, center, wide_rx, wide_ry, ray, eye_step, [0, 0])
+        });
+        let in_view = |x: i32, y: i32| {
+            (cx - rx + min_dx..=cx + rx + max_dx).contains(&x)
+                && (cy - ry + min_dy..=cy + ry + max_dy).contains(&y)
+        };
+        let mut known: crate::fast::HashSet<ObjId> = atoms.iter().copied().collect();
         let has_multi = !self.ext.bound_locs.is_empty();
-        let mut seen_multi = crate::fast::HashSet::default();
-        if has_multi {
-            seen_multi.extend(out.iter().copied().filter(|id| self.ext.bound_locs.contains_key(id)));
-        }
         for y in y0..=y1 {
             let row = self.grid.row_slice(y, cz);
             for x in x0..=x1 {
                 let Some(turf) = self.grid.get_in_row(row, x, y, cz) else { continue };
-                if !in_view(x, y) && sight.sees(self, turf, x, y) {
-                    out.push(turf);
-                }
-                if (x - cx).abs() > reach.0 || (y - cy).abs() > reach.1 {
-                    continue;
-                }
+                if known.insert(turf) { atoms.push(turf); }
+                if (x - cx).abs() > reach.0 || (y - cy).abs() > reach.1 { continue; }
                 let Some(tile) = self.obj(turf) else { continue };
                 for id in tile.contents.iter() {
                     let (ax, ay) = if has_multi && self.ext.bound_locs.contains_key(&id) {
-                        if !seen_multi.insert(id) { continue; }
                         self.coords(id).map_or((x, y), |(bx, by, _)| (bx, by))
                     } else {
                         (x, y)
                     };
-                    if !in_view(ax, ay) && (ax - cx).abs() <= reach.0 && (ay - cy).abs() <= reach.1 && sight.sees(self, id, ax, ay) {
-                        out.push(id);
+                    if (ax - cx).abs() > reach.0 || (ay - cy).abs() > reach.1 {
+                        continue;
+                    }
+                    if let Some(sight) = &wide_sight {
+                        if in_view(ax, ay) || !sight.sees(self, id, ax, ay) {
+                            continue;
+                        }
+                    }
+                    if known.insert(id) {
+                        atoms.push(id);
                     }
                 }
             }
@@ -4260,7 +4280,7 @@ impl Vm {
         Some(Window { center, extent, sight_flags, see: see.to_bits(), catalog: self.catalog_for(client).map(crate::i18n::Catalog::id) })
     }
 
-    fn sight_flags(&self, mob: ObjId) -> i32 {
+    pub(super) fn sight_flags(&self, mob: ObjId) -> i32 {
         self.obj(mob).and_then(|o| o.vars.get_sym(sym::SIGHT)).and_then(Value::as_num).unwrap_or(0.0) as i32
     }
 
@@ -4286,6 +4306,26 @@ impl Vm {
 
     fn eye_uses_ray_fow(&self, mob: ObjId, eye: ObjId, perspective: i32) -> bool {
         eye == mob || (perspective & 1 != 0 && self.atom_contains(eye, mob))
+    }
+
+    /// True exactly when `eye_sight` would return `EyeSight::None` (pure `BLIND`
+    /// without `SEE_*` overrides, or an out-of-range / cross-Z `MOB_PERSPECTIVE` eye).
+    fn eye_sight_blocked(&self, client: ObjId, mob: ObjId, eye: ObjId, center: (i32, i32, i32), rx: i32, ry: i32) -> bool {
+        let flags = self.sight_flags(mob);
+        let blind = flags & BLIND != 0;
+        if blind && flags & BLIND_OVERRIDE_MASK == 0 {
+            return true;
+        }
+        let see_all_atoms = (flags & SEE_THRU != 0)
+            || (flags & (SEE_MOBS | SEE_OBJS | SEE_TURFS)) == (SEE_MOBS | SEE_OBJS | SEE_TURFS);
+        if !blind && eye == mob && see_all_atoms {
+            return false;
+        }
+        let perspective = self.client_perspective(client);
+        let origin = if eye == mob || perspective & 1 != 0 { Some(center) } else { self.coords(mob) };
+        origin
+            .filter(|&(x, y, z)| z == center.2 && (x - center.0).abs() <= 2 * rx && (y - center.1).abs() <= 2 * ry)
+            .is_none()
     }
 
     fn eye_sight(&self, client: ObjId, mob: ObjId, eye: ObjId, center: (i32, i32, i32), rx: i32, ry: i32, use_ray_los: bool, eye_step: [i32; 2], prev_delta: [i32; 2]) -> EyeSight {
