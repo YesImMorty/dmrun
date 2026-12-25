@@ -32,6 +32,14 @@ Use a matching Studio and runtime. **Deploy** prepares a candidate checkout, inc
 
 When the overview loses its instance list, it replaces the previous counts with a reconnect screen. Studio uses sample data only when you choose the preview or open its files directly. An authentication failure still opens the unlock dialog.
 
+### Build step
+
+Some games need a project build before the DME compiles or runs, for example interface bundles or generated sources. Set `build_command` on the instance to an argument list, one argument per line in the settings form. Studio starts it without a shell, in the checkout, and resolves a relative program path that contains a directory against the checkout. The process starts with a minimal allowlisted host environment (excluding host secrets and `DMRUN_*` credentials) plus `DMRUN_STUDIO_INSTANCE`, `DMRUN_STUDIO_CHECKOUT`, `DMRUN_STUDIO_BUILD_STAGE` (`candidate` or `live`), `DMRUN_STUDIO_COMMIT`, `DMRUN_STUDIO_BRANCH` and `DMRUN_STUDIO_DME`. Output goes to the instance log as the `build` stream.
+
+**Security warning:** Unlike sandboxed DM bytecode executed inside the DMRun VM, `build_command` runs unsandboxed native host code from the checkout (including any enabled pull-request test merges). Accordingly, changing `build_command` or `repo_url` always requires **Owner** (`manage_instances`) privileges, and when an instance has `build_command` configured, changing `branch` or adding/enabling/updating PR test merges also requires **Owner** privileges. Only configure `build_command` on repositories and branches you trust at the host OS level.
+
+**Deploy** runs the command in the candidate after the branch and test merges and before prewarm. A nonzero exit, a timeout after 30 minutes or a modified tracked file stops the deployment with `build_failed` before any drain, like a failed prewarm. Before each launch Studio also runs it in the live checkout when the revision or the command changed since the last successful build there. Activation, **Start** after **Sync Git** and a restored previous revision therefore all start from outputs built from their own sources. A failed live build counts as a failed startup and reverts any tracked files newly dirtied by the hook so automatic rollback can restore the previous revision cleanly. The live build runs after the old world has stopped, so keep it incremental to keep round changes short. Hot-reload syncs do not run it.
+
 ## 2. DreamMaker Language Server & Debugger (`tools/dm-lsp/`)
 
 - **`dmrun-lsp`**: Stdio JSON-RPC Language Server providing diagnostics, hover info, go-to-definition, document/workspace symbols, completions, and inlay hints directly from `dmrun-lang`.

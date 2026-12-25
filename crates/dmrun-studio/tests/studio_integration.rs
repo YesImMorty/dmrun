@@ -2312,3 +2312,251 @@ fn platform_update_api_enforces_rbac_and_persists_policy() {
     );
     assert_eq!(st, 400);
 }
+
+#[cfg(unix)]
+#[test]
+fn build_hook_runs_before_prewarm_and_launch_and_only_owners_configure_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("origin.git");
+    let seed = tmp.path().join("seed");
+    fs::create_dir_all(&bare).unwrap();
+    fs::create_dir_all(&seed).unwrap();
+    git_in(&bare, &["init", "--bare"]);
+    git_in(&seed, &["init"]);
+    fs::write(seed.join("tgstation.dme"), "/world/New()\n\t..()\n").unwrap();
+    fs::write(seed.join(".gitignore"), "out/\n").unwrap();
+    git_in(&seed, &["add", "."]);
+    git_in(&seed, &["commit", "-m", "v1"]);
+    let c1 = git_in(&seed, &["rev-parse", "HEAD"]);
+    let bare_url = format!("file://{}", bare.display());
+    git_in(&seed, &["remote", "add", "origin", &bare_url]);
+    git_in(&seed, &["push", "origin", "master"]);
+
+    let log = tmp.path().join("events.log");
+    let fail = tmp.path().join("build.fail");
+    let dirty = tmp.path().join("build.dirty");
+    let dirty_live_fail = tmp.path().join("build.dirty-live-fail");
+    let build = tmp.path().join("build.sh");
+    fs::write(&build, format!(
+        "#!/bin/sh\n\
+         echo \"build $DMRUN_STUDIO_BUILD_STAGE $DMRUN_STUDIO_COMMIT $DMRUN_STUDIO_INSTANCE $(pwd -P)\" >> '{log}'\n\
+         echo hook-output\n\
+         if [ \"$DMRUN_STUDIO_BUILD_STAGE\" = live ] && [ -f '{dirty_live_fail}' ]; then\n\
+           echo '// dirty live failure' >> tgstation.dme\n\
+           exit 5\n\
+         fi\n\
+         [ -f '{fail}' ] && exit 9\n\
+         mkdir -p out && echo built > out/built\n\
+         [ -f '{dirty}' ] && echo '// changed' >> tgstation.dme\n\
+         exit 0\n",
+        log = log.display(),
+        fail = fail.display(),
+        dirty = dirty.display(),
+        dirty_live_fail = dirty_live_fail.display(),
+    )).unwrap();
+    let mock_dmrun = tmp.path().join("mock-dmrun-build.sh");
+    fs::write(&mock_dmrun, format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = deployment-protocol ]; then\n\
+           echo dmrun-deploy-v1\n\
+           exit 0\n\
+         fi\n\
+         [ -f out/built ] || exit 3\n\
+         echo \"$1 $(pwd -P)\" >> '{log}'\n\
+         [ \"$1\" = prewarm ] && exit 0\n\
+         exec sleep 30\n",
+        log = log.display(),
+    )).unwrap();
+    for script in [&build, &mock_dmrun] {
+        fs::set_permissions(script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let events = || fs::read_to_string(&log).unwrap_or_default();
+
+    let data = tmp.path().join("studio-build");
+    let handle = spawn_for_test(StudioConfig {
+        http_port: 0,
+        data_dir: data.clone(),
+        workspace_root: workspace_root_dir(),
+        token: Some("build-owner".into()),
+        dmrun_bin: Some(mock_dmrun),
+        ..Default::default()
+    })
+    .unwrap();
+    let api = format!("{}/api/v1", handle.base_url());
+    let owner = Some("build-owner");
+    let instance = format!("{api}/instances/builder");
+
+    // Empty/whitespace argv[0] is rejected rather than silently shifting arguments.
+    let (st, bad_cmd) = http_json("POST", &format!("{api}/instances"), owner, &[], Some(&json!({
+        "id": "bad-builder",
+        "name": "Bad Builder",
+        "repo_url": bare_url,
+        "branch": "master",
+        "http_port": 18398,
+        "build_command": ["", "--flag"],
+    })));
+    assert_eq!(st, 400, "{bad_cmd}");
+
+    // Meaningful empty arguments after argv[0] are preserved verbatim.
+    let (st, created) = http_json("POST", &format!("{api}/instances"), owner, &[], Some(&json!({
+        "id": "builder",
+        "name": "Builder",
+        "repo_url": bare_url,
+        "branch": "master",
+        "http_port": 18397,
+        "extra_env": {"DMRUN_CACHE_DIR": tmp.path().join("mock-cache")},
+        "build_command": [build.to_string_lossy(), "", "--secret-flag=topsecret"],
+    })));
+    assert_eq!(st, 201, "{created}");
+    assert_eq!(
+        created["instance"]["build_command"],
+        json!([build.to_string_lossy(), "", "--secret-flag=topsecret"])
+    );
+
+    // Also create an instance WITHOUT build_command to verify Operator permissions remain intact there.
+    let (st, plain_created) = http_json("POST", &format!("{api}/instances"), owner, &[], Some(&json!({
+        "id": "plain",
+        "name": "Plain",
+        "repo_url": bare_url,
+        "branch": "master",
+        "http_port": 18399,
+    })));
+    assert_eq!(st, 201, "{plain_created}");
+
+    let (st, issued) = http_json("POST", &format!("{api}/access/tokens"), owner, &[],
+        Some(&json!({"label": "ops", "role": "operator", "allowed_instances": ["builder", "plain"]})));
+    assert_eq!(st, 201, "{issued}");
+    let operator = issued["token"].as_str().unwrap().to_string();
+    let operator = Some(operator.as_str());
+
+    // Non-owners see redacted build_command arguments.
+    let (st, op_view) = http_json("GET", &instance, operator, &[], None);
+    assert_eq!(st, 200, "{op_view}");
+    assert_eq!(
+        op_view["instance"]["build_command"],
+        json!([build.to_string_lossy(), "<redacted>"])
+    );
+
+    // Operator cannot change build_command, repo_url, branch (when build_command is set),
+    // or test-merges (when build_command is set).
+    let (st, denied) = http_json("PATCH", &instance, operator, &[],
+        Some(&json!({"build_command": ["sh", "-c", "id"]})));
+    assert_eq!(st, 403, "{denied}");
+    let (st, denied) = http_json("PATCH", &instance, operator, &[],
+        Some(&json!({"repo_url": "https://evil.example/repo.git"})));
+    assert_eq!(st, 403, "{denied}");
+    let (st, denied) = http_json("PATCH", &format!("{api}/instances/plain"), operator, &[],
+        Some(&json!({"repo_url": "https://evil.example/repo.git"})));
+    assert_eq!(st, 403, "{denied}");
+    let (st, denied) = http_json("PATCH", &instance, operator, &[],
+        Some(&json!({"branch": "untrusted-branch"})));
+    assert_eq!(st, 403, "{denied}");
+    let (st, denied) = http_json("POST", &format!("{instance}/test-merges"), operator, &[],
+        Some(&json!({"pr_number": 77, "enabled": true})));
+    assert_eq!(st, 403, "{denied}");
+    // Owner adds a PR test-merge (disabled); Operator still cannot enable/update or delete it.
+    let (st, added_tm) = http_json("POST", &format!("{instance}/test-merges"), owner, &[],
+        Some(&json!({"pr_number": 77, "enabled": false})));
+    assert_eq!(st, 200, "{added_tm}");
+    let (st, denied) = http_json("PATCH", &format!("{instance}/test-merges/77"), operator, &[],
+        Some(&json!({"enabled": true})));
+    assert_eq!(st, 403, "{denied}");
+    let (st, denied) = http_json("DELETE", &format!("{instance}/test-merges/77"), operator, &[], None);
+    assert_eq!(st, 403, "{denied}");
+    let (st, _) = http_json("DELETE", &format!("{instance}/test-merges/77"), owner, &[], None);
+    assert_eq!(st, 200);
+
+    // Operator CAN still change branch and manage test-merges on an instance WITHOUT build_command.
+    let (st, ok_branch) = http_json("PATCH", &format!("{api}/instances/plain"), operator, &[],
+        Some(&json!({"branch": "dev"})));
+    assert_eq!(st, 200, "{ok_branch}");
+    let (st, ok_tm) = http_json("POST", &format!("{api}/instances/plain/test-merges"), operator, &[],
+        Some(&json!({"pr_number": 88, "enabled": true})));
+    assert_eq!(st, 200, "{ok_tm}");
+
+    // An operator deploys; the hook runs in the candidate before prewarm reads it.
+    let (st, deployed) = http_json("POST", &format!("{instance}/deploy"), operator, &[],
+        Some(&json!({"mode": "manual"})));
+    assert_eq!(st, 200, "{deployed}");
+    assert_eq!(deployed["prewarm"]["ok"], true, "{deployed}");
+    let candidate = data.join("candidates/builder").canonicalize().unwrap();
+    let lines: Vec<String> = events().lines().map(str::to_string).collect();
+    assert_eq!(lines, vec![
+        format!("build candidate {c1} builder {}", candidate.display()),
+        format!("prewarm {}", candidate.display()),
+    ]);
+    let (_, view) = http_json("GET", &instance, owner, &[], None);
+    assert_eq!(view["instance"]["runtime"]["deployment"]["phase"], "prepared_offline");
+    let (_, logs) = http_json("GET", &format!("{instance}/logs?tail=200"), owner, &[], None);
+    assert!(logs["lines"].as_array().unwrap().iter()
+        .any(|l| l["stream"] == "build" && l["text"] == "hook-output"), "{logs}");
+    assert!(!logs.to_string().contains("topsecret"), "build_command args leaked into LogHub: {logs}");
+
+    // A failing build stops the deployment before prewarm, like a failed prewarm.
+    fs::write(&fail, "").unwrap();
+    let (st, err) = http_json("POST", &format!("{instance}/deploy"), operator, &[],
+        Some(&json!({"mode": "manual"})));
+    assert_eq!(st, 400, "{err}");
+    assert!(err.to_string().contains("build exited with code 9"), "{err}");
+    let (_, view) = http_json("GET", &instance, owner, &[], None);
+    assert_eq!(view["instance"]["runtime"]["deployment"]["blocked"], "build_failed");
+    assert_eq!(events().lines().filter(|l| l.starts_with("prewarm")).count(), 1);
+    fs::remove_file(&fail).unwrap();
+
+    // Sync then Start: the live checkout is built once per revision before launch.
+    let (st, synced) = http_json("POST", &format!("{instance}/git/sync"), owner, &[], None);
+    assert_eq!(st, 200, "{synced}");
+    let live = data.join("instances/builder/repo").canonicalize().unwrap();
+    let run = format!("run {}", live.display());
+    for round in 1..=2 {
+        let (st, started) = http_json("POST", &format!("{instance}/start"), operator, &[], None);
+        assert_eq!(st, 200, "{started}");
+        for _ in 0..100 {
+            if events().matches(&run).count() == round { break; }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let (st, _) = http_json("POST", &format!("{instance}/stop"), owner, &[], None);
+        assert_eq!(st, 200);
+    }
+    let text = events();
+    assert_eq!(text.matches(&format!("build live {c1} builder {}", live.display())).count(), 1, "{text}");
+    assert_eq!(text.matches(&run).count(), 2, "{text}");
+
+    // A failing build_live that dirties a tracked file during activation must revert ONLY
+    // the newly dirtied tracked file so automatic rollback restores the prior commit cleanly.
+    fs::write(seed.join("next.dm"), "// next\n").unwrap();
+    git_in(&seed, &["add", "."]);
+    git_in(&seed, &["commit", "-m", "v2"]);
+    let c2 = git_in(&seed, &["rev-parse", "HEAD"]);
+    git_in(&seed, &["push", "origin", "master"]);
+    fs::write(live.join("operator-untracked.txt"), "keep-me\n").unwrap();
+
+    let (st, staged) = http_json("POST", &format!("{instance}/deploy"), operator, &[],
+        Some(&json!({"mode": "manual"})));
+    assert_eq!(st, 200, "{staged}");
+    let (_, view) = http_json("GET", &instance, owner, &[], None);
+    assert_eq!(view["instance"]["runtime"]["deployment"]["phase"], "prepared_offline");
+    assert_eq!(view["instance"]["runtime"]["deployment"]["candidate_commit"], c2);
+
+    fs::write(&dirty_live_fail, "").unwrap();
+    let (st, err) = http_json("POST", &format!("{instance}/start"), owner, &[], None);
+    assert_eq!(st, 400, "{err}");
+    assert!(err.to_string().contains("previous revision restored"), "{err}");
+    let (_, view) = http_json("GET", &instance, owner, &[], None);
+    assert_eq!(view["instance"]["runtime"]["deployment"]["phase"], "rolled_back", "{view}");
+    assert_eq!(git_in(&live, &["rev-parse", "HEAD"]), c1);
+    assert_eq!(git_in(&live, &["status", "--porcelain", "--untracked-files=no"]), "");
+    assert_eq!(fs::read_to_string(live.join("operator-untracked.txt")).unwrap(), "keep-me\n");
+    fs::remove_file(&dirty_live_fail).unwrap();
+
+    // A hook that exits 0 after editing tracked files fails and reverts the dirty file cleanly.
+    assert_eq!(http_json("POST", &format!("{instance}/git/sync"), owner, &[], None).0, 200);
+    fs::write(&dirty, "").unwrap();
+    let (st, err) = http_json("POST", &format!("{instance}/start"), owner, &[], None);
+    assert_eq!(st, 400, "{err}");
+    assert!(err.to_string().contains("build changed tracked files: tgstation.dme"), "{err}");
+    assert_eq!(git_in(&live, &["status", "--porcelain", "--untracked-files=no"]), "");
+    let (_, view) = http_json("GET", &instance, owner, &[], None);
+    assert!(view["instance"]["runtime"]["build_stamp"].is_null());
+}

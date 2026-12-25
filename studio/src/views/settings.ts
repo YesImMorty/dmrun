@@ -2,7 +2,7 @@ import { studioPath } from "../paths.ts";
 import { api } from "../api";
 import type { Context } from "../context";
 import type { ConfigFile, Instance } from "../types";
-import { t } from "../i18n";
+import { addMessages, t } from "../i18n";
 import {
   action,
   area,
@@ -28,6 +28,9 @@ import {
 import { withBrowse } from "../browse";
 import { computeLineDiff } from "../pixel-core";
 import { standardConfigs } from "../samples";
+
+addMessages(`build_command|构建命令（每行一个参数）|Build command (one argument per line)|構建命令（每行一個參數）|ビルドコマンド（1行に1引数）|빌드 명령 (한 줄에 인수 하나)|Команда сборки (по аргументу на строку)|Comando de compilación (un argumento por línea)
+build_failed|构建失败|Build failed|構建失敗|ビルド失敗|빌드 실패|Сборка не удалась|Error de compilación`);
 
 function tags(values: string[], change: (values: string[]) => void) {
   const list = [...values], chips = row(), entry = input();
@@ -139,7 +142,8 @@ export function configuration(
     diskVal = numeric(initDiskMib <= 0 ? 0 : initDiskGiB ? initDiskMib / 1024 : initDiskMib, 0),
     diskUnit = select([["GiB", "GiB"], ["MiB", "MiB"]], initDiskGiB ? "GiB" : "MiB"),
     maxRounds = numeric(i.replay_max_rounds ?? 50, 0),
-    extra = area(i.extra_args.join("\n"));
+    extra = area(i.extra_args.join("\n")),
+    build = area((i.build_command ?? []).join("\n"));
   hotInterval.step = "50";
   diskVal.step = "any";
   maxRounds.step = "1";
@@ -158,6 +162,7 @@ export function configuration(
     diskUnit.dispatchEvent(new Event("change"));
     maxRounds.value = String(i.replay_max_rounds ?? 50);
     extra.value = i.extra_args.join("\n");
+    build.value = (i.build_command ?? []).join("\n");
   });
 
   const env = stack();
@@ -217,6 +222,7 @@ export function configuration(
     tagField("defines"),
   );
 
+  const canManage = ctx.can("manage_instances");
   const advancedBox = disclosure(
     t("advancedSettings"),
     false,
@@ -225,7 +231,7 @@ export function configuration(
       ...([
         "name",
         "dme_path",
-        "worktree_dir",
+        ...(canManage ? (["worktree_dir"] as const) : []),
         "byond_native_port",
         "byond_topic_port",
         "public_url",
@@ -239,17 +245,22 @@ export function configuration(
         "server_region",
         "hub_url",
         "hub_public_key",
-        "admin_token",
+        ...(canManage ? (["admin_token"] as const) : []),
       ] as const).map((k) => text(k, k === "admin_token" ? "password" : "text")),
       tagField("server_tags"),
     ),
-    field("extra_args", extra),
-    el("h4", "", t("extra_env")),
-    env,
-    btn("add", () => {
-      envRow();
-      onDirtyCheck();
-    }),
+    ...(canManage
+      ? [
+        field("extra_args", extra),
+        field("build_command", build),
+        el("h4", "", t("extra_env")),
+        env,
+        btn("add", () => {
+          envRow();
+          onDirtyCheck();
+        }),
+      ]
+      : []),
   );
 
   const saveLabel = el("span", "save-bar-label");
@@ -274,6 +285,7 @@ export function configuration(
     const body = Object.fromEntries(Object.entries(getters).map(([k, get]) => [k, get()]));
     body.auth_mode = auth.value;
     body.extra_args = extra.value.split("\n").filter(Boolean);
+    body.build_command = build.value.split("\n").filter((line) => line.trim());
     body.extra_env = Object.fromEntries(
       Array.from(env.children)
         .map((r) => Array.from(r.querySelectorAll("input"), (n) => n.value))
@@ -287,7 +299,7 @@ export function configuration(
   function diffBody() {
     const body = values();
     if (!ctx.can("manage_instances")) {
-      for (const s of ["admin_token", "webhook_secret", "extra_env", "extra_args", "worktree_dir"]) {
+      for (const s of ["admin_token", "webhook_secret", "extra_env", "extra_args", "build_command", "worktree_dir"]) {
         delete body[s];
       }
     }

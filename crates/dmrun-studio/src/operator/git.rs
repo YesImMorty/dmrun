@@ -332,6 +332,49 @@ pub fn inspect_repo_status(worktree_dir: &Path) -> GitStatusInfo {
     }
 }
 
+/// Paths with tracked modifications, staged or not.
+pub(super) fn tracked_changes(worktree: &Path) -> anyhow::Result<Vec<String>> {
+    let (mut config, other) = inspect_tracked_dirty_paths(worktree)?;
+    config.extend(other);
+    Ok(config)
+}
+
+/// Split pathspecs into bounded argv batches to stay well below Windows CreateProcess limits.
+pub(super) fn chunk_pathspecs(paths: &[String]) -> Vec<&[String]> {
+    const MAX_PATHS_PER_BATCH: usize = 100;
+    const MAX_BYTES_PER_BATCH: usize = 16 * 1024;
+    let mut batches = Vec::new();
+    let mut start = 0;
+    while start < paths.len() {
+        let mut end = start;
+        let mut bytes = 0usize;
+        while end < paths.len() && (end - start) < MAX_PATHS_PER_BATCH {
+            let next_bytes = bytes.saturating_add(paths[end].len()).saturating_add(1);
+            if end > start && next_bytes > MAX_BYTES_PER_BATCH {
+                break;
+            }
+            bytes = next_bytes;
+            end += 1;
+        }
+        batches.push(&paths[start..end]);
+        start = end;
+    }
+    batches
+}
+
+/// Revert only the specified tracked paths back to HEAD without touching untracked files.
+pub(super) fn revert_tracked_paths(worktree: &Path, paths: &[String]) -> anyhow::Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    for batch in chunk_pathspecs(paths) {
+        let mut args = vec!["checkout", "HEAD", "--"];
+        args.extend(batch.iter().map(String::as_str));
+        run_git_checked(Some(worktree), &args)?;
+    }
+    Ok(())
+}
+
 fn is_protected_config_path(path: &str) -> bool {
     path.starts_with("config/")
 }

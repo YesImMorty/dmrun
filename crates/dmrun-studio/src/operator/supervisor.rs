@@ -22,6 +22,7 @@ use dmrun_core::deployment::{
     WORLD_LEASE, WORLD_TICKET,
 };
 
+mod build;
 mod release;
 #[cfg(target_os = "linux")]
 mod prewarm;
@@ -613,6 +614,8 @@ impl Supervisor {
                 worktree.display()
             );
         }
+        workspace.verify(&worktree).context("managed checkout changed before build")?;
+        self.build_live(resume.as_ref().unwrap_or(&rec.config), &worktree)?;
 
         let ticket = format!("{:032x}", rand::random::<u128>());
         let lease = self.store.reserve_world(&rec.config, Some(&ticket))?;
@@ -2100,6 +2103,7 @@ mod tests {
             systemd_unit: None,
             extra_args: vec!["--behind-proxy".into()],
             extra_env: BTreeMap::from([("CUSTOM_VAR".into(), "42".into())]),
+            build_command: Vec::new(),
         };
 
         let cmd = build_run_command(Path::new("/usr/bin/dmrun"), Path::new("/srv/nova"), &cfg);

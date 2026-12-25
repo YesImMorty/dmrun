@@ -323,6 +323,35 @@ async function run() {
   assert.match(readFileSync(join(live,'changed.sav'),'utf8'),/later/);
   await assert.rejects(api('/idle/git/rollback',{commit:good}),/interrupted deployment/);
   console.log('PASS changed saves block rollback when a stopped deployment fails at startup');
+
+  const builds = join(directory, 'builds.log'), refuse = join(directory, 'build.refuse');
+  const hook = join(directory, 'build.sh');
+  writeFileSync(hook, '#!/bin/sh\nhead=$(git rev-parse HEAD)\n' +
+    'echo "$DMRUN_STUDIO_BUILD_STAGE $head" >> "' + builds + '"\n' +
+    '[ "$DMRUN_STUDIO_BUILD_STAGE" = live ] && [ "$(cat "' + refuse + '" 2>/dev/null)" = "$head" ] && exit 4\n' +
+    'echo "$head" > built.txt\n', {mode:0o755});
+  await api('/legacy',{build_command:[hook]},'PATCH');
+  const legacyLive = join(directory, 'operator', 'instances', 'legacy', 'repo');
+  const seen = () => readFileSync(join(legacyLive, 'seen'), 'utf8').trim();
+  const reads = '    fdel("seen")\n    text2file(file2text("built.txt"), "seen")\n';
+  const built = version('built', reads);
+  await api('/legacy/deploy',{mode:'immediate'});
+  assert.equal((await api('/legacy')).instance.runtime.deployment.phase,'active');
+  assert.equal(seen(), built);
+  assert.deepEqual(readFileSync(builds,'utf8').trim().split('\n'), ['candidate ' + built, 'live ' + built]);
+  await api('/legacy/stop',{});
+  const broken = version('build-refused', reads);
+  writeFileSync(refuse, broken);
+  await assert.rejects(api('/legacy/deploy',{mode:'immediate'}),/build failed before startup/);
+  const refused = (await api('/legacy')).instance.runtime;
+  assert.equal(refused.deployment.phase,'rolled_back');
+  assert.equal(git(legacyLive,'rev-parse','HEAD'), built);
+  await api('/legacy/start',{});
+  await waitFor(async () => existsSync(join(legacyLive, 'seen')) && seen() === built, 'rebuilt previous version');
+  assert.deepEqual(readFileSync(builds,'utf8').trim().split('\n').slice(2),
+    ['candidate ' + broken, 'live ' + broken, 'live ' + built]);
+  await api('/legacy/stop',{});
+  console.log('PASS build hook prepares the candidate, rebuilds the live checkout at activation and after a refused build');
 }
 try {
   await run();

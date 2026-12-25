@@ -38,7 +38,7 @@ export async function consoleView(
   signal: AbortSignal,
 ) {
   signal.throwIfAborted();
-  const filter = select(["all", "stdout", "runtime.log"]),
+  const filter = select(["all", "stdout", "build", "runtime.log"]),
     levelFilter = select(["all", "ERROR", "WARN", "INFO"]),
     search = input("", "search"),
     output = el("div", "log-output"),
@@ -192,7 +192,7 @@ export async function consoleView(
 
   let previous: string[] = [], reading = false;
   async function readRuntime() {
-    if (api.demo || reading || filter.value === "stdout") return;
+    if (api.demo || reading || filter.value === "stdout" || filter.value === "build") return;
     reading = true;
     try {
       const lines = await api.request<string[]>(path + "/logs", {
