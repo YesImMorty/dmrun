@@ -1240,8 +1240,9 @@ impl Vm {
             return None;
         }
         let own_icon = matches!(o.vars.get_sym(sym::ICON), Some(Value::Resource(_)));
+        let has_state = matches!(o.vars.get_sym(sym::ICON_STATE), Some(Value::Text(s)) if !s.is_empty());
         let depth_key = u8::from(depth > 0);
-        let use_inherited = depth > 0 && !own_icon;
+        let use_inherited = depth > 0 && !own_icon && has_state;
         Some((depth_key, use_inherited))
     }
 
@@ -1406,15 +1407,6 @@ impl Vm {
                         _ => None,
                     }
                 };
-                // An overlay without an icon (text overlays) uses the icon it is on.
-                let icon = if suppress_area_base {
-                    None
-                } else {
-                    match flags & VIS_INHERIT_ICON {
-                        0 => icon.as_deref().or_else(|| if depth > 0 && !area_overlay { parent_icon } else { None }),
-                        _ => vis.and_then(|p| p.icon),
-                    }
-                };
                 let own_state;
                 let state = if suppress_area_base {
                     None
@@ -1428,6 +1420,23 @@ impl Vm {
                             own_state.as_deref()
                         }
                         _ => vis.and_then(|p| p.state),
+                    }
+                };
+                // An overlay without an icon inherits the parent's icon only when it specifies
+                // an icon_state. Pure maptext/container overlays (icon = null, icon_state = "")
+                // must NOT inherit parent_icon, otherwise DMIs with a default "" error state draw it.
+                let icon = if suppress_area_base {
+                    None
+                } else {
+                    match flags & VIS_INHERIT_ICON {
+                        0 => icon.as_deref().or_else(|| {
+                            if depth > 0 && !area_overlay && state.is_some() {
+                                parent_icon
+                            } else {
+                                None
+                            }
+                        }),
+                        _ => vis.and_then(|p| p.icon),
                     }
                 };
                 let dir = match flags & VIS_INHERIT_DIR {
@@ -2529,6 +2538,74 @@ mod tests {
             Value::List(l) => assert_eq!(l.borrow().items.len(), 20),
             other => panic!("expected 20-element matrix, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn iconless_stateless_maptext_overlay_does_not_inherit_parent_icon() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("maptext_overlay_no_icon.dme");
+        std::fs::write(&dme, r##"
+/atom/movable/screen/spell_button
+    icon = 'actions_spells.dmi'
+    icon_state = "fireball"
+
+/world/New()
+    ..()
+    var/atom/movable/screen/spell_button/B = new()
+    B.tag = "spell_btn"
+
+    // 1. Pure maptext hotkey overlay: icon = null, icon_state = "", maptext = "1".
+    // Must emit "mt" WITHOUT inheriting "actions_spells.dmi" (avoids frame 49 "" ERROR sprite).
+    var/mutable_appearance/hotkey = new()
+    hotkey.icon = null
+    hotkey.icon_state = ""
+    hotkey.maptext = "1"
+    B.overlays += hotkey
+
+    // 2. State-only overlay: icon = null, icon_state = "glow".
+    // Must STILL inherit parent_icon ("actions_spells.dmi").
+    var/mutable_appearance/glow = new()
+    glow.icon = null
+    glow.icon_state = "glow"
+    B.overlays += glow
+
+    // 3. Stateless container overlay holding a state-only child overlay.
+    // Container must NOT emit "i", while nested child STILL inherits parent_icon via `pi`.
+    var/mutable_appearance/container = new()
+    container.icon = null
+    container.icon_state = ""
+    var/mutable_appearance/child = new()
+    child.icon = null
+    child.icon_state = "sub_badge"
+    container.overlays += child
+    B.overlays += container
+"##).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        let btn = vm.tags["spell_btn"];
+        let json = vm.appearance_json(&Value::Ref(btn), None, 0).unwrap();
+
+        assert_eq!(json["i"], "actions_spells.dmi");
+        assert_eq!(json["s"], "fireball");
+        let overlays = json["o"].as_array().expect("overlays emitted");
+        assert_eq!(overlays.len(), 3);
+
+        // 1. Pure maptext overlay has "mt" and NO "i" or "s".
+        assert_eq!(overlays[0]["mt"], "1");
+        assert!(overlays[0].get("i").is_none(), "pure maptext overlay must not inherit parent icon: {:?}", overlays[0]);
+        assert!(overlays[0].get("s").is_none());
+
+        // 2. State-only overlay still inherits parent icon.
+        assert_eq!(overlays[1]["i"], "actions_spells.dmi");
+        assert_eq!(overlays[1]["s"], "glow");
+
+        // 3. Stateless container has NO "i", while nested child still inherits parent icon.
+        assert!(overlays[2].get("i").is_none(), "stateless container overlay must not inherit parent icon: {:?}", overlays[2]);
+        let nested = overlays[2]["o"].as_array().expect("nested child overlay emitted");
+        assert_eq!(nested.len(), 1);
+        assert_eq!(nested[0]["i"], "actions_spells.dmi");
+        assert_eq!(nested[0]["s"], "sub_badge");
     }
 
 }

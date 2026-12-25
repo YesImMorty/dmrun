@@ -142,12 +142,13 @@ pub fn sanitize_gpu_preference(raw: &str) -> &'static str {
 /// Returns `true` if a plane-level appearance filter should be skipped when
 /// `reduce_plane_filters` (or `GraphicsPreset::Performance`) is active.
 ///
-/// Skips heavy cosmetic plane filters (`bloom`, `drop_shadow`, `blur`, `outline`) while strictly
+/// Skips heavy cosmetic plane filters (`bloom`, `drop_shadow`, `blur`) while strictly
 /// preserving gameplay-critical `alpha` masks, `color` matrices (lighting cutoffs, emissive
-/// masks, dark/colorblind tint), and all `render_source` relays.
+/// masks, dark/colorblind tint), `outline` filters (gameplay silhouettes such as bitrunning and
+/// psionic sense), and all `render_source` relays.
 #[inline]
 pub fn should_skip_plane_filter(filter_type: &str, reduce_plane_filters: bool) -> bool {
-    reduce_plane_filters && matches!(filter_type, "bloom" | "drop_shadow" | "blur" | "outline")
+    reduce_plane_filters && matches!(filter_type, "bloom" | "drop_shadow" | "blur")
 }
 
 #[inline]

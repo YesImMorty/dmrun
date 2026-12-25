@@ -133,7 +133,7 @@ const DISCRETE_GPU_MAX_GROUP_DEPTH: usize = 8;
 /// Consecutive frames of excess `plane_targets` before trimming idle slots back to live demand.
 const PLANE_TARGET_SHRINK_FRAMES: u32 = 60;
 /// Soft cap on full-res offscreen `plane_targets` slots on `Low` VRAM / integrated GPUs.
-/// Optional `*` sprite targets and extra nested-group recursion depth (`> 1`) stay within this cap;
+/// Optional `*` sprite targets and extra nested-group recursion depth (`> 2`) stay within this cap;
 /// core `render_target` planes are never dropped until [`MAX_PLANE_TARGETS_HARD_CEILING`].
 pub const MAX_PLANE_TARGETS_LOW: usize = 24;
 /// Soft cap on full-res offscreen `plane_targets` slots on `Standard` VRAM GPUs.
@@ -193,13 +193,14 @@ pub fn should_use_half_res_drop_shadow(
 /// Compute safe slot budget for multi-plane `plane_targets`:
 /// - Core `referenced_targets` planes ALWAYS receive a slot up to
 ///   `MAX_PLANE_TARGETS_HARD_CEILING - min_scratch`, never silently dropped by tier soft caps.
-/// - Optional `*` sprite targets and extra nested-group recursion depth (`> 1`) stay bounded
-///   by the tier soft cap (`max_slots`), while preserving at least `depth_cap >= 1` whenever
-///   `max_depth > 0` and room remains under [`MAX_PLANE_TARGETS_HARD_CEILING`].
+/// - Optional `*` sprite targets and extra nested-group recursion depth (`> 2`) stay bounded
+///   by the tier soft cap (`max_slots`), while preserving up to `depth_cap >= 2` whenever
+///   `wanted_depth >= 2` and room remains under [`MAX_PLANE_TARGETS_HARD_CEILING`] (so nested
+///   per-part filters like dwarf/monkey height `displace` inside `KEEP_TOGETHER` mobs never drop).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlaneSlotBudget {
     /// Tier soft cap (`24` Low, `28` Standard, `36` High) constraining optional sprite targets
-    /// and extra group recursion depth beyond `depth_cap = 1`.
+    /// and extra group recursion depth beyond `reserved_depth` (`<= 2`).
     pub max_slots: usize,
     /// Strict upper safety ceiling (`MAX_PLANE_TARGETS_HARD_CEILING`) bounding total allocation.
     pub hard_ceiling: usize,
@@ -207,24 +208,26 @@ pub struct PlaneSlotBudget {
     /// (`start_slot..max_plane_slot_end`), sized against `hard_ceiling - min_scratch`.
     pub max_plane_slot_end: usize,
     /// Exclusive upper bound on slot indices for optional `*` sprite targets
-    /// (`start_slot..max_sprite_slot_end`), constrained by the tier soft cap without starving depth 1.
+    /// (`start_slot..max_sprite_slot_end`), constrained by the tier soft cap without starving
+    /// nested groups up to `reserved_depth`.
     pub max_sprite_slot_end: usize,
     pub raw_light_extra: usize,
+    /// Guaranteed nested-group recursion depth (`0..=2`) reserved before allocating optional
+    /// sprite targets or applying the tier soft cap.
+    pub reserved_depth: usize,
 }
 
 impl PlaneSlotBudget {
-    pub fn for_tier(tier: GpuMemoryTier, has_raw_light_slot: bool, wants_nested_groups: bool) -> Self {
+    pub fn for_tier(tier: GpuMemoryTier, has_raw_light_slot: bool, wanted_depth: usize) -> Self {
         let hard_ceiling = MAX_PLANE_TARGETS_HARD_CEILING;
         let max_slots = max_plane_targets_for_tier(tier).clamp(6, hard_ceiling);
         let raw_light_extra = usize::from(has_raw_light_slot);
         // Minimum mandatory scratch slots: 2 filter scratch (`s2`, `s3`) + 3 depth-0 slots + optional raw_light.
         let min_scratch = 2 + 3 + raw_light_extra;
-        // Reserve room for at least depth 1 (`+3` slots) before handing slots to optional `*` sprite targets.
-        let pref_scratch = if wants_nested_groups && max_slots >= min_scratch + 4 {
-            min_scratch + 3
-        } else {
-            min_scratch
-        };
+        // Reserve room for up to depth 2 (`+reserved_depth * 3` slots) before handing slots to
+        // optional `*` sprite targets so depth-2 filters inside `KEEP_TOGETHER` mobs stay intact.
+        let reserved_depth = wanted_depth.min(2);
+        let pref_scratch = min_scratch + reserved_depth * 3;
         let max_plane_slot_end = hard_ceiling.saturating_sub(min_scratch).max(1);
         let max_sprite_slot_end = max_slots.saturating_sub(pref_scratch).max(1);
         Self {
@@ -233,14 +236,15 @@ impl PlaneSlotBudget {
             max_plane_slot_end,
             max_sprite_slot_end,
             raw_light_extra,
+            reserved_depth,
         }
     }
 
     /// Finalize `(depth_cap, total_slots)` given the chosen `scratch_base` (`next_slot`).
     ///
     /// Guarantees `scratch_base + 2 + (depth_cap + 1) * 3 + raw_light_extra <= total_slots <= hard_ceiling`
-    /// whenever `scratch_base <= max_plane_slot_end`, and always keeps `depth_cap >= 1` when
-    /// `max_depth > 0 && max_group_depth > 0` if those 3 slots fit inside `hard_ceiling`.
+    /// whenever `scratch_base <= max_plane_slot_end`, and preserves up to `depth_cap >= 2`
+    /// (`wanted_depth.min(2)`) whenever those scratch slots fit inside `hard_ceiling`.
     pub fn finalize(&self, scratch_base: usize, max_depth: usize, max_group_depth: usize) -> (usize, usize) {
         let base_fixed = scratch_base + 2 + self.raw_light_extra;
         let remaining_soft = self.max_slots.saturating_sub(base_fixed);
@@ -248,7 +252,7 @@ impl PlaneSlotBudget {
         let remaining_hard = self.hard_ceiling.saturating_sub(base_fixed);
         let hard_fitting_depth = (remaining_hard / 3).saturating_sub(1);
         let wanted_depth = max_depth.min(max_group_depth);
-        let min_group_depth = usize::from(wanted_depth > 0).min(hard_fitting_depth);
+        let min_group_depth = wanted_depth.min(2).min(hard_fitting_depth);
         let depth_cap = wanted_depth
             .min(soft_fitting_depth.max(min_group_depth))
             .min(hard_fitting_depth);
@@ -11682,12 +11686,12 @@ mod tests {
             GraphicsPreset::Performance
         );
 
-        // `reduce_plane_filters` skips heavy cosmetic filters while keeping lighting masks & color matrices.
-        for skipped in ["bloom", "drop_shadow", "blur", "outline"] {
+        // `reduce_plane_filters` skips heavy cosmetic filters while keeping lighting masks, outlines, & color matrices.
+        for skipped in ["bloom", "drop_shadow", "blur"] {
             assert!(should_skip_plane_filter(skipped, true));
             assert!(!should_skip_plane_filter(skipped, false));
         }
-        for preserved in ["alpha", "color", "rays", "wave", "angular_blur"] {
+        for preserved in ["alpha", "color", "outline", "rays", "wave", "angular_blur"] {
             assert!(
                 !should_skip_plane_filter(preserved, true),
                 "gameplay-critical filter `{preserved}` must never be skipped"
@@ -13539,10 +13543,11 @@ mod tests {
 
         for tier in [GpuMemoryTier::Low, GpuMemoryTier::Standard, GpuMemoryTier::High] {
             for has_raw_light in [false, true] {
-                let budget = PlaneSlotBudget::for_tier(tier, has_raw_light, true);
+                let budget = PlaneSlotBudget::for_tier(tier, has_raw_light, 2);
                 let min_scratch = 2 + 3 + usize::from(has_raw_light);
                 assert_eq!(budget.hard_ceiling, MAX_PLANE_TARGETS_HARD_CEILING);
                 assert_eq!(budget.max_plane_slot_end, MAX_PLANE_TARGETS_HARD_CEILING - min_scratch);
+                assert_eq!(budget.reserved_depth, 2);
                 assert!(budget.max_sprite_slot_end <= budget.max_plane_slot_end);
 
                 // Even at maximum core plane pressure, total_slots stays <= hard_ceiling with zero OOB.
@@ -13558,13 +13563,13 @@ mod tests {
                 );
 
                 // When core planes exceed the tier soft cap but still have room under the hard ceiling,
-                // depth_cap >= 1 is ALWAYS preserved so KEEP_TOGETHER/filter groups are never stripped.
+                // depth_cap >= 2 is ALWAYS preserved so nested filters inside KEEP_TOGETHER mobs never drop.
                 let heavy_core_slots = budget.max_slots.saturating_sub(2);
                 let (depth_heavy, total_heavy) =
                     budget.finalize(heavy_core_slots, 4, DISCRETE_GPU_MAX_GROUP_DEPTH);
                 assert!(
-                    depth_heavy >= 1,
-                    "expected depth_cap >= 1 for heavy core planes (tier={tier:?}, raw_light={has_raw_light})"
+                    depth_heavy >= 2,
+                    "expected depth_cap >= 2 for heavy core planes (tier={tier:?}, raw_light={has_raw_light})"
                 );
                 assert!(total_heavy <= MAX_PLANE_TARGETS_HARD_CEILING);
                 assert!(
@@ -13575,7 +13580,7 @@ mod tests {
                 // Under normal demand within soft cap, total_slots stays within tier soft cap.
                 let (depth_normal, total_normal) =
                     budget.finalize(budget.max_sprite_slot_end, 16, DISCRETE_GPU_MAX_GROUP_DEPTH);
-                assert!(depth_normal >= 1);
+                assert!(depth_normal >= 2);
                 assert!(
                     total_normal <= budget.max_slots,
                     "normal total_slots={total_normal} exceeded soft cap={} (tier={tier:?})",
@@ -13798,7 +13803,8 @@ mod tests {
                         }
                     }
 
-                    let budget = PlaneSlotBudget::for_tier(tier, has_raw_light, true);
+                    let budget =
+                        PlaneSlotBudget::for_tier(tier, has_raw_light, 3usize.min(max_group_depth));
                     let scratch_base = planes::assign_referenced_plane_slots(
                         &mut mp,
                         &world_order,
@@ -13857,10 +13863,10 @@ mod tests {
                         "slot 0 reclamation mismatch for use_world_hud_split={use_world_hud_split}"
                     );
 
-                    // Group depth >= 1 and strict OOB safety on every tier!
+                    // Group depth >= 2 and strict OOB safety on every tier!
                     assert!(
-                        depth_cap >= 1,
-                        "expected depth_cap >= 1 on tier={tier:?} (got {depth_cap})"
+                        depth_cap >= 2,
+                        "expected depth_cap >= 2 on tier={tier:?} (got {depth_cap})"
                     );
                     assert!(total_slots <= MAX_PLANE_TARGETS_HARD_CEILING);
                     assert!(
@@ -13876,6 +13882,315 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn low_tier_tianguan_dag_executes_depth_2_displace_filter_inside_keep_together_mob() {
+        // Pure slot-budget check for the exact FB-281 failure window (`GpuMemoryTier::Low`,
+        // `scratch_base >= 13`, e.g. 25-plane TianGuan13 DAG + sunglasses extra active plane).
+        for has_raw_light in [false, true] {
+            let budget = PlaneSlotBudget::for_tier(GpuMemoryTier::Low, has_raw_light, 2);
+            for scratch_base in [13usize, 14, 15, 18] {
+                let (depth_cap, total_slots) =
+                    budget.finalize(scratch_base, 2, IGPU_MAX_GROUP_DEPTH);
+                assert!(
+                    depth_cap >= 2,
+                    "FB-281: Low tier scratch_base={scratch_base} raw_light={has_raw_light} must keep depth_cap >= 2 (got {depth_cap})"
+                );
+                assert!(total_slots <= MAX_PLANE_TARGETS_HARD_CEILING);
+                assert!(
+                    scratch_base + 2 + (depth_cap + 1) * 3 + budget.raw_light_extra <= total_slots
+                );
+            }
+        }
+
+        // End-to-end headless GPU render check on `GpuMemoryTier::Low`:
+        // Build a 25-plane TianGuan13-style DAG whose peak live plane slots force `scratch_base >= 13`
+        // (13 simultaneously live referenced planes + 11 additional core planes + master = 25 planes),
+        // then render a depth-1 `KEEP_TOGETHER` mob with a depth-2 `displace` filter (like TianGuan13's
+        // `Cut1`/`Cut2` dwarf/monkey height shorten filter) and assert pixels are actually displaced!
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let mut comp = WgpuCompositor::new(&gpu.device, &gpu.queue, 160, 160);
+        comp.memory_tier = GpuMemoryTier::Low;
+
+        let assets = AssetManager::new(16);
+        assets.insert_sheet(make_solid_sheet(
+            "icons/mob/body.dmi",
+            32,
+            32,
+            [220, 30, 30, 255],
+        ));
+        // Transparent placeholder sprite for aux plane liveness.
+        assets.insert_sheet(make_solid_sheet(
+            "icons/aux/empty.dmi",
+            32,
+            32,
+            [0, 0, 0, 0],
+        ));
+        // Displacement icon: R=128 (0 X shift), G=0 (max downward pull in `fs_displace`), A=255.
+        // With `size = 16.0`, every pixel in the sprite samples 16px higher in the source texture,
+        // shifting the red body downward so the top half of the 32x32 sprite becomes transparent!
+        assets.insert_sheet(make_solid_sheet(
+            "icons/mob/cut_displace.dmi",
+            32,
+            32,
+            [128, 0, 255, 255],
+        ));
+
+        // 25-plane DAG:
+        // - Planes -46..-34 (13 planes) are all live simultaneously because R_GAME (-10) consumes
+        //   all 13 of them together, guaranteeing `scratch_base >= 13`!
+        // - Planes -33..-23 (11 planes) form an extra chain feeding into R_NON_GAME (21).
+        // - R_MASTER (22) composites R_GAME (-10) and R_NON_GAME (21) directly to output.
+        const MOB_PLANE: i32 = -41;
+        const R_GAME: i32 = -10;
+        const R_NON_GAME: i32 = 21;
+        const R_MASTER: i32 = 22;
+
+        let mut atoms: Vec<AtomRow> = Vec::new();
+        let mut screen: Vec<crate::protocol::ScreenObjRow> = Vec::new();
+        let mut next_id = 100u64;
+
+        // 13 simultaneously live planes (-46..-34): each has an atom so it is non-empty and gets a slot.
+        for pid in -46..=-34 {
+            let rt = format!("*TG_CORE_{pid}");
+            screen.push(crate::protocol::ScreenObjRow {
+                id: next_id,
+                screen_loc: Arc::from("CENTER,CENTER"),
+                name: format!("pm_{pid}").into(),
+                app: Arc::new(App {
+                    f: Some(PLANE_MASTER),
+                    p: Some(pid),
+                    rt: Some(rt.clone()),
+                    ..Default::default()
+                }),
+            });
+            next_id += 1;
+            // Relay into R_GAME (-10) so all 13 planes remain simultaneously live!
+            screen.push(crate::protocol::ScreenObjRow {
+                id: next_id,
+                screen_loc: Arc::from("1,1"),
+                name: format!("relay_{pid}").into(),
+                app: Arc::new(App {
+                    p: Some(R_GAME),
+                    rs: Some(rt),
+                    ..Default::default()
+                }),
+            });
+            next_id += 1;
+            if pid != MOB_PLANE {
+                atoms.push(AtomRow {
+                    id: next_id,
+                    x: 10,
+                    y: 10,
+                    rank: 0,
+                    name: format!("aux_{pid}").into(),
+                    app: Arc::new(App {
+                        i: Some("icons/aux/empty.dmi".into()),
+                        p: Some(pid),
+                        l: Some(2.0),
+                        ..Default::default()
+                    }),
+                    glide: None,
+                    loc: None,
+                    anchor_x: None,
+                    anchor_y: None,
+                    loc_mouse: None,
+                    loc_plane: None,
+                });
+                next_id += 1;
+            }
+        }
+
+        // 9 additional non-game planes (-33..-25) + R_GAME (-10) + R_NON_GAME (21) + R_MASTER (22) = 25 planes total.
+        for pid in -33..=-25 {
+            let rt = format!("*TG_EXTRA_{pid}");
+            screen.push(crate::protocol::ScreenObjRow {
+                id: next_id,
+                screen_loc: Arc::from("CENTER,CENTER"),
+                name: format!("pm_{pid}").into(),
+                app: Arc::new(App {
+                    f: Some(PLANE_MASTER),
+                    p: Some(pid),
+                    rt: Some(rt.clone()),
+                    ..Default::default()
+                }),
+            });
+            next_id += 1;
+            screen.push(crate::protocol::ScreenObjRow {
+                id: next_id,
+                screen_loc: Arc::from("1,1"),
+                name: format!("relay_{pid}").into(),
+                app: Arc::new(App {
+                    p: Some(R_NON_GAME),
+                    rs: Some(rt),
+                    ..Default::default()
+                }),
+            });
+            next_id += 1;
+            atoms.push(AtomRow {
+                id: next_id,
+                x: 10,
+                y: 10,
+                rank: 0,
+                name: format!("extra_{pid}").into(),
+                app: Arc::new(App {
+                    i: Some("icons/aux/empty.dmi".into()),
+                    p: Some(pid),
+                    l: Some(2.0),
+                    ..Default::default()
+                }),
+                glide: None,
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            });
+            next_id += 1;
+        }
+
+        // R_GAME (-10), R_NON_GAME (21), and visible root R_MASTER (22).
+        screen.push(crate::protocol::ScreenObjRow {
+            id: next_id,
+            screen_loc: Arc::from("CENTER,CENTER"),
+            name: "r_game".into(),
+            app: Arc::new(App {
+                f: Some(PLANE_MASTER),
+                p: Some(R_GAME),
+                rt: Some("*RENDER_PLANE_GAME".into()),
+                ..Default::default()
+            }),
+        });
+        next_id += 1;
+        screen.push(crate::protocol::ScreenObjRow {
+            id: next_id,
+            screen_loc: Arc::from("CENTER,CENTER"),
+            name: "r_non_game".into(),
+            app: Arc::new(App {
+                f: Some(PLANE_MASTER),
+                p: Some(R_NON_GAME),
+                rt: Some("*R_NON_GAME".into()),
+                ..Default::default()
+            }),
+        });
+        next_id += 1;
+        screen.push(crate::protocol::ScreenObjRow {
+            id: next_id,
+            screen_loc: Arc::from("CENTER,CENTER"),
+            name: "r_master".into(),
+            app: Arc::new(App {
+                f: Some(PLANE_MASTER),
+                p: Some(R_MASTER),
+                ..Default::default()
+            }),
+        });
+        next_id += 1;
+        screen.push(crate::protocol::ScreenObjRow {
+            id: next_id,
+            screen_loc: Arc::from("1,1"),
+            name: "master_game_relay".into(),
+            app: Arc::new(App {
+                p: Some(R_MASTER),
+                rs: Some("*RENDER_PLANE_GAME".into()),
+                ..Default::default()
+            }),
+        });
+        next_id += 1;
+        screen.push(crate::protocol::ScreenObjRow {
+            id: next_id,
+            screen_loc: Arc::from("1,1"),
+            name: "master_nongame_relay".into(),
+            app: Arc::new(App {
+                p: Some(R_MASTER),
+                rs: Some("*R_NON_GAME".into()),
+                ..Default::default()
+            }),
+        });
+
+        // Mob at center tile (10, 10) on MOB_PLANE (-41):
+        // - Depth-1 `KEEP_TOGETHER` group (`f = 32`, `a = 240.0` so it opens a real depth-1 group)
+        // - Child overlay opens depth-2 filtered group with `displace` (`size = 16.0`, pulling downward)
+        atoms.push(AtomRow {
+            id: 1,
+            x: 10,
+            y: 10,
+            rank: 1,
+            name: "dwarf_mob".into(),
+            app: Arc::new(App {
+                p: Some(MOB_PLANE),
+                l: Some(4.0),
+                f: Some(32),
+                a: Some(240.0),
+                o: Some(vec![App {
+                    i: Some("icons/mob/body.dmi".into()),
+                    l: Some(-10.0),
+                    f: Some(32),
+                    filters: Some(vec![AppearanceFilter {
+                        filter_type: Some("displace".into()),
+                        icon: Some("icons/mob/cut_displace.dmi".into()),
+                        size: Some(16.0),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+
+        let mut view = make_test_view(10, 10, atoms, screen);
+        // 5x5 logical tiles * 32px = 160x160 (1:1 with output target), so center tile (10,10) is [64..96, 64..96].
+        view.rx = 2;
+        view.ry = 2;
+        let mut cam = CameraFollow::new(false);
+        let mut settings = RenderSettings::default();
+        settings.fog_of_war = false;
+        settings.radiance_cascades = false;
+        settings.smooth_camera = false;
+
+        let (w, h, rgba) =
+            render_and_readback_rgba(&gpu, &mut comp, &view, 1, &mut cam, &assets, &settings, 100.0, 1.0);
+        assert_eq!((w, h), (160, 160));
+
+        let plan = comp
+            .mp_scratch
+            .dag_cached_plan
+            .expect("compiled 25-plane DAG plan must be cached");
+        assert!(
+            plan.scratch_base >= 13,
+            "regression precondition: expected scratch_base >= 13 for 25-plane DAG (got {})",
+            plan.scratch_base
+        );
+        assert!(
+            plan.depth_cap >= 2,
+            "FB-281: Low tier 25-plane DAG must keep depth_cap >= 2 (got {})",
+            plan.depth_cap
+        );
+
+        // Center tile occupies [64..96, 64..96] on the 160x160 viewport (5x5 tiles of 32px).
+        // With the depth-2 `displace` filter (size=16, green=0) pulling pixels downward:
+        // - Top band (x=80, y=68) must be displaced away (transparent / black background, red < 20).
+        // - Bottom band (x=80, y=88) must still show the displaced red body (red > 150).
+        let top_off = ((68 * w + 80) * 4) as usize;
+        let bot_off = ((88 * w + 80) * 4) as usize;
+        let top_px = [rgba[top_off], rgba[top_off + 1], rgba[top_off + 2], rgba[top_off + 3]];
+        let bot_px = [rgba[bot_off], rgba[bot_off + 1], rgba[bot_off + 2], rgba[bot_off + 3]];
+        assert!(
+            top_px[0] < 20,
+            "FB-281: depth-2 displace filter must shift the top half of the mob downward (got top_px={top_px:?}, bot_px={bot_px:?})"
+        );
+        assert!(
+            bot_px[0] > 150,
+            "FB-281: displaced mob lower half must remain visible (got top_px={top_px:?}, bot_px={bot_px:?})"
+        );
     }
 
     #[test]

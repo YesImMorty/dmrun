@@ -243,7 +243,7 @@ class ProtocolError extends Error {
 const WEBGPU_STARTUP_GRACE_MS = 500;
 
 function isCosmeticPlaneFilter(type: string | undefined): boolean {
-  return type === 'blur' || type === 'bloom' || type === 'drop_shadow' || type === 'outline'
+  return type === 'blur' || type === 'bloom' || type === 'drop_shadow'
     || type === 'angular_blur' || type === 'radial_blur' || type === 'motion_blur';
 }
 

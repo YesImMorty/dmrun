@@ -533,7 +533,11 @@ pub(super) fn compile_or_reuse_plane_dag(
     }
 
     let has_raw_light_slot = gi_enabled && smooth_lighting && lighting_plane_id.is_some();
-    let slot_budget = PlaneSlotBudget::for_tier(memory_tier, has_raw_light_slot, max_depth > 0);
+    let slot_budget = PlaneSlotBudget::for_tier(
+        memory_tier,
+        has_raw_light_slot,
+        max_depth.min(group_depth_limit),
+    );
     let mut next_slot = assign_referenced_plane_slots(
         mp,
         &world_order,
@@ -837,7 +841,7 @@ fn assign_sprite_target_slots(
 ) -> usize {
     let filter_slot_end = slot_budget
         .max_plane_slot_end
-        .saturating_sub(3)
+        .saturating_sub(slot_budget.reserved_depth * 3)
         .max(slot_budget.max_sprite_slot_end);
     let mut filter_targets: Vec<String> = Vec::new();
     let mut relay_targets: Vec<String> = Vec::new();
@@ -5415,7 +5419,7 @@ mod tests {
 
     #[test]
     fn assign_sprite_target_slots_prioritizes_filter_masks_past_low_tier_soft_cap() {
-        let budget = PlaneSlotBudget::for_tier(GpuMemoryTier::Low, true, true);
+        let budget = PlaneSlotBudget::for_tier(GpuMemoryTier::Low, true, 2);
         let mut mp = MultiPlaneScratch::default();
         mp.live.insert(-4);
         mp.live.insert(-3);
@@ -5429,7 +5433,7 @@ mod tests {
             .insert("*HoloScanline 0".into());
 
         // Even when multi-Z plane targets already reached `max_sprite_slot_end`, the alpha-mask
-        // sprite target `*HoloScanline 0` must still receive a slot while leaving room for depth >= 1.
+        // sprite target `*HoloScanline 0` must still receive a slot while leaving room for depth >= 2.
         let next = assign_sprite_target_slots(&mut mp, budget, budget.max_sprite_slot_end);
         assert_eq!(
             mp.sprite_target_slots.get("*HoloScanline 0").copied(),
@@ -5441,8 +5445,31 @@ mod tests {
             "relay-only target stays bounded by tier soft cap"
         );
         let (depth_cap, total_slots) = budget.finalize(next, 2, 4);
-        assert!(depth_cap >= 1);
+        assert!(depth_cap >= 2);
         assert!(total_slots <= budget.hard_ceiling);
+
+        // Even under heavy filter-referenced sprite target pressure, `filter_slot_end` stops
+        // `reserved_depth * 3` slots before `max_plane_slot_end` so depth-2 groups are never crowded out.
+        let mut mp_full = MultiPlaneScratch::default();
+        mp_full.live.insert(-4);
+        for idx in 0..8 {
+            let name = format!("*Mask{idx}");
+            mp_full.sprite_target_names.insert(name.clone());
+            mp_full.target_to_plane.insert(name.clone(), -4);
+            mp_full.referenced_source_names.insert(name.clone());
+            mp_full.filter_referenced_source_names.insert(name);
+        }
+        let next_full = assign_sprite_target_slots(
+            &mut mp_full,
+            budget,
+            budget.max_plane_slot_end.saturating_sub(8),
+        );
+        let (depth_full, total_full) = budget.finalize(next_full, 2, 4);
+        assert!(
+            depth_full >= 2,
+            "optional * sprite targets must never crowd out depth-2 nested groups (got depth_cap={depth_full})"
+        );
+        assert!(total_full <= budget.hard_ceiling);
     }
 
     #[test]

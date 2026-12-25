@@ -462,7 +462,7 @@ impl SettingsDrawerState {
                                             locale.tr("简化特效滤镜", "Reduce Plane Filters"),
                                             locale.tr(
                                                 "跳过高开销的泛光、阴影与高斯模糊平面滤镜（保留照明遮罩与色彩滤镜），显著减轻核显和低配显卡负担。",
-                                                "Skip expensive cosmetic plane bloom, drop-shadow, blur, and outline filters (keeping gameplay lighting masks and color matrices intact).",
+                                                "Skip expensive cosmetic plane bloom, drop-shadow, and blur filters (keeping gameplay lighting masks, outlines, and color matrices intact).",
                                             ),
                                         );
                                         ui.horizontal(|ui| {

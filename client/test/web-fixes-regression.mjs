@@ -593,6 +593,7 @@ test('web client fixes #194 drone flicker, smoke FoW protocol/shaders/fallback, 
           p: 0, rt: entityTarget, f: 128,
           filters: [
             { type: 'alpha', render_source: maskTarget },
+            { type: 'outline', size: 1, color: '#ffffff' },
             { type: 'blur', size: 2 },
             { type: 'bloom', size: 4, offset: 1, alpha: 200 },
           ],
@@ -614,6 +615,7 @@ test('web client fixes #194 drone flicker, smoke FoW protocol/shaders/fallback, 
     assert.equal(game.drawGPUPipeline(500), true);
     assert.ok(gl.fogCalls.length >= 1, 'FoW runs when sightShade=true');
     assert.ok(filterCalls.some(([kind]) => kind === 'mask'), 'gameplay alpha mask runs');
+    assert.ok(filterCalls.some(([kind]) => kind === 'outline'), 'gameplay outline filter runs');
     assert.ok(filterCalls.some(([kind]) => kind === 'blur'), 'cosmetic blur/bloom runs when reducePlaneFilters=false');
 
     // Enable performance reducePlaneFilters + disable sightShade live.
@@ -628,6 +630,7 @@ test('web client fixes #194 drone flicker, smoke FoW protocol/shaders/fallback, 
     assert.equal(game.drawGPUPipeline(516), true);
     assert.equal(gl.fogCalls.length, 0, 'FoW skipped when sightShade=false');
     assert.ok(filterCalls.some(([kind]) => kind === 'mask'), 'gameplay alpha mask preserved under reducePlaneFilters');
+    assert.ok(filterCalls.some(([kind]) => kind === 'outline'), 'gameplay outline filter preserved under reducePlaneFilters');
     assert.equal(filterCalls.some(([kind]) => kind === 'blur'), false, 'cosmetic blur/bloom skipped under reducePlaneFilters');
 
     // Restore settings cleanly.
