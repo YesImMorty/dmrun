@@ -1656,15 +1656,15 @@ impl Vm {
                     ) else {
                         continue;
                     };
-                    let start_atom = nv
-                        .movable_stat_info(spec.start_id)
+                    let end_atom = nv
+                        .movable_stat_info(spec.end_id)
                         .map(|(kind, id, _, _)| (if kind == 3 { 1 } else { 2 }, id));
                     let turf_idx = u32::from(sy) * (self.maxx.max(1) as u32) + u32::from(sx);
                     let pkt = crate::byond_media::MissilePacket {
                         app_id,
                         start_x: sx,
                         start_y: sy,
-                        start_atom,
+                        end_atom,
                         end_x: ex,
                         end_y: ey,
                         start_turf_ref: (1u32 << 24) | (turf_idx & 0x00ff_ffff),

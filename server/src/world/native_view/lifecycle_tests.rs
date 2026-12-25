@@ -1505,15 +1505,15 @@ fn native_statpanels_and_missile_emit_compact_wire_ids() {
         )
     );
 
-    // 2. emit_missile start_atom must carry compact wire IDs for both mob and obj emitters.
+    // 2. emit_missile end_atom must carry compact wire IDs for both mob and obj targets.
     let mut frame = Frame::new(Value::Null, Value::Null);
     vm.call_global_pub(
         &mut frame,
         "missile",
         vec![
             (None, Value::Ref(token)),
-            (None, Value::Ref(mob)),
             (None, Value::Ref(end_turf)),
+            (None, Value::Ref(mob)),
         ],
     )
     .unwrap();
@@ -1522,8 +1522,8 @@ fn native_statpanels_and_missile_emit_compact_wire_ids() {
         "missile",
         vec![
             (None, Value::Ref(token)),
-            (None, Value::Ref(token)),
             (None, Value::Ref(end_turf)),
+            (None, Value::Ref(token)),
         ],
     )
     .unwrap();
@@ -1535,8 +1535,8 @@ fn native_statpanels_and_missile_emit_compact_wire_ids() {
         })
         .collect();
     assert_eq!(missiles.len(), 2);
-    assert_eq!(missiles[0].start_atom, Some((1, mob_wire)));
-    assert_eq!(missiles[1].start_atom, Some((2, token_wire)));
+    assert_eq!(missiles[0].end_atom, Some((1, mob_wire)));
+    assert_eq!(missiles[1].end_atom, Some((2, token_wire)));
 }
 
 #[test]

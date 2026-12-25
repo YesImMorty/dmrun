@@ -551,7 +551,7 @@ pub fn decode_flick(mut body: &[u8]) -> Option<FlickTarget> {
 /// Layout verified against DreamDaemon 516.1689 captures:
 /// - `[app_id: u32 LE]` (interned appearance ID from `kind = 38`)
 /// - `[start_x: u16 LE][start_y: u16 LE]` (0-based turf coordinates)
-/// - `[start_kind: u8]` (`0` = turf/none, `1` = mob, `2` = obj; if nonzero, followed by `[atom_id: u32 LE]`)
+/// - `[end_kind: u8]` (`0` = turf/none, `1` = mob, `2` = obj; if nonzero, followed by `[atom_id: u32 LE]`)
 /// - `[end_x: u16 LE][end_y: u16 LE]` (0-based turf coordinates)
 /// - `[0u32 LE]` (4 zero trailer bytes)
 /// - `[start_turf_ref: u32 LE]` (`(1 << 24) | ((sy - 1) * maxx + (sx - 1))`)
@@ -560,18 +560,18 @@ pub struct MissilePacket {
     pub app_id: u32,
     pub start_x: u16,
     pub start_y: u16,
-    pub start_atom: Option<(u8, u32)>,
+    pub end_atom: Option<(u8, u32)>,
     pub end_x: u16,
     pub end_y: u16,
     pub start_turf_ref: u32,
 }
 
 pub fn encode_missile(pkt: &MissilePacket) -> Vec<u8> {
-    let mut out = Vec::with_capacity(if pkt.start_atom.is_some() { 25 } else { 21 });
+    let mut out = Vec::with_capacity(if pkt.end_atom.is_some() { 25 } else { 21 });
     out.extend_from_slice(&pkt.app_id.to_le_bytes());
     out.extend_from_slice(&pkt.start_x.to_le_bytes());
     out.extend_from_slice(&pkt.start_y.to_le_bytes());
-    match pkt.start_atom {
+    match pkt.end_atom {
         Some((kind, id)) if kind != 0 => {
             out.push(kind);
             out.extend_from_slice(&id.to_le_bytes());
@@ -590,8 +590,7 @@ pub fn decode_missile(mut body: &[u8]) -> Option<MissilePacket> {
     let app_id = read_u32(&mut body)?;
     let start_x = read_u16(&mut body)?;
     let start_y = read_u16(&mut body)?;
-    let start_kind = read_u8(&mut body)?;
-    let start_atom = match start_kind {
+    let end_atom = match read_u8(&mut body)? {
         0 => None,
         kind @ (1 | 2) => Some((kind, read_u32(&mut body)?)),
         _ => return None,
@@ -610,7 +609,7 @@ pub fn decode_missile(mut body: &[u8]) -> Option<MissilePacket> {
         app_id,
         start_x,
         start_y,
-        start_atom,
+        end_atom,
         end_x,
         end_y,
         start_turf_ref,
@@ -1128,7 +1127,7 @@ mod tests {
                 app_id: 5,
                 start_x: 1,
                 start_y: 2,
-                start_atom: None,
+                end_atom: None,
                 end_x: 5,
                 end_y: 4,
                 start_turf_ref: 0x0100_0011,
@@ -1136,7 +1135,7 @@ mod tests {
         );
         assert_eq!(encode_missile(&turf_pkt), turf_wire);
 
-        // Obj-to-obj A(2,2,1) id=1 -> B(5,6,1) on 8x8 map (turf #9 => 0x01000009).
+        // Obj-to-obj A(2,2,1) -> B(5,6,1) id=1 on 8x8 map (turf #9 => 0x01000009).
         let obj_wire = hex("05000000010001000201000000040005000000000009000001");
         let obj_pkt = decode_missile(&obj_wire).unwrap();
         assert_eq!(
@@ -1145,13 +1144,21 @@ mod tests {
                 app_id: 5,
                 start_x: 1,
                 start_y: 1,
-                start_atom: Some((2, 1)),
+                end_atom: Some((2, 1)),
                 end_x: 4,
                 end_y: 5,
                 start_turf_ref: 0x0100_0009,
             }
         );
         assert_eq!(encode_missile(&obj_pkt), obj_wire);
+
+        // Obj (18,23,1) -> mob 3 at (19,19,1), then mob (18,19,1) -> obj 2 at (19,23,1).
+        for (raw, target) in [
+            ("400000001100160001030000001200120000000000f1060001", (1, 3)),
+            ("400000001100120002020000001200160000000000b1050001", (2, 2)),
+        ] {
+            assert_eq!(decode_missile(&hex(raw)).unwrap().end_atom, Some(target));
+        }
         assert!(decode_missile(&turf_wire[..turf_wire.len() - 1]).is_none());
     }
 
