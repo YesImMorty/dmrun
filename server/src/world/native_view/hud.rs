@@ -44,7 +44,7 @@ pub(super) fn collect(
         indices.insert(id, rows.len());
         rows.push(DrawRow {
             id, kind, x: 0, y: 0, z: 0, visual_only: false, ring: false, invisibility: 0, rank: 1, flags, mouse_track: false, mouse_flags: 0,
-            revision: 0, dir: 2, appearance: 0, app_json, hud,
+            revision: 0, dir: 2, offset: [0; 4], appearance: 0, app_json, hud,
         });
     }
     omitted
@@ -120,7 +120,7 @@ mod tests {
 
     fn position(id: u32, serial: u16, appearance: u32) -> Vec<u8> {
         let mut objects = streams::Stream::new(T_OBJ_POSITION, None);
-        objects.place(id, serial, None, &streams::Placed { kind: T_OBJ_POSITION, on_map: false, position: [0; 3], dir: 2, appearance });
+        objects.place(id, serial, None, &streams::Placed { kind: T_OBJ_POSITION, on_map: false, position: [0; 3], dir: 2, offset: [0; 4], appearance });
         let mut frames = Vec::new();
         objects.finish(false, &mut frames);
         frames.pop().unwrap().1

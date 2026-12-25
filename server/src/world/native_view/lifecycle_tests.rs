@@ -1755,3 +1755,27 @@ fn a_step_sends_one_object_and_one_mob_message() {
     // Only the position changed.
     assert!([3, 4, 5].iter().all(|&n| section(&frames, T_MOB_POSITION, n).is_empty()));
 }
+
+#[test]
+fn a_movables_pixel_offsets_leave_its_appearance() {
+    let (_root, mut vm) = room();
+    let (client, rx) = connect(&mut vm, "owner");
+    let token = create(&mut vm, "/obj/token");
+    vm.relocate(token, Some(*vm.grid.get(&(3, 1, 1)).unwrap()));
+    let tile = *vm.grid.get(&(2, 1, 1)).unwrap();
+    vm.set_var(&Value::Ref(token), "pixel_x", Value::Num(5.)).unwrap();
+    vm.set_var(&Value::Ref(token), "pixel_z", Value::Num(-3.)).unwrap();
+    let frames = view(&mut vm, client, &rx);
+    let id = wire(&vm, client, token);
+    let sent = |frames: &[_], n| section(frames, T_OBJ_POSITION, n).into_iter().find(|r| r.0 == id).map(|r| r.2);
+    assert_eq!(sent(&frames, 5), Some(vec![5, 0, 0, 0, 0, 0, 0xfd, 0xff]));
+
+    vm.set_var(&Value::Ref(token), "pixel_x", Value::Num(9.)).unwrap();
+    let frames = view(&mut vm, client, &rx);
+    assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<_>>(), [T_OBJ_POSITION]);
+    assert_eq!((sent(&frames, 4), sent(&frames, 5)), (None, Some(vec![9, 0, 0, 0, 0, 0, 0xfd, 0xff])));
+
+    // A turf has no position record, its offset stays in the appearance.
+    vm.set_var(&Value::Ref(tile), "pixel_x", Value::Num(5.)).unwrap();
+    assert!(view(&mut vm, client, &rx).iter().any(|(kind, b)| *kind == T_APPEARANCE && b.ends_with(&[8, 5, 0, 0, 0, 0, 0, 0, 0])));
+}

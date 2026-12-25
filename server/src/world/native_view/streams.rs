@@ -26,6 +26,8 @@ pub(super) struct Placed {
     pub on_map: bool,
     pub position: [u16; 3],
     pub dir: u8,
+    /// pixel_x, pixel_y, pixel_w and pixel_z. DreamSeeker ignores a movable's offsets in its appearance.
+    pub offset: [i16; 4],
     pub appearance: u32,
 }
 
@@ -68,8 +70,9 @@ impl Stream {
         if old.is_none_or(|o| o.appearance != new.appearance) {
             self.record(Section::Appearance, id, serial, &new.appearance.to_le_bytes());
         }
-        if old.is_none() {
-            self.record(Section::PixelOffset, id, serial, &[0; 8]);
+        if old.is_none_or(|o| o.offset != new.offset) {
+            let [x, y, w, z] = new.offset.map(i16::to_le_bytes);
+            self.record(Section::PixelOffset, id, serial, &[x, y, w, z].concat());
         }
     }
 
@@ -171,7 +174,7 @@ pub(super) mod tests {
     }
 
     fn at(kind: u16, x: u16, y: u16, dir: u8, appearance: u32) -> Placed {
-        Placed { kind, on_map: true, position: [x, y, 1], dir, appearance }
+        Placed { kind, on_map: true, position: [x, y, 1], dir, offset: [0; 4], appearance }
     }
 
     fn sent(stream: Stream) -> Vec<Vec<u8>> {
@@ -214,6 +217,15 @@ pub(super) mod tests {
         let sent = sent(objects);
         assert_eq!(sent.iter().map(Vec::len).collect::<Vec<_>>(), [13262, 2662]);
         assert_eq!((sent[0][2], sent[1][2]), (250, 50));
+    }
+
+    #[test]
+    fn pixel_offsets_travel_with_the_object() {
+        let still = at(8, 7, 11, 2, 5);
+        let mut objects = Stream::new(T_OBJ_POSITION, None);
+        objects.place(2, 4, Some(&still), &Placed { offset: [17, 18, 0, 0], ..still });
+        objects.place(7, 9, Some(&still), &Placed { offset: [19, 20, 0, 0], ..still });
+        assert_eq!(sent(objects), [bytes("01000000000002020000000400110012000000000007000000090013001400000000000000000000")]);
     }
 
     #[test]
