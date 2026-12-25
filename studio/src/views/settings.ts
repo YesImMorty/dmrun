@@ -378,7 +378,7 @@ async function configFiles(ctx: Context, path: string, root: HTMLElement, signal
   await load(picker.value);
 }
 
-interface ConfigName {
+export interface ConfigName {
   path: string;
   exists?: boolean;
 }

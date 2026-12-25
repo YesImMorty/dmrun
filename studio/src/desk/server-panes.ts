@@ -6,6 +6,7 @@ import type { ConsoleParts } from "../views/console";
 import { incidentsPart } from "../views/blackbox";
 import { backupsPart, playersPart, profilerPart, snapshotRow, variablesPart } from "../views/live-ops";
 import { roundParts } from "../views/rounds";
+import type { ConfigName } from "../views/settings";
 import { icon } from "./icons";
 import { locked } from "./server-choice";
 import type { ServerEdits } from "./server-settings";
@@ -53,7 +54,7 @@ export function serverPanes({ ctx, instance, path, edits, game, onHot }: PanesOp
   body.append(output, off);
 
   run(() => consoleView(instance, path, output, signal, placeConsole));
-  if (configs) run(countFiles);
+  configs?.then(countFiles, () => {});
   return { tabs, body, update, filesChanged: () => drawFiles() };
 
   function update(shown: Instance | undefined, status: ServerStatus) {
@@ -236,7 +237,7 @@ export function serverPanes({ ctx, instance, path, edits, game, onHot }: PanesOp
     const backups = backupsPart(path, signal, can("edit_configs"), () => {});
     root.append(el("section", "dk-srv-col", bar("srv_tab_files"), names, bar("srv_backups", again(backups.refresh)), backups.list), editor);
     run(async () => {
-      const list = await configs!, { body: form, load } = configEditor(ctx, path, list, signal, edits.files);
+      const list = await configs!.catch(() => listConfigs(path, signal)), { body: form, load } = configEditor(ctx, path, list, signal, edits.files);
       open ||= configNames(list).find((name) => edits.files.has(name)) ?? configNames(list)[0];
       const redraw = () => names.replaceChildren(...configNames(list).map((name) => {
         const known = list.some((file) => file.path === name && file.exists !== false);
@@ -256,15 +257,14 @@ export function serverPanes({ ctx, instance, path, edits, game, onHot }: PanesOp
       redraw();
       drawFiles = () => {
         redraw();
-        run(countFiles);
+        countFiles(list);
       };
       await load(open);
     });
     return root;
   }
 
-  async function countFiles() {
-    const list = await configs!;
+  function countFiles(list: ConfigName[]) {
     count("files", list.filter((file) => file.exists !== false).length);
     drawTabs();
   }
