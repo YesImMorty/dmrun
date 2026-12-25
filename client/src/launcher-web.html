@@ -8,6 +8,11 @@
 <title>DMRun Launcher</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='15' fill='%23101219'/%3E%3Crect x='1.5' y='1.5' width='61' height='61' rx='13.5' fill='none' stroke='%23965021' stroke-opacity='.55' stroke-width='2'/%3E%3Cellipse cx='32' cy='32' rx='24' ry='10.5' transform='rotate(-24 32 32)' fill='none' stroke='%23ffc58a' stroke-width='3.6'/%3E%3Ccircle cx='32' cy='32' r='10.5' fill='%23965021' stroke='%23ffc58a' stroke-width='2.6'/%3E%3Ccircle cx='50.5' cy='23.5' r='4' fill='%23ffb578'/%3E%3Ccircle cx='15.5' cy='41' r='3' fill='%2368dba3'/%3E%3C/svg%3E">
 <link rel="alternate icon" type="image/png" sizes="64x64" href="./brand/dmrun-icon.png">
+<script>
+try {
+  if (localStorage.getItem('dmrun-web-launcher:themeStyle') === '"flat"') document.documentElement.dataset.style = 'flat';
+} catch (_) {}
+</script>
 <link rel="stylesheet" href="./style.css">
 <script type="module" src="./app.js"></script>
 </head>

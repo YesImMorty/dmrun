@@ -16,6 +16,7 @@ const cssParts = await Promise.all([
   readFile(resolve(clientDir, 'src/inspector.css'), 'utf8'),
   readFile(resolve(clientDir, 'src/native-shell.css'), 'utf8'),
   readFile(resolve(clientDir, 'src/custom-select.css'), 'utf8'),
+  readFile(resolve(clientDir, 'src/flat-theme.css'), 'utf8'),
 ]);
 
 const assetTasks = [];

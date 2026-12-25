@@ -833,6 +833,8 @@ test('WebLauncherAdapter: sharpened 3-tab portal, dual server buttons, OS-aware 
   // WebLauncherAdapter persists developerMode across reloads.
   adapter.updateSettings({ developerMode: true });
   assert.equal(document.defaultView.localStorage.getItem('dmrun-web-launcher:developerMode'), 'true');
+  adapter.updateSettings({ themeStyle: 'flat' });
+  assert.equal(document.defaultView.localStorage.getItem('dmrun-web-launcher:themeStyle'), '"flat"');
   const settings2 = new SettingsOverlay({
     doc: document,
     mount: document.getElementById('settings'),
@@ -861,6 +863,8 @@ test('WebLauncherAdapter: sharpened 3-tab portal, dual server buttons, OS-aware 
   t.after(() => { app2.dispose(); settings2.dispose(); mount2.remove(); });
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(settings2.getState().developerMode, true);
+  assert.equal(settings2.getState().themeStyle, 'flat');
+  assert.equal(document.documentElement.dataset.style, 'flat');
 });
 
 test('SettingsOverlay updates render/audio/SSO/mirrors and draws 120-frame sparkline', (t) => {

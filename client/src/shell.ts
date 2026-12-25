@@ -1,4 +1,4 @@
-import { isSettingsShortcut, SettingsOverlay, type SettingsOverlayState, type SettingsSectionFilter } from './settings-overlay.js';
+import { applyThemeStyle, isSettingsShortcut, normalizeThemeStyle, SettingsOverlay, type SettingsOverlayState, type SettingsSectionFilter } from './settings-overlay.js';
 import { protectGameExit, reloadGamePage } from './exit-confirmation.js';
 import { bindDiagnosticSummary } from './diagnostic-summary.js';
 import { applyQualityPreset, namedPreset, overrideQuality, selectKeys, toggles, loadQuality, qualityPreset, saveQuality, type GraphicsQuality } from './graphics-quality.js';
@@ -14,6 +14,7 @@ import { directionCommand, skinCommandLines, type ActiveMacro } from './skin.js'
 import { loadMixerSettings, saveMixerSettings, type BackgroundAudio, type MixerSettings } from './sound.js';
 import type { PerformanceSample } from './game-feel.js';
 import type { GpuInfo, WebGPUStatus } from './gpu-info.js';
+import type { ThemeStyle } from './native-bridge.js';
 import {
   SUPPORTED_LOCALES,
   TRANSLATE_ICON_SVG,
@@ -416,6 +417,9 @@ const BASE_STRINGS = {
     themeDark: "深色",
     themeLight: "浅色",
     themeSystem: "跟随系统",
+    themeStyle: "风格",
+    styleDefault: "默认",
+    styleFlat: "扁平",
     centerWindows: "窗口居中",
     developerMode: "开发者模式",
     developerModeHint: "显示性能监视器、实时检视器按钮与渲染器信息",
@@ -810,6 +814,9 @@ const BASE_STRINGS = {
     themeDark: "Dark",
     themeLight: "Light",
     themeSystem: "System",
+    themeStyle: "Style",
+    styleDefault: "Default",
+    styleFlat: "Flat",
     centerWindows: "Center windows",
     developerMode: "Developer Mode",
     developerModeHint: "Show performance monitor, live inspector, and renderer metrics",
@@ -1204,6 +1211,9 @@ const BASE_STRINGS = {
     themeDark: '深色',
     themeLight: '淺色',
     themeSystem: '跟隨系統',
+    themeStyle: '風格',
+    styleDefault: '預設',
+    styleFlat: '扁平',
     centerWindows: '視窗置中',
     developerMode: '開發者模式',
     developerModeHint: '顯示效能監視器、即時檢視器按鈕與算繪器資訊',
@@ -1563,6 +1573,9 @@ const BASE_STRINGS = {
     themeDark: 'ダーク',
     themeLight: 'ライト',
     themeSystem: 'システム',
+    themeStyle: 'スタイル',
+    styleDefault: 'デフォルト',
+    styleFlat: 'フラット',
     centerWindows: 'ウィンドウを中央に配置',
     developerMode: '開発者モード',
     developerModeHint: 'パフォーマンス監視・ライブインスペクターボタンとレンダラー情報を表示',
@@ -1922,6 +1935,9 @@ const BASE_STRINGS = {
     themeDark: '다크',
     themeLight: '라이트',
     themeSystem: '시스템',
+    themeStyle: '스타일',
+    styleDefault: '기본',
+    styleFlat: '플랫',
     centerWindows: '창 가운데 정렬',
     developerMode: '개발자 모드',
     developerModeHint: '성능 모니터, 실시간 인스펙터 버튼 및 렌더러 정보 표시',
@@ -2281,6 +2297,9 @@ const BASE_STRINGS = {
     themeDark: 'Тёмная',
     themeLight: 'Светлая',
     themeSystem: 'Системная',
+    themeStyle: 'Стиль',
+    styleDefault: 'Обычный',
+    styleFlat: 'Плоский',
     centerWindows: 'Центрировать окна',
     developerMode: 'Режим разработчика',
     developerModeHint: 'Показывать кнопки телеметрии, инспектора и сведения о рендерере',
@@ -2640,6 +2659,9 @@ const BASE_STRINGS = {
     themeDark: 'Oscuro',
     themeLight: 'Claro',
     themeSystem: 'Sistema',
+    themeStyle: 'Estilo',
+    styleDefault: 'Predeterminado',
+    styleFlat: 'Plano',
     centerWindows: 'Centrar ventanas',
     developerMode: 'Modo desarrollador',
     developerModeHint: 'Mostrar botones de telemetría, inspector y métricas del renderizador',
@@ -3926,6 +3948,26 @@ export function setShellTheme(mode: ShellThemeMode): 'dark' | 'light' {
   return applyShellTheme(normalized);
 }
 
+/** Apply Web client style preference (`default` | `flat`). */
+export function applyShellStyle(raw: string | null | undefined = store.get('themeStyle')): ThemeStyle {
+  const style = applyThemeStyle(document, raw);
+  const select = document.getElementById('live-style') as HTMLSelectElement | null;
+  if (select) select.value = style;
+  return style;
+}
+
+/** Persist and apply Web client style preference (`default` | `flat`). */
+export function setShellStyle(raw: string): ThemeStyle {
+  const style = applyShellStyle(raw);
+  store.set('themeStyle', style);
+  try {
+    if (localStorage.getItem('dmrun-web-launcher:themeStyle') !== null) {
+      localStorage.setItem('dmrun-web-launcher:themeStyle', JSON.stringify(style));
+    }
+  } catch { /* storage unavailable */ }
+  return style;
+}
+
 let storageSyncWindow: Window | undefined;
 
 function parseJsonString(raw: string | null): string | null {
@@ -3949,6 +3991,11 @@ function ensureStorageSyncListener() {
     } else if (k === 'dmrun-web-launcher:themeMode') {
       const mode = parseJsonString(event.newValue);
       if (mode) applyShellTheme(mode);
+    }
+    if (k === null || k === 'dmrun-themeStyle') {
+      applyShellStyle(event.newValue);
+    } else if (k === 'dmrun-web-launcher:themeStyle') {
+      applyShellStyle(parseJsonString(event.newValue));
     }
     if (k === null || k === 'dmrun-locale') {
       const next = event.newValue ?? store.get('locale');
@@ -4143,6 +4190,7 @@ function mountHeaderLocalePicker() {
 /** Initialize the shared login chrome while auth and server status are loading. */
 export function initLoginBackdrop() {
   applyShellTheme();
+  applyShellStyle();
   applyUiScale();
   ensureStorageSyncListener();
   if (backdropPage === document && loginPoll && !loginPoll.signal.aborted) return;
@@ -4556,6 +4604,11 @@ function setupPlayerControls() {
       setShellTheme(normalizeThemeMode(themeSelect.value));
     };
   }
+  const styleSelect = document.getElementById('live-style') as HTMLSelectElement | null;
+  if (styleSelect) {
+    applyShellStyle();
+    styleSelect.onchange = () => setShellStyle(styleSelect.value);
+  }
   const uiScaleSelect = document.getElementById('ui-scale') as HTMLSelectElement | null;
   if (uiScaleSelect) {
     applyUiScale(currentSettings.display.uiScale);
@@ -4671,6 +4724,7 @@ function setupPlayerControls() {
             const p = patch as Partial<SettingsOverlayState>;
             const audio = p.audio;
             const r = p.render;
+            if (p.themeStyle !== undefined) setShellStyle(p.themeStyle);
             const gameplay = { ...currentSettings.gameplay };
             if (audio?.spatialAcoustics !== undefined) gameplay.spatialAcoustics = audio.spatialAcoustics;
             if (audio?.occlusionStrength !== undefined) gameplay.occlusionStrength = audio.occlusionStrength;
@@ -4714,7 +4768,7 @@ function setupPlayerControls() {
     }
     const { display: d, audio, gameplay, quality: q } = currentSettings;
     gameOverlay.applySettingsState({
-      locale, themeMode: activeShellThemeMode, uiScale: d.uiScale / 100, developerMode: d.developerMode,
+      locale, themeMode: activeShellThemeMode, themeStyle: normalizeThemeStyle(document.documentElement.dataset.style), uiScale: d.uiScale / 100, developerMode: d.developerMode,
       preferBinaryView: d.preferBinaryView,
       render: { ...q, resolutionScale: parseFloat(q.resolutionScale) / 100 || 1, smoothCamera: d.cameraSmoothing,
         fogOfWar: d.sightShade, radianceCascades: q.gi2d, vsync: q.fpsLimit === 'vsync', maxFps: Number(q.fpsLimit) || 0 },
