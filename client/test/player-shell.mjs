@@ -1129,6 +1129,24 @@ test('controls help lists what the running game binds', async t => {
   shell.setLocale('ru');
   assert.match(get('controls-macros').textContent, /G при отпускании/);
 
+  // Partial WASD walk keys sync the second <kbd> inside #controls-walk.
+  shell.setLocale('en');
+  bind({ W: 'say' });
+  assert.equal(get('controls-walk').hidden, false);
+  assert.equal(get('controls-walk').querySelectorAll('kbd')[1].textContent, 'ASD');
+
+  // Malformed +UP macros never throw, quoted-empty commands don't suppress X+UP, and F3+ALT+F3 hides the shortcut.
+  bind({ '+UP': 'boom', '+UP+REP': 'boom2', X: '""', 'X+UP': 'release-x', F3: 'who', 'ALT+F3': 'hud' });
+  assert.deepEqual(rows('#controls-macros'), [
+    ['release-x', 'X on release'], ['who', 'F3'], ['hud', 'Alt+F3'],
+  ]);
+  assert.deepEqual(own(), ['Ctrl+,', 'F4']);
+
+  // ANY+UP alone does not trigger ANY mode (aligning with runtime handlers).
+  bind({ 'ANY+UP': 'key-up [[*]]' });
+  assert.equal(get('controls-note').hidden, true);
+  assert.deepEqual(own(), ['Ctrl+,', 'F3', 'F4']);
+
   controls.popup = 'off';
   bind({ ANY: 'key-down [[*]]', 'ANY+UP': 'key-up [[*]]', ESCAPE: 'menu' });
   assert.ok(get('controls-move').hidden && get('controls-popup').hidden && get('controls-walk').hidden);

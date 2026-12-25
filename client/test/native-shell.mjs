@@ -2312,9 +2312,32 @@ test('controls help follows the macro set of the game while it is open', t => {
   assert.deepEqual(game(), ['writeW', 'helpF1']);
   assert.deepEqual(own(), ['F11']);
   assert.equal(document.querySelector('#controls-move kbd').textContent, 'ASD');
+  // Live developerMode, map right-click, and popup_mode updates refresh open Controls Help without applyLocale.
   shell.handleHostMessage({ t: 'native_settings_state', developerMode: true });
-  shell.applyLocale('ru');
   assert.deepEqual(own(), ['F11', 'F3', 'F4']);
+  assert.equal(document.getElementById('controls-popup').hidden, false);
+  assert.equal(document.getElementById('controls-popup-shift').hidden, true);
+  shell.handleHostMessage({ t: 'winset', control: 'map', params: 'right-click=true' });
+  assert.equal(document.getElementById('controls-popup-shift').hidden, false);
+  shell.handleHostMessage({ t: 'popup_mode', enabled: false });
+  assert.equal(document.getElementById('controls-popup').hidden, true);
+  shell.handleHostMessage({ t: 'popup_mode', enabled: true });
+  assert.equal(document.getElementById('controls-popup').hidden, false);
+  // Malformed +UP macros, quoted-empty commands, and F3+ALT+F3 conflicts stay safe and accurate.
+  shell.handleHostMessage({ t: 'skin', skin: {
+    windows: { mainwindow: { elems: [{ id: 'mainwindow', type: 'MAIN', 'is-default': 'true', macro: 'edge' }] } },
+    macros: { edge: { elems: [
+      { name: '+UP', command: 'boom' },
+      { name: 'X', command: '""' },
+      { name: 'X+UP', command: 'release-x' },
+      { name: 'F3', command: 'who' },
+      { name: 'ALT+F3', command: 'hud' },
+    ] } },
+  } });
+  assert.deepEqual(own(), ['F1', 'F11', 'F4']);
+  assert.ok(game().some(row => row.startsWith('release-xX')));
+  assert.ok(!game().some(row => row === 'X'));
+  shell.applyLocale('ru');
   assert.match(document.getElementById('controls-help').textContent, /Клавиши этой игры/);
 });
 

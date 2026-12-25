@@ -1412,6 +1412,7 @@ export abstract class InGameShellController {
     }
     if (this.isMainMap(control) && p['right-click'] !== undefined) {
       this.controlOverrides.set('map', { ...this.controlOverrides.get('map'), 'right-click': p['right-click'] });
+      renderControls();
     }
     const macros = editSkinMacros(this.macroState, control, p);
     if (macros) {

@@ -4824,7 +4824,7 @@ export function renderControls() {
   const dialog = document.getElementById('controls-help') as HTMLDialogElement | null;
   if (!dialog?.open) return;
   const { macros, popup, developerMode } = readControls();
-  const any = macros.has('ANY') || macros.has('ANY+UP');
+  const any = macros.has('ANY');
   const free = (key: string) => !any && !macros.has(key) && !macros.has(key + '+UP');
   const moves = (key: string) => free(key) || !any && !!directionCommand(macros.get(key)?.command ?? '');
 
@@ -4834,16 +4834,22 @@ export function renderControls() {
   for (const keys of [letters, arrows]) keys.hidden = !keys.textContent;
   $('controls-move').hidden = letters.hidden && arrows.hidden;
   const walk = document.getElementById('controls-walk');
-  if (walk) walk.hidden = !free('ALT') || !['W', 'A', 'S', 'D'].some(free);
+  if (walk) {
+    const walkKeys = ['W', 'A', 'S', 'D'].filter(free).join('');
+    const walkLetters = walk.querySelectorAll('kbd')[1];
+    if (walkLetters) walkLetters.textContent = walkKeys;
+    walk.hidden = !free('ALT') || !walkKeys;
+  }
   $('controls-popup').hidden = popup === 'off';
   $('controls-popup-shift').hidden = popup !== 'shift';
 
   for (const row of dialog.querySelectorAll<HTMLElement>('[data-own-key]')) {
     const { ownKey = '', spareKey } = row.dataset;
     // F11 goes to the game only when it is bound by name
-    const taken = macros.has(ownKey) || any && ownKey !== 'F11';
-    row.querySelector('kbd')!.textContent = taken && spareKey || ownKey;
-    row.hidden = taken && !spareKey || row.hasAttribute('data-developer') && !developerMode;
+    const taken = macros.has(ownKey) || (any && ownKey !== 'F11');
+    const spareTaken = !spareKey || macros.has(spareKey.toUpperCase());
+    row.querySelector('kbd')!.textContent = taken && spareKey ? spareKey : ownKey;
+    row.hidden = (taken && spareTaken) || (row.hasAttribute('data-developer') && !developerMode);
   }
 
   const rows = any ? [] : gameBindings(macros, moves);
@@ -4854,19 +4860,27 @@ export function renderControls() {
 
 const ARROW_KEYS = ['NORTH', 'WEST', 'SOUTH', 'EAST'];
 
+function macroCommandText(command: string | undefined): string {
+  return command ? skinCommandLines(command).join('; ') : '';
+}
+
 function gameBindings(macros: GameControls['macros'], moves: (key: string) => boolean): HTMLElement[] {
   const rows: HTMLElement[] = [];
   for (const [name, macro] of macros) {
     const release = name.endsWith('+UP');
     const press = release ? name.slice(0, -3) : name;
-    if (!macro.command || release && macros.get(press)?.command) continue;
+    if (!press) continue;
+    const commandText = macroCommandText(macro.command);
+    if (!commandText || (release && macroCommandText(macros.get(press)?.command))) continue;
     if (['W', 'A', 'S', 'D', ...ARROW_KEYS].includes(press) && moves(press)) continue;
-    const [, held, key] = /^((?:(?:ALT|CTRL|SHIFT)\+)*)(.+)$/s.exec(press)!;
+    const match = /^((?:(?:ALT|CTRL|SHIFT)\+)*)(.+)$/s.exec(press);
+    if (!match) continue;
+    const [, held, key] = match;
     const row = document.createElement('div');
     row.className = 'controls-row';
     const term = document.createElement('dt');
     const command = document.createElement('code');
-    command.textContent = skinCommandLines(macro.command).join('; ').replaceAll('[[*]]', key);
+    command.textContent = commandText.replaceAll('[[*]]', key);
     term.append(command);
     const description = document.createElement('dd');
     const label = document.createElement('kbd');
