@@ -40,7 +40,7 @@ function quoteDmString(raw: string): string {
   return `"${trimmed.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
 
-function parseHexColor(raw: string | undefined): string {
+export function parseHexColor(raw: string | undefined): string {
   if (!raw) return "#ffffff";
   const clean = stripQuotes(raw).trim();
   if (/^#[0-9a-fA-F]{6}$/.test(clean)) return clean.toLowerCase();
@@ -56,7 +56,7 @@ function parseHexColor(raw: string | undefined): string {
   return "#ffffff";
 }
 
-function synthesizeFallbackVars(path: string, meta?: TypeMeta): TypeVarMeta[] {
+export function synthesizeFallbackVars(path: string, meta?: TypeMeta): TypeVarMeta[] {
   const base: TypeVarMeta[] = [
     { name: "name", default: meta?.name ? quoteDmString(meta.name) : '""', declared_on: "/atom", val_type: "text" },
     { name: "desc", default: meta?.desc ? quoteDmString(meta.desc) : "null", declared_on: "/atom", val_type: "text" },
@@ -96,24 +96,24 @@ export interface InspectorCallbacks {
 
 export class TileInspectorPanel {
   readonly root: HTMLElement;
-  private headerEl: HTMLElement;
-  private stackSection: HTMLElement;
-  private varSection: HTMLElement;
+  protected headerEl: HTMLElement;
+  protected stackSection: HTMLElement;
+  protected varSection: HTMLElement;
 
-  private tile: { x: number; y: number } | null = null;
-  private selectedStackIdx = 0;
-  private varFilter = "";
+  protected tile: { x: number; y: number } | null = null;
+  protected selectedStackIdx = 0;
+  protected varFilter = "";
 
-  private typeVarsCache = new Map<string, TypeVarMeta[]>();
+  protected typeVarsCache = new Map<string, TypeVarMeta[]>();
   private inflightVars = new Map<string, Promise<TypeVarMeta[]>>();
   private unwatchAtlas: () => void;
-  private thumbRaf = 0;
-  private datalistSeq = 0;
+  protected thumbRaf = 0;
+  protected datalistSeq = 0;
 
   constructor(
-    private atlas: AtlasManager,
-    private cb: InspectorCallbacks,
-    private signal: AbortSignal,
+    protected atlas: AtlasManager,
+    protected cb: InspectorCallbacks,
+    protected signal: AbortSignal,
   ) {
     this.headerEl = el("div", "wb-insp-head");
     this.stackSection = el("div", "wb-insp-stack");
@@ -153,7 +153,7 @@ export class TileInspectorPanel {
     this.render();
   }
 
-  private async ensureTypeVars(path: string): Promise<TypeVarMeta[]> {
+  protected async ensureTypeVars(path: string): Promise<TypeVarMeta[]> {
     const cached = this.typeVarsCache.get(path);
     if (cached) return cached;
     const inflight = this.inflightVars.get(path);
@@ -200,7 +200,7 @@ export class TileInspectorPanel {
     }
   }
 
-  private getDefaultsMap(path: string): Record<string, string> | undefined {
+  protected getDefaultsMap(path: string): Record<string, string> | undefined {
     const vars = this.typeVarsCache.get(path);
     if (!vars) return undefined;
     const map: Record<string, string> = {};
@@ -208,7 +208,7 @@ export class TileInspectorPanel {
     return map;
   }
 
-  private render(): void {
+  protected render(): void {
     const doc = this.cb.getDoc();
     if (!this.tile || !doc.contains(this.tile.x, this.tile.y)) {
       this.headerEl.replaceChildren(
@@ -723,7 +723,7 @@ export class TileInspectorPanel {
     );
   }
 
-  private refreshThumbs(): void {
+  protected refreshThumbs(): void {
     if (!this.tile) return;
     const doc = this.cb.getDoc();
     const stack = doc.getStack(this.tile.x, this.tile.y);

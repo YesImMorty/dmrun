@@ -1,5 +1,5 @@
 import { el, toast } from "../tools-host";
-import type { AtlasManager } from "./atlas";
+import type { AtlasManager, SpriteEntry } from "./atlas";
 import { createDragGrip } from "./floating-panel";
 import { clonePrefab, cloneStack, makePrefab, parseNumericVar } from "./map-doc";
 import type { PrefabDto, ProjectIndexV2 } from "./project-types";
@@ -128,6 +128,10 @@ function resolveCandidate(
   return candidates[0];
 }
 
+export interface HotbarLook {
+  thumb: (canvas: HTMLCanvasElement, entry: SpriteEntry | undefined) => void;
+}
+
 export interface HotbarCallbacks {
   getIndex: () => ProjectIndexV2 | undefined;
   captureCurrent: () => HotbarSlot;
@@ -138,7 +142,7 @@ export class MappingHotbar {
   readonly root: HTMLElement;
   readonly headEl: HTMLElement;
   private pageTabsEl: HTMLElement;
-  private slotsEl: HTMLElement;
+  readonly slotsEl: HTMLElement;
 
   private pages: HotbarPage[] = [];
   private activePageIdx = 0;
@@ -152,6 +156,7 @@ export class MappingHotbar {
     private atlas: AtlasManager,
     private cb: HotbarCallbacks,
     signal: AbortSignal,
+    private look?: HotbarLook,
   ) {
     this.pageTabsEl = el("div", "wb-hb-pages");
     this.slotsEl = el("div", "wb-hb-slots");
@@ -313,7 +318,25 @@ export class MappingHotbar {
     toast(tr("slotSaved").replace("{n}", String(targetIdx + 1)));
   }
 
-  private addCustomPage(): void {
+  pageList(): { name: string; active: boolean; builtin: boolean }[] {
+    return this.pages.map((page, i) => ({ name: page.name, active: i === this.activePageIdx, builtin: !!page.builtin }));
+  }
+
+  showPage(index: number): void {
+    this.activePageIdx = index;
+    this.activeSlotIdx = -1;
+    this.render();
+  }
+
+  removePage(index: number): void {
+    if (this.pages.length <= 1) return;
+    this.pages.splice(index, 1);
+    this.activePageIdx = Math.max(0, Math.min(this.activePageIdx, this.pages.length - 1));
+    this.savePages();
+    this.render();
+  }
+
+  addCustomPage(): void {
     const num = this.pages.length + 1;
     const page: HotbarPage = {
       id: `custom-${Date.now()}`,
@@ -340,20 +363,11 @@ export class MappingHotbar {
       ...this.pages.map((p, idx) => {
         const b = el("button", "wb-hb-tab" + (idx === this.activePageIdx ? " is-active" : ""), p.name);
         b.type = "button";
-        b.onclick = () => {
-          this.activePageIdx = idx;
-          this.activeSlotIdx = -1;
-          this.render();
-        };
+        b.onclick = () => this.showPage(idx);
         if (!p.builtin) {
           b.oncontextmenu = (e) => {
             e.preventDefault();
-            if (this.pages.length > 1) {
-              this.pages.splice(idx, 1);
-              this.activePageIdx = Math.max(0, Math.min(this.activePageIdx, this.pages.length - 1));
-              this.savePages();
-              this.render();
-            }
+            this.removePage(idx);
           };
           b.title = tr("rightClickRemovePage");
         }
@@ -512,7 +526,8 @@ export class MappingHotbar {
     if (!primary) return;
     const visual = this.atlas.resolveVisual(primary);
     const sprite = visual ? this.atlas.getSprite(visual) : this.atlas.getTypeThumbnail(primary.path);
-    drawThumbCanvas(canvas, sprite, primary.path, index?.types[primary.path]);
+    if (this.look) this.look.thumb(canvas, sprite);
+    else drawThumbCanvas(canvas, sprite, primary.path, index?.types[primary.path]);
   }
 
   private refreshThumbs(): void {
