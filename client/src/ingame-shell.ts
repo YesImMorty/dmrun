@@ -484,6 +484,10 @@ export abstract class InGameShellController {
 
   protected skinActionRowCtl?: SkinActionRowHandle;
 
+  fitSkinActions(): void {
+    this.skinActionRowCtl?.fit();
+  }
+
   protected renderSkinActionButtons(): void {
     const bar = this.maybeEl('skin-actions');
     if (!bar) return;
