@@ -16,6 +16,7 @@ import {
   row,
   run,
   select,
+  t,
   toast,
 } from "../tools-host";
 import type { WorldScript } from "../load-world";
@@ -26,6 +27,7 @@ import {
   ALL_LAYER_CATEGORIES,
   applyLayerPreset,
   defaultLayerFilter,
+  isPrefabLocked,
   type LayerPresetId,
 } from "./layers";
 import {
@@ -52,6 +54,7 @@ import type {
   FullMapResponse,
   GhostPreview,
   HoverHighlight,
+  LayerCategory,
   LayerFilterState,
   LintIssue,
   LintResponse,
@@ -65,7 +68,7 @@ import type {
 } from "./project-types";
 import { WebGLMapRenderer } from "./renderer-gl";
 import { TypeTreePanel } from "./tree";
-import { TileInspectorPanel } from "./inspector";
+import { type InspectorCallbacks, TileInspectorPanel } from "./inspector";
 import { type HotbarSlot, MappingHotbar } from "./hotbar";
 import { GlobalSearchModal } from "./search";
 import {
@@ -83,6 +86,11 @@ import { LiveMappingController } from "./live-mode";
 import { createDragGrip, makeFloatingPanelDraggable } from "./floating-panel";
 import { parseAllDmmZLevels } from "./dmm-client-parse";
 import { tr } from "./copy";
+import { createDeskView, type DeskView, type EditorHandle } from "./desk-view";
+import { DeskInspector } from "./desk-inspector";
+import { drawDeskThumb } from "./desk-look";
+import { objectMenu, tileMenu, topIndex } from "./desk-menu";
+import { icon as deskGlyph } from "../desk/icons";
 import css from "./style.css";
 
 document.head.append(el("style", "", css));
@@ -367,6 +375,11 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   let altHeld = false;
   let xHeld = false;
   let spaceHeld = false;
+  let pickNext = false;
+
+  const desk = api.desk;
+  let deskView: DeskView | undefined;
+  if (desk?.keys === "strongdmm") smartReplace = false;
 
   let leftCollapsed = false;
   let rightCollapsed = false;
@@ -376,6 +389,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   let savedPrefabs: SavedPrefab[] = [];
   let lintIssues: LintIssue[] = [];
   let lintLoading = false;
+  let lintDone = false;
   let saving = false;
   let workspaceReadonly = false;
   const zhUi = () => Boolean(document.documentElement.lang?.toLowerCase().startsWith("zh"));
@@ -468,38 +482,51 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       },
     },
     signal,
+    desk && {
+      rowHeight: 26,
+      thumb: drawDeskThumb,
+      mark: (name) => deskGlyph({ open: "down", closed: "right", star: "star", pin: "plus", favorites: "star", recent: "clock" }[name], 13),
+      placeholder: (n) => t("dk_searchTypes", { n }),
+    },
   );
 
-  const inspectorPanel = new TileInspectorPanel(
-    atlas,
-    {
-      getDoc: () => doc,
-      getFilter: () => filter,
-      getIndex: () => projectIndex,
-      getActiveBrush: () => clonePrefab(activeBrush),
-      onMutated: () => {
-        onDocMutated();
-      },
-      onPickPrefab: (prefab) => {
-        activeStamp = null;
-        activeBrush = clonePrefab(prefab);
-        treePanel.revealPath(prefab.path);
-        setTool("brush");
-        updateUI();
-        focusCanvas();
-      },
-      onCopyTileStamp: (x, y) => {
-        const st = cloneStack(doc.getStack(x, y));
-        if (!st) return;
-        activeStamp = st;
-        setTool("brush");
-        toast(`${tr("stamp")} (${x}, ${y})`);
-        updateUI();
-        focusCanvas();
-      },
+  const inspectorCallbacks: InspectorCallbacks = {
+    getDoc: () => doc,
+    getFilter: () => filter,
+    getIndex: () => projectIndex,
+    getActiveBrush: () => clonePrefab(activeBrush),
+    onMutated: () => {
+      onDocMutated();
     },
-    signal,
-  );
+    onPickPrefab: (prefab) => {
+      activeStamp = null;
+      activeBrush = clonePrefab(prefab);
+      treePanel.revealPath(prefab.path);
+      setTool("brush");
+      updateUI();
+      focusCanvas();
+    },
+    onCopyTileStamp: (x, y) => {
+      const st = cloneStack(doc.getStack(x, y));
+      if (!st) return;
+      activeStamp = st;
+      setTool("brush");
+      toast(`${tr("stamp")} (${x}, ${y})`);
+      updateUI();
+      focusCanvas();
+    },
+  };
+  const deskInspector = desk && new DeskInspector(atlas, {
+    ...inspectorCallbacks,
+    sections: () => desk.layout.sections,
+    onSection: (key, open) => desk.saveLayout({ sections: { ...desk.layout.sections, [key]: open } }),
+    isStarred: (path) => treePanel.isFavorite(path),
+    onStar: (path) => treePanel.toggleFavorite(path),
+    onOpenIcon: desk.openSprite,
+    objectMenu: (x, y, index) => objectMenu(deskHandle!, x, y, index),
+    tileMenu: (x, y) => tileMenu(deskHandle!, x, y),
+  }, signal);
+  const inspectorPanel = deskInspector ?? new TileInspectorPanel(atlas, inspectorCallbacks, signal);
 
   const hotbar = new MappingHotbar(
     atlas,
@@ -537,6 +564,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       },
     },
     signal,
+    desk && { thumb: drawDeskThumb },
   );
 
   const searchModal = new GlobalSearchModal(
@@ -545,8 +573,15 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       onJumpTo: (x, y, z) => {
         void jumpToCoord(x, y, z);
       },
-      onHighlightsChanged: () => scheduleRender(true),
+      onHighlightsChanged: () => {
+        scheduleRender(true);
+        deskView?.hits();
+      },
       onMutated: () => onDocMutated(),
+      onVisibility: (open) => {
+        if (open && desk?.layout.list !== "search") desk?.showList("search");
+        else if (!open && desk?.layout.list === "search") desk.showList(null);
+      },
     },
     signal,
   );
@@ -636,6 +671,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
         scheduleRender(true);
       },
       onRequestVvFocus: () => {
+        if (deskView) deskView.showInspector("live");
         if (rightCollapsed) {
           rightCollapsed = false;
           frame.classList.remove("wb2-right-collapsed");
@@ -1231,7 +1267,105 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     noDmeDismissBtn,
   );
 
-  frame.append(topbar, toolbar, connectBar, liveMode.barEl, noDmeBanner, workspaceEl, statusbar);
+  const deskHandle: EditorHandle | undefined = desk && deskInspector && {
+    desk, signal, atlas, tr, hotbar,
+    tree: treePanel,
+    inspector: deskInspector,
+    search: searchModal,
+    state: () => ({
+      doc, filter, camera, tool, clipboard, selection, lintDone, index: projectIndex, brush: activeBrush, stamp: activeStamp, tile: selectedTile,
+      tileChosen: selectedTileExplicit, hover: hoverTile, readonly: workspaceReadonly, lint: lintIssues, lintBusy: lintLoading,
+      canSwitchProject: !api.demo && !workspaceReadonly,
+    }),
+    parts: {
+      frame, connectBar, zSelect, workspace: workspaceEl, viewport: viewportEl, liveBar: liveMode.barEl, banner: noDmeBanner, prefabs: prefabsPane,
+      live: liveMode.vvPanelEl, splitSash: liveMode.splitResizerEl, split: liveMode.splitPaneEl, undo: undoBtn, redo: redoBtn, save: saveBtn,
+      goLive: liveBtn, rotate: rotateBtn, mirrorH: mirrorHBtn, mirrorV: mirrorVBtn, pasteMode: pasteModeBtn, smart: smartBtn, grid: gridBtn,
+      areaTint: areaTintBtn, layers: layersBtn, multiZ: multiZBtn, minimap: minimapCanvas, tools: toolButtons,
+    },
+    act: {
+      mutated: () => onDocMutated(),
+      setTool: (next: string) => setTool(next as ToolId),
+      setBrush: (prefab: PrefabDto) => inspectorCallbacks.onPickPrefab(prefab),
+      pickOnce: () => {
+        pickNext = !pickNext;
+        updateModifierBadge();
+        scheduleRender(false);
+      },
+      stampTile: (x: number, y: number) => inspectorCallbacks.onCopyTileStamp(x, y),
+      copyTile: (x: number, y: number) => {
+        clipboard = doc.copyRegion(x, y, x, y);
+        updateUI();
+        if (leftTab === "prefabs") renderPrefabsPane();
+      },
+      pasteAt: (x: number, y: number) => {
+        if (clipboard && doc.pasteBlock(x, y, clipboard, pasteMergeMode, projectIndex) > 0) onDocMutated();
+      },
+      saveTile: (x: number, y: number) => void saveClipboardAsPrefab(doc.copyRegion(x, y, x, y)),
+      findAll: (path: string) => searchModal.find(path, "exact"),
+      openSearch: () => searchModal.open(activeBrush.path),
+      showInTypes: (path: string) => {
+        desk.saveLayout({ leftTab: "types", leftOpen: true });
+        deskView?.relabel();
+        activeStamp = null;
+        activeBrush = makePrefab(path);
+        treePanel.revealPath(path);
+        setTool("brush");
+      },
+      openMap: (path: string, at?: Crop) =>
+        run(async () => {
+          if (doc.dirty && !(await confirmModal(tr("discard"), { danger: true, signal }))) return;
+          await openWorkspaceMap(path, at?.z ?? 1, at && { centerX: at.x + at.width / 2, centerY: at.y + at.height / 2, zoom: 32 });
+        }),
+      openDialog: () => openMapDialog(),
+      newDialog: () => openNewMapDialog(),
+      exportDialog: () => openExportDialog(),
+      rescan: () => void fetchProjectIndex(true),
+      switchProject: () => void pickAndSwitchWorkspace(),
+      runLint: () => void runLintCheck(),
+      clearLint: () => {
+        lintIssues = [];
+        lintDone = false;
+        applyLintHighlights();
+        renderLintPane();
+      },
+      jump: (x: number, y: number, z: number) => {
+        desk.showMap();
+        void jumpToCoord(x, y, z);
+      },
+      stepLevel: (step: number) => {
+        const next = doc.zLevels[doc.zLevels.indexOf(doc.z) + step];
+        if (next !== undefined) void switchOrLoadZ(next);
+      },
+      zoom: (factor: number) => zoomBy(factor),
+      zoomReset: () => zoomLabel.click(),
+      fit: () => fitCamera(),
+      toggleLayers: (categories: LayerCategory[]) => {
+        const shown = !categories.some((category) => filter.visible[category]);
+        for (const category of categories) filter.visible[category] = shown;
+        renderLayerPopover();
+        inspectorPanel.refresh();
+        scheduleRender(true);
+      },
+      deselect: () => {
+        selection = null;
+        updateUI();
+        scheduleRender(false);
+      },
+      selectTile: (x: number, y: number, index: number) => {
+        selectTile(x, y);
+        deskInspector.select(index);
+      },
+      loadPrefabs: () => {
+        leftTab = "prefabs";
+        renderPrefabsPane();
+        void loadPrefabs();
+      },
+      redraw: () => scheduleRender(true),
+    },
+  };
+
+  if (!deskHandle) frame.append(topbar, toolbar, connectBar, liveMode.barEl, noDmeBanner, workspaceEl, statusbar);
   root.replaceChildren(frame);
 
   // --- Layer Filter Popover Renderer ---
@@ -1334,20 +1468,21 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     renderPrefabsPane();
   }
 
-  async function saveClipboardAsPrefab(): Promise<void> {
-    if (!clipboard) {
+  async function saveClipboardAsPrefab(block = clipboard): Promise<void> {
+    if (!block) {
       toast(tr("blockHint"), true);
       return;
     }
-    const name = prompt(tr("prefabNamePrompt"), clipboard.label || `Prefab ${clipboard.width}x${clipboard.height}`);
+    const suggested = block.label || `Prefab ${block.width}x${block.height}`;
+    const name = desk ? await askName(suggested) : prompt(tr("prefabNamePrompt"), suggested);
     if (!name || !name.trim()) return;
     const item: SavedPrefab = {
       id: `pf-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       name: name.trim(),
-      width: clipboard.width,
-      height: clipboard.height,
+      width: block.width,
+      height: block.height,
       created_at: Date.now(),
-      tiles: clipboard.tiles.map((t) => cloneStack(t)),
+      tiles: block.tiles.map((t) => cloneStack(t)),
     };
 
     let savedRemotely = false;
@@ -1384,6 +1519,18 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     }
     toast(tr("prefabSaved"));
     renderPrefabsPane();
+  }
+
+  function askName(suggested: string): Promise<string | undefined> {
+    return new Promise((resolve) => {
+      const name = input(suggested);
+      const dialog = modal("dk_saveTile", form("dk_save", [field("dk_name", name)], () => {
+        resolve(name.value);
+        dialog.close();
+      }));
+      dialog.addEventListener("close", () => resolve(undefined), { once: true });
+      name.select();
+    });
   }
 
   async function deleteSavedPrefab(id: string): Promise<void> {
@@ -1457,7 +1604,8 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   async function runLintCheck(): Promise<void> {
     if (lintLoading) return;
     lintLoading = true;
-    switchLeftTab("lint");
+    if (desk) desk.showList("problems");
+    else switchLeftTab("lint");
     if (leftCollapsed) {
       leftCollapsed = false;
       frame.classList.remove("wb2-left-collapsed");
@@ -1485,6 +1633,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
         lintIssues = runLocalLint(doc, projectIndex);
       }
       applyLintHighlights();
+      lintDone = true;
     } finally {
       lintLoading = false;
       renderLintPane();
@@ -1513,6 +1662,10 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   }
 
   function renderLintPane(): void {
+    if (deskView) {
+      deskView.problems();
+      return;
+    }
     const runBtn = el("button", "primary wb-mini-btn", lintLoading ? tr("lintRunning") : tr("lintMap"));
     runBtn.type = "button";
     runBtn.disabled = lintLoading;
@@ -1657,6 +1810,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       for (const k of Object.keys(projectIndex.types)) available.add(k);
     }
     hotbar.syncAvailablePaths(available);
+    deskView?.sync();
   }
 
   // --- Dynamic Workspace Switching & Local File Picker ---
@@ -1917,6 +2071,8 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     selectedTile = { x: Math.ceil(doc.width / 2), y: Math.ceil(doc.height / 2) };
     selectedTileExplicit = false;
     lintIssues = [];
+    lintDone = false;
+    deskView?.problems();
     lintBadgeEl.hidden = true;
     searchModal.clearHighlights();
     renderer.invalidateAll();
@@ -2753,6 +2909,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   function setTool(next: ToolId): void {
     tool = next;
     frame.dataset.tool = next;
+    pickNext = false;
     connectBar.hidden = next !== "connect";
     if (next === "connect") renderConnectBar();
     updateUI();
@@ -2815,7 +2972,41 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     if (activeStamp) {
       return doc.setTileStack(x, y, activeStamp);
     }
-    return doc.paintPrefab(x, y, activeBrush, smartReplace ? "replace_same" : "add", projectIndex, filter);
+    return doc.paintPrefab(x, y, activeBrush, smartReplace || replaceStroke ? "replace_same" : "add", projectIndex, filter);
+  }
+
+  let replaceStroke = false;
+
+  function selectTile(x: number, y: number): void {
+    selectedTile = { x, y };
+    selectedTileExplicit = true;
+    inspectorPanel.setTile(selectedTile);
+    liveMode.onTileSelected(selectedTile);
+    scheduleRender(false);
+  }
+
+  function clearTile(x: number, y: number): boolean {
+    const keep = [makePrefab("/turf/open/space"), makePrefab("/area/space")];
+    const stack = doc.getStack(x, y);
+    if (!stack || keep.some((item) => isPrefabLocked(item, filter))) return false;
+    return doc.setTileStack(x, y, [
+      ...stack.filter((item) => item.kind !== "turf" && item.kind !== "area" && isPrefabLocked(item, filter, projectIndex?.types[item.path])),
+      ...keep,
+    ]);
+  }
+
+  function replaceAt(x: number, y: number): boolean {
+    if (!deskHandle || activeStamp) return false;
+    const stack = doc.getStack(x, y);
+    if (!stack) return false;
+    const at = activeBrush.kind === "turf" || activeBrush.kind === "area"
+      ? stack.findIndex((item) => item.kind === activeBrush.kind)
+      : topIndex(deskHandle, x, y);
+    const target = stack[at];
+    if (!target || isPrefabLocked(target, filter, projectIndex?.types[target.path])) return false;
+    const ground = (item: PrefabDto) => item.kind === "turf" || item.kind === "area";
+    if (ground(target) !== ground(activeBrush)) return false;
+    return doc.setTileStack(x, y, stack.map((item, i) => clonePrefab(i === at ? activeBrush : item)));
   }
 
   function pickAt(x: number, y: number, wholeStamp: boolean): void {
@@ -2938,14 +3129,27 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
 
     if (e.button !== 0) return;
 
+    if (deskView?.held === "replace") {
+      if (replaceAt(tile.x, tile.y)) onDocMutated();
+      selectTile(tile.x, tile.y);
+      return;
+    }
+    if (deskView?.held === "delete" && e.altKey) {
+      if (clearTile(tile.x, tile.y)) onDocMutated();
+      return;
+    }
+    replaceStroke = Boolean(deskView?.strong && e.altKey);
+
     // Hold Alt -> Eyedropper (Shift+Alt picks full tile stamp!)
-    if (altHeld || e.altKey) {
+    if (altHeld || pickNext || deskView?.held === "pick" || (e.altKey && !replaceStroke)) {
+      pickNext = false;
       pickAt(tile.x, tile.y, e.shiftKey);
+      updateModifierBadge();
       return;
     }
 
     // Hold X -> Quick Eraser
-    if (xHeld) {
+    if (xHeld || deskView?.held === "delete") {
       if (e.ctrlKey || e.metaKey) {
         drag = {
           pointerId: e.pointerId,
@@ -3271,6 +3475,8 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       // Quick right-click cancels paste mode cleanly
       if (e.button === 2 && !cur.moved && tool === "paste") {
         setTool("brush");
+      } else if (e.button === 2 && !cur.moved && doc.contains(cur.startX, cur.startY)) {
+        deskView?.menuAt({ x: cur.startX, y: cur.startY }, e.clientX, e.clientY);
       }
       return;
     }
@@ -3382,6 +3588,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
 
   // --- Keyboard Shortcuts & Modifier States (Alt Eyedropper, X Quick Eraser, Space Pan) ---
   window.addEventListener("keydown", (e) => {
+    if (desk && (!desk.onMap || document.querySelector("dialog[open]"))) return;
     const mod = e.ctrlKey || e.metaKey;
 
     // Global Ctrl shortcuts even if focus is in sidebars
@@ -3401,10 +3608,11 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       return;
     }
 
-    if (isInputFocused(e.target)) return;
+    if (isInputFocused(e.target) && !/^F\d+$/.test(e.key)) return;
+    if (deskView?.keydown(e)) return;
 
     if (e.key === "Alt") {
-      if (!altHeld) {
+      if (!altHeld && !deskView?.strong) {
         altHeld = true;
         updateModifierBadge();
         scheduleRender(false);
@@ -3535,7 +3743,10 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
         }
         break;
       case "escape":
-        if (drag) {
+        if (pickNext) {
+          pickNext = false;
+          updateModifierBadge();
+        } else if (drag) {
           if (drag.kind === "brush" || drag.kind === "erase_free") doc.commitBatch();
           drag = null;
         } else if (searchModal.isOpen) {
@@ -3556,6 +3767,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   }, { signal });
 
   window.addEventListener("keyup", (e) => {
+    deskView?.keyup(e);
     if (e.key === "Alt") {
       altHeld = false;
       updateModifierBadge();
@@ -3574,6 +3786,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     altHeld = false;
     xHeld = false;
     spaceHeld = false;
+    deskView?.release();
     frame.classList.remove("wb2-panning");
     updateModifierBadge();
     scheduleRender(false);
@@ -3583,7 +3796,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   function buildHoverAndGhost(): { hover: HoverHighlight | null; ghost: GhostPreview | null } {
     if (!hoverTile && !drag) return { hover: null, ghost: null };
 
-    if (altHeld && hoverTile) {
+    if ((altHeld || pickNext || deskView?.held === "pick") && hoverTile) {
       return {
         hover: { x: hoverTile.x, y: hoverTile.y, color: "pick" },
         ghost: { points: [hoverTile], valid: true, mode: "pick" },
@@ -3647,7 +3860,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
 
     if (!hoverTile) return { hover: null, ghost: null };
 
-    if (xHeld || tool === "erase") {
+    if (xHeld || deskView?.held === "delete" || tool === "erase") {
       return {
         hover: { x: hoverTile.x, y: hoverTile.y, color: "delete" },
         ghost: { points: [hoverTile], valid: true, mode: "erase" },
@@ -3718,7 +3931,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       ghost,
     });
 
-    if (viewport && !minimapCollapsed) {
+    if (viewport && !minimapCollapsed && !minimapCanvas.parentElement?.hidden) {
       renderer.renderMinimap(minimapCanvas, doc, camera, viewport.cssW, viewport.cssH);
     }
 
@@ -3727,6 +3940,13 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
 
   // --- UI Sync ---
   function updateModifierBadge(): void {
+    if (deskView) {
+      const mode = altHeld || pickNext || deskView.held === "pick" ? "pick" : xHeld || deskView.held === "delete" ? "erase" : "";
+      if (mode) frame.dataset.mod = mode;
+      else delete frame.dataset.mod;
+      deskView.status();
+      return;
+    }
     if (altHeld) {
       modStatus.hidden = false;
       modStatus.className = "wb2-mod-pill is-pick";
@@ -3748,6 +3968,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   }
 
   function updateStatusBar(): void {
+    deskView?.status();
     const p = hoverTile ?? selectedTile;
     setLabel(coordStatus, p ? `X ${p.x}  Y ${p.y}  Z ${doc.z}` : `${doc.width}×${doc.height} Z${doc.z}`);
     setLabel(zoomLabel, `${Math.round((camera.zoom / 32) * 100)}%`);
@@ -3851,6 +4072,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     vvTabDot.hidden = !liveMode.isReady;
     updateModifierBadge();
     updateStatusBar();
+    deskView?.sync();
   }
 
   // --- Observers & Lifecycle ---
@@ -3915,6 +4137,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     if (leftTab === "lint") renderLintPane();
     liveMode.refreshLocale();
     updateUI();
+    deskView?.relabel();
   };
   window.addEventListener("dmrun-studio-lang-changed", refreshLocale, { signal });
 
@@ -3929,6 +4152,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   }, { once: true });
 
   // Initial sync & boot
+  deskView = deskHandle && createDeskView(deskHandle);
   syncTreeAndHotbar();
   selectedTile = { x: Math.ceil(doc.width / 2), y: Math.ceil(doc.height / 2) };
   selectedTileExplicit = false;

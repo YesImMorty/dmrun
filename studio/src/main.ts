@@ -27,6 +27,8 @@ import {
 import { overview } from "./views/overview";
 import { operator } from "./views/operator";
 import { loadTools, toolView } from "./load-tools";
+import { loadDesk } from "./load-desk";
+import type { DeskApp, DeskShell } from "./desk/app";
 
 function preference(key: string, value?: string) {
   try {
@@ -149,8 +151,36 @@ const canView = (v: View) =>
     : v === "atelier"
     ? can("use_atelier")
     : true;
+let desk: DeskShell | undefined;
+const app: DeskApp = {
+  banner, main, canView, unlock, preference, chooseLanguage, chooseTheme, setFlat,
+  state: () => ({ view, tool: activeAtelierTool, status, info, instances, selected, themeMode }),
+  open(next, tool, id) {
+    activeAtelierTool = tool ?? activeAtelierTool;
+    navigate(next, id);
+  },
+};
+async function setFlat(on: boolean) {
+  const kit = on ? await loadDesk() : undefined;
+  if (on === !!desk) return;
+  desk?.close();
+  desk = kit?.open(app);
+  render();
+}
+function chooseLanguage(next: Locale) {
+  setLanguage(next);
+  preference("lang", language);
+  handleLanguageChanged();
+}
+function chooseTheme(next: ThemeMode) {
+  themeMode = next;
+  preference("theme", themeMode);
+  applyTheme();
+  shell();
+}
 function shell() {
   rootEl.lang = language;
+  desk?.sync();
   header.hidden = embedded;
   if (!embedded) {
     const mark = el("img");
@@ -171,20 +201,11 @@ function shell() {
     langSel.title = t("language");
     langSel.setAttribute("aria-label", langSel.title);
     langSel.setAttribute("aria-label", t("language"));
-    langSel.onchange = () => {
-      setLanguage(langSel.value as Locale);
-      preference("lang", language);
-      handleLanguageChanged();
-    };
+    langSel.onchange = () => chooseLanguage(langSel.value as Locale);
     const theme = iconButton(
       themeMode === "system" ? "◐" : rootEl.dataset.theme === "dark" ? "☀" : "☾",
       "theme",
-      () => {
-        themeMode = themeMode === "dark" ? "light" : themeMode === "light" ? "system" : "dark";
-        preference("theme", themeMode);
-        applyTheme();
-        shell();
-      },
+      () => chooseTheme(themeMode === "dark" ? "light" : themeMode === "light" ? "system" : "dark"),
     );
     const lock = btn(api.token ? "unlocked" : "lock", unlock, "utility");
     lock.prepend(lockIcon());
@@ -349,7 +370,7 @@ if (embedded) {
 function handleLanguageChanged() {
   // Preserve mounted World Builder state (loaded map, WebGL textures, camera, Live Mode)
   // when changing UI language instead of tearing down and reloading the map.
-  if (view === "atelier" && status !== "connecting" && status !== "locked" && status !== "offline" && main.querySelector(".wb2")) {
+  if (desk ? desk.onMap : view === "atelier" && status !== "connecting" && status !== "locked" && status !== "offline" && main.querySelector(".wb2")) {
     shell();
     window.dispatchEvent(new CustomEvent("dmrun-studio-lang-changed", { detail: { language } }));
     return;
@@ -381,8 +402,10 @@ function render() {
   }
   if (!canView(view)) view = "overview";
   notifyParentViewChanged();
+  const page = desk?.page();
+  if (page === null) return;
   const root = el("div", "view " + view);
-  main.append(root);
+  (page?.host ?? main).append(root);
   const ctx: Context = {
     root,
     signal: life.signal,
@@ -396,6 +419,7 @@ function render() {
     refresh,
     sampleFleet: () => list(ctx.signal),
     create,
+    ...page?.ctx,
   };
   run(() => views[view](ctx));
 }
@@ -464,6 +488,8 @@ function unlock() {
   const token = input(api.token, "password");
   token.autocomplete = "off";
   token.required = true;
+  const look = el("div");
+  run(async () => look.append((await loadDesk()).field(app)));
   const error = muted("");
   error.setAttribute("role", "alert");
   error.hidden = true;
@@ -476,6 +502,7 @@ function unlock() {
     "unlockTitle",
     muted(t("tokenHint")),
     api.worldDraft?.recovery(),
+    look,
     form("lock", [field("token", token), error], async () => {
       const next = token.value.trim();
       const session = api.session;
@@ -591,4 +618,7 @@ async function boot(demo = location.protocol === "file:") {
     );
   }
 }
-run(boot);
+run(async () => {
+  if (!embedded && (q.get("style") || preference("style")) === "flat") await setFlat(true).catch((e) => toast(e.message, true));
+  await boot();
+});

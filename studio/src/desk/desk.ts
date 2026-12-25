@@ -1,0 +1,443 @@
+import type { Context } from "../context";
+import type { WorkbenchScript } from "../load-tools";
+import { LOCALE_NAMES, LOCALES, type Locale } from "../i18n";
+import { addMessages, api, el, field, host, input, run, select, t, withBridgeToken } from "../tools-host";
+import type { Crop } from "../world/model";
+import type { DeskApp, DeskBridge, DeskShell, MapSide, ThemeMode } from "./app";
+import { icon } from "./icons";
+import { KEY_PRESETS, type KeyName, keyLabel, parseKeys } from "./keys";
+import { clampSize, defaultLayout, fitLayout, type Layout, LIMITS, type ListId, parseLayout } from "./layout";
+import { closeMenus, type MenuItem, openMenu, openPanel, toggles } from "./menu";
+import { deskMessages } from "./messages";
+import { sash } from "./sash";
+import { type Tab, type TabKind, TabList, tabView, viewTab } from "./tabs";
+
+declare const __DESK_CSS_VER__: string | undefined;
+
+addMessages(deskMessages);
+
+const KIND: Record<TabKind, { icon: string; label: string }> = {
+  map: { icon: "map", label: "dk_map" },
+  dmi: { icon: "image", label: "dk_sprites" },
+  gags: { icon: "palette", label: "dk_gags" },
+  dmm: { icon: "region", label: "dk_regions" },
+  overview: { icon: "home", label: "dk_overviewPage" },
+  operator: { icon: "server", label: "dk_servers" },
+  developer: { icon: "code", label: "dk_developer" },
+  access: { icon: "access", label: "dk_access" },
+};
+const LISTS: { id: ListId; icon: string }[] = [
+  { id: "problems", icon: "warning" },
+  { id: "search", icon: "search" },
+  { id: "console", icon: "terminal" },
+];
+
+(host as WorkbenchScript).desk = { open, field: styleField };
+
+export const desk = { open, field: styleField };
+
+function styleField(app: DeskApp): HTMLElement {
+  const look = select([["default", t("dk_styleDefault")], ["flat", t("dk_styleFlat")]], api.desk ? "flat" : "default");
+  look.onchange = () => run(async () => {
+    await app.setFlat(look.value === "flat");
+    app.preference("style", look.value);
+  });
+  return field("dk_look", look);
+}
+
+function open(app: DeskApp): DeskShell {
+  const life = new AbortController(), { signal } = life;
+  let layout = parseLayout(app.preference("desk_layout"));
+  let keys = parseKeys(app.preference("desk_keys"));
+  const tabs = TabList.parse(app.preference("desk_tabs"));
+  let side: MapSide | undefined;
+  let mapLife: AbortController | undefined, mapSession = -1, mapCrop: Crop | undefined;
+  let consoleLife: AbortController | undefined;
+  let shownLanguage = document.documentElement.lang;
+
+  const project = el("button", "dk-project"), tabRow = el("div", "dk-tabs");
+  const add = iconButton("plus", "dk_newTab"), find = el("button", "dk-find");
+  const live = el("div", "dk-slot"), history = el("div", "dk-slot"), save = el("div", "dk-slot");
+  const settings = iconButton("gear", "dk_settings"), account = iconButton("user", "dk_account");
+  project.type = find.type = "button";
+  tabRow.setAttribute("role", "tablist");
+  const top = el("div", "dk-top", project, tabRow, add, el("span", "dk-gap"), live, find, history, save, settings, account);
+  const mapHost = el("div", "dk-map-host");
+  const lists = el("section", "dk-lists");
+  const listSash = sash("row", () => fit().bottom, (value) => saveLayout({ bottom: clampSize("bottom", value) }), () => showList(null));
+  const status = el("footer", "dk-status"), statusLists = el("div", "dk-status-lists"), statusMap = el("div", "dk-slot dk-status-map");
+  status.append(statusLists, el("span", "dk-gap"), statusMap);
+  const root = el("div", "dk");
+
+  toggles(project, () => side && openMenu(project, side.projectMenu(), { width: 300 }));
+  toggles(add, () => openMenu(add, addItems()));
+  toggles(find, openFinder);
+  toggles(settings, openSettings);
+  account.onclick = () => app.unlock();
+
+  const bridge: DeskBridge = {
+    get onMap() { return shell.onMap; },
+    get layout() { return layout; },
+    get keys() { return keys; },
+    saveLayout,
+    resetLayout,
+    attach(next, mapSignal) {
+      side = next;
+      mapSignal.addEventListener("abort", () => {
+        if (side !== next) return;
+        side = undefined;
+        draw();
+      }, { once: true });
+      if (mapCrop) next.openMap(mapCrop);
+      mapCrop = undefined;
+      draw();
+    },
+    changed: drawMapState,
+    showList,
+    openSprite: (path) => activate(tabs.show("dmi", path)),
+    showMap: () => activate(tabs.show("map")),
+  };
+
+  const shell: DeskShell = {
+    get onMap() {
+      const { view, tool, status } = app.state();
+      return viewTab(view, tool) === "map" && (status === "online" || status === "demo") && app.canView("atelier");
+    },
+    sync() {
+      const { status } = app.state();
+      if (mapLife && (status === "connecting" || status === "locked" || mapSession !== api.session)) dropMap();
+      mapHost.hidden = !shell.onMap;
+      app.main.hidden = shell.onMap;
+      if (shownLanguage !== document.documentElement.lang) {
+        shownLanguage = document.documentElement.lang;
+        if (side && !shell.onMap) window.dispatchEvent(new CustomEvent("dmrun-studio-lang-changed"));
+      }
+      draw();
+    },
+    page() {
+      const { view, tool } = app.state();
+      const tab = tabs.show(viewTab(view, tool));
+      rememberTabs();
+      drawTabs();
+      const page = { path: tab.path, opened: (path: string) => rename(tab, path), openMap };
+      if (tab.kind !== "map") return { host: app.main, ctx: { initialTool: tabView(tab.kind).tool, desk: page } };
+      if (mapLife) return null;
+      mapLife = new AbortController();
+      mapSession = api.session;
+      return { host: mapHost, ctx: { signal: mapLife.signal, initialTool: "world", desk: page } satisfies Partial<Context> };
+    },
+    close() {
+      closeMenus();
+      dropMap();
+      life.abort();
+      consoleLife?.abort();
+      api.desk = undefined;
+      delete document.documentElement.dataset.style;
+      app.main.hidden = false;
+      root.before(app.banner, app.main);
+      root.remove();
+    },
+  };
+
+  loadStyles();
+  document.documentElement.dataset.style = "flat";
+  app.main.before(root);
+  root.append(top, app.banner, el("div", "dk-body", mapHost, app.main), listSash, lists, status);
+  api.desk = bridge;
+  window.addEventListener("resize", applyLayout, { signal });
+  window.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      openFinder();
+    }
+  }, { signal });
+  if (!location.hash && !new URLSearchParams(location.search).has("persona")) {
+    const { view, tool } = tabView(tabs.active.kind);
+    if (app.state().view === "overview") app.open(view, tool);
+  }
+  applyLayout();
+  return shell;
+
+  function activate(tab: Tab) {
+    tabs.active = tab;
+    const { view, tool } = tabView(tab.kind);
+    app.open(view, tool);
+  }
+
+  function rename(tab: Tab, path: string) {
+    if (tab.path === path) return;
+    tab.path = path;
+    rememberTabs();
+    drawTabs();
+  }
+
+  function closeTab(tab: Tab) {
+    const wasActive = tabs.active === tab;
+    tabs.close(tab);
+    rememberTabs();
+    if (wasActive) activate(tabs.active);
+    else drawTabs();
+  }
+
+  function rememberTabs() {
+    app.preference("desk_tabs", String(tabs));
+  }
+
+  function openMap(crop?: Crop) {
+    if (side && crop) {
+      const target = side;
+      bridge.showMap();
+      target.openMap(crop);
+      return;
+    }
+    mapCrop = crop;
+    bridge.showMap();
+  }
+
+  function dropMap() {
+    mapLife?.abort();
+    mapLife = undefined;
+    mapHost.replaceChildren();
+  }
+
+  function saveLayout(change: Partial<Layout>) {
+    layout = { ...layout, ...change };
+    app.preference("desk_layout", JSON.stringify(layout));
+    applyLayout();
+  }
+
+  function resetLayout() {
+    layout = { ...defaultLayout(), list: layout.list };
+    saveLayout({});
+    window.dispatchEvent(new CustomEvent("dmrun-desk-layout"));
+  }
+
+  function fit() {
+    return fitLayout(layout, innerWidth, innerHeight);
+  }
+
+  function applyLayout() {
+    const shown = fit();
+    for (const name of Object.keys(LIMITS) as (keyof typeof LIMITS)[]) root.style.setProperty(`--dk-${name}`, `${shown[name]}px`);
+  }
+
+  function showList(id: ListId | null) {
+    if (layout.list !== id) saveLayout({ list: id });
+    drawLists();
+    side?.onList(id);
+  }
+
+  function draw() {
+    project.replaceChildren(icon("folder"), el("span", "dk-cut", side?.project() || "DMRun Studio"), icon("down", 12));
+    project.disabled = !side;
+    find.replaceChildren(icon("search", 14), el("span", "", t("dk_findAnything")), el("kbd", "", key("palette")));
+    label(add, t("dk_newTab"));
+    label(settings, t("dk_settings"));
+    const { info, status } = app.state();
+    label(account, [t(status), info.principal && t("role_" + info.principal.role)].filter(Boolean).join(", "));
+    live.replaceChildren(...onMapOnly(side?.top.live));
+    history.replaceChildren(...onMapOnly(side?.top.history));
+    save.replaceChildren(...onMapOnly(side?.top.save));
+    statusMap.replaceChildren(...onMapOnly(side?.status));
+    drawMapState();
+    drawLists();
+  }
+
+  function onMapOnly(node?: HTMLElement) {
+    return node && shell.onMap ? [node] : [];
+  }
+
+  function drawMapState() {
+    drawTabs();
+    const name = project.querySelector("span");
+    if (name && side) name.textContent = side.project() || "DMRun Studio";
+    drawStatusLists();
+  }
+
+  function drawTabs() {
+    tabRow.replaceChildren(...tabs.tabs.filter((tab) => app.canView(tabView(tab.kind).view)).map((tab) => {
+      const kind = KIND[tab.kind];
+      const name = tab.kind === "map" ? side?.name() ?? t(kind.label) : tab.path?.split("/").at(-1) ?? t(kind.label);
+      const pick = el("button", "dk-tab-name", icon(kind.icon, 14), el("span", "dk-cut", name));
+      pick.type = "button";
+      pick.setAttribute("role", "tab");
+      pick.setAttribute("aria-selected", String(tab === tabs.active));
+      pick.title = tab.kind === "map" ? side?.path() || name : tab.path ?? name;
+      pick.onclick = () => activate(tab);
+      const item = el("div", "dk-tab" + (tab === tabs.active ? " on" : ""), pick);
+      if (tab.kind === "map" && side?.dirty()) {
+        const dot = el("span", "dk-dot");
+        dot.title = t("dk_unsaved");
+        item.append(dot);
+      }
+      if (tab.kind !== "map") {
+        const close = iconButton("close", "dk_closeTab", 12);
+        close.onclick = () => closeTab(tab);
+        item.append(close);
+        item.onauxclick = (e) => {
+          if (e.button === 1) closeTab(tab);
+        };
+      }
+      return item;
+    }));
+    tabRow.querySelector(".on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+
+  function drawStatusLists() {
+    const counts = side?.counts();
+    statusLists.replaceChildren(...LISTS.filter(({ id }) => id === "console" || side).map(({ id, icon: name }) => {
+      const button = el("button", "", icon(name, 14), el("span", "", t("dk_list_" + id)));
+      const count = id !== "console" && counts?.[id];
+      if (count) button.append(el("span", "dk-count", count));
+      button.type = "button";
+      button.setAttribute("aria-pressed", String(layout.list === id));
+      button.onclick = () => showList(layout.list === id ? null : id);
+      return button;
+    }));
+  }
+
+  function drawLists() {
+    const id = layout.list;
+    const node = id === "console" ? undefined : id && side?.lists[id];
+    if (id !== "console") {
+      consoleLife?.abort();
+      consoleLife = undefined;
+    }
+    lists.hidden = listSash.hidden = !id || (id !== "console" && !node);
+    if (node && lists.firstChild !== node) lists.replaceChildren(node);
+    if (id === "console" && !consoleLife) drawConsole();
+    drawStatusLists();
+  }
+
+  function drawConsole(wanted = app.state().selected) {
+    consoleLife?.abort();
+    const { instances, status } = app.state();
+    if (status === "connecting") return;
+    consoleLife = new AbortController();
+    const instance = instances.find((item) => item.id === wanted) ?? instances[0];
+    const body = el("div", "dk-console");
+    lists.replaceChildren(body);
+    const close = iconButton("close", "dk_close");
+    close.onclick = () => showList(null);
+    const bar = el("div", "dk-list-bar", el("span", "dk-gap"), close);
+    lists.prepend(bar);
+    if (!instance) {
+      bar.prepend(el("span", "", t("dk_noServers")));
+      return;
+    }
+    const pick = select(instances.map((item) => [item.id, item.name] as const), instance.id);
+    pick.setAttribute("aria-label", t("dk_server"));
+    pick.onchange = () => drawConsole(pick.value);
+    bar.prepend(pick);
+    const { signal } = consoleLife;
+    run(() => host.services.consoleView(instance, "instances/" + encodeURIComponent(instance.id), body, signal));
+  }
+
+  function addItems(): MenuItem[] {
+    const page = (kind: TabKind): MenuItem => ({
+      label: t(KIND[kind].label), icon: KIND[kind].icon, run: () => activate(tabs.show(kind)),
+    });
+    const pages = (["overview", "operator", "developer", "access"] as const).filter((kind) => app.canView(kind)).map(page);
+    if (!app.canView("atelier")) return pages;
+    const maps = side?.openMenu() ?? [{ label: t("dk_map"), icon: "map", run: bridge.showMap }];
+    return [...maps, { line: true }, page("dmi"), page("gags"), page("dmm"), { line: true }, ...pages];
+  }
+
+  function openFinder() {
+    const files: MenuItem[] = [];
+    let asked = "", timer = 0;
+    const menu = openMenu(find, (query) => {
+      if (query !== asked) {
+        asked = query;
+        clearTimeout(timer);
+        files.length = 0;
+        if (query && !api.demo && app.canView("atelier")) timer = window.setTimeout(() => void ask(query), 180);
+      }
+      const wanted = query.toLowerCase();
+      const has = (item: MenuItem) => item.label?.toLowerCase().includes(wanted);
+      const commands = [...side?.commands() ?? [], ...addItems()].filter((item) => item.run && (!wanted || has(item)));
+      const types = wanted ? side?.find(query) ?? [] : [];
+      return [
+        ...group("dk_findCommands", commands.slice(0, wanted ? 6 : 30)),
+        ...group("dk_findTypes", types),
+        ...group("dk_findFiles", files),
+      ];
+    }, { search: t("dk_findAnything"), width: 460, end: true, empty: t("dk_nothingFound") });
+
+    async function ask(query: string) {
+      const list = (route: string) => api.request<{ path: string }[]>("atelier/" + route, { query: { q: query, limit: 8 }, wrap: "files" })
+        .catch(() => []);
+      const [maps, sprites] = await Promise.all([list("dmm/list"), list("dmi/tree")]);
+      if (query !== asked) return;
+      files.push(
+        ...maps.map(({ path }) => fileItem("map", path, () => openMap({ path, z: 1, x: 0, y: 0, width: 0, height: 0 } as Crop))),
+        ...sprites.map(({ path }) => fileItem("image", path, () => bridge.openSprite(path))),
+      );
+      menu.refresh();
+    }
+  }
+
+  function openSettings() {
+    const { themeMode } = app.state();
+    const box = el("div", "dk-settings");
+    const languages = select(LOCALES.map((code) => [code, LOCALE_NAMES[code]] as const), document.documentElement.lang);
+    languages.onchange = () => {
+      close();
+      app.chooseLanguage(languages.value as Locale);
+    };
+    const theme = select((["system", "light", "dark"] as const).map((mode) => [mode, t("dk_theme_" + mode)] as const), themeMode);
+    theme.onchange = () => app.chooseTheme(theme.value as ThemeMode);
+    const preset = select(KEY_PRESETS.map((name) => [name, t("dk_keys_" + name)] as const), keys);
+    preset.onchange = () => {
+      keys = parseKeys(app.preference("desk_keys", preset.value));
+      window.dispatchEvent(new CustomEvent("dmrun-desk-keys"));
+      draw();
+    };
+    const reset = el("button", "", t("dk_resetLayout"));
+    if (key("reset")) reset.append(el("kbd", "", key("reset")));
+    reset.type = "button";
+    reset.onclick = () => {
+      close();
+      resetLayout();
+    };
+    box.append(
+      field("dk_language", languages), field("dk_theme", theme), field("dk_keys", preset), styleField(app), reset,
+    );
+    const close = openPanel(settings, box);
+  }
+
+  function key(name: KeyName) {
+    return keyLabel(keys, name);
+  }
+}
+
+function group(label: string, items: MenuItem[]): MenuItem[] {
+  return items.length ? [{ label: t(label), head: true }, ...items] : [];
+}
+
+function fileItem(name: string, path: string, action: () => void): MenuItem {
+  const at = path.lastIndexOf("/");
+  return { label: path.slice(at + 1), note: path.slice(0, Math.max(0, at)), icon: name, run: action };
+}
+
+function iconButton(name: string, title: string, size = 15): HTMLButtonElement {
+  const button = el("button", "dk-ib");
+  button.type = "button";
+  button.append(icon(name, size));
+  label(button, t(title));
+  return button;
+}
+
+function label(button: HTMLElement, text: string) {
+  button.title = text;
+  button.setAttribute("aria-label", text);
+}
+
+function loadStyles() {
+  if (document.querySelector("link[data-desk]")) return;
+  const link = el("link");
+  link.rel = "stylesheet";
+  link.dataset.desk = "";
+  link.href = withBridgeToken(`./desk.css${typeof __DESK_CSS_VER__ === "string" ? `?v=${__DESK_CSS_VER__}` : ""}`);
+  document.head.append(link);
+}

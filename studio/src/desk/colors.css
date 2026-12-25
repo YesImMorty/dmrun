@@ -1,0 +1,24 @@
+:root[data-style="flat"] {
+  --panel: #343434; --gap: #2a2a2a; --inset: #181818; --line: #3e3e3e; --sel: #4c4c4c; --hover: #434343;
+  --btn: #454545; --btn-h: #525252; --fg: #fff; --label: #c2c2c2; --faint: #9e9e9e; --off: #747474;
+  --accent: #2b67d5; --accent-h: #2e70ea; --focus: #5c94ff; --rowsel: #1f3257; --menu: #2a2a2a;
+  --ok: #92c34a; --warn: #f0b24a; --bad: #ff8a80;
+  --t-text: #d9a441; --t-num: #92c34a; --t-path: #b99be8; --t-dir: #e0837b; --t-list: #7fc4c0; --t-x: #e0736b; --t-y: #92c34a;
+  --tint: 20%; --void: #101010; --shadow: 0 8px 24px rgb(0 0 0 / .5);
+
+  --bg: var(--inset); --sf: var(--panel); --s2: var(--gap); --sh: var(--hover); --bd: var(--line); --bs: var(--sel);
+  --text: var(--fg); --tm: var(--label); --td: var(--faint); --ac: var(--warn); --as: color-mix(in srgb, var(--warn) 14%, transparent);
+  --tl: var(--focus); --ts: color-mix(in srgb, var(--focus) 14%, transparent);
+  --green: var(--ok); --red: var(--bad); --rs: color-mix(in srgb, var(--bad) 14%, transparent);
+  --sans: Inter, system-ui, -apple-system, "Segoe UI", "Noto Sans SC", "Source Han Sans SC", sans-serif;
+  --mn: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  scrollbar-color: var(--sel) transparent;
+}
+:root[data-style="flat"][data-theme="light"] {
+  --panel: #f1f1f1; --gap: #dedede; --inset: #fff; --line: #d2d2d2; --sel: #cdcdcd; --hover: #e2e2e2;
+  --btn: #dcdcdc; --btn-h: #cdcdcd; --fg: #141414; --label: #3a3a3a; --faint: #565656; --off: #8d8d8d;
+  --accent: #2459bd; --accent-h: #1d4ca5; --focus: #2459bd; --rowsel: #c3d4f5; --menu: #f7f7f7;
+  --ok: #2f660d; --warn: #754b00; --bad: #b3261e;
+  --t-text: #7a5200; --t-num: #2f660d; --t-path: #6a3fb0; --t-dir: #a93226; --t-list: #1b6a66; --t-x: #a93226; --t-y: #2f660d;
+  --tint: 14%; --shadow: 0 8px 24px rgb(0 0 0 / .25);
+}
