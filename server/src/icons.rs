@@ -2577,7 +2577,7 @@ impl Vm {
         e.trace = std::iter::once(stack_frame(self.type_path(ty), name)).chain(callers).collect();
         e.origin = self.error_origin(ty, name, &src, &Value::Null);
         e.origin[0] = format!("proc name: {name} (/icon/proc/{name})");
-        if self.try_depth > 0 {
+        if self.in_try() {
             return Err(e);
         }
         self.runtime_error(&e, ty, name, &src, &Value::Null);

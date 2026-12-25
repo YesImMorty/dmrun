@@ -147,6 +147,8 @@ pub struct YieldCtx {
     base_depth: usize,
     /// Active `try` blocks of whoever resumed this task.
     base_try: usize,
+    /// Runs a `waitfor = FALSE` call, whose errors belong to the caller until it sleeps
+    waitfor: bool,
     /// `.` of a `waitfor = FALSE` body frame (lives on this task's stack).
     dot: Option<*const Value>,
 }
@@ -344,6 +346,24 @@ impl Vm {
         }
     }
 
+    pub(crate) fn enter_waitfor(&mut self) {
+        if let Some(ctx) = self.yielders.last_mut() {
+            ctx.waitfor = true;
+        }
+    }
+
+    /// A `try` outside of this `waitfor = FALSE` call, or of the ones around it, catches its errors
+    pub(crate) fn waitfor_in_try(&self) -> bool {
+        self.outer_try && self.yielders.iter().rev().take_while(|ctx| ctx.waitfor).any(|ctx| ctx.base_try > 0)
+    }
+
+    /// True when errors should propagate to an enclosing `try` (either in this task or
+    /// through an active synchronous `waitfor = FALSE` call).
+    #[inline]
+    pub(crate) fn in_try(&self) -> bool {
+        self.try_depth > 0 || self.waitfor_in_try()
+    }
+
     pub fn in_task(&self) -> bool {
         !self.yielders.is_empty()
     }
@@ -391,7 +411,7 @@ impl Vm {
             let base_try = vm.try_depth;
             vm.outer_try |= base_try > 0;
             vm.try_depth = 0; // a new task starts outside any try
-            vm.yielders.push(YieldCtx { id: task_id, y, turn, rebases, base_depth, base_try, dot: None });
+            vm.yielders.push(YieldCtx { id: task_id, y, turn, rebases, base_depth, base_try, waitfor: false, dot: None });
             let r = body(vm);
             if let Some(ctx) = vm.yielders.pop() {
                 vm.try_depth = ctx.base_try;
@@ -677,7 +697,7 @@ impl Vm {
         self.silent_errors = silent_errors;
         self.outer_try = outer_try;
         self.call_stack.extend(my_frames);
-        self.yielders.push(YieldCtx { id: ctx.id, y: ctx.y, turn, rebases: ctx.rebases, base_depth: base, base_try, dot: ctx.dot });
+        self.yielders.push(YieldCtx { id: ctx.id, y: ctx.y, turn, rebases: ctx.rebases, base_depth: base, base_try, waitfor: heartbeat && ctx.waitfor, dot: ctx.dot });
         self.budget = resumed_budget;
         true
     }
@@ -1732,6 +1752,60 @@ mod tests {
                     "tick s2 @0",
                 ]
             );
+        }
+    }
+
+    #[test]
+    fn a_try_catches_errors_of_waitfor_calls_until_they_sleep() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("world.dme");
+        let src = r#"
+/world/Error(exception/e)
+    world.log << "handler [e.name]"
+/proc/fails()
+    set waitfor = 0
+    CRASH("bang")
+/proc/nested()
+    set waitfor = 0
+    fails()
+    world.log << "nested goes on"
+/proc/sleeps()
+    set waitfor = 0
+    sleep(1)
+    fails()
+    world.log << "sleeps goes on"
+/proc/spawns()
+    set waitfor = 0
+    spawn(-1)
+        fails()
+        world.log << "block goes on"
+/world/New()
+    try
+        spawns()
+        sleeps()
+        nested()
+        world.log << "not here"
+    catch(var/exception/e)
+        world.log << "caught [e.name]"
+"#;
+        std::fs::write(&dme, src).unwrap();
+        for compiled in [false, true] {
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.headless = true;
+            vm.vm_enabled = compiled;
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+            for _ in 0..3 {
+                vm.tick_start = Instant::now();
+                vm.tick();
+            }
+            assert_eq!(
+                vm.log_sink.take().unwrap().into_inner(),
+                ["handler bang", "block goes on", "caught bang", "handler bang", "sleeps goes on"],
+                "compiled {compiled}"
+            );
+            assert!(!vm.outer_try);
         }
     }
 }
