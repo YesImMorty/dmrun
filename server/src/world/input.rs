@@ -2450,6 +2450,11 @@ world/maxz = 1
         assert_eq!(result(&mut vm), None);
     }
 
+    fn tick_fresh(vm: &mut Vm) {
+        vm.tick_start = std::time::Instant::now();
+        vm.tick();
+    }
+
     #[test]
     fn verb_prompts_cap_concurrency_and_evict_immediately_on_detach() {
         let mut vm = test_vm(r#"
@@ -2516,9 +2521,8 @@ world/maxz = 1
         // Answering Bob's prompt still completes normally, and ticking cleans up Alice's exited task.
         let bob_prompt_id = *vm.prompts.keys().next().unwrap();
         vm.handle_input(bob, &json!({"t": "prompt_reply", "id": bob_prompt_id, "value": "hi"}).to_string());
-        vm.tick_start = std::time::Instant::now();
-        vm.tick();
-        vm.tick();
+        tick_fresh(&mut vm);
+        tick_fresh(&mut vm);
         assert!(vm.prompts.is_empty());
         assert!(vm.tasks.is_empty());
         let bob_mob = vm.client_mob(bob).unwrap();
@@ -2617,8 +2621,8 @@ world/maxz = 1
             let id = vm.prompt_seq;
             assert!(vm.prompts.contains_key(&id), "{cmd} did not open a prompt");
             vm.handle_input(client, &json!({"t": "prompt_reply", "id": id, "value": answer}).to_string());
-            vm.tick();
-            vm.tick();
+            tick_fresh(vm);
+            tick_fresh(vm);
             assert!(vm.prompts.is_empty(), "{cmd} left a pending prompt");
             take_picked(vm)
         };
@@ -2633,8 +2637,8 @@ world/maxz = 1
         let id = vm.prompt_seq;
         vm.relocate(card, Some(mob_turf));
         vm.handle_input(client, &json!({"t": "prompt_reply", "id": id, "value": "Keycard"}).to_string());
-        vm.tick();
-        vm.tick();
+        tick_fresh(&mut vm);
+        tick_fresh(&mut vm);
         assert_eq!(take_picked(&mut vm), None);
 
         // 2. `in usr.loc.contents`: picks item on mob's turf.
@@ -2712,8 +2716,8 @@ world/maxz = 1
         let id = vm.prompt_seq;
         assert!(vm.prompts.contains_key(&id));
         vm.handle_input(client, &json!({"t": "prompt_reply", "id": id, "value": "3"}).to_string());
-        vm.tick();
-        vm.tick();
+        tick_fresh(&mut vm);
+        tick_fresh(&mut vm);
         assert_eq!(take_result(&mut vm).as_deref(), Some("mob:Bob:n:3"));
 
         // Unknown entity `Nobody` is rejected immediately without passing raw text or prompting.
@@ -2754,8 +2758,8 @@ world/maxz = 1
             assert_eq!(prompt_msg["kind"], "text");
             let id = prompt_msg["id"].as_u64().unwrap();
             vm.handle_input(client, &json!({"t": "prompt_reply", "id": id, "value": reply}).to_string());
-            vm.tick();
-            vm.tick();
+            tick_fresh(&mut vm);
+            tick_fresh(&mut vm);
             assert_eq!(take_result(&mut vm).as_deref(), Some(want));
         }
     }
@@ -2830,8 +2834,8 @@ world/maxz = 1
         assert_eq!(prompt_msg["message"], "msg");
         let id = prompt_msg["id"].as_u64().unwrap();
         vm.handle_input(client, &json!({"t": "prompt_reply", "id": id, "value": "hello"}).to_string());
-        vm.tick();
-        vm.tick();
+        tick_fresh(&mut vm);
+        tick_fresh(&mut vm);
         assert!(vm.prompts.is_empty());
         assert_eq!(take_result(&mut vm).as_deref(), Some("|hello"));
 
@@ -2863,16 +2867,16 @@ world/maxz = 1
         let id = vm.prompt_seq;
         assert!(vm.prompts.contains_key(&id));
         vm.handle_input(client, &json!({"t": "prompt_reply", "id": id, "value": null}).to_string());
-        vm.tick();
-        vm.tick();
+        tick_fresh(&mut vm);
+        tick_fresh(&mut vm);
         assert_eq!(vm.get_var(&Value::Ref(panel), "calls").unwrap().as_num(), Some(0.0));
 
         // Submitting a value still runs the context-menu verb.
         vm.handle_input(client, &json!({"t": "invoke_obj_verb", "id": panel.0, "proc": "rename"}).to_string());
         let id = vm.prompt_seq;
         vm.handle_input(client, &json!({"t": "prompt_reply", "id": id, "value": "custom"}).to_string());
-        vm.tick();
-        vm.tick();
+        tick_fresh(&mut vm);
+        tick_fresh(&mut vm);
         assert_eq!(vm.get_var(&Value::Ref(panel), "calls").unwrap().as_num(), Some(1.0));
         let last_text = vm.get_var(&Value::Ref(panel), "last_text").unwrap();
         assert_eq!(vm.flat(&last_text).as_ref(), "custom");
@@ -2881,15 +2885,15 @@ world/maxz = 1
         vm.handle_input(client, &json!({"t": "invoke_obj_verb", "id": panel.0, "proc": "choose_opt"}).to_string());
         let id = vm.prompt_seq;
         vm.handle_input(client, &json!({"t": "prompt_reply", "id": id, "value": null}).to_string());
-        vm.tick();
-        vm.tick();
+        tick_fresh(&mut vm);
+        tick_fresh(&mut vm);
         assert_eq!(vm.get_var(&Value::Ref(panel), "calls").unwrap().as_num(), Some(1.0));
 
         vm.handle_input(client, &json!({"t": "invoke_obj_verb", "id": panel.0, "proc": "choose_opt"}).to_string());
         let id = vm.prompt_seq;
         vm.handle_input(client, &json!({"t": "prompt_reply", "id": id, "value": ""}).to_string());
-        vm.tick();
-        vm.tick();
+        tick_fresh(&mut vm);
+        tick_fresh(&mut vm);
         assert_eq!(vm.get_var(&Value::Ref(panel), "calls").unwrap().as_num(), Some(2.0));
         let last_text = vm.get_var(&Value::Ref(panel), "last_text").unwrap();
         assert_eq!(vm.flat(&last_text).as_ref(), "explicit_null");
@@ -2905,8 +2909,8 @@ world/maxz = 1
         assert_eq!(prompt_msg["choices"], json!(["ruby", "apple"]));
         let id = prompt_msg["id"].as_u64().unwrap();
         vm.handle_input(client, &json!({"t": "prompt_reply", "id": id, "value": "ruby"}).to_string());
-        vm.tick();
-        vm.tick();
+        tick_fresh(&mut vm);
+        tick_fresh(&mut vm);
         assert_eq!(take_result(&mut vm).as_deref(), Some("red:ruby"));
     }
 
