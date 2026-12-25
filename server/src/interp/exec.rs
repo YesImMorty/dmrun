@@ -578,6 +578,14 @@ impl Vm {
             }
             Statement::Switch { input, cases, default } => {
                 let v = self.eval(f, input)?;
+                let v_root = v.is_gc().then(|| self.hold_values(&[&v]));
+                if self.has_runnable_gc() {
+                    let before = self.deleted_count;
+                    self.collect_garbage_for_tick()?;
+                    if self.returned_to_deleted_src(f, before) {
+                        return Ok(Flow::Return);
+                    }
+                }
                 for (case_list, block) in cases.iter() {
                     for case in &case_list.elem {
                         let hit = match case {
@@ -591,10 +599,12 @@ impl Vm {
                             }
                         };
                         if hit {
+                            drop(v_root);
                             return self.exec_block(f, block);
                         }
                     }
                 }
+                drop(v_root);
                 if let Some(d) = default {
                     return self.exec_block(f, d);
                 }

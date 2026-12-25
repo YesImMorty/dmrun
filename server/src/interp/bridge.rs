@@ -166,7 +166,7 @@ impl Vm {
             return Ok(Value::Null);
         }
         let l = self.eval(f, lhs)?;
-        let r = self.eval(f, rhs)?;
+        let r = self.eval_holding(f, &[&l], rhs)?;
         self.binop(BinaryOp::RShift, l, r)
     }
 

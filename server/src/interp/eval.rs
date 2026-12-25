@@ -1,4 +1,5 @@
 use super::*;
+use crate::gc::TemporaryRoots;
 use crate::savefile::savefile_key;
 use crate::vm_comp::fold_const_bits;
 use dm::bits;
@@ -151,16 +152,16 @@ impl Vm {
                     let Expression::Base { term, follow } = &**lhs else { unreachable!() };
                     let Some(Follow::Index(_, idx)) = follow.last().map(|x| &x.elem) else { unreachable!() };
                     let (base, _) = self.eval_base(f, &term.elem, &follow[..follow.len() - 1])?;
-                    let i = self.eval(f, idx)?;
+                    let i = self.eval_holding(f, &[&base], idx)?;
                     if let Some(sf) = self.savefile_id(&base) {
-                        let v = self.eval(f, rhs)?;
+                        let v = self.eval_holding(f, &[&base, &i], rhs)?;
                         if let Some(key) = savefile_key(&i) {
                             self.savefile_write(sf, Some(&key), &v)?;
                         }
                         return Ok(Value::Null);
                     }
                     let l = self.index_value(&base, &i)?;
-                    let r = self.eval(f, rhs)?;
+                    let r = self.eval_holding(f, &[&l], rhs)?;
                     self.binop(BinaryOp::LShift, l, r)
                 }
                 // `F >> var` / `F["key"] >> var` read a savefile into a place.
@@ -182,23 +183,25 @@ impl Vm {
                 BinaryOp::In => {
                     let l = self.eval(f, lhs)?;
                     if let Expression::BinaryOp { op: BinaryOp::To, lhs: a, rhs: b } = &**rhs {
-                        let (a, b) = (self.eval(f, a)?, self.eval(f, b)?);
+                        let a = self.eval_holding(f, &[&l], a)?;
+                        let b = self.eval_holding(f, &[&l, &a], b)?;
                         return Ok(match (&l, &a, &b) {
                             (Value::Num(v), Value::Num(lo), Value::Num(hi)) => Value::bool(*v >= *lo && *v <= *hi),
                             (Value::Null, Value::Num(lo), Value::Num(hi)) => Value::bool(0.0 >= *lo && 0.0 <= *hi),
                             _ => {
+                                let _roots = self.hold_values(&[&l, &b]);
                                 let ok = self.binop(BinaryOp::LessEq, a, l.clone())?.truthy()
                                     && self.binop(BinaryOp::LessEq, l, b)?.truthy();
                                 Value::bool(ok)
                             }
                         });
                     }
-                    let r = self.eval(f, rhs)?;
+                    let r = self.eval_holding(f, &[&l], rhs)?;
                     self.eval_in(l, r)
                 }
                 _ => {
                     let l = self.eval(f, lhs)?;
-                    let r = self.eval(f, rhs)?;
+                    let r = self.eval_holding(f, &[&l], rhs)?;
                     if matches!((&l, &r), (Value::Num(_), Value::Num(_))) {
                         self.binop(*op, l, r)
                     } else {
@@ -214,6 +217,35 @@ impl Vm {
                     self.eval(f, else_)
                 }
             }
+        }
+    }
+
+    /// Evaluates `e` while the already evaluated `held` values stay alive.
+    pub(super) fn eval_holding(&mut self, f: &mut Frame, held: &[&Value], e: &'static Expression) -> RtResult<Value> {
+        let constant = matches!(e.as_term(), Some(Term::Null | Term::Int(_) | Term::Float(_) | Term::String(_)));
+        if constant || !held.iter().any(|v| v.is_gc()) {
+            return self.eval(f, e);
+        }
+        let _roots = self.hold_values(held);
+        self.eval(f, e)
+    }
+
+    pub(super) fn hold_values(&mut self, held: &[&Value]) -> TemporaryRoots {
+        let roots = TemporaryRoots::new(self);
+        for v in held {
+            self.gc_push_expression_root((*v).clone());
+        }
+        roots
+    }
+
+    fn hold_place(&mut self, place: &Place) -> Option<TemporaryRoots> {
+        match place {
+            Place::Var(base, _) if base.is_gc() => Some(self.hold_values(&[base])),
+            Place::ListIdx(list, key) => Some(self.hold_values(&[&Value::List(list.clone()), key])),
+            Place::ListLen(list) => Some(self.hold_values(&[&Value::List(list.clone())])),
+            Place::OverloadIdx(base, key) if base.is_gc() || key.is_gc() => Some(self.hold_values(&[base, key])),
+            Place::Deref(target) => Some(self.hold_values(&[&Value::Pointer(target.clone())])),
+            _ => None,
         }
     }
 
@@ -684,10 +716,14 @@ impl Vm {
         } else {
             let implied = f.implied;
             f.implied = self.expr_decl_type(f, lhs);
-            let value = self.eval(f, rhs);
+            let value = match &base {
+                Some(base) => self.eval_holding(f, &[base], rhs),
+                None => self.eval(f, rhs),
+            };
             f.implied = implied;
             Some(value?)
         };
+        let _roots = early_rhs.as_ref().filter(|v| v.is_gc()).map(|v| self.hold_values(&[v]));
         let place = if let (Some(base), Expression::Base { term, follow }) = (base, lhs) {
             self.place_with_base(f, &term.elem, follow, base)?
         } else {
@@ -715,6 +751,7 @@ impl Vm {
             self.write(f, &place, v.clone())?;
             return Ok(v);
         }
+        let _place_roots = self.hold_place(&place);
         let cur = self.read(f, &place)?;
         if matches!(op, AssignOp::AndAssign | AssignOp::OrAssign) {
             let take_rhs = if op == AssignOp::AndAssign { cur.truthy() } else { !cur.truthy() };
@@ -733,6 +770,11 @@ impl Vm {
     }
 
     pub(crate) fn apply_compound_place(&mut self, f: &mut Frame, place: &Place, op: AssignOp, cur: Value, r: Value) -> RtResult<Value> {
+        let _roots = if matches!(cur, Value::Num(_)) && matches!(r, Value::Num(_)) {
+            None
+        } else {
+            self.hold_place(place)
+        };
         if op == AssignOp::AssignInto {
             if self.overload(&cur, "operator:=") {
                 let res = self.call_overload(&cur, "operator:=", vec![r])?;
@@ -1183,7 +1225,7 @@ impl Vm {
                             return Ok(Place::Void);
                         }
                         if matches!(base, Value::Ref(_) | Value::Global) {
-                            let i = self.eval(f, idx)?;
+                            let i = self.eval_holding(f, &[&base], idx)?;
                             if let Value::Text(name) = &i {
                                 let sym = self.intern(name.as_str());
                                 if !(matches!(base, Value::Global) && sym == sym::VARS) {
@@ -1239,7 +1281,7 @@ impl Vm {
                 })) {
                     return Ok(Place::Void);
                 }
-                let i = self.eval(f, idx)?;
+                let i = self.eval_holding(f, &[&base], idx)?;
                 match base {
                     Value::List(l) => Ok(Place::ListIdx(l, i)),
                     v if self.takes_index(&v) => Ok(Place::OverloadIdx(v, i)),
@@ -1285,7 +1327,7 @@ impl Vm {
         if let Some(Follow::Index(_, idx)) = follow.last().map(|x| &x.elem) {
             let (base, _) = self.eval_base(f, &term.elem, &follow[..follow.len() - 1])?;
             if let Some(sf) = self.savefile_id(&base) {
-                let idx_val = self.eval(f, idx)?;
+                let idx_val = self.eval_holding(f, &[&base], idx)?;
                 let Some(key) = savefile_key(&idx_val) else { return err("bad input src") };
                 return Ok(Some((sf, Some(key.into_owned()))));
             }
@@ -1383,7 +1425,7 @@ impl Vm {
                         continue;
                     }
                     if matches!(val, Value::Ref(_) | Value::Global) {
-                        let idx_val = self.eval(f, idx)?;
+                        let idx_val = self.eval_holding(f, &[&val], idx)?;
                         if let Value::Text(name) = &idx_val {
                             let sym = self.intern(name.as_str());
                             let next = if matches!(val, Value::Global) {
@@ -1420,7 +1462,7 @@ impl Vm {
                         nulled = true;
                         continue;
                     }
-                    let i = self.eval(f, idx)?;
+                    let i = self.eval_holding(f, &[&val], idx)?;
                     match &val {
                         Value::List(l) => {
                             let v = self.list_get(l, &i)?;
@@ -1442,6 +1484,7 @@ impl Vm {
                         }
                         v @ Value::Ref(_) if self.overload(v, "operator[]") => {
                             let target = v.clone();
+                            let _roots = i.is_gc().then(|| self.hold_values(&[&target, &i]));
                             val = frame_call!(self, f, self.call_overload(&target, "operator[]", vec![i.clone()]));
                             place = Some(Place::OverloadIdx(target, i));
                         }
@@ -1471,6 +1514,7 @@ impl Vm {
                         nulled = true;
                         continue;
                     }
+                    let _roots = (!args.is_empty() && val.is_gc()).then(|| self.hold_values(&[&val]));
                     let args = self.eval_args(f, args)?;
                     val = frame_call!(self, f, self.call_proc(val, name, args, f.usr.clone()));
                     place = None;
@@ -1530,6 +1574,8 @@ impl Vm {
                 _ => ("", vec![]),
             };
             if !name.is_empty() && self.overload(&val, name) {
+                let _val_root = self.hold_values(&[&val]);
+                let _place_roots = place.as_ref().and_then(|p| self.hold_place(p));
                 let r = self.call_overload(&val, name, args)?;
                 if matches!(op, UnaryOp::Neg | UnaryOp::BitNot) {
                     return Ok(r);
@@ -1878,7 +1924,7 @@ impl Vm {
                             Some(Term::Null) => Value::str("null"),
                             _ => self.eval(f, lhs)?,
                         };
-                        let v = self.eval(f, rhs)?;
+                        let v = self.eval_holding(f, &[&key], rhs)?;
                         let known = lr.borrow().contains(&key);
                         if !known {
                             self.gc_list_retain_item(lr, &key);
@@ -2103,7 +2149,7 @@ impl Vm {
                         Some(Term::Null) => Value::str("null"),
                         _ => self.eval(f, lhs)?,
                     };
-                    let v = self.eval(f, rhs)?;
+                    let v = self.eval_holding(f, &[&key], rhs)?;
                     let known = lr.borrow().contains(&key);
                     if !known {
                         self.gc_list_retain_item(lr, &key);
@@ -2263,6 +2309,90 @@ var/OUT = ""
             }
             let val = vm.get_global("OUT").unwrap().unwrap();
             assert_eq!(vm.flat(&val).to_string(), "5 big box 1 5 5 big box 11 1 4", "vm={vm_enabled}");
+        }
+    }
+
+    #[test]
+    fn fresh_operands_survive_dm_code_in_the_same_expression() {
+        let src = r#"
+/datum/coin/var/v = 7
+/datum/coin/proc/operator""()
+    work()
+    return "coin"
+/datum/coin/proc/operator+(x)
+    work()
+    return v + (isnum(x) ? x : x:v)
+/datum/coin/proc/operator[](i)
+    work()
+    return i
+/datum/coin/proc/operator[]=(i, x)
+    work()
+    world.log << "set [i:v] [x] [v]"
+/datum/coin/proc/pay(x)
+    work()
+    return v + x
+/datum/purse/var/datum/coin/coin = new
+/datum/purse/Del()
+    world.log << "gone [coin]"
+    ..()
+/datum/clobber/proc/operator[](i)
+    i = null
+    work()
+    return 10
+/datum/clobber/proc/operator[]=(i, x)
+    work()
+    world.log << "clobber [i:v] [x]"
+/proc/work(r = 1)
+    for(var/i in 1 to 5)
+        new /datum/coin
+    return r
+/proc/nap(r)
+    sleep(1)
+    return r
+/proc/purse()
+    return new /datum/purse
+/world/New()
+    world.log << "[new /datum/coin] [new /datum/coin]"
+    world.log << "[new /datum/coin] [new /datum/coin] [5]"
+    world.log << text("[] []", new /datum/coin, new /datum/coin)
+    world.log << (new /datum/coin) + ((new /datum/coin) + 1)
+    world.log << (new /datum/coin) + nap(2)
+    world.log << (new /datum/coin)[(new /datum/coin) + 1]
+    world.log << (new /datum/coin).pay(work(3))
+    (new /datum/coin)[new /datum/coin] += 2
+    (new /datum/clobber)[new /datum/coin] += 2
+    purse().coin += work(2)
+    *(&purse().coin) += work(2)
+    *(&purse().coin) &&= work(3)
+    for(var/k in 1 to 10)
+        switch("[new /datum/coin] [new /datum/coin]")
+            if("coin coin")
+                k = k
+    var/list/L = list((new /datum/coin) = work(5))
+    world.log << "[L[1]] [L[L[1]]]"
+"#;
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("fresh_operands.dme");
+            std::fs::write(&dme, src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            vm.headless = true;
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+            for _ in 0..5 {
+                vm.tick_start = std::time::Instant::now();
+                vm.tick();
+            }
+            assert!(vm.active_roots.expression.is_empty(), "vm={vm_enabled}");
+            assert!(vm.gc_roots.expression.is_empty(), "vm={vm_enabled}");
+            assert!(vm.gc_task_roots.is_empty(), "vm={vm_enabled}");
+            assert_eq!(
+                vm.log_sink.take().unwrap().into_inner().join("\n"),
+                "coin coin\ncoin coin 5\ncoin coin\n15\n9\n8\n10\nset 7 9 7\nclobber 7 12\ngone 9\ngone 9\ngone 3\ncoin 5",
+                "vm={vm_enabled}"
+            );
         }
     }
 
