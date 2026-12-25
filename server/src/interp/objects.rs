@@ -1471,8 +1471,9 @@ impl Vm {
             }
         }
         if let Some(old) = replace_target {
-            if !self.map_preinit {
-                self.call_proc(Value::Ref(old), "Del", Vec::new(), usr.clone())?;
+            let old_ty = self.obj(old).map(|o| o.ty);
+            if !self.map_preinit && old_ty.is_some_and(|ty| !self.is_noop_turf_lifecycle(ty, sym::DEL_PROC, "Del")) {
+                self.run_hook(old, "Del", Vec::new(), usr.clone());
             }
         }
         let fresh = self.instantiate(ty)?;
@@ -1773,21 +1774,10 @@ impl Vm {
         self.gc_push_id_root(id);
         self.gc_push_expression_root(usr.clone());
         if !self.map_preinit {
-            if !run_del {
-                self.task_count += 1;
+            if run_del {
+                self.run_hook(id, "Del", Vec::new(), self.live(usr.clone()));
             } else {
-                let del_usr = self.live(usr.clone());
-                let del_usr_err = del_usr.clone();
-                let res = self.run_task(move |vm| {
-                    vm.call_proc(Value::Ref(id), "Del", Vec::new(), del_usr)
-                });
-                if let Some(Err(e)) = res {
-                    if let Some(ty) = self.obj(id).map(|o| o.ty).or(old_ty) {
-                        self.runtime_error(&e, ty, "Del", &Value::Ref(id), &del_usr_err);
-                    } else {
-                        self.report(&e);
-                    }
-                }
+                self.task_count += 1;
             }
         }
         if !self.is_placed_turf(id) {
@@ -1800,21 +1790,24 @@ impl Vm {
             if self.is_noop_turf_lifecycle(ty, sym::NEW, "New") {
                 self.task_count += 1;
             } else {
-                let new_usr = self.live(usr);
-                let new_usr_err = new_usr.clone();
-                let res = self.run_task(move |vm| {
-                    vm.call_proc_pos(Value::Ref(id), sym::NEW, "New", &[Value::Ref(id)], new_usr)
-                });
-                if let Some(Err(e)) = res {
-                    if let Some(ty) = self.obj(id).map(|o| o.ty) {
-                        self.runtime_error(&e, ty, "New", &Value::Ref(id), &new_usr_err);
-                    } else {
-                        self.report(&e);
-                    }
-                }
+                self.run_hook(id, "New", vec![(None, Value::Ref(id))], self.live(usr));
             }
         }
         Ok(())
+    }
+
+    /// Runs `Del()` or `New()` as its own task, a sleep in it does not hold up the caller
+    pub(crate) fn run_hook(&mut self, id: ObjId, name: &'static str, args: Vec<(Option<String>, Value)>, usr: Value) {
+        let Some(ty) = self.obj(id).map(|o| o.ty) else { return };
+        self.outside_try(|vm| {
+            let task_usr = usr.clone();
+            let result = vm.run_task(move |vm| vm.call_proc(Value::Ref(id), name, args, task_usr));
+            if let Some(Err(e)) = result {
+                if !e.reported {
+                    vm.runtime_error(&e, ty, name, &Value::Ref(id), &usr);
+                }
+            }
+        });
     }
 
     /// An error in Del() ends only Del(), also inside a `try`, while still invoking
@@ -1903,7 +1896,7 @@ impl Vm {
             let collected = self.gc_unreferenced(child);
             self.gc_push_id_root(child);
             if isolated {
-                self.run_shrink_del_task(child);
+                self.run_hook(child, "Del", Vec::new(), Value::Null);
             } else if let Err(e) = self.call_del(child, Value::Null) {
                 if !e.reported {
                     if let Some(ty) = self.obj(child).map(|o| o.ty) {
@@ -3654,6 +3647,62 @@ mod tests {
             vm.boot(&[]).unwrap();
             let output = vm.log_sink.take().unwrap().into_inner();
             assert_eq!(output, ["first", "second", "third", "2"], "compiled {compiled}");
+        }
+    }
+
+    #[test]
+    fn errors_in_the_del_and_new_of_a_turf_do_not_reach_the_try_around_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("world.dme");
+        std::fs::write(&dme, r#"
+/world/maxx = 1
+/world/maxy = 1
+/world/turf = /turf/base
+/var/loud = 0
+/proc/fails()
+    throw EXCEPTION("bang")
+/turf/base/New()
+    if(loud)
+        fails()
+        world.log << "new goes on"
+/turf/t/Del()
+    fails()
+    world.log << "del goes on"
+/turf/sleeps/Del()
+    sleep(1)
+    world.log << "woke as [type]"
+/world/New()
+    try
+        var/turf/T = new /turf/t(locate(1, 1, 1))
+        loud = 1
+        del(T)
+        loud = 0
+        T = new /turf/t(locate(1, 1, 1))
+        T = new /turf/sleeps(T)
+        T = new /turf(T)
+        world.log << "replaced by [T.type]"
+        fails()
+    catch(var/exception/e)
+        world.log << "caught [e.name]"
+"#).unwrap();
+        for compiled in [false, true] {
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.headless = true;
+            vm.vm_enabled = compiled;
+            vm.gc_verify_override = Some((1, true));
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+            for _ in 0..4 {
+                vm.tick_start = std::time::Instant::now();
+                vm.tick();
+            }
+            let output = vm.log_sink.take().unwrap().into_inner();
+            assert_eq!(
+                output,
+                ["del goes on", "new goes on", "del goes on", "replaced by /turf", "caught bang", "woke as /turf"],
+                "compiled {compiled}"
+            );
         }
     }
 

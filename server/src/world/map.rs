@@ -1070,28 +1070,8 @@ impl Vm {
         if self.obj(turf).is_none_or(|o| o.kind != Kind::Turf) {
             return;
         }
-        self.run_shrink_del_task(turf);
+        self.run_hook(turf, "Del", Vec::new(), Value::Null);
         self.delete_contents(turf, true);
-    }
-
-    /// Runs a single shrink `Del()` inside an isolated task so `sleep()` detaches
-    /// instead of suspending `resize_world` mid-cut, and any uncaught error (including
-    /// `MAX_DEPTH`) is reported without aborting the remaining tiles.
-    pub(crate) fn run_shrink_del_task(&mut self, id: ObjId) {
-        let res = self.outside_try(|vm| {
-            vm.run_task(move |vm| vm.call_proc(Value::Ref(id), "Del", Vec::new(), Value::Null))
-        });
-        if let Some(Err(e)) = res {
-            if !e.reported {
-                if let Some(ty) = self.obj(id).map(|o| o.ty) {
-                    self.outside_try(|vm| {
-                        vm.runtime_error(&e, ty, "Del", &Value::Ref(id), &Value::Null);
-                    });
-                } else {
-                    self.report(&e);
-                }
-            }
-        }
     }
 
     pub(crate) fn world_turf_type(&self) -> NodeIndex {

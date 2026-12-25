@@ -1,0 +1,108 @@
+// Del() started inside a `try` runs outside of it: its errors go to world/Error() and not to the catch
+/world
+	maxx = 4
+	maxy = 1
+
+/var/quiet = TRUE
+
+/world/Error(exception/e)
+	world.log << "world/Error [e.name]"
+
+/proc/fails(name)
+	throw EXCEPTION(name)
+
+/proc/catches()
+	try
+		fails("inner")
+	catch(var/exception/e)
+		world.log << "own catch [e.name]"
+
+/proc/body(where)
+	world.log << "del [where]"
+	catches()
+	fails("in [where]")
+	world.log << "goes on in [where]"
+
+/obj/fails/Del()
+	body("object")
+	..()
+
+/obj/broken/Del()
+	body("broken")
+	throw EXCEPTION("before the parent")
+
+/datum/fails/Del()
+	body("datum")
+	..()
+
+/turf/fails/Del()
+	body("turf")
+	..()
+
+/turf/sleeps/Del()
+	world.log << "del sleeping turf"
+	sleep(1)
+	world.log << "woke as [type]"
+	fails("after the sleep")
+
+/turf/New()
+	if(!quiet)
+		world.log << "new [type]"
+		fails("in New")
+
+/proc/fresh(type)
+	quiet = TRUE
+	. = new type(locate(1, 1, 1))
+	quiet = FALSE
+
+/proc/attempt(which)
+	var/obj/box = new
+	var/turf/T
+	switch(which)
+		if("object")
+			var/obj/fails/O = new
+			del(O)
+		if("contents")
+			new /obj/fails(box)
+			del(box)
+		if("broken")
+			var/obj/broken/O = new
+			var/list/L = list(O)
+			del(O)
+			world.log << "kept [isnull(L[1])]"
+			L.Cut()
+		if("collected")
+			var/datum/fails/D = new
+			D = null
+		if("direct call")
+			fails("direct")
+		if("deleted turf")
+			T = fresh(/turf/fails)
+			del(T)
+		if("replaced turf")
+			T = fresh(/turf/fails)
+			new /turf(T)
+		if("sleeping turf")
+			T = fresh(/turf/sleeps)
+			quiet = TRUE
+			new /turf(T)
+			quiet = FALSE
+		if("map cut")
+			quiet = TRUE
+			new /turf/fails(locate(4, 1, 1))
+			new /obj/fails(locate(4, 1, 1))
+			quiet = FALSE
+			world.maxx = 3
+
+/world/New()
+	for(var/which in list("object", "contents", "broken", "collected", "direct call", "deleted turf", "replaced turf", "sleeping turf", "map cut"))
+		world.log << "== [which]"
+		try
+			attempt(which)
+			world.log << "went on, [locate(1, 1, 1):type]"
+		catch(var/exception/e)
+			world.log << "caught [e.name], [locate(1, 1, 1):type]"
+		sleep(2)
+	world.log << "== no try"
+	attempt("deleted turf")
+	del(world)
