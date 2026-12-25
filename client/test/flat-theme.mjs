@@ -23,9 +23,10 @@ test('the flat sheet comes last in all three builds', () => {
   assert.match(read('../src/game-styles.ts'), /inspector, flat\]/);
 });
 
-for (const theme of ['dark', 'light']) {
-  test(`flat ${theme} keeps text and controls legible`, () => {
-    const colors = palette(theme);
+const launcher = ' body:is([data-launcher-mode="web"], [data-native-mode="launcher"])';
+for (const [theme, scope] of [['dark'], ['light'], ['dark', launcher], ['light', launcher]]) {
+  test(`flat ${theme}${scope ? ' launcher' : ''} keeps text and controls legible`, () => {
+    const colors = palette(theme, scope);
     const atLeast = (ratio, color, surface) => {
       const value = contrast(colors[color] ?? color, colors[surface]);
       assert.ok(value >= ratio, `${theme} ${color} on ${surface}: ${value.toFixed(2)}`);
@@ -42,6 +43,23 @@ for (const theme of ['dark', 'light']) {
     const dangerBg = /background:\s*var\(--([\w-]+)\)/.exec(dangerMatch[1])?.[1] ?? 'sel';
     atLeast(4.5, 'bad', dangerBg);
     for (const surface of ['bg', 'bg-2', 'panel']) for (const control of ['edge', 'accent']) atLeast(3, control, surface);
+  });
+}
+
+for (const theme of ['dark', 'light']) for (const art of ['#000000', '#ffffff']) {
+  test(`flat ${theme} launcher stays legible over ${art} server art`, () => {
+    const colors = palette(theme, launcher);
+    const attribute = theme === 'light' ? '[data-theme="light"]' : '';
+    const atLeast = (color, surface, name) => assert.ok(contrast(colors[color], surface) >= 4.5, `${color} on ${name}: ${contrast(colors[color], surface).toFixed(2)}`);
+    const page = blend(colors.veil, art);
+    const home = blend(css.split(`${flat}${attribute} .dm-launcher-root:has(.dm-lbody[data-tab="home"]) { --veil: `)[1].split(';')[0], art);
+    for (const text of ['fg', 'ink-2', 'muted']) atLeast(text, page, 'page');
+    for (const text of ['fg', 'ink-2']) atLeast(text, home, 'home');
+    for (const surface of ['float', 'float-hover', 'float-selected']) {
+      const card = blend(colors[surface], home);
+      for (const text of ['fg', 'ink-2', 'muted', 'ok', 'bad']) atLeast(text, card, surface);
+      atLeast('tag', blend(colors['tag-bg'], card), 'tag on ' + surface);
+    }
   });
 }
 
@@ -124,10 +142,16 @@ function splitSelectors(head) {
   return parts.map(part => part.trim());
 }
 
-function palette(theme) {
+function palette(theme, scope = '') {
   const values = selector => Object.fromEntries([...css.split(selector + ' {')[1].split('}')[0]
-    .matchAll(/--([\w-]+):\s*(#[\da-f]{6});/g)].map(([, key, value]) => [key, value]));
-  return { ...values(flat), ...(theme === 'light' ? values(flat + '[data-theme="light"]') : {}) };
+    .matchAll(/--([\w-]+):\s*(#[\da-f]{6}|rgb\([^)]*\));/g)].map(([, key, value]) => [key, value]));
+  const light = flat + '[data-theme="light"]';
+  return Object.assign({}, ...[flat, theme === 'light' && light, scope && flat + scope, theme === 'light' && scope && light + scope].filter(Boolean).map(values));
+}
+
+function blend(over, under) {
+  const [r, g, b, alpha] = over.match(/[\d.]+/g).map(Number);
+  return '#' + under.slice(1).match(/../g).map((hex, i) => Math.round([r, g, b][i] * alpha + parseInt(hex, 16) * (1 - alpha)).toString(16).padStart(2, '0')).join('');
 }
 
 function contrast(a, b) {

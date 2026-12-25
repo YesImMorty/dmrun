@@ -1232,9 +1232,12 @@ test('Hero Station UI, banner resolution + fallback, Station Ribbon, Dossier mod
   assert.ok(hero);
   assert.equal(hero.querySelectorAll('.dm-vf-corner').length, 4, 'Hero Stage must render 4 viewfinder corners');
   const heroImg = document.getElementById('dm-hero-art-img');
+  const heroArt = () => document.querySelector('.dm-launcher-root').style.getPropertyValue('--hero-art');
   assert.equal(heroImg.getAttribute('src'), 'https://cdn.example/prime-banner.webp');
+  assert.equal(heroArt(), 'url("https://cdn.example/prime-banner.webp")');
   heroImg.dispatchEvent(new window.Event('error'));
   assert.equal(heroImg.getAttribute('src'), './hero-station.webp', 'Hero art error must fall back to built-in station artwork');
+  assert.equal(heroArt(), `url("${heroImg.src}")`, 'the page backdrop must follow the fallback');
   assert.match(hero.textContent, /精选空间站/);
   assert.match(hero.textContent, /Orbital Prime/);
   assert.match(hero.textContent, /1 名玩家/);
