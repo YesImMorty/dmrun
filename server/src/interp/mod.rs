@@ -1713,9 +1713,28 @@ pub struct ClientConn {
     pub(crate) input_observer_view_cost: Option<std::time::Duration>,
     pub(crate) move_trace_seq: u32,
     pub(crate) move_trace: Option<Box<crate::world::move_trace::MoveTrace>>,
+    /// True while `/client/New()` is still running (e.g. suspended on `sleep`)
+    /// so `send_views()` defers the initial view frame until `client.view` /
+    /// `screen` / `eye` are configured, bounded by `client_new_deadline`.
+    pub(crate) client_new_pending: bool,
+    pub(crate) client_new_deadline: f32,
     /// Present only for a native DreamSeeker session (`WsOut::is_native`).
     /// The browser JSON path never touches it.
     pub native: Option<crate::world::native_view::NativeView>,
+}
+
+impl ClientConn {
+    /// Defer only the very first view frame while `/client/New()` is still
+    /// running (up to `client_new_deadline`), preventing a premature default
+    /// `world.view` flash when `New()` sleeps to load preferences.
+    #[inline]
+    pub(crate) fn deferring_first_view(&self, now: f32) -> bool {
+        self.client_new_pending
+            && now < self.client_new_deadline
+            && self.last_snapshot.is_none()
+            && self.last_view.is_empty()
+            && self.native.as_ref().is_none_or(|n| !n.has_view())
+    }
 }
 
 /// Infrequently accessed `Frame` fields, boxed lazily so compiled VM proc calls

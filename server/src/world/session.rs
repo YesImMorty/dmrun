@@ -64,6 +64,11 @@ impl Login {
     }
 }
 
+/// Maximum world time (in deciseconds; 20.0 = 2.0s) to defer a client's very
+/// first view frame while `/client/New()` is suspended, so an indefinite sleep
+/// (e.g. an interactive modal inside `New()`) still opens cleanly.
+const CLIENT_NEW_FIRST_VIEW_DEFER_DS: f32 = 20.0;
+
 /// None allows this connection. An empty denial uses the client's default message.
 fn admission_denial(result: &Value, message_fields: &[&str]) -> Option<String> {
     if !result.truthy() { return None; }
@@ -260,11 +265,14 @@ impl Vm {
                 let _ = out.send(serde_json::json!({"t": "map_format", "format": map_format}).to_string());
             }
         }
-        self.clients.insert(client, ClientConn { extent_cache:Default::default(),last_input_seq:None,force_full:false, cache_scope, out, locale: locale.to_string(), last_view: String::new(), last_map_format, view_ids: Default::default(), last_stat: String::new(), sent_verbs: Default::default(), stat_ids: Default::default(), stat_tabs: Vec::new(), delta_enabled: login.view_delta, binary_seq: 0, last_snapshot: None, spare_snapshot: None, early_observer_view_tick: None, early_observer_sent_tick: None, early_observer_view_order: None, input_observer_view_cost: None, move_trace_seq: 0, move_trace: None, native: native.then(crate::world::native_view::NativeView::default) });
+        self.clients.insert(client, ClientConn { extent_cache:Default::default(),last_input_seq:None,force_full:false, cache_scope, out, locale: locale.to_string(), last_view: String::new(), last_map_format, view_ids: Default::default(), last_stat: String::new(), sent_verbs: Default::default(), stat_ids: Default::default(), stat_tabs: Vec::new(), delta_enabled: login.view_delta, binary_seq: 0, last_snapshot: None, spare_snapshot: None, early_observer_view_tick: None, early_observer_sent_tick: None, early_observer_view_order: None, input_observer_view_cost: None, move_trace_seq: 0, move_trace: None, client_new_pending: true, client_new_deadline: self.time + CLIENT_NEW_FIRST_VIEW_DEFER_DS, native: native.then(crate::world::native_view::NativeView::default) });
         // New sees the returning mob as usr before its parent attaches client.mob.
         self.top_level(move |vm| {
             let usr = vm.returning_mob(client).map(Value::Ref).unwrap_or(Value::Null);
             let result = vm.call_proc(Value::Ref(client), "New", Vec::new(), usr);
+            if let Some(c) = vm.clients.get_mut(&client) {
+                c.client_new_pending = false;
+            }
             // DreamDaemon tests the attached mob when New finishes, including
             // after a sleep. Returning null still admits a client with a mob.
             if vm.client_mob(client).is_none() {
@@ -988,5 +996,323 @@ mod tests {
         let client = vm.connect(&login, WsOut::from_channel(tx));
         assert_eq!(vm.get_var(&Value::Ref(client), "dir").unwrap().as_num(), Some(1.0));
         assert_eq!(vm.log_sink.take().unwrap().into_inner(), ["client dir=1 initial=1"]);
+    }
+
+    fn drain_json_views(rx: &std::sync::mpsc::Receiver<String>) -> Vec<serde_json::Value> {
+        rx.try_iter()
+            .filter_map(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .filter(|v| matches!(v["t"].as_str(), Some("view" | "view_delta")))
+            .collect()
+    }
+
+    #[test]
+    fn sync_client_new_sends_first_view_immediately_with_configured_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("sync_view.dme");
+        std::fs::write(&dme, r#"
+/world
+    maxx = 25
+    maxy = 25
+    maxz = 1
+    view = 5
+/obj/hud
+    name = "status_hud"
+    screen_loc = "1,1"
+    maptext = "HUD"
+    mouse_opacity = 2
+/obj/cam
+    name = "camera_eye"
+/world/New()
+    ..()
+    new /obj/cam(locate(15, 15, 1))
+/mob/Login()
+    ..()
+    loc = locate(10, 10, 1)
+/client/New()
+    ..()
+    view = "19x15"
+    screen += new /obj/hud
+    eye = locate(/obj/cam)
+"#).unwrap();
+        let login = Login {
+            key: "SyncViewer".into(), locale: "en".into(), token: String::new(),
+            cid: String::new(), address: "127.0.0.1".into(), view_delta: false,
+        };
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.headless = true;
+        vm.boot(&[]).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = vm.connect(&login, WsOut::from_channel(tx));
+        assert!(!vm.clients[&client].client_new_pending, "sync /client/New() must clear deferral before connect() returns");
+
+        vm.send_views();
+        let views = drain_json_views(&rx);
+        assert_eq!(views.len(), 1, "expected immediate first view on send_views()");
+        assert_eq!(views[0]["t"], "view");
+        assert_eq!(views[0]["rx"], 9);
+        assert_eq!(views[0]["ry"], 7);
+        assert_eq!(views[0]["cx"], 15);
+        assert_eq!(views[0]["cy"], 15);
+        assert!(!views[0]["screen"].as_array().unwrap().is_empty(), "expected configured screen HUD on first view");
+    }
+
+    #[test]
+    fn sleeping_client_new_defers_first_view_until_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("sleep_view.dme");
+        std::fs::write(&dme, r#"
+/world
+    maxx = 25
+    maxy = 25
+    maxz = 1
+    fps = 10
+    view = 5
+/obj/hud
+    name = "prefs_hud"
+    screen_loc = "1,1"
+    maptext = "HUD"
+    mouse_opacity = 2
+/mob/Login()
+    ..()
+    loc = locate(12, 12, 1)
+/client/New()
+    ..()
+    sleep(1)
+    view = "19x15"
+    screen += new /obj/hud
+"#).unwrap();
+        for compiled in [false, true] {
+            for view_delta in [false, true] {
+                let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+                let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+                vm.headless = true;
+                vm.vm_enabled = compiled;
+                vm.boot(&[]).unwrap();
+
+                let login = Login {
+                    key: "SleepViewer".into(), locale: "en".into(), token: String::new(),
+                    cid: String::new(), address: "127.0.0.1".into(), view_delta,
+                };
+                let (tx, rx) = std::sync::mpsc::channel();
+                let client = vm.connect(&login, WsOut::from_channel(tx));
+                assert!(vm.clients[&client].client_new_pending, "compiled={compiled} delta={view_delta}");
+
+                // Direct send_views() and the tick while New() is still sleeping must NOT emit a premature default view.
+                vm.send_views();
+                assert!(drain_json_views(&rx).is_empty(), "no premature view before first tick (compiled={compiled} delta={view_delta})");
+                vm.tick();
+                assert!(vm.clients[&client].client_new_pending, "still sleeping after tick 1");
+                assert!(drain_json_views(&rx).is_empty(), "no premature default-view flash while New() sleeps (compiled={compiled} delta={view_delta})");
+
+                // Next tick resumes sleep(1), finishes New(), and emits the VERY FIRST view with 19x15 + HUD.
+                vm.tick();
+                assert!(!vm.clients[&client].client_new_pending, "deferral must clear when New() finishes");
+                let views = drain_json_views(&rx);
+                assert_eq!(views.len(), 1, "expected exactly one first view after New() completes (compiled={compiled} delta={view_delta})");
+                assert_eq!(views[0]["t"], "view");
+                assert_eq!(views[0]["rx"], 9);
+                assert_eq!(views[0]["ry"], 7);
+                assert!(!views[0]["screen"].as_array().unwrap().is_empty(), "expected HUD on first view");
+            }
+        }
+
+        // Native clients must also defer their first view until sleeping /client/New() finishes.
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.headless = true;
+        vm.boot(&[]).unwrap();
+        let login = Login {
+            key: "NativeSleeper".into(), locale: "en".into(), token: String::new(),
+            cid: String::new(), address: "127.0.0.1".into(), view_delta: false,
+        };
+        let (ntx, nrx) = std::sync::mpsc::channel();
+        let client = vm.connect(&login, WsOut::from_native_channel(ntx));
+        assert!(vm.clients[&client].client_new_pending);
+        vm.tick();
+        assert!(!vm.clients[&client].native.as_ref().unwrap().has_view());
+        assert!(
+            nrx.try_iter().all(|p| !matches!(p, crate::net::WsPayload::Native(62, _))),
+            "native client must not receive premature T_VIEW_RESIZE while /client/New() sleeps"
+        );
+        vm.tick();
+        assert!(!vm.clients[&client].client_new_pending);
+        assert!(vm.clients[&client].native.as_ref().unwrap().has_view());
+        let resize = nrx
+            .try_iter()
+            .find_map(|p| match p {
+                crate::net::WsPayload::Native(62, body) => Some(body),
+                _ => None,
+            })
+            .expect("expected native T_VIEW_RESIZE after /client/New() completes");
+        let w = u16::from_le_bytes([resize[12], resize[13]]);
+        let h = u16::from_le_bytes([resize[14], resize[15]]);
+        assert_eq!((w, h), (19, 15), "native first T_VIEW_RESIZE must match configured 19x15 view");
+    }
+
+    #[test]
+    fn reconnecting_returning_mob_with_sleeping_client_new_has_no_premature_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("reconnect_sleep_view.dme");
+        std::fs::write(&dme, r#"
+/world
+    maxx = 25
+    maxy = 25
+    maxz = 1
+    fps = 10
+    view = 5
+/mob/Login()
+    ..()
+    if(!loc)
+        loc = locate(12, 12, 1)
+/client/New()
+    ..()
+    sleep(1)
+    view = "19x15"
+"#).unwrap();
+        let login = Login {
+            key: "ReturningPlayer".into(), locale: "en".into(), token: String::new(),
+            cid: String::new(), address: "127.0.0.1".into(), view_delta: false,
+        };
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.headless = true;
+        vm.boot(&[]).unwrap();
+
+        // First join: complete New(), get mob placed in world, then disconnect leaving mob offline.
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let c1 = vm.connect(&login, WsOut::from_channel(tx1));
+        vm.tick();
+        vm.tick();
+        let body = vm.client_mob(c1).unwrap();
+        assert_eq!(drain_json_views(&rx1).len(), 1);
+        vm.disconnect(c1);
+
+        // Reconnect: ..() immediately re-attaches returning mob, then sleeps before setting view = "19x15".
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let c2 = vm.connect(&login, WsOut::from_channel(tx2));
+        assert_eq!(vm.client_mob(c2), Some(body), "reconnect must re-attach returning mob");
+        assert!(vm.clients[&c2].client_new_pending);
+
+        // Tick while New() is sleeping must NOT emit a premature default world.view frame.
+        vm.tick();
+        assert!(drain_json_views(&rx2).is_empty(), "reconnecting client must not flash default world.view while New() sleeps");
+
+        // Tick after sleep(1): VERY FIRST view sent must have configured 19x15 extent and returning mob.
+        vm.tick();
+        assert!(!vm.clients[&c2].client_new_pending);
+        let views = drain_json_views(&rx2);
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0]["t"], "view");
+        assert_eq!(views[0]["rx"], 9);
+        assert_eq!(views[0]["ry"], 7);
+        assert_eq!(views[0]["mobId"], body.0);
+    }
+
+    #[test]
+    fn sleeping_client_new_unblocks_after_safety_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("deadline_sleep_view.dme");
+        std::fs::write(&dme, r#"
+/world
+    maxx = 25
+    maxy = 25
+    maxz = 1
+    fps = 10
+    view = 5
+/mob/Login()
+    ..()
+    loc = locate(12, 12, 1)
+/client/New()
+    ..()
+    sleep(50)
+    view = "19x15"
+"#).unwrap();
+        let login = Login {
+            key: "LongSleeper".into(), locale: "en".into(), token: String::new(),
+            cid: String::new(), address: "127.0.0.1".into(), view_delta: false,
+        };
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.headless = true;
+        vm.boot(&[]).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = vm.connect(&login, WsOut::from_channel(tx));
+        let deadline = vm.clients[&client].client_new_deadline;
+        assert!(vm.clients[&client].client_new_pending);
+
+        // Stay deferred while world.time < safety deadline (19 ticks at 10 FPS = 19.0 ds < 20.0 ds).
+        for tick in 1..20 {
+            vm.tick();
+            assert!(vm.time < deadline, "tick {tick}: expected vm.time={} < deadline={deadline}", vm.time);
+            assert!(drain_json_views(&rx).is_empty(), "tick {tick}: must stay deferred before safety deadline");
+        }
+
+        // At 20.0 ds (deadline reached), view MUST unblock even though /client/New() is still sleeping.
+        vm.tick();
+        assert!(vm.time >= deadline);
+        assert!(vm.clients[&client].client_new_pending, "/client/New() is still sleeping on sleep(50)");
+        let unblocked = drain_json_views(&rx);
+        assert_eq!(unblocked.len(), 1, "safety deadline must unblock first view");
+        assert_eq!(unblocked[0]["t"], "view");
+        assert_eq!(unblocked[0]["rx"], 5);
+        assert_eq!(unblocked[0]["ry"], 5);
+
+        // Once sleep(50) eventually completes, New() clears the flag and updates the view to 19x15.
+        for _ in 0..32 {
+            vm.tick();
+        }
+        assert!(!vm.clients[&client].client_new_pending);
+        let later = drain_json_views(&rx);
+        let last = later.last().expect("expected updated view after sleep(50) completes");
+        assert_eq!(last["rx"], 9);
+        assert_eq!(last["ry"], 7);
+    }
+
+    #[test]
+    fn sleeping_client_new_error_still_clears_first_view_deferral() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("error_sleep_view.dme");
+        std::fs::write(&dme, r#"
+/world
+    maxx = 25
+    maxy = 25
+    maxz = 1
+    fps = 10
+    view = 5
+/mob/Login()
+    ..()
+    loc = locate(12, 12, 1)
+/client/New()
+    ..()
+    sleep(1)
+    view = "19x15"
+    throw "prefs_failed"
+"#).unwrap();
+        let login = Login {
+            key: "ErrViewer".into(), locale: "en".into(), token: String::new(),
+            cid: String::new(), address: "127.0.0.1".into(), view_delta: false,
+        };
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.headless = true;
+        vm.boot(&[]).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = vm.connect(&login, WsOut::from_channel(tx));
+        assert!(vm.clients[&client].client_new_pending);
+
+        vm.tick();
+        assert!(drain_json_views(&rx).is_empty(), "must still defer while sleeping");
+
+        // Tick 2 resumes, sets view = "19x15", throws an error, and still clears client_new_pending immediately.
+        vm.tick();
+        assert!(!vm.clients[&client].client_new_pending);
+        let views = drain_json_views(&rx);
+        assert_eq!(views.len(), 1, "first view must emit immediately even when /client/New() errors");
+        assert_eq!(views[0]["rx"], 9);
+        assert_eq!(views[0]["ry"], 7);
     }
 }

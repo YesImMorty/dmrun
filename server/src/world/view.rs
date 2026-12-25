@@ -3147,6 +3147,7 @@ impl Vm {
             let mut remaining=*INITIAL;
             pass.clients.retain(|id|{
                 let Some(c)=self.clients.get_mut(id) else{return false};
+                if c.deferring_first_view(self.time) { return false; }
                 if c.native.is_some(){return true}
                 if c.out.waiting_for_full(){
                     c.force_full |= c.out.take_needs_full_resync();
