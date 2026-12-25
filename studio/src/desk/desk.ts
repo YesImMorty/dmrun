@@ -168,6 +168,7 @@ function open(app: DeskApp): DeskShell {
       dropConsole();
       api.desk = undefined;
       delete document.documentElement.dataset.style;
+      document.documentElement.style.removeProperty("--dk-right");
       app.main.hidden = false;
       root.before(app.banner, app.main);
       root.remove();
@@ -343,6 +344,7 @@ function open(app: DeskApp): DeskShell {
   function applyLayout() {
     const shown = fit();
     for (const name of Object.keys(LIMITS) as (keyof typeof LIMITS)[]) root.style.setProperty(`--dk-${name}`, `${shown[name]}px`);
+    document.documentElement.style.setProperty("--dk-right", `${shown.right}px`);
   }
 
   function showList(id: ListId | null) {

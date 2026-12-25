@@ -96,7 +96,7 @@ srv_f_replay_include_chat|包含聊天|Include chat|包含聊天|チャットを
 srv_f_replay_include_statpanel|包含状态栏|Include status panel|包含狀態欄|ステータスパネルを含める|상태 패널 포함|Включать панель статуса|Incluir panel de estado
 srv_f_replay_record_hz|采样率（Hz）|Rate, Hz|取樣率（Hz）|記録頻度、Hz|기록 빈도, Hz|Частота, Гц|Frecuencia, Hz
 srv_f_replay_keyframe_secs|关键帧间隔（秒）|Keyframe every, s|關鍵影格間隔（秒）|キーフレーム間隔、秒|키프레임 간격, 초|Ключевой кадр, с|Fotograma clave, s
-srv_f_replay_max_disk_mib|磁盘配额（0 为不限）|Disk quota (0 is none)|磁碟配額（0 為不限）|ディスク上限（0 は無制限）|디스크 한도(0은 무제한)|Место на диске (0 - без предела)|Cuota de disco (0 es sin límite)
+srv_f_replay_max_disk_mib|磁盘配额（0 为不限）|Disk quota (0: no limit)|磁碟配額（0 為不限）|ディスク上限（0 は無制限）|디스크 한도(0은 무제한)|Место на диске (0 - без предела)|Cuota de disco (0 es sin límite)
 srv_f_replay_max_rounds|保留回合数（0 为不限）|Rounds kept (0 is all)|保留回合數（0 為不限）|保存ラウンド数（0 は無制限）|보관 라운드 수(0은 전부)|Хранить раундов (0 - все)|Rondas guardadas (0 es todas)
 srv_f_bind_addr|绑定地址|Bind address|繫結位址|バインドアドレス|바인드 주소|Адрес привязки|Dirección de enlace
 srv_f_http_port|HTTP 端口|HTTP port|HTTP 連接埠|HTTP ポート|HTTP 포트|Порт HTTP|Puerto HTTP
