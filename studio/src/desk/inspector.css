@@ -53,7 +53,7 @@
   .dk-long > .dk-ib { width: 22px; min-width: 22px; }
   .dk-long textarea { grid-column: 1 / -1; width: 100%; min-height: 0; resize: vertical; font: 500 12.5px/18px var(--sans); }
   input[type=checkbox].dk-check { appearance: none; -webkit-appearance: none; display: grid; place-items: center; width: 20px; height: 20px; margin: 0; border: 0; border-radius: 4px; background: var(--inset); cursor: pointer; }
-  .dk-check:checked { background: var(--accent); }
+  input[type=checkbox].dk-check:checked { background: var(--accent); }
   .dk-check:checked::after { content: ""; width: 10px; height: 5px; margin-top: -3px; border: solid #fff; border-width: 0 0 2px 2px; transform: rotate(-45deg); }
   input[type=color].dk-swatch { flex: none; width: 22px; height: 20px; min-height: 0; padding: 0; border: 0; border-radius: 3px; background: none; overflow: hidden; cursor: pointer; }
   .dk-swatch::-webkit-color-swatch-wrapper { padding: 0; }
