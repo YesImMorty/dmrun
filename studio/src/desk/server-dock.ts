@@ -39,6 +39,7 @@ interface Section {
 
 const FOLDED: readonly SectionId[] = ["hot", "recordings", "network", "runtime", "community"];
 const lastSync = new Map<string, Sync>();
+export const clearLastSync = () => lastSync.clear();
 const clock = (ms?: number) => clockIn(document.documentElement.lang, ms);
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -351,7 +352,10 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
   }
 
   async function syncNow() {
-    lastSync.set(instance.id, await sync());
+    const session = api.session;
+    const out = await sync();
+    if (signal.aborted || session !== api.session) return;
+    lastSync.set(instance.id, out);
     redraw();
   }
 
@@ -361,7 +365,12 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
     next.textContent = clock(next_);
     nextRow.hidden = !next_;
     syncRow.querySelector("button")!.hidden = !can("manage_git");
-    if (!last || result.dataset.shown === JSON.stringify(last)) return;
+    if (!last) {
+      delete result.dataset.shown;
+      result.replaceChildren();
+      return;
+    }
+    if (result.dataset.shown === JSON.stringify(last)) return;
     result.dataset.shown = JSON.stringify(last);
     const files = last.changed_files ?? [], short = (commit?: string) => commit?.slice(0, 8) ?? "-";
     result.replaceChildren(

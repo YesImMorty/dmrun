@@ -11,6 +11,7 @@ export function serverCommands(ctx: Context, id: string, path: string, blocked: 
   async function command(suffix: string, body?: object) {
     const problem = blocked(suffix);
     if (problem) throw Error(t(problem));
+    const session = api.session;
     let result: Sync;
     try {
       result = await api.request<Sync>(path + "/" + suffix, {
@@ -28,7 +29,7 @@ export function serverCommands(ctx: Context, id: string, path: string, blocked: 
     if (suffix === "git/sync" && result.ok === false && !result.has_conflicts) {
       throw Error(result.message || result.error || t("error"));
     }
-    if (suffix.startsWith("git/")) recentSync.set(id, result);
+    if (suffix.startsWith("git/") && session === api.session) recentSync.set(id, result);
     await ctx.refresh();
     toast(result?.message || t("done"));
     return result;

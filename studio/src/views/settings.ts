@@ -390,6 +390,7 @@ export const configNames = (files: ConfigName[]) => [...new Set([...standardConf
 
 export function configEditor(ctx: Context, path: string, files: ConfigName[], signal: AbortSignal, drafts = new Map<string, string>()) {
   const body = stack();
+  const canEdit = ctx.can("edit_configs");
   let seq = 0;
   async function load(file: string) {
     const n = ++seq;
@@ -403,8 +404,11 @@ export function configEditor(ctx: Context, path: string, files: ConfigName[], si
         signal,
       });
     if (n !== seq || signal.aborted) return;
-    const draft = () => drafts.get(file) ?? source.raw;
-    const edit = (next: string) => next === source.raw ? drafts.delete(file) : drafts.set(file, next);
+    const draft = () => canEdit ? (drafts.get(file) ?? source.raw) : source.raw;
+    const edit = (next: string) => {
+      if (!canEdit) return;
+      next === source.raw ? drafts.delete(file) : drafts.set(file, next);
+    };
     let mode = "visual";
     const editor = stack(), tabs = el("div"), filterIn = input("", "search");
     filterIn.placeholder = t("search") + "…";
@@ -429,9 +433,12 @@ export function configEditor(ctx: Context, path: string, files: ConfigName[], si
         const raw = area(draft());
         raw.setAttribute("aria-label", t("raw"));
         raw.style.minHeight = "260px";
-        raw.oninput = () => {
-          edit(raw.value);
-        };
+        raw.readOnly = !canEdit;
+        if (canEdit) {
+          raw.oninput = () => {
+            edit(raw.value);
+          };
+        }
         editor.append(raw);
         return;
       }
@@ -446,15 +453,18 @@ export function configEditor(ctx: Context, path: string, files: ConfigName[], si
         }
         for (const [k, v] of Object.entries(record)) {
           const control = input(typeof v === "string" ? v : JSON.stringify(v));
-          control.oninput = () => {
-            try {
-              record[k] = typeof v === "string" ? control.value : JSON.parse(control.value);
-              control.setCustomValidity("");
-              edit(JSON.stringify(record, null, 2) + "\n");
-            } catch {
-              control.setCustomValidity(t("invalid"));
-            }
-          };
+          control.readOnly = !canEdit;
+          if (canEdit) {
+            control.oninput = () => {
+              try {
+                record[k] = typeof v === "string" ? control.value : JSON.parse(control.value);
+                control.setCustomValidity("");
+                edit(JSON.stringify(record, null, 2) + "\n");
+              } catch {
+                control.setCustomValidity(t("invalid"));
+              }
+            };
+          }
           const rowField = field(k, control);
           rowField.dataset.cfgKey = k;
           editor.append(rowField);
@@ -467,11 +477,14 @@ export function configEditor(ctx: Context, path: string, files: ConfigName[], si
           const match = /^(\s*)([^#\s]\S*)(\s*)(.*)$/.exec(lines[idx]);
           if (!match) continue;
           const control = input(match[4]);
-          control.oninput = () => {
-            lines[idx] = match[1] + match[2] +
-              (control.value ? (match[3] || " ") + control.value : "");
-            edit(lines.join("\n"));
-          };
+          control.readOnly = !canEdit;
+          if (canEdit) {
+            control.oninput = () => {
+              lines[idx] = match[1] + match[2] +
+                (control.value ? (match[3] || " ") + control.value : "");
+              edit(lines.join("\n"));
+            };
+          }
           const rowField = field(match[2], control);
           rowField.dataset.cfgKey = match[2] + " " + match[4];
           editor.append(rowField);
@@ -484,7 +497,7 @@ export function configEditor(ctx: Context, path: string, files: ConfigName[], si
     body.replaceChildren(
       row(tabs, filterIn),
       editor,
-      ...(ctx.can("edit_configs")
+      ...(canEdit
         ? [btn("previewDiff", () => {
           for (const control of editor.querySelectorAll("input")) {
             if (!control.reportValidity()) return;

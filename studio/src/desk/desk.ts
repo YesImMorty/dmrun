@@ -18,6 +18,7 @@ import { deskMessages } from "./messages";
 import { sash } from "./sash";
 import { serverPage, type ServerDesk } from "./server";
 import { serverTone } from "./server-choice";
+import { clearLastSync } from "./server-dock";
 import { serverMessages } from "./server-messages";
 import { ServerEdits } from "./server-settings";
 import { type Tab, type TabKind, TabList, tabView, viewTab } from "./tabs";
@@ -44,8 +45,10 @@ const LISTS: { id: ListId; icon: string }[] = [
   { id: "console", icon: "terminal" },
 ];
 
-// Outlives a switch of the style, so settings typed under another token stay
-const edits = new Map<string, ServerEdits>();
+// Outlives a switch of the style under the same session, cleared on sign-out or token change
+const edits = new Map<string, { scope: string; session: number; edits: ServerEdits }>();
+let editsScope = "", editsSession = -1;
+const authScope = () => api.demo ? "demo" : (api.token ?? "");
 
 (host as WorkbenchScript).desk = { open };
 
@@ -62,8 +65,9 @@ function open(app: DeskApp): DeskShell {
   let consoleLife: AbortController | undefined, consoleSession = -1;
   const isReady = (stateStatus: string) => stateStatus === "online" || stateStatus === "demo";
   let savedTabs = "";
-  let servers: Instance[] = [], listed: Instance[] | undefined, reachable = true;
+  let servers: Instance[] = [], listed: Instance[] | undefined, reachable = true, serverSession = api.session;
   let shownLanguage = document.documentElement.lang;
+  syncSession();
 
   const project = el("button", "dk-project"), tabRow = el("div", "dk-tabs");
   const add = iconButton("plus", "dk_newTab"), find = el("button", "dk-find");
@@ -117,6 +121,7 @@ function open(app: DeskApp): DeskShell {
     edits: serverEdits,
     changed: drawTabs,
     sampled(items, note) {
+      if (!isReady(app.state().status)) return;
       reachable = !!items;
       sampled.textContent = note;
       if (items) servers = items;
@@ -130,7 +135,9 @@ function open(app: DeskApp): DeskShell {
       return viewTab(view, tool) === "map" && (status === "online" || status === "demo") && app.canView("atelier");
     },
     sync() {
+      syncSession();
       const { status } = app.state();
+      if (status === "locked") closeMenus();
       if (mapLife && (status === "connecting" || status === "locked" || mapSession !== api.session)) dropMap();
       if (consoleLife && (!isReady(status) || consoleSession !== api.session)) dropConsole();
       mapHost.hidden = !shell.onMap;
@@ -160,6 +167,14 @@ function open(app: DeskApp): DeskShell {
     leave() {
       return maySkip(servers.filter(({ id }) => unsaved(id)));
     },
+    forget() {
+      edits.clear();
+      clearLastSync();
+      servers = [];
+      listed = undefined;
+      sampled.textContent = "";
+      closeMenus();
+    },
     close() {
       if (openMaps(bridge.maps()) > 1) toast(t("dk_otherMapsKept"));
       closeMenus();
@@ -188,7 +203,11 @@ function open(app: DeskApp): DeskShell {
     }
   }, { signal });
   window.addEventListener("beforeunload", (e) => {
-    if ([...edits.values()].some((item) => item.unsaved)) e.preventDefault();
+    if (app.state().status === "locked") return;
+    const scope = authScope(), session = api.session;
+    if ([...edits.values()].some((entry) => entry.scope === scope && entry.session === session && entry.edits.unsaved)) {
+      e.preventDefault();
+    }
   }, { signal });
   poll(signal, 5000, sampleServers);
   if (!location.hash && !new URLSearchParams(location.search).has("persona")) {
@@ -245,19 +264,30 @@ function open(app: DeskApp): DeskShell {
     else drawTabs();
   }
 
-  // Settings typed under one token are never shown under another
+  function syncSession() {
+    const scope = authScope(), session = api.session;
+    if (editsSession !== -1 && (editsScope !== scope || editsSession !== session)) {
+      edits.clear();
+      clearLastSync();
+    }
+    editsScope = scope;
+    editsSession = session;
+  }
+
+  // Settings typed under one token or session are never shown under another
   function editsKey(id: string) {
-    return JSON.stringify([api.demo ? "demo" : api.token, id]);
+    return JSON.stringify([authScope(), api.session, id]);
   }
 
   function serverEdits(id: string) {
-    const key = editsKey(id);
-    if (!edits.has(key)) edits.set(key, new ServerEdits());
-    return edits.get(key)!;
+    syncSession();
+    const scope = authScope(), session = api.session, key = editsKey(id);
+    if (!edits.has(key)) edits.set(key, { scope, session, edits: new ServerEdits() });
+    return edits.get(key)!.edits;
   }
 
   function unsaved(id: string) {
-    return edits.get(editsKey(id))?.unsaved;
+    return edits.get(editsKey(id))?.edits.unsaved;
   }
 
   async function maySkip(list: Instance[]) {
@@ -270,13 +300,15 @@ function open(app: DeskApp): DeskShell {
 
   async function sampleServers() {
     const { view, status } = app.state();
-    if (view === "operator" || !tabs.tabs.some((tab) => tab.server) || (status !== "online" && status !== "demo")) return;
+    if (view === "operator" || !tabs.tabs.some((tab) => tab.server) || !isReady(status)) return;
+    const session = api.session;
     try {
       const items = await api.request<Instance[]>("instances", { wrap: "instances", signal });
-      if (!Array.isArray(items)) return;
+      if (!Array.isArray(items) || session !== api.session || !isReady(app.state().status)) return;
       servers = items;
       reachable = true;
     } catch {
+      if (session !== api.session || !isReady(app.state().status)) return;
       reachable = false;
     }
     drawTabs();
@@ -289,8 +321,17 @@ function open(app: DeskApp): DeskShell {
 
   function syncServers() {
     const { instances, status, view } = app.state();
-    if (status !== "online" && status !== "demo") return;
-    if (instances !== listed) servers = listed = instances;
+    if (status === "locked" || (serverSession !== api.session && !isReady(status))) {
+      servers = [];
+      listed = undefined;
+      sampled.textContent = "";
+      return;
+    }
+    if (!isReady(status)) return;
+    if (serverSession !== api.session || instances !== listed) {
+      serverSession = api.session;
+      servers = listed = instances;
+    }
     const known = servers.map(({ id }) => id);
     for (const tab of tabs.tabs) if (tab.server && !known.includes(tab.server)) edits.delete(editsKey(tab.server));
     if (!tabs.syncServers(known) && view === "operator") queueMicrotask(() => activate(tabs.active));
@@ -384,7 +425,9 @@ function open(app: DeskApp): DeskShell {
     const maps = bridge.maps();
     syncServers();
     tabs.sync(maps.map((map) => map.id), maps.find((map) => map.active)?.id ?? "");
-    tabRow.replaceChildren(...tabs.tabs.filter((tab) => app.canView(tabView(tab.kind).view)).map((tab) => {
+    const { status } = app.state();
+    const hideServers = status === "locked" || (!isReady(status) && !servers.length);
+    tabRow.replaceChildren(...tabs.tabs.filter((tab) => app.canView(tabView(tab.kind).view) && !(hideServers && tab.server)).map((tab) => {
       const kind = KIND[tab.kind], map = maps.find((item) => item.id === tab.map);
       const server = servers.find(({ id }) => id === tab.server);
       const name = map?.name || server?.name || tab.path?.split("/").at(-1) || t(kind.label);

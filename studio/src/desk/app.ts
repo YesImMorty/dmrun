@@ -38,6 +38,7 @@ export interface DeskShell {
   page(): { host: HTMLElement; ctx: Partial<Context>; view?: (ctx: Context) => void } | null;
   /** False when the user wants to keep unsaved settings */
   leave(): Promise<boolean>;
+  forget(): void;
   close(): void;
 }
 

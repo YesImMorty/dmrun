@@ -318,6 +318,216 @@ test("console drawer aborts on lock/sign-out/session switch and recovers from lo
   });
 });
 
+test("locked screen clears stale server list and tabs, and sign-out/token-switch clears edits, sync cache, and beforeunload", async () => {
+  await withDom(async ({ dom, services, api }) => {
+    dom.window.document.documentElement.lang = "en";
+    const serverInst = {
+      id: "s1", name: "SecretStation", repo_url: "https://example.org/a.git", worktree_dir: null, branch: "master",
+      auto_pull_interval_mins: 0, auto_deploy_mode: "round_end", webhook_secret: "", http_port: 8400, bind_addr: "127.0.0.1",
+      dme_path: "a.dme", defines: [], extra_args: [], extra_env: {}, server_tags: [], replay_enabled: true,
+      replay_max_disk_mib: 4096, replay_max_rounds: 50, hot_reload_watch: true, build_command: [], test_merges: [],
+      runtime: { state: "running", telemetry: { online: true, ready: true, players: 2, sampled_at_ms: Date.now() }, last_pull_at_ms: 1 },
+    };
+    const action = (text, fn, cls = "") => {
+      const b = services.el("button", cls, text);
+      b.type = "button";
+      b.onclick = () => { void fn(); };
+      return b;
+    };
+    services.action = action;
+    services.area = (v = "") => { const t = services.el("textarea"); t.value = v; return t; };
+    services.copy = () => {};
+    services.numeric = (v = "", min, max) => {
+      const i = services.input(String(v), "number");
+      if (min !== undefined) i.min = String(min);
+      if (max !== undefined) i.max = String(max);
+      return i;
+    };
+    services.muted = (t) => services.el("span", "muted", t);
+    services.btn = (k, fn, cls = "") => action(k, fn, cls);
+    services.row = (...c) => services.el("div", "row", ...c);
+    services.stack = (...c) => services.el("div", "stack", ...c);
+    services.badge = (t, cls = "") => services.el("span", "badge " + cls, t);
+    services.mono = (t) => services.el("code", "mono", t);
+    services.panel = (k, ...c) => services.el("section", "panel", services.el("h3", "", k), ...c);
+    services.toggle = (k, on, fn) => {
+      const box = services.input("", "checkbox");
+      box.checked = Boolean(on);
+      box.onchange = () => fn(box.checked);
+      return services.el("label", "", box, k);
+    };
+    services.disclosure = (k, _open, ...c) => services.el("details", "", services.el("summary", "", k), ...c);
+    services.form = (_k, c) => services.el("form", "", ...c);
+    services.grid = (...c) => services.el("div", "grid", ...c);
+    services.modal = () => services.el("dialog");
+    services.segment = () => services.el("div");
+    services.buildApiUrl = (p) => "/api/v1/" + p;
+    services.buildAtelierImageUrl = (p) => p;
+    services.imports = () => services.el("div");
+    services.HttpError = class HttpError extends Error {};
+    services.scoped = (parent) => {
+      const ac = new dom.window.AbortController();
+      parent?.addEventListener("abort", () => ac.abort(), { once: true });
+      return ac;
+    };
+    services.withBrowse = (_ctx, f) => f;
+    services.saveInstance = async () => {};
+    services.tags = () => services.el("div");
+    services.serverCommands = () => ({ command: async () => ({ commit: "12345678", previous_commit: "00000000", message: "synced-secret" }), ask: () => {} });
+    services.gameLink = () => { const a = services.el("a"); a.href = "http://127.0.0.1:8400/"; return a; };
+    services.removeServer = () => {};
+    services.configEditor = () => ({ body: services.el("div"), load: async () => {} });
+    services.configNames = () => [];
+    services.listConfigs = async () => [];
+
+    const mod = await import(bundleModule('export { desk } from "./desk"; export { settingsDock } from "./server-dock"; export { ServerEdits } from "./server-settings";', "../src/desk/") + "#lock-and-signout");
+    api.token = "tokA";
+    api.session = 1;
+    const prefs = new Map();
+    let state = { view: "operator", tool: undefined, status: "online", info: {}, instances: [serverInst], selected: "s1", themeMode: "dark" };
+    const shell = mod.desk.open({
+      banner: dom.window.document.querySelector(".demo-banner"),
+      main: dom.window.document.querySelector(".main"),
+      state: () => state,
+      canView: () => true,
+      open: (view, _tool, id) => { state = { ...state, view, selected: id ?? state.selected }; },
+      unlock: () => {},
+      preference: (k, v) => (v === undefined ? prefs.get(k) ?? null : (prefs.set(k, v), v)),
+      chooseLanguage: () => {},
+      chooseTheme: () => {},
+      styleField: () => services.el("div"),
+      create: () => {},
+    });
+
+    // Mount server page for s1 so edits + lastSync are populated under tokA
+    shell.sync();
+    const page = shell.page();
+    const pageRoot = services.el("div");
+    const pageLife = new dom.window.AbortController();
+    page.view({
+      root: pageRoot, signal: pageLife.signal, instances: [serverInst], info: {}, selected: "s1", embedded: false,
+      can: () => true, navigate: () => {}, refresh: async () => {}, sampleFleet: async () => [serverInst], create: () => {}, ...page.ctx,
+    });
+    // Server tab is visible and + menu lists SecretStation
+    assert.match(dom.window.document.querySelector(".dk-tabs").textContent, /SecretStation/);
+    dom.window.document.querySelector('button[aria-label="dk_newTab"]').click();
+    assert.match(dom.window.document.querySelector(".dk-menu").textContent, /SecretStation/);
+
+    // Trigger a sync (populates lastSync) and an unsaved edit on branch
+    const syncBtn = pageRoot.querySelector('button[aria-label="sync"]');
+    syncBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.match(pageRoot.querySelector(".dk-srv-sync").textContent, /synced-secret/);
+    const branchInput = pageRoot.querySelector('input[aria-label="srv_f_branch"]');
+    branchInput.value = "dev-branch";
+    branchInput.oninput();
+
+    // Active session with unsaved edits blocks beforeunload
+    const fireBeforeUnload = () => {
+      const ev = new dom.window.Event("beforeunload", { cancelable: true });
+      dom.window.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    };
+    assert.equal(fireBeforeUnload(), true);
+
+    // 1. Locking closes menus, clears stale server list and hides server tabs (even if state.instances is stale)
+    state = { ...state, status: "locked" };
+    shell.sync();
+    assert.equal(dom.window.document.querySelector(".dk-menu"), null);
+    assert.doesNotMatch(dom.window.document.querySelector(".dk-tabs").textContent, /SecretStation/);
+    dom.window.document.querySelector('button[aria-label="dk_newTab"]').click();
+    assert.doesNotMatch(dom.window.document.querySelector(".dk-menu").textContent, /SecretStation/);
+    // While locked, beforeunload does not block
+    assert.equal(fireBeforeUnload(), false);
+
+    // 2. Switching token immediately stops beforeunload from firing for stale tokA edits
+    state = { ...state, status: "online" };
+    api.token = "tokB";
+    assert.equal(fireBeforeUnload(), false);
+
+    // 3. Sign-out / token switch clears edits and lastSync so returning to tokA has clean state
+    shell.forget();
+    api.session++;
+    shell.sync();
+    api.token = "tokA";
+    api.session++;
+    state = { ...state, status: "online", instances: [serverInst], selected: "s1" };
+    shell.sync();
+    assert.equal(fireBeforeUnload(), false);
+    const page2 = shell.page();
+    const pageRoot2 = services.el("div");
+    page2.view({
+      root: pageRoot2, signal: pageLife.signal, instances: [serverInst], info: {}, selected: "s1", embedded: false,
+      can: () => true, navigate: () => {}, refresh: async () => {}, sampleFleet: async () => [serverInst], create: () => {}, ...page2.ctx,
+    });
+    assert.equal(pageRoot2.querySelector(".dk-srv-sync").textContent, "");
+    assert.equal(pageRoot2.querySelector('input[aria-label="srv_f_branch"]').value, "master");
+
+    pageLife.abort();
+    shell.close();
+  });
+});
+
+test("configEditor locks all inputs read-only when edit_configs permission is missing", async () => {
+  await withDom(async ({ dom }) => {
+    const mod = await import(bundleModule('export { configEditor } from "./settings"; export { api } from "../api";', "../src/views/") + "#readonly-config");
+    const files = [{ path: "config/config.txt", exists: true }, { path: "config/game.json", exists: true }];
+    const origReq = mod.api.request;
+    mod.api.request = async (_path, opts) => {
+      if (opts?.query?.path === "config/game.json") return { raw: '{\n  "title": "Station"\n}\n', entries: [], format: "json" };
+      return { raw: "SERVERNAME Alpha\n", entries: [], format: "ss13_txt" };
+    };
+    try {
+      const drafts = new Map();
+      const life = new dom.window.AbortController();
+      const devCtx = { can: (p) => p === "read_configs" };
+      const ed = mod.configEditor(devCtx, "instances/a", files, life.signal, drafts);
+      await ed.load("config/config.txt");
+      const txtInputs = [...ed.body.querySelectorAll("input:not([type=search])")];
+      assert.equal(txtInputs.length, 1);
+      assert.equal(txtInputs[0].readOnly, true);
+      txtInputs[0].value = "Tampered";
+      txtInputs[0].oninput?.();
+      assert.equal(drafts.size, 0);
+      assert.equal(ed.body.querySelector("button.primary"), null);
+
+      // Switch to raw mode and verify textarea is readOnly and ignores input
+      const rawBtn = ed.body.querySelector(".segments button:not(.selected)");
+      rawBtn.click();
+      const rawArea = ed.body.querySelector("textarea");
+      assert.ok(rawArea);
+      assert.equal(rawArea.readOnly, true);
+      rawArea.value = "TAMPERED";
+      rawArea.oninput?.();
+      assert.equal(drafts.size, 0);
+
+      // JSON format inputs are also readOnly
+      await ed.load("config/game.json");
+      const jsonInputs = [...ed.body.querySelectorAll("input:not([type=search])")];
+      assert.equal(jsonInputs.length, 1);
+      assert.equal(jsonInputs[0].readOnly, true);
+      jsonInputs[0].value = "Tampered";
+      jsonInputs[0].oninput?.();
+      assert.equal(drafts.size, 0);
+
+      // Editable role (with edit_configs) keeps inputs editable and updates drafts
+      const opDrafts = new Map();
+      const opCtx = { can: (p) => p === "read_configs" || p === "edit_configs" };
+      const opEd = mod.configEditor(opCtx, "instances/a", files, life.signal, opDrafts);
+      await opEd.load("config/config.txt");
+      const opInput = opEd.body.querySelector("input:not([type=search])");
+      assert.equal(opInput.readOnly, false);
+      opInput.value = "Beta";
+      opInput.oninput();
+      assert.equal(opDrafts.get("config/config.txt"), "SERVERNAME Beta\n");
+      assert.ok(opEd.body.querySelector("button.primary"));
+      life.abort();
+    } finally {
+      mod.api.request = origReq;
+    }
+  });
+});
+
 test("locked layer objects cannot be mutated via context menu or DeskInspector row actions", async () => {
   await withDom(async ({ dom }) => {
     const mod = await import(
