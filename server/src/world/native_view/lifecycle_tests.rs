@@ -743,6 +743,55 @@ fn overlays_go_out_sorted_by_layer_however_they_were_added() {
 }
 
 #[test]
+fn mouse_cursors_of_an_atom_reach_the_client() {
+    // DD 516.1689 rooms lay and lay2, pointers in the order over, drag, drop.
+    let (_root, mut vm) = room_from(r#"
+/client/authenticate = 0
+/world
+    maxx = 5
+    maxy = 5
+    view = 2
+/turf/icon = 'equipment.dmi'
+/obj/icon = 'equipment.dmi'
+/obj/none
+/obj/drag/mouse_drag_pointer = MOUSE_ACTIVE_POINTER
+/obj/hand/mouse_over_pointer = MOUSE_HAND_POINTER
+/obj/drop/mouse_drop_pointer = MOUSE_DROP_POINTER
+/obj/nodrop/mouse_drop_pointer = MOUSE_INACTIVE_POINTER
+/obj/zone/mouse_drop_zone = 1
+/obj/file/mouse_drag_pointer = 'equipment.dmi'
+/obj/state/mouse_drag_pointer = "body"
+/world/New()
+    ..()
+    for(var/T in typesof(/obj) - list(/obj, /obj/none))
+        new T(locate(2, 2, 1))
+/mob/Login()
+    ..()
+    loc = locate(2, 2, 1)
+"#);
+    let none = create(&mut vm, "/obj/none");
+    vm.relocate(none, Some(*vm.grid.get(&(2, 2, 1)).unwrap()));
+    let (client, rx) = connect(&mut vm, "owner");
+    let seen = drawn(&view(&mut vm, client, &rx));
+    let named = |name: &str| seen.values().find(|a| a.name == name).unwrap();
+    for (name, shapes) in [
+        ("none", [0, 0, 1]), ("drag", [0, 1, 1]), ("hand", [7, 0, 1]), ("drop", [0, 0, 4]), ("nodrop", [0, 0, 0]),
+        ("zone", [0, 0, 1]), ("file", [0, 2, 1]), ("state", [0, 2, 1]),
+    ] {
+        assert_eq!(named(name).pointers.map(|p| p.0), shapes, "{name}");
+        assert_eq!(named(name).drop_zone, name == "zone", "{name}");
+    }
+    for (name, state) in [("file", ""), ("state", "body")] {
+        let picture = &seen[&named(name).pointers[1].1];
+        assert_eq!((picture.icon_state.as_str(), picture.layer, picture.pointers), (state, -1., [(0, 0); 3]), "{name}");
+    }
+
+    vm.set_var(&Value::Ref(none), "mouse_drag_pointer", Value::Num(1.)).unwrap();
+    let changed = drawn(&view(&mut vm, client, &rx));
+    assert_eq!(changed.values().map(|a| a.pointers.map(|p| p.0)).collect::<Vec<_>>(), [[0, 1, 1]]);
+}
+
+#[test]
 fn nullspace_eye_still_receives_private_screen_edits_and_map_removals() {
     let (_root, mut vm) = room();
     let (client, rx) = connect(&mut vm, "owner");

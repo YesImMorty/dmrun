@@ -48,6 +48,9 @@ pub const OMIT_SCREEN: u32 = 1 << 11;
 pub const OMIT_RESOURCES: u32 = 1 << 12;
 pub const OMIT_PARSE: u32 = 1 << 14;
 
+/// The cursor byte followed by an appearance id.
+const CURSOR_PICTURE: u8 = 2;
+
 const REPORT_TEXT: &[(u32, &str)] = &[
     (TRUNCATED_LAYERS, "an overlay, underlay or visual contents list exceeded the native 16-bit count"),
     (OMIT_FILTERS, "some appearance filters could not be encoded"),
@@ -280,12 +283,35 @@ pub struct NativeAppearance {
     luminosity: u8,
     pub mouse_track: bool,
     pub mouse_flags: u8,
+    cursors: Cursors,
     pub glide_size: f32,
     pub movement_flags: u8,
     pub unsupported: u32,
     screen_loc: String,
     overlays: Vec<NativeAppearance>,
     underlays: Vec<NativeAppearance>,
+}
+
+#[derive(Debug, Clone, Hash)]
+enum Cursor {
+    Shape(u8),
+    /// Without an icon the state belongs to the atom's own icon.
+    Picture { icon: Option<String>, state: String },
+    /// A picture's appearance in the client's table.
+    Known(u32),
+}
+
+/// Cursors over an atom, dragging it and dropping on it.
+#[derive(Debug, Clone, Hash)]
+struct Cursors {
+    pointers: [Cursor; 3],
+    drop_zone: bool,
+}
+
+impl Default for Cursors {
+    fn default() -> Self {
+        Self { pointers: [Cursor::Shape(0), Cursor::Shape(0), Cursor::Shape(1)], drop_zone: false }
+    }
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -530,6 +556,7 @@ fn resolve_appearance(raw: RawAppearance, child: bool, default_maptext: (u16, u1
         luminosity: 0,
         mouse_track: false,
         mouse_flags: 0,
+        cursors: Default::default(),
         glide_size: 0.0,
         movement_flags: 0,
         unsupported: 0,
@@ -823,15 +850,24 @@ fn encode_appearance(name: &str, slot: Option<u32>, flags: u8, app: &NativeAppea
     let dir_flag = if app.explicit_layer_dir { 0x02 } else { 0 };
     let screen_flag = if app.in_screen || !app.screen_loc.is_empty() { 0x02 } else { 0 };
     let mouse_track_flag = if app.mouse_track || app.mouse_flags != 0 { 0x08 } else { 0 };
-    let fixed0 = mouse | screen_flag | dir_flag | mouse_track_flag | app.movement_flags;
+    let fixed0 = mouse | screen_flag | dir_flag | mouse_track_flag | app.movement_flags | u8::from(app.cursors.drop_zone);
     let fixed12 = (((app.appearance_flags & 0x07ff) << 5) as u16)
         | if app.explicit_layer_dir { 0x0002 } else { 0 }
         | if app.image_override { 0x0004 } else { 0 }
         | u16::from(app.mouse_flags);
     b.push(fixed0);
     b.extend(fixed12.to_le_bytes());
-    b.extend([0, 0]);
-    b.extend([1, 255, 255, 0, 0]);
+    for cursor in &app.cursors.pointers {
+        match cursor {
+            Cursor::Shape(shape) => b.push(*shape),
+            Cursor::Known(id) => {
+                b.push(CURSOR_PICTURE);
+                push_u32(&mut b, *id);
+            }
+            Cursor::Picture { .. } => b.push(0),
+        }
+    }
+    b.extend([255, 255, 0, 0]);
     push_u16(&mut b, verb_ids.len() as u16);
     for &id in verb_ids { push_u16(&mut b, id); }
     for ids in layers {
@@ -985,8 +1021,24 @@ impl LayerEncoder<'_> {
             }
         }
         if slot.is_none() && !app.icon.is_empty() { self.unsupported |= OMIT_RESOURCES; }
-        let resolved = self.resolve_filters(app);
+        let mut resolved = self.resolve_filters(app);
+        if app.cursors.pointers.iter().any(|c| matches!(c, Cursor::Picture { .. })) {
+            resolved.to_mut().cursors.pointers = app.cursors.pointers.clone().map(|c| self.cursor(c, app));
+        }
         self.palette.intern(encode_appearance(name, slot, flags, &resolved, verb_ids, &layers), self.frames)
+    }
+
+    fn cursor(&mut self, cursor: Cursor, owner: &NativeAppearance) -> Cursor {
+        let Cursor::Picture { icon, state } = cursor else { return cursor };
+        let icon = icon.unwrap_or_else(|| owner.icon.clone());
+        let Some(slot) = self.slot(&icon) else {
+            self.unsupported |= OMIT_RESOURCES;
+            return Cursor::Shape(0);
+        };
+        let mut picture = parse_appearance_with_defaults("{}", true, (owner.maptext_width, owner.maptext_height));
+        picture.icon_state = state;
+        picture.cursors.pointers = [0; 3].map(Cursor::Shape);
+        Cursor::Known(self.encode(&picture, "", 0, &[], Some(slot)))
     }
 }
 
@@ -1539,7 +1591,7 @@ impl Vm {
             row.revision = foldhash::fast::FixedState::default().hash_one((
                 row.app_json.as_bytes(), name.as_ref(), row.mouse_track, row.mouse_flags,
                 row.invisibility, (row.flags, luminosity), &row.hud, vis, icon_size,
-                row.kind == Kind::Area, (row.id == mob, glide.to_bits(), movement, step),
+                row.kind == Kind::Area, (row.id == mob, glide.to_bits(), movement, step, native_cursors(self, row.id)),
             ));
             (row.id.0, row.x, row.y, row.z, row.visual_only, row.ring, row.rank, row.revision).hash(&mut h);
             if row.id != mob && obj.is_some_and(|o| matches!(o.vars.get_sym(sym::VERBS), Some(Value::List(_)))) {
@@ -1696,6 +1748,7 @@ impl Vm {
                 }
                 app.mouse_track = row.mouse_track;
                 app.mouse_flags = row.mouse_flags;
+                app.cursors = native_cursors(self, row.id);
                 (app.glide_size, app.movement_flags) = native_motion(self, row.id);
                 if row.kind.is_movable() {
                     if let Some([px, py, pw, pz]) = native_raw_pixel_offsets(self, row.id) {
@@ -1971,6 +2024,23 @@ fn native_motion(vm: &Vm, id: ObjId) -> (f32, u8) {
         _ => 0,
     };
     (glide, movement)
+}
+
+fn native_cursors(vm: &Vm, id: ObjId) -> Cursors {
+    let mut cursors = Cursors::default();
+    let Some(obj) = vm.obj(id) else { return cursors };
+    let keys = [sym::MOUSE_OVER_POINTER, sym::MOUSE_DRAG_POINTER, sym::MOUSE_DROP_POINTER];
+    for (cursor, key) in cursors.pointers.iter_mut().zip(keys) {
+        *cursor = match obj.vars.get_sym(key) {
+            Some(Value::Num(n)) => Cursor::Shape(Some(*n as u8).filter(|&n| n != CURSOR_PICTURE).unwrap_or(0)),
+            Some(Value::Resource(path)) => Cursor::Picture { icon: Some(path.normalized().as_ref().to_owned()), state: String::new() },
+            Some(Value::Text(state)) => Cursor::Picture { icon: None, state: state.flat().to_string() },
+            Some(_) => Cursor::Shape(0),
+            None => continue,
+        };
+    }
+    cursors.drop_zone = obj.vars.get_sym(sym::MOUSE_DROP_ZONE).is_some_and(Value::truthy);
+    cursors
 }
 
 fn word(v: i32) -> u16 {
