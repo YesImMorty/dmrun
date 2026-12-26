@@ -78,29 +78,12 @@ deploy|回合结束部署|Deploy at round end||||Развернуть в кон�
 prewarm|预热缓存|Prewarm cache|預熱缓存|||Прогреть кэш
 roundControls|下回合待命与回放|Next-Round Standby & Replay||||Резерв на следующий раунд и записи
 standby|内存待命|In-memory standby||||Резерв в памяти
-warmNext|预热下回合|Prewarm Next Round||||Прогреть следующий раунд
 warming|预热中|Warming||||Прогрев
 snapshotReady|快照就绪|Snapshot ready||||Снимок готов
 liveReady|下回合已在内存中就绪|Live standby ready||||Резерв в памяти готов
-standbyDisabled|此实例未启用回合待命。|Warm standby is disabled on this instance.||||Тёплый резерв на этом сервере отключён.
 recording|录制中|Recording||||Запись
-liveReplay|本回合录制|Round recording||||Запись раунда
-replayDropped|丢弃 {n}|Dropped {n}||||Потеряно: {n}
-startReplay|开始录制|Start recording||||Начать запись
-stopReplay|停止录制|Stop recording||||Остановить запись
-bookmarkName|书签名称|Bookmark label||||Название закладки
-addBookmark|添加书签|Add Bookmark||||Добавить закладку
 archives|回合存档|Archived rounds||||Архив раундов
-unpublished|回放发布未开启或服务器版本不支持。|Replay publishing is disabled or unsupported.||||Публикация записей отключена или не поддерживается.
-downloadReplay|下载 .dmrec|Download .dmrec||||Скачать .dmrec
-watchReplay|在客户端观看|Watch in Client||||Смотреть в клиенте
-copyReplay|复制回放链接|Copy replay URL||||Копировать ссылку на запись
 replays|工作区回放|Workspace Replays||||Записи раундов
-verifyReplay|验证确定性|Verify Determinism||||Проверить детерминизм
-verifyingReplay|正在验证…|Verifying…||||Проверка…
-verifyPass|验证通过|Passed||||Пройдено
-verifyFail|验证失败|Failed||||Не пройдено
-verifyTimeout|验证超时|Timed out||||Время истекло
 rollback|回退版本|Roll back||||Откатить
 game|打开游戏|Open game|打開游戏|||Открыть игру
 git|Git 与定时更新|Git & scheduling|Git 与定時更新|||Git и расписание
@@ -348,6 +331,23 @@ copyLogs|复制日志|Copy logs|複製日誌|||Копировать логи
 levelFilter|日志级别|Level|日誌級別|||Уровень
 externalGitHint|外部托管实例：拉取更新后将直接原地同步并触发实时热更新，不会等待回合结束或重启进程。|External systemd instance: pulls fast-forward in place and trigger live hot reload without waiting for round end or restarting.|外部託管實例：拉取更新後將直接原地同步並觸發即時熱更新，不會等待回合結束或重啟進程。|||Внешний сервер под systemd: обновления подтягиваются fast-forward на месте и сразу применяются горячей перезагрузкой, без ожидания конца раунда и перезапуска.`;var Ht=["zh-Hans","zh-Hant","en","ja","ko","ru","es"],En={"zh-Hans":"简体中文","zh-Hant":"繁體中文",en:"English",ja:"日本語",ko:"한국어",ru:"Русский",es:"Español"};var st=Object.fromEntries(Ht.map(t=>[t,Object.create(null)]));st.zh=st["zh-Hans"];function Tr(t){for(let e of t.split(`
 `)){if(!e)continue;let[n,r,a,l,...d]=e.split("|");st.zh[n]=r,st.en[n]=a||r,st["zh-Hant"][n]=l||r,Ht.slice(3).forEach((c,b)=>st[c][n]=d[b]||st.en[n])}}Tr(Ln);var Ar=["starting","running","deploying","stopping"],Lr=["draining","verifying","opening","switching","recovering"];function _t(t,e){let n=t.runtime,r=n.deployment?.phase??"",a=Ar.includes(n.state),l=Dn(n),d=Pn(n),c=r==="prepared_offline",b=a&&n.state!=="running"||Lr.includes(r),y=!t.external_managed&&e("operate_instance"),g=!d&&!b,p=y&&a&&g;return{running:a,switching:b,review:d,prepared:c,fresh:l,allowed:{start:y&&!a&&!b,stop:p,restart:p,deploy:p&&!n.pending_deploy,prepare:y&&!a&&g&&!c&&!!t.repo_url,cancel:y&&g&&(c||n.pending_deploy&&r==="waiting"),prewarm:y&&g&&!c&&t.no_cache!==!0,rollback:e("manage_git")&&g&&!c,game:!!l?.ready}}}function Pn(t){return t.state==="orphaned"||t.deployment?.phase==="interrupted"||t.deployment?.blocked==="rollback_blocked"}function Dn(t,e=Date.now()){let n=t.telemetry;if(Pn(t)||!n||n.online!==!0||!Number.isSafeInteger(n.sampled_at_ms)||n.sampled_at_ms<=0)return;let r=e-n.sampled_at_ms;if(!(!Number.isSafeInteger(n.players)||n.players<0||r>15e3||r<-3e4))return n}function In(t,e=Dn(t)){let n=t.deployment,r=(e?.save_warnings??0)>0?"volatile_saves":!e&&n?.phase==="waiting"&&["players","confirming","handshake"].includes(n.blocked??"")?"probe_missing":n?.blocked;return r==="players"?"occupied":/^(busy|changed|expired)$/.test(r??"")?"drain_deferred":r==="probe_missing"?"outdated":r}function Ot({runtime:t,auto_pull_interval_mins:e}){return t.next_pull_at_ms??(t.last_pull_at_ms&&e?t.last_pull_at_ms+e*6e4:void 0)}function Bt(t,e){if(!e||!Number.isFinite(e))return"—";let n=new Date(e);return n.toDateString()===new Date().toDateString()?n.toLocaleTimeString(t):n.toLocaleString(t,{dateStyle:"short",timeStyle:"short"})}var Nn=`editRegion|在此建造|Build here|在此建造|ここで建築|여기서 건축|Строить здесь|Construir aquí
+warmNext|预热下回合|Prewarm Next Round||||Прогреть следующий раунд
+standbyDisabled|此实例未启用回合待命。|Warm standby is disabled on this instance.||||Тёплый резерв на этом сервере отключён.
+liveReplay|本回合录制|Round recording||||Запись раунда
+replayDropped|丢弃 {n}|Dropped {n}||||Потеряно: {n}
+startReplay|开始录制|Start recording||||Начать запись
+stopReplay|停止录制|Stop recording||||Остановить запись
+bookmarkName|书签名称|Bookmark label||||Название закладки
+addBookmark|添加书签|Add Bookmark||||Добавить закладку
+unpublished|回放发布未开启或服务器版本不支持。|Replay publishing is disabled or unsupported.||||Публикация записей отключена или не поддерживается.
+downloadReplay|下载 .dmrec|Download .dmrec||||Скачать .dmrec
+watchReplay|在客户端观看|Watch in Client||||Смотреть в клиенте
+copyReplay|复制回放链接|Copy replay URL||||Копировать ссылку на запись
+verifyReplay|验证确定性|Verify Determinism||||Проверить детерминизм
+verifyingReplay|正在验证…|Verifying…||||Проверка…
+verifyPass|验证通过|Passed||||Пройдено
+verifyFail|验证失败|Failed||||Не пройдено
+verifyTimeout|验证超时|Timed out||||Время истекло
 selectInstance|目标实例|Target instance|目標實例
 detected|已检测到|Detected
 roundTick|回合 Tick {n}|Round tick {n}
