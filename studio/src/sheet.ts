@@ -23,21 +23,18 @@ export function writeCell(sheet: Sheet, pixels: Cell, slot: number, cell: Cell) 
     );
   }
 }
-// States retain their order. New directions, frames and appended states start transparent.
-export function repack(
-  sheet: Sheet,
-  pixels: Cell,
-  states: State[],
-  removedFrame?: { state: number; frame: number },
-) {
+// The limits of the server for one file
+const MAX_SIDE = 16_384, MAX_CELLS = 65_536;
+export function layOut(sheet: Sheet, states: State[]): Sheet {
   let count = 0;
   const ordered = states.map((s) => {
     const first_slot = count;
     count += s.dirs * s.frames;
     return { ...s, first_slot };
   });
-  const cols = Math.min(Math.max(1, sheet.cols), count), rows = Math.ceil(count / cols);
-  const next = {
+  const cols = sheetCols(sheet, count), rows = Math.ceil(count / cols);
+  if (!cols) throw RangeError("Too many frames for one file");
+  return {
     ...sheet,
     states: ordered,
     cols,
@@ -45,6 +42,20 @@ export function repack(
     sheet_width: cols * sheet.width,
     sheet_height: rows * sheet.height,
   };
+}
+// Keeps the columns of the file as long as the rows fit. Zero means that no sheet holds this many frames
+export function sheetCols(sheet: Sheet, count: number): number {
+  const least = Math.ceil(count / Math.floor(MAX_SIDE / sheet.height)), cols = Math.max(least, Math.min(Math.max(1, sheet.cols), count));
+  return count > MAX_CELLS || cols * sheet.width > MAX_SIDE ? 0 : cols;
+}
+// States retain their order. New directions, frames and appended states start transparent.
+export function repack(
+  sheet: Sheet,
+  pixels: Cell,
+  states: State[],
+  removedFrame?: { state: number; frame: number },
+) {
+  const next = layOut(sheet, states);
   const fresh: Cell = {
     width: next.sheet_width,
     height: next.sheet_height,

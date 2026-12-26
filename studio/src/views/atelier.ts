@@ -13,7 +13,8 @@ import {
   t,
 } from "../tools-host";
 import type { Context } from "../context";
-import { createDmi, dmiEditor } from "./dmi";
+import { createDmi } from "../sprites/create";
+import { dmiEditor } from "./dmi";
 import { dmm, gags } from "./inspectors";
 
 import { world } from "../load-world";

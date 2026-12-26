@@ -364,6 +364,7 @@ export interface Info {
   version?: string;
   auth_required?: boolean;
   workspace_root?: string;
+  workspace_readonly?: boolean;
   dmrun_bin?: string;
   instances_count?: number;
   running_count?: number;

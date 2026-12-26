@@ -75,6 +75,7 @@ export function bresenhamLine(x0: number, y0: number, x1: number, y1: number) {
 export class UndoStack<T> {
   private past: T[] = [];
   private future: T[] = [];
+  limit = 30;
   get undoTarget() {
     return this.past.at(-1);
   }
@@ -83,7 +84,7 @@ export class UndoStack<T> {
   }
   push(value: T) {
     this.past.push(value);
-    if (this.past.length > 30) this.past.shift();
+    if (this.past.length > this.limit) this.past.shift();
     this.future = [];
   }
   undo(current: T): T | undefined {
