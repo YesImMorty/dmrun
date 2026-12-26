@@ -1,15 +1,17 @@
 import { el, form, input, t } from "../tools-host";
 import type { DeskBridge, MapSide, MapTab } from "../desk/app";
+import { deskIcon } from "../desk/buttons";
+import { dock } from "../desk/dock";
+import { filesPane } from "../desk/files";
 import { icon } from "../desk/icons";
 import { heldKey, type HeldKey, type KeyName, keyLabel, strongCommand } from "../desk/keys";
 import { clampSize, type LeftTab, type RightTab } from "../desk/layout";
 import { type MenuItem, openMenu, openPanel, toggles } from "../desk/menu";
 import { sash } from "../desk/sash";
 import type { AtlasManager } from "./atlas";
-import { filesPane } from "./desk-files";
 import type { DeskInspector } from "./desk-inspector";
 import { problemsList, searchList } from "./desk-lists";
-import { deskIcon, deskThumb, drawDeskThumb, prefabSprite } from "./desk-look";
+import { deskThumb, drawDeskThumb, prefabSprite } from "./desk-look";
 import { objectMenu, objectTitle, topIndex } from "./desk-menu";
 import type { MappingHotbar } from "./hotbar";
 import { isPrefabLocked } from "./layers";
@@ -115,7 +117,12 @@ export function createDeskView(ed: EditorHandle): DeskView {
   const strong = () => desk.keys === "strongdmm";
   const key = (name: KeyName) => keyLabel(desk.keys, name);
 
-  const problems = problemsList(ed), hits = searchList(ed), files = filesPane(ed);
+  const problems = problemsList(ed), hits = searchList(ed), files = filesPane({
+    signal, shown: () => desk.layout.leftTab === "files", kinds: [
+      { route: "atelier/dmm/list", icon: "map", label: "dk_maps", open: (path) => act.openMap(path) },
+      { route: "atelier/dmi/tree", icon: "image", label: "dk_sprites", open: (path) => desk.openSprite(path) },
+    ],
+  });
   const brush = el("button", "dk-brush"), brushThumb = el("canvas", "dk-thumb"), brushName = el("span", "dk-cut");
   const pages = deskIcon("pages", ""), slotHint = el("kbd", "dk-slot-hint"), slots = el("div", "dk-slots", ed.hotbar.slotsEl);
   const options = el("div", "dk-options", parts.connectBar, parts.pasteMode);
@@ -138,11 +145,11 @@ export function createDeskView(ed: EditorHandle): DeskView {
     { id: "types", icon: "tree", label: "dk_types", body: ed.tree.root },
     { id: "prefabs", icon: "blocks", label: "dk_prefabs", body: parts.prefabs, show: act.loadPrefabs },
     { id: "files", icon: "folder", label: "dk_files", body: files.root, show: files.refresh },
-  ], [overviewSash, overview]);
+  ], (leftTab) => chooseTab({ leftTab }), () => setOpen("left", false), [overviewSash, overview]);
   const right = dock<RightTab>("right", [
     { id: "inspector", icon: "sliders", label: "dk_inspector", body: ed.inspector.root },
     { id: "live", icon: "pulse", label: "dk_live", body: parts.live },
-  ], []);
+  ], (rightTab) => chooseTab({ rightTab }), () => setOpen("right", false));
   const width = (side: "left" | "right") => (side === "left" ? left : right).root.getBoundingClientRect().width;
   const sideSash = (side: "left" | "right") => sash(
     "column", () => width(side), (value) => desk.saveLayout({ [side]: clampSize(side, value) }),
@@ -241,40 +248,9 @@ export function createDeskView(ed: EditorHandle): DeskView {
     get strong() { return strong(); },
   };
 
-  function dock<T extends LeftTab | RightTab>(
-    which: "left" | "right",
-    tabs: { id: T; icon: string; label: string; body: HTMLElement; show?: () => void }[],
-    extra: HTMLElement[],
-  ) {
-    const head = el("div", "dk-dock-tabs"), rail = el("div", "dk-rail");
-    const root = el("aside", `dk-dock dk-dock-${which}`, head, ...tabs.map((tab) => tab.body), ...extra, rail);
-    head.setAttribute("role", "tablist");
-    const choose = (id: T) => {
-      desk.saveLayout(which === "left" ? { leftTab: id as LeftTab, leftOpen: true } : { rightTab: id as RightTab, rightOpen: true });
-      applyDocks();
-    };
-    return {
-      root,
-      choose,
-      draw(tabId: T, open: boolean) {
-        root.classList.toggle("dk-folded", !open);
-        head.replaceChildren(...tabs.map((tab) => {
-          const button = el("button", "dk-dock-tab", icon(tab.icon, 14), el("span", "dk-cut", t(tab.label)));
-          button.type = "button";
-          button.setAttribute("role", "tab");
-          button.setAttribute("aria-selected", String(tab.id === tabId));
-          button.onclick = () => choose(tab.id);
-          return button;
-        }), el("span", "dk-gap"), deskIcon(which === "left" ? "dock" : "dockRight", t("dk_foldPanel"), () => setOpen(which, false), 14));
-        rail.replaceChildren(...tabs.map((tab) => deskIcon(tab.icon, t(tab.label), () => choose(tab.id))));
-        for (const tab of tabs) {
-          const hide = !open || tab.id !== tabId;
-          if (tab.body.hidden && !hide) tab.show?.();
-          tab.body.hidden = hide;
-        }
-        for (const item of extra) item.hidden = !open;
-      },
-    };
+  function chooseTab(change: { leftTab: LeftTab } | { rightTab: RightTab }) {
+    desk.saveLayout({ ...change, ["leftTab" in change ? "leftOpen" : "rightOpen"]: true });
+    applyDocks();
   }
 
   function applyDocks() {
@@ -307,7 +283,7 @@ export function createDeskView(ed: EditorHandle): DeskView {
   }
 
   function showInspector(tab: RightTab) {
-    right.choose(tab);
+    chooseTab({ rightTab: tab });
   }
 
   function sizeMinimap() {
