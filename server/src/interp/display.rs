@@ -141,8 +141,8 @@ impl Vm {
                     Arg::Datum(format!("vector({})", parts.join(",")).into(), ref_string(*id).into())
                 }
                 Some(o) => match self.datum_display_name(o) {
-                    Some(name) => Arg::NamedDatum(name.clone(), ref_string(*id).into()),
-                    None => Arg::Datum(self.type_path(o.ty).into(), ref_string(*id).into()),
+                    Some(name) => Arg::NamedDatum(name.clone(), self.obj_ref_string(*id).into()),
+                    None => Arg::Datum(self.type_path(o.ty).into(), self.obj_ref_string(*id).into()),
                 },
                 None => Arg::Null(ref_string(*id).into()),
             },
