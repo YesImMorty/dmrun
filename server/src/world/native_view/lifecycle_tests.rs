@@ -2050,7 +2050,7 @@ fn client_settings_report_the_mouse_hooks_and_command_the_world_defines() {
         ("/client/show_popup_menus = 0", "00000101000100000100000000210010"),
     ] {
         let (_root, vm) = hook_room(hooks);
-        let settings = crate::byond_native::client_settings(1, 0, vm.native_client_caps());
+        let settings = crate::byond_native::client_settings(1, 0, vm.native_client_caps(), "");
         assert_eq!(hex(&settings[..16]), head, "{hooks}");
     }
 }
@@ -2069,6 +2069,28 @@ fn runtime_show_popup_menus_resends_client_settings() {
     assert!(settings(view(&mut vm, client, &rx)).is_empty());
     vm.set_var(&Value::Ref(client), "show_popup_menus", Value::Num(1.)).unwrap();
     assert_eq!(settings(view(&mut vm, client, &rx)), ["00010101000100000000000008210000"]);
+}
+
+#[test]
+fn a_resource_package_url_set_at_runtime_reaches_the_client() {
+    // DD 516.1689: a new URL or its removal resends the record, the same URL does not.
+    let (_root, mut vm) = hook_room("/client/New()\n    preload_rsc = \"http://127.0.0.1:9/a.zip\"\n    return ..()");
+    let (client, rx) = connect(&mut vm, "package");
+    let packages = |frames: Vec<(u16, Vec<u8>)>| -> Vec<String> {
+        frames.into_iter().filter(|(t, _)| *t == crate::byond_native::T_CLIENT_SETTINGS).map(|(_, b)| {
+            assert_eq!(hex(&b[..16]), "00000101000100000000000000210000");
+            String::from_utf8(b[22..].split(|&c| c == 0).next().unwrap().to_vec()).unwrap()
+        }).collect()
+    };
+    assert_eq!(packages(view(&mut vm, client, &rx)), ["http://127.0.0.1:9/a.zip"]);
+    for (value, sent) in [
+        (Value::str("http://127.0.0.1:9/a.zip"), &[][..]),
+        (Value::str("http://127.0.0.1:9/b.zip"), &["http://127.0.0.1:9/b.zip"][..]),
+        (Value::Num(0.), &[""][..]),
+    ] {
+        vm.set_var(&Value::Ref(client), "preload_rsc", value).unwrap();
+        assert_eq!(packages(view(&mut vm, client, &rx)), sent);
+    }
 }
 
 #[test]

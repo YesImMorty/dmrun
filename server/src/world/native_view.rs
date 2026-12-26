@@ -75,6 +75,7 @@ pub struct NativeView {
     /// None until a view resends the settings record, so the login record's value stands.
     popup_menus_hidden: Option<bool>,
     senses: Senses,
+    resource_package: String,
     geometry: Option<(u16, u16, u16, u16)>,
     pub(super) mob: Option<ObjId>,
     mob_bound: bool,
@@ -1321,6 +1322,13 @@ impl Vm {
         caps
     }
 
+    fn resource_package(&self, client: ObjId) -> String {
+        match self.obj(client).and_then(|c| c.vars.get(&self.syms, "preload_rsc")) {
+            Some(Value::Text(url)) => url.flat().to_string(),
+            _ => String::new(),
+        }
+    }
+
     fn type_mouse_tracking(&self, ty: dm::objtree::NodeIndex, cache: &mut HashMap<dm::objtree::NodeIndex, (bool, u8)>) -> (bool, u8) {
         if let Some(&cached) = cache.get(&ty) {
             return cached;
@@ -1516,7 +1524,8 @@ impl Vm {
         }
         omitted.hash(&mut h);
         let senses = Senses::of(self, mob);
-        (perspective, senses, popup_menus_hidden, strict_los).hash(&mut h);
+        let resource_package = self.resource_package(client);
+        (perspective, senses, popup_menus_hidden, strict_los, &resource_package).hash(&mut h);
         (&mob_verbs, &client_verbs, client_mouse, tick_ms).hash(&mut h);
         (geometry, camera, &window, mob.0, rows.len()).hash(&mut h);
         let icon_size = self.world_icon_size();
@@ -1607,14 +1616,15 @@ impl Vm {
             if !ids.is_empty() { object_verb_ids.insert(row.id, ids); }
         }
         let sent_popup_menus_hidden = prev.and_then(|v| v.popup_menus_hidden);
-        let perspective_changed = perspective != prev.map_or(0, |v| v.perspective);
-        if perspective_changed || sent_popup_menus_hidden != Some(popup_menus_hidden) {
+        let changed = perspective != prev.map_or(0, |v| v.perspective)
+            || resource_package != prev.map_or("", |v| v.resource_package.as_str());
+        if changed || sent_popup_menus_hidden != Some(popup_menus_hidden) {
             let mut caps = self.native_client_caps();
-            if perspective_changed || sent_popup_menus_hidden.unwrap_or(caps.hide_popup_menus) != popup_menus_hidden {
+            if changed || sent_popup_menus_hidden.unwrap_or(caps.hide_popup_menus) != popup_menus_hidden {
                 caps.hide_popup_menus = popup_menus_hidden;
                 let resource_count = self.ext.native_resources.as_ref().map_or(0, |resources| resources.len());
                 frames.push((crate::byond_native::T_CLIENT_SETTINGS,
-                             crate::byond_native::client_settings(resource_count, perspective, caps)));
+                             crate::byond_native::client_settings(resource_count, perspective, caps, &resource_package)));
             }
         }
         if prev_tick_ms.is_some_and(|t| t != tick_ms) {
@@ -1915,6 +1925,7 @@ impl Vm {
             nv.perspective = perspective;
             nv.popup_menus_hidden = Some(popup_menus_hidden);
             nv.senses = senses;
+            nv.resource_package = resource_package;
             nv.geometry = Some(geometry);
             nv.mob = Some(mob);
             nv.mob_bound = mob_bound;

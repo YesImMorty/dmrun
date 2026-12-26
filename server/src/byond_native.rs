@@ -157,10 +157,10 @@ pub(crate) struct ClientCapabilities {
     pub hide_popup_menus: bool,
 }
 
-/// DreamDaemon resends the complete settings record when client.perspective
-/// or client.show_popup_menus changes. A camera binding alone does not move
+/// DreamDaemon resends the complete settings record when client.perspective,
+/// client.show_popup_menus or client.preload_rsc changes. A camera binding alone does not move
 /// DreamSeeker's sight origin.
-pub(crate) fn client_settings(resource_count: u32, perspective: u8, caps: ClientCapabilities) -> Vec<u8> {
+pub(crate) fn client_settings(resource_count: u32, perspective: u8, caps: ClientCapabilities, package_url: &str) -> Vec<u8> {
     // The native auth commands (.weblogin) reach the server only as raw command lines.
     let command = caps.command || crate::auth::get().is_some();
     let mut policy = vec![u8::from(caps.click), u8::from(caps.dbl_click), 1, 1, 0, 1, 0, 0];
@@ -171,7 +171,8 @@ pub(crate) fn client_settings(resource_count: u32, perspective: u8, caps: Client
     }
     policy.extend(516u16.to_le_bytes());
     policy.extend(490u16.to_le_bytes());
-    policy.extend([0, 0, 0]);
+    policy.extend([0, 0]);
+    push_string(&mut policy, package_url);
     push_string(&mut policy, "Commands");
     policy.push(255);
     policy.extend(1689u32.to_le_bytes());
@@ -205,7 +206,7 @@ impl ClientCapabilities {
 }
 
 fn send_initial<W: Write>(writer: &mut W, key: u32, resources: &Resources, caps: ClientCapabilities) -> io::Result<()> {
-    write_frame(writer, T_CLIENT_SETTINGS, &client_settings(resources.len(), 0, caps), key)?;
+    write_frame(writer, T_CLIENT_SETTINGS, &client_settings(resources.len(), 0, caps, ""), key)?;
     let mut name = Vec::new();
     name.extend_from_slice(&u32::MAX.to_le_bytes());
     push_string(&mut name, "");
@@ -1286,14 +1287,14 @@ var/entered = 0
     #[test]
     fn client_settings_follow_the_sight_origin_in_all_four_perspectives() {
         // DD 516.1688 changed only byte 15, bit 3 for perspectives 1 and 3.
-        let body = client_settings(23, 0, ClientCapabilities::default());
+        let body = client_settings(23, 0, ClientCapabilities::default(), "");
         assert_eq!(body[8..12], 23u32.to_le_bytes());
         assert_eq!(body[15], 0);
         let mut eye = body.clone();
         eye[15] |= 8;
-        assert_eq!(client_settings(23, 1, ClientCapabilities::default()), eye);
-        assert_eq!(client_settings(23, 2, ClientCapabilities::default()), body);
-        assert_eq!(client_settings(23, 3, ClientCapabilities::default()), eye);
+        assert_eq!(client_settings(23, 1, ClientCapabilities::default(), ""), eye);
+        assert_eq!(client_settings(23, 2, ClientCapabilities::default(), ""), body);
+        assert_eq!(client_settings(23, 3, ClientCapabilities::default(), ""), eye);
     }
 
     #[test]
@@ -1325,7 +1326,7 @@ var/entered = 0
             (0, all, "0101010100010000010000000c61e08303000000"),
             (1, all, "0101010100010000010000000c61e08b03000000"),
         ] {
-            assert_eq!(client_settings(1, perspective, caps), hex(&format!("{head}{tail}")), "{caps:?}");
+            assert_eq!(client_settings(1, perspective, caps, ""), hex(&format!("{head}{tail}")), "{caps:?}");
         }
     }
 
