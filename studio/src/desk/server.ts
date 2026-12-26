@@ -16,6 +16,7 @@ export interface ServerDesk {
   saveLayout(change: Partial<Layout>): void;
   edits(id: string): ServerEdits;
   changed(): void;
+  editLive(id: string): void;
   sampled(items: Instance[] | undefined, note: string): void;
 }
 
@@ -38,12 +39,15 @@ export function serverPage(outer: Context, desk: ServerDesk) {
 
   const lamp = el("span", "dk-lamp"), name = el("h1", "dk-cut"), line = el("p", "dk-srv-line");
   const main = el("span", "dk-row"), game = gameLink(ctx, instance, "button dk-btn", icon("external", 14), t("game"));
+  const live = el("button", "dk-btn", icon("map", 14), el("span", "", t("lv_editLive")));
+  live.type = "button";
+  live.onclick = () => desk.editLive(id);
   const power = el("button", "dk-btn dk-power", icon("power", 16), icon("down", 12));
   power.type = "button";
   power.title = t("srv_power");
   power.setAttribute("aria-label", power.title);
   toggles(power, () => openMenu(power, powerItems(), { end: true, width: 260 }));
-  const head = el("header", "dk-srv-head", lamp, name, line, el("span", "dk-row dk-srv-acts", game, main, power));
+  const head = el("header", "dk-srv-head", lamp, name, line, el("span", "dk-row dk-srv-acts", live, game, main, power));
   const bar = el("div", "dk-srv-bar");
   bar.setAttribute("role", "status");
   const prewarm = small("prewarm", () => commands.command("prewarm"));
@@ -90,6 +94,7 @@ export function serverPage(outer: Context, desk: ServerDesk) {
       main.replaceChildren(...(pick ? [mainButton(pick.action, pick.label)] : []));
     }
     game.hidden = !shown || !status.allowed.game;
+    live.hidden = shown?.runtime.state !== "running" || !can("use_atelier");
     if (shown) game.href = gameLink(ctx, shown).href;
     power.hidden = !shown || !powerChoices(shown, status, can).length;
     tables.hidden = !shown;

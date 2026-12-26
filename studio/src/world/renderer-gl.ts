@@ -28,6 +28,8 @@ export interface RenderOptions {
   selection?: { x: number; y: number; width: number; height: number } | null;
   hover?: HoverHighlight | null;
   ghost?: GhostPreview | null;
+  /** Tiles that wait for something, the changed ones step back then */
+  marks?: ReadonlySet<number>;
 }
 
 type ImageSource = HTMLCanvasElement | HTMLImageElement | ImageBitmap;
@@ -1385,11 +1387,20 @@ export class WebGLMapRenderer {
         const y = Math.floor(idx / source.width) + 1;
         if (x < minX || x > maxX || y < minY || y > maxY) continue;
         if (opts.neutral) {
-          strokeBox(x, y, 1, 1, t, [0.94, 0.70, 0.29, 0.95]);
+          if (!opts.marks) strokeBox(x, y, 1, 1, t, [0.94, 0.70, 0.29, 0.95]);
+          else if (!opts.marks.has(idx)) strokeBox(x, y, 1, 1, t / 2, [1, 1, 1, 0.5]);
           continue;
         }
         sink.solid(x, y, 32, 32, 0, 0, [0.14, 0.88, 0.78, 0.26]);
         strokeBox(x, y, 1, 1, t, [0.32, 0.98, 0.88, 0.88]);
+      }
+    }
+
+    if (opts.marks) {
+      for (const idx of opts.marks) {
+        const x = (idx % source.width) + 1, y = Math.floor(idx / source.width) + 1;
+        if (x < minX || x > maxX || y < minY || y > maxY) continue;
+        strokeBox(x, y, 1, 1, Math.max(1.5 * pxInIcon, 1.5), [0.94, 0.70, 0.29, 0.95]);
       }
     }
 
