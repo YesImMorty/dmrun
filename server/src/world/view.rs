@@ -5614,12 +5614,26 @@ impl Vm {
             let offset = |pixel, extra, step| num(pixel) + num(extra) + if parent.kind.is_movable() { num(step) } else { 0.0 };
             let anchor = [offset(sym::PIXEL_X, sym::PIXEL_W, sym::STEP_X), offset(sym::PIXEL_Y, sym::PIXEL_Z, sym::STEP_Y)];
             let mouse = parent.vars.get_sym(sym::MOUSE_OPACITY).and_then(Value::as_num).unwrap_or(1.0) as u8;
+            let is_override = self.obj(img).and_then(|o| o.vars.get_sym(sym::OVERRIDE)).is_some_and(Value::truthy);
             let loc_plane = self.effective_image_loc_plane(loc, vis_parent);
-            let pos = Placement::Image { x, y, z, rank, glide: wire_glide(parent).to_bits(), loc: anchor_id, anchor, mouse, loc_plane: loc_plane.to_bits() };
+            let (loc_alpha, force_reset_alpha) = self.effective_image_loc_alpha(loc, vis_parent, loc_in_incoming, is_override);
+            let pos = Placement::Image {
+                x,
+                y,
+                z,
+                rank,
+                glide: wire_glide(parent).to_bits(),
+                loc: anchor_id,
+                anchor,
+                mouse,
+                loc_plane: loc_plane.to_bits(),
+                loc_alpha: loc_alpha.to_bits(),
+                force_reset_alpha,
+            };
             if let Some(row) = pass.builder.row(self, img, pos, client, snap.atoms.previous(img, incoming.len()).or_else(|| snap.omitted.get(&img)), budget) {
                 if row.json.is_empty() { s.omitted.insert(img, row); continue; }
                 incoming.push(&row);
-                if self.obj(img).and_then(|o| o.vars.get_sym(sym::OVERRIDE)).is_some_and(Value::truthy) {
+                if is_override {
                     if let Some(&vis_parent) = s.vis_image_parents.get(&loc) {
                         s.hidden_vis.entry(vis_parent).or_default().insert(loc);
                     } else if loc_in_incoming {
@@ -5901,11 +5915,17 @@ impl Vm {
                             .obj(img)
                             .and_then(|o| o.vars.get_sym(sym::OVERRIDE))
                             .is_some_and(Value::truthy);
+                        let loc_alpha = if is_override {
+                            255.0
+                        } else {
+                            self.effective_screen_chain_alpha(&s.screen_chain)
+                        };
                         let pos = Placement::ScreenImage {
                             host,
                             anchor_x,
                             anchor_y,
                             loc_plane: loc_plane.to_bits(),
+                            loc_alpha: loc_alpha.to_bits(),
                             non_override: !is_override,
                         };
                         if let Some(row) = pass.builder.row(

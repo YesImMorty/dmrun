@@ -733,6 +733,23 @@ pub fn app_has_any_tracks(app: &App) -> bool {
     false
 }
 
+/// Returns `true` when `app`'s root `an` track list animates `"a"` (`alpha`).
+pub fn app_has_root_alpha_tracks(app: &App) -> bool {
+    app.an.as_ref().is_some_and(|tracks| {
+        tracks.iter().any(|t| {
+            t.st.iter().any(|st| {
+                st.v.iter().any(|entry| {
+                    entry
+                        .as_array()
+                        .and_then(|arr| arr.first())
+                        .and_then(|k| k.as_str())
+                        == Some("a")
+                })
+            })
+        })
+    })
+}
+
 fn track_list_active(tracks: &[AnimTrack], world_time: f64) -> bool {
     if tracks.is_empty() {
         return false;

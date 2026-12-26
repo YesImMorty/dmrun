@@ -17,7 +17,8 @@ pub const FLOAT_PLANE: i32 = -32767;
 pub const PLANE_MASTER: u32 = 128;
 
 const RESET_COLOR: u32 = 2;
-const RESET_ALPHA: u32 = 4;
+/// BYOND `RESET_ALPHA` appearance flag (`4`): prevents inheriting alpha from parent/`loc`.
+pub const RESET_ALPHA: u32 = 4;
 const RESET_TRANSFORM: u32 = 8;
 const KEEP_TOGETHER: u32 = 32;
 const KEEP_APART: u32 = 64;
@@ -381,6 +382,29 @@ pub fn flatten_atom_with_side_map(
     flatten_atom_with_side_map_glide(atom, ops, maptext, seq, abs, anim_ctx, side_map, 0.0);
 }
 
+/// Sample a `loc` atom's live effective root alpha in `[0.0, 1.0]` at `anim_ctx`
+/// (incorporating `loc_app.an`, standalone animate overrides, and static `loc_app.a`).
+pub fn sample_loc_effective_alpha(
+    loc_app: &App,
+    loc_id: u64,
+    anim_ctx: Option<FlattenAnimCtx<'_>>,
+) -> f32 {
+    let sampled_a = anim_ctx.and_then(|ac| {
+        sample_app_at(loc_app, ac.world_time)
+            .and_then(|s| s.alpha)
+            .or_else(|| {
+                ac.anim
+                    .standalone_tracks(loc_id)
+                    .and_then(|tracks| {
+                        sample_core_tracks_for_app(tracks, None, loc_app, ac.world_time)
+                    })
+                    .and_then(|s| s.alpha)
+            })
+    });
+    let a = sampled_a.or(loc_app.a).unwrap_or(255.0);
+    a.clamp(0.0, 255.0) / 255.0
+}
+
 /// Flatten an `AtomRow` with BYOND `SIDE_MAP` physical-Y tracking and a live vertical
 /// glide pixel offset (`glide_y`), keeping gliding atoms on their nearer occupied turf row.
 #[allow(clippy::too_many_arguments)]
@@ -393,6 +417,26 @@ pub fn flatten_atom_with_side_map_glide(
     anim_ctx: Option<FlattenAnimCtx<'_>>,
     side_map: bool,
     glide_y: f32,
+) {
+    flatten_atom_with_side_map_glide_alpha(
+        atom, ops, maptext, seq, abs, anim_ctx, side_map, glide_y, 1.0,
+    );
+}
+
+/// Flatten an `AtomRow` with BYOND `SIDE_MAP` physical-Y tracking, live vertical glide
+/// pixel offset (`glide_y`), and `inherited_alpha` (`[0.0, 1.0]`, from `loc` for
+/// `client.images` without `RESET_ALPHA`).
+#[allow(clippy::too_many_arguments)]
+pub fn flatten_atom_with_side_map_glide_alpha(
+    atom: &AtomRow,
+    ops: &mut Vec<DrawOp>,
+    maptext: &mut Vec<MaptextOp>,
+    seq: &mut u64,
+    abs: Option<[f32; 2]>,
+    anim_ctx: Option<FlattenAnimCtx<'_>>,
+    side_map: bool,
+    glide_y: f32,
+    inherited_alpha: f32,
 ) {
     let tx = atom.x;
     let ty = atom.y;
@@ -1094,7 +1138,7 @@ pub fn flatten_atom_with_side_map_glide(
         None,
         root_side_y,
         false,
-        1.0,
+        inherited_alpha,
         &[],
         0,
         None,
@@ -3084,5 +3128,102 @@ mod tests {
                 "suit",
             ]
         );
+    }
+
+    #[test]
+    fn client_image_inherits_loc_static_and_animated_alpha_respecting_reset_alpha() {
+        let loc_app = App {
+            i: Some("human.dmi".into()),
+            s: Some("human".into()),
+            a: Some(20.0),
+            an: Some(vec![crate::protocol::AnimTrack {
+                s: 100.0,
+                l: Some(1),
+                st: vec![crate::protocol::AnimStep {
+                    t: 15.0,
+                    e: 0,
+                    f: None,
+                    v: vec![serde_json::json!(["a", 255.0, 20.0])],
+                }],
+                parallel: None,
+                mode: None,
+            }]),
+            ..Default::default()
+        };
+        let sechud_row = AtomRow {
+            id: 201,
+            x: 5,
+            y: 5,
+            rank: 2,
+            name: Arc::from(""),
+            app: Arc::new(App {
+                i: Some("hud.dmi".into()),
+                s: Some("hudsec".into()),
+                f: Some(RESET_COLOR | 16 | KEEP_APART),
+                mt: Some("SEC".into()),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: Some(100),
+            anchor_x: Some(0.0),
+            anchor_y: Some(0.0),
+            loc_mouse: Some(1),
+            loc_plane: Some(0),
+        };
+        let reset_row = AtomRow {
+            id: 202,
+            app: Arc::new(App {
+                i: Some("hud.dmi".into()),
+                s: Some("hudreset".into()),
+                f: Some(RESET_COLOR | RESET_ALPHA | 16 | KEEP_APART),
+                ..Default::default()
+            }),
+            ..sechud_row.clone()
+        };
+        let anim = AnimationState::new();
+
+        let flatten_at = |row: &AtomRow, wt: f64| -> (f32, Option<f32>) {
+            let ctx = FlattenAnimCtx {
+                world_time: wt,
+                now_sec: wt / 10.0,
+                anim: &anim,
+            };
+            let inherited = sample_loc_effective_alpha(&loc_app, 100, Some(ctx));
+            let mut ops = Vec::new();
+            let mut mt = Vec::new();
+            let mut seq = 1u64;
+            flatten_atom_with_side_map_glide_alpha(
+                row,
+                &mut ops,
+                &mut mt,
+                &mut seq,
+                None,
+                Some(ctx),
+                false,
+                0.0,
+                inherited,
+            );
+            (ops[0].alpha, mt.first().map(|m| m.alpha))
+        };
+
+        // Start of stealth animation (t=100): opaque.
+        let (a0, mt0) = flatten_at(&sechud_row, 100.0);
+        assert!((a0 - 1.0).abs() < 1e-5);
+        assert!((mt0.unwrap() - 1.0).abs() < 1e-5);
+
+        // Midpoint of 1.5s fade (t=107.5): ~137.5 / 255.
+        let (a_mid, mt_mid) = flatten_at(&sechud_row, 107.5);
+        let expected_mid = (255.0 + 20.0) * 0.5 / 255.0;
+        assert!((a_mid - expected_mid).abs() < 1e-4);
+        assert!((mt_mid.unwrap() - expected_mid).abs() < 1e-4);
+
+        // Settled after animation ends (t=116.0): holds 20/255.
+        let (a_end, mt_end) = flatten_at(&sechud_row, 116.0);
+        assert!((a_end - 20.0 / 255.0).abs() < 1e-5);
+        assert!((mt_end.unwrap() - 20.0 / 255.0).abs() < 1e-5);
+
+        // Image with RESET_ALPHA ignores loc alpha at every point.
+        assert!((flatten_at(&reset_row, 107.5).0 - 1.0).abs() < 1e-5);
+        assert!((flatten_at(&reset_row, 116.0).0 - 1.0).abs() < 1e-5);
     }
 }

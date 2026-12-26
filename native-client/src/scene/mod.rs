@@ -11,8 +11,9 @@ pub mod units;
 
 pub use animate_state::{
     ActiveFlick, AnimationState, DEFAULT_FLICK_DURATION_SEC, app_has_active_animation,
-    app_has_any_tracks, dmi_state_duration_sec, protocol_slice_to_core, protocol_tracks_to_core,
-    sample_app_at, sample_core_tracks_for_app, sample_filter_at, sampled_color_to_wire,
+    app_has_any_tracks, app_has_root_alpha_tracks, dmi_state_duration_sec,
+    protocol_slice_to_core, protocol_tracks_to_core, sample_app_at, sample_core_tracks_for_app,
+    sample_filter_at, sampled_color_to_wire,
 };
 pub use assets::{AssetManager, DecodedSpriteSheet};
 pub use camera::{
@@ -30,10 +31,11 @@ pub use dmi::{
     select_frame_index_with_loop, try_frame_uv_rect, try_frame_uv_rect_ext,
 };
 pub use flatten::{
-    DrawOp, FLOAT_PLANE, FlattenAnimCtx, MaptextOp, PLANE_MASTER, SubmapBatch, SubmapDrawOp,
-    extract_submap_batches, extract_submap_batches_from_view, flatten_atom, flatten_atom_animated,
-    flatten_atom_with_side_map, flatten_atom_with_side_map_glide, is_secondary_map_screen_loc,
-    parse_screen_loc, parse_screen_positions, split_secondary_map_screen_loc,
+    DrawOp, FLOAT_PLANE, FlattenAnimCtx, MaptextOp, PLANE_MASTER, RESET_ALPHA, SubmapBatch,
+    SubmapDrawOp, extract_submap_batches, extract_submap_batches_from_view, flatten_atom,
+    flatten_atom_animated, flatten_atom_with_side_map, flatten_atom_with_side_map_glide,
+    flatten_atom_with_side_map_glide_alpha, is_secondary_map_screen_loc, parse_screen_loc,
+    parse_screen_positions, sample_loc_effective_alpha, split_secondary_map_screen_loc,
 };
 pub use layer::{
     BACKGROUND_LAYER, EFFECTS_LAYER, SIDE_MAP, TOPDOWN_LAYER, compare_depth, compare_draw_ops,

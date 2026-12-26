@@ -5251,3 +5251,201 @@ fn openspace_vis_contents_turf_uses_flat_chunk_cache_and_invalidates_on_below_ch
     check(&mut vm, &mut peers);
     assert_eq!(vm.caches.view_pass.as_ref().unwrap().chunks.stats.rebuilds, before_final);
 }
+
+#[test]
+fn client_images_alpha_inheritance_visible_invisible_vis_contents_and_screen() {
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("stealth_hud_alpha.dme");
+    std::fs::write(
+        &dme,
+        r#"
+/world
+    maxx = 7
+    maxy = 7
+    maxz = 1
+    view = 2
+/turf
+    icon = 'floor.dmi'
+    icon_state = "floor"
+/mob/target
+    icon = 'human.dmi'
+    icon_state = "human"
+    alpha = 255
+/mob/invis_target
+    icon = 'human.dmi'
+    icon_state = "ghost"
+    invisibility = 60
+    alpha = 50
+/obj/vis_host
+    icon = 'host.dmi'
+    icon_state = "host"
+    alpha = 200
+/obj/vis_child
+    icon = 'child.dmi'
+    icon_state = "child"
+    alpha = 100
+/obj/vis_child_reset
+    icon = 'child.dmi'
+    icon_state = "reset"
+    alpha = 128
+    appearance_flags = 4
+/obj/hud_box
+    icon = 'hud.dmi'
+    icon_state = "slot"
+    screen_loc = "WEST+1,SOUTH+1"
+    plane = 40
+    alpha = 80
+/mob/viewer
+    icon = 'human.dmi'
+    icon_state = "sec"
+    see_invisible = 25
+/world/New()
+    ..()
+    var/mob/target/T = new(locate(4, 4, 1))
+    T.tag = "target"
+    var/mob/invis_target/IT = new(locate(5, 4, 1))
+    IT.tag = "invis_target"
+    var/obj/vis_host/VH = new(locate(4, 5, 1))
+    VH.tag = "vis_host"
+    var/obj/vis_child/VC = new()
+    VC.tag = "vis_child"
+    VH.vis_contents += VC
+    var/obj/vis_child_reset/VCR = new()
+    VCR.tag = "vis_child_reset"
+    VH.vis_contents += VCR
+/client/New()
+    mob = new /mob/viewer(locate(4, 4, 1))
+"#,
+    )
+    .unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+    vm.boot(&[]).unwrap();
+
+    let target = vm.tags["target"];
+    let invis_target = vm.tags["invis_target"];
+    let vis_child = vm.tags["vis_child"];
+    let vis_child_reset = vm.tags["vis_child_reset"];
+
+    let peer = join(&mut vm, "SecOfficer", false);
+    let client = peer.id;
+    let img_ty = vm.find_type("/image").unwrap();
+    let hud_box = vm.instantiate(vm.find_type("/obj/hud_box").unwrap()).unwrap();
+    vm.set_var(&Value::Ref(client), "screen", Value::list(vec![Value::Ref(hud_box)])).unwrap();
+
+    let make_img = |vm: &mut Vm, loc: ObjId, state: &str, flags: f32, is_override: bool, alpha: f32| -> ObjId {
+        let id = vm.instantiate(img_ty).unwrap();
+        vm.set_var(&Value::Ref(id), "icon", Value::cached_resource("hud.dmi")).unwrap();
+        vm.set_var(&Value::Ref(id), "icon_state", Value::str(state)).unwrap();
+        vm.set_var(&Value::Ref(id), "loc", Value::Ref(loc)).unwrap();
+        if flags != 0.0 {
+            vm.set_var(&Value::Ref(id), "appearance_flags", Value::Num(flags)).unwrap();
+        }
+        if is_override {
+            vm.set_var(&Value::Ref(id), "override", Value::Num(1.0)).unwrap();
+        }
+        if alpha < 255.0 {
+            vm.set_var(&Value::Ref(id), "alpha", Value::Num(alpha)).unwrap();
+        }
+        id
+    };
+
+    // 1. Visible stealthed target: SecHUD image (RESET_COLOR | PIXEL_SCALE | KEEP_APART = 82, no RESET_ALPHA).
+    let img_sechud = make_img(&mut vm, target, "hudsec", 2.0 + 16.0 + 64.0, false, 255.0);
+    // 2. Invisible target (not in view.atoms): non-override w/o RESET_ALPHA, w/ RESET_ALPHA, and override=1.
+    let img_invis_inherit = make_img(&mut vm, invis_target, "invis_hud", 2.0 + 16.0 + 64.0, false, 255.0);
+    let img_invis_reset = make_img(&mut vm, invis_target, "invis_reset", 2.0 + 4.0 + 16.0 + 64.0, false, 255.0);
+    let img_invis_ovr = make_img(&mut vm, invis_target, "invis_ovr", 0.0, true, 255.0);
+    // 3. vis_contents child (alpha=100, no RESET_ALPHA) and child with RESET_ALPHA (alpha=128).
+    let img_vis_child = make_img(&mut vm, vis_child, "vc_hud", 0.0, false, 255.0);
+    let img_vis_child_reset = make_img(&mut vm, vis_child_reset, "vcr_hud", 0.0, false, 255.0);
+    // 4. Screen HUD anchor (alpha=80): non-override w/o RESET_ALPHA vs w/ RESET_ALPHA.
+    let img_screen_inherit = make_img(&mut vm, hud_box, "scr_hud", 0.0, false, 255.0);
+    let img_screen_reset = make_img(&mut vm, hud_box, "scr_reset", 4.0, false, 255.0);
+    vm.set_var(
+        &Value::Ref(client),
+        "images",
+        Value::list(vec![
+            Value::Ref(img_sechud),
+            Value::Ref(img_invis_inherit),
+            Value::Ref(img_invis_reset),
+            Value::Ref(img_invis_ovr),
+            Value::Ref(img_vis_child),
+            Value::Ref(img_vis_child_reset),
+            Value::Ref(img_screen_inherit),
+            Value::Ref(img_screen_reset),
+        ]),
+    )
+    .unwrap();
+
+    // Animate target alpha 255 -> 20 over 15 ds (MODsuit stealth).
+    let mut frame = crate::interp::Frame::new(Value::Null, Value::Null);
+    vm.call_global_pub(
+        &mut frame,
+        "animate",
+        vec![
+            (None, Value::Ref(target)),
+            (Some("alpha".into()), Value::Num(20.0)),
+            (Some("time".into()), Value::Num(15.0)),
+        ],
+    )
+    .unwrap();
+
+    let next_view = |vm: &mut Vm| -> serde_json::Value {
+        vm.send_views();
+        let wire = peer.rx.try_iter().find(|w| w.starts_with("{\"t\":\"view\"")).unwrap();
+        serde_json::from_str(&wire).unwrap()
+    };
+
+    let v0 = next_view(&mut vm);
+    let atoms0 = v0["atoms"].as_array().unwrap();
+    let find_atom = |rows: &[serde_json::Value], id: ObjId| {
+        rows.iter().find(|r| r[0].as_u64() == Some(u64::from(id.0))).cloned()
+    };
+
+    // Visible target carries a=20 and live alpha animation; SecHUD row references target without
+    // pre-baking a=20 so clients interpolate live with target's animation.
+    let target_row = find_atom(atoms0, target).expect("visible target must be in atoms");
+    assert_eq!(target_row[5]["a"].as_f64(), Some(20.0));
+    assert!(target_row[5]["an"].is_array());
+    let sechud_row = find_atom(atoms0, img_sechud).expect("SecHUD image must be in atoms");
+    assert_eq!(sechud_row[7].as_u64(), Some(u64::from(target.0)));
+    assert!(sechud_row[5].get("a").is_none(), "visible-loc image lets client inherit live loc alpha");
+
+    // Invisible target is absent from atoms -> server folds loc.alpha=50 only into non-override w/o RESET_ALPHA.
+    assert!(find_atom(atoms0, invis_target).is_none());
+    let invis_inherit_row = find_atom(atoms0, img_invis_inherit).unwrap();
+    assert_eq!(invis_inherit_row[5]["a"].as_f64(), Some(50.0));
+    let invis_reset_row = find_atom(atoms0, img_invis_reset).unwrap();
+    assert!(invis_reset_row[5].get("a").is_none(), "RESET_ALPHA ignores invisible loc alpha");
+    let invis_ovr_row = find_atom(atoms0, img_invis_ovr).unwrap();
+    assert!(invis_ovr_row[5].get("a").is_none(), "override=1 ignores invisible loc alpha");
+
+    // vis_contents child: folds child's own alpha=100; child with RESET_ALPHA folds 128 AND sets RESET_ALPHA.
+    let vc_row = find_atom(atoms0, img_vis_child).unwrap();
+    assert_eq!(vc_row[5]["a"].as_f64(), Some(100.0));
+    assert_eq!((vc_row[5].get("f").and_then(|v| v.as_f64()).unwrap_or(0.0) as i32) & 4, 0);
+    let vcr_row = find_atom(atoms0, img_vis_child_reset).unwrap();
+    assert_eq!(vcr_row[5]["a"].as_f64(), Some(128.0));
+    assert_ne!(
+        (vcr_row[5]["f"].as_f64().unwrap_or(0.0) as i32) & 4,
+        0,
+        "child RESET_ALPHA prevents double-inheriting vis_parent"
+    );
+
+    // ScreenImage inherits screen anchor's alpha=80 unless RESET_ALPHA is set.
+    let screen0 = v0["screen"].as_array().unwrap();
+    let scr_inherit = find_atom(screen0, img_screen_inherit).unwrap();
+    assert_eq!(scr_inherit[3]["a"].as_f64(), Some(80.0));
+    let scr_reset = find_atom(screen0, img_screen_reset).unwrap();
+    assert!(scr_reset[3].get("a").is_none(), "ScreenImage with RESET_ALPHA stays opaque");
+
+    // Mutate invisible target alpha 50 -> 0 -> 255: row must invalidate and update both times.
+    vm.set_var(&Value::Ref(invis_target), "alpha", Value::Num(0.0)).unwrap();
+    let v1 = next_view(&mut vm);
+    assert_eq!(find_atom(v1["atoms"].as_array().unwrap(), img_invis_inherit).unwrap()[5]["a"].as_f64(), Some(0.0));
+
+    vm.set_var(&Value::Ref(invis_target), "alpha", Value::Num(255.0)).unwrap();
+    let v2 = next_view(&mut vm);
+    assert!(find_atom(v2["atoms"].as_array().unwrap(), img_invis_inherit).unwrap()[5].get("a").is_none());
+}

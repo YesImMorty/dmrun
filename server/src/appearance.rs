@@ -17,6 +17,8 @@ pub(crate) const FILTER_FIELDS: &[&str] = &["type", "name", "x", "y", "flags", "
 /// BYOND's FLOAT_LAYER / FLOAT_PLANE: "same as whatever I'm drawn on".
 const FLOAT_LAYER: f32 = -1.0;
 const FLOAT_PLANE: f32 = -32767.0;
+/// BYOND `appearance_flags` bit preventing alpha inheritance from the parent atom.
+pub(crate) const RESET_ALPHA: i32 = 4;
 
 /// Planes that only exist for tg's render pipeline (lighting masks,
 /// emissives, blockers): drawn as plain sprites they cover everything.
@@ -423,6 +425,79 @@ impl Vm {
             }
         }
         plane
+    }
+
+    /// Resolve server-side fallback alpha inheritance `(inherited_alpha, force_reset_alpha)`
+    /// for a world `client.images` entry whose `loc` cannot be inherited purely from the
+    /// client's live `view.atoms` table:
+    /// - `is_override == true`: returns `(255.0, false)` (override replaces `loc`).
+    /// - `vis_parent == Some(_)`: client already inherits `vis_parent`'s live (static + animated)
+    ///   alpha; return `(child.alpha, child_has_reset_alpha)` so child-local alpha and
+    ///   `RESET_ALPHA` are also honored.
+    /// - `!loc_in_incoming`: `loc` is absent from `view.atoms` (invisible `loc`), so return
+    ///   `(loc.alpha, false)` to fold into the image's serialized appearance unless `RESET_ALPHA`.
+    /// - `loc_in_incoming && vis_parent.is_none()`: `loc` is directly present in `view.atoms`, so
+    ///   clients inherit `loc`'s live static + animated alpha directly; return `(255.0, false)`.
+    pub(crate) fn effective_image_loc_alpha(
+        &self,
+        loc: ObjId,
+        vis_parent: Option<ObjId>,
+        loc_in_incoming: bool,
+        is_override: bool,
+    ) -> (f32, bool) {
+        if is_override {
+            return (255.0, false);
+        }
+        if vis_parent.is_some() {
+            let Some(o) = self.obj(loc) else {
+                return (255.0, false);
+            };
+            let child_reset = o
+                .vars
+                .get_sym(sym::APPEARANCE_FLAGS)
+                .and_then(Value::as_num)
+                .is_some_and(|f| (f as i32) & RESET_ALPHA != 0);
+            let child_alpha = o
+                .vars
+                .get_sym(sym::ALPHA)
+                .and_then(Value::as_num)
+                .unwrap_or(255.0)
+                .clamp(0.0, 255.0);
+            return (child_alpha, child_reset);
+        }
+        if !loc_in_incoming {
+            let loc_alpha = self
+                .obj(loc)
+                .and_then(|o| o.vars.get_sym(sym::ALPHA))
+                .and_then(Value::as_num)
+                .unwrap_or(255.0)
+                .clamp(0.0, 255.0);
+            return (loc_alpha, false);
+        }
+        (255.0, false)
+    }
+
+    /// Resolve effective inherited alpha (`0.0..=255.0`) along a `client.screen`
+    /// anchor chain `[host, ..., loc]`, respecting `RESET_ALPHA` on nested `vis_contents`.
+    pub(crate) fn effective_screen_chain_alpha(&self, chain: &[ObjId]) -> f32 {
+        let mut alpha = 255.0f32;
+        for (idx, &node) in chain.iter().enumerate() {
+            let Some(o) = self.obj(node) else { continue };
+            if idx > 0 {
+                let reset = o
+                    .vars
+                    .get_sym(sym::APPEARANCE_FLAGS)
+                    .and_then(Value::as_num)
+                    .is_some_and(|f| (f as i32) & RESET_ALPHA != 0);
+                if reset {
+                    alpha = 255.0;
+                }
+            }
+            if let Some(a) = o.vars.get_sym(sym::ALPHA).and_then(Value::as_num) {
+                alpha = (alpha * (a.clamp(0.0, 255.0) / 255.0)).clamp(0.0, 255.0);
+            }
+        }
+        alpha
     }
 
     /// What `x.appearance` returns, and what an overlay list stores for x:
@@ -942,20 +1017,28 @@ struct VisParent<'a> {
     from_turf: bool,
 }
 
-/// Optional root-only overrides when serializing a screen-anchored `client.images`
-/// entry as a standard 4-element `ScreenObj` row.
+/// Optional root-only overrides when serializing a `client.images` entry whose
+/// anchor properties must be folded at root (screen-anchored images, invisible
+/// `loc` images, or `vis_contents` child alpha/RESET_ALPHA).
 #[derive(Clone, Copy, Default)]
-pub(crate) struct ScreenImageOverrides {
+pub(crate) struct ImageAppearanceOverrides {
     /// Effective plane of the screen anchor chain (`host..=loc`), used when the
     /// root image's own `plane` is unset or `<= FLOAT_PLANE`.
     pub resolved_plane: Option<f32>,
     /// Override root `mouse_opacity` (e.g. `Some(0)` when `img.override == 0` so
     /// floating screen images never steal clicks from the underlying HUD item).
     pub force_mouse_opacity: Option<u8>,
+    /// Inherited parent alpha (`0.0..=255.0`, `< 255.0`), applied at root only
+    /// when `(img.appearance_flags & RESET_ALPHA) == 0`.
+    pub inherited_alpha: Option<f32>,
+    /// Force `RESET_ALPHA` on serialized root `appearance_flags` (used when a
+    /// `vis_contents` child itself sets `RESET_ALPHA` so the client does not also
+    /// multiply by `vis_parent`'s alpha).
+    pub force_reset_alpha: bool,
 }
 
 impl Vm {
-    fn serialize_anim_tracks(&self, id: ObjId, now: f32) -> Option<Vec<Json>> {
+    fn serialize_anim_tracks(&self, id: ObjId, now: f32, alpha_scale: Option<f32>) -> Option<Vec<Json>> {
         let tracks = self.ext.animations.get(&id)?;
         let live = |t: &&crate::natives::AnimTrack| {
             t.loops <= 0 || t.start + t.duration() * t.loops as f32 > now
@@ -963,6 +1046,14 @@ impl Vm {
         if !tracks.iter().any(|t| live(&t)) {
             return None;
         }
+        let scale_val = |k: &str, v: &Json| -> Json {
+            if k == "a" {
+                if let (Some(scale), Some(n)) = (alpha_scale, v.as_f64()) {
+                    return json!((n * f64::from(scale)).clamp(0.0, 255.0));
+                }
+            }
+            v.clone()
+        };
         Some(
             tracks
                 .iter()
@@ -972,7 +1063,7 @@ impl Vm {
                         "s": t.start, "l": t.loops, "parallel": t.parallel,
                         "st": t.steps.iter().map(|st| json!({
                             "t": st.time, "e": st.easing,
-                            "v": st.vars.iter().map(|(k, from, to)| json!([k, from, to])).collect::<Vec<_>>(),
+                            "v": st.vars.iter().map(|(k, from, to)| json!([k, scale_val(k, from), scale_val(k, to)])).collect::<Vec<_>>(),
                         })).collect::<Vec<_>>(),
                     })
                 })
@@ -1206,13 +1297,13 @@ impl Vm {
         self.appearance_json_str_inner(out, &Value::Ref(id), None, 0, None, None, false, Some(hidden_vis), false, None)
     }
 
-    /// Write a screen-anchored `client.images` appearance with optional root-only
-    /// plane resolution (for `FLOAT_PLANE` / unset plane) and root `mouse_opacity` override.
-    pub(crate) fn write_view_appearance_screen_image(
+    /// Write a `client.images` appearance with optional root-only overrides
+    /// (plane resolution, `mouse_opacity`, and fallback inherited `alpha`).
+    pub(crate) fn write_view_appearance_image(
         &mut self,
         out: &mut String,
         id: ObjId,
-        overrides: ScreenImageOverrides,
+        overrides: ImageAppearanceOverrides,
     ) -> bool {
         self.appearance_json_str_inner(out, &Value::Ref(id), None, 0, None, None, false, None, false, Some(overrides))
     }
@@ -1281,7 +1372,7 @@ impl Vm {
         cache_leaves: bool,
         hidden_vis: Option<&crate::fast::HashSet<ObjId>>,
         area_overlay: bool,
-        root_overrides: Option<ScreenImageOverrides>,
+        root_overrides: Option<ImageAppearanceOverrides>,
     ) -> bool {
         use std::fmt::Write as _;
         #[inline]
@@ -1553,7 +1644,18 @@ impl Vm {
                         }
                     }
                 }
-                if let Some(a) = num(sym::ALPHA) {
+                let own_flags = num(sym::APPEARANCE_FLAGS).unwrap_or(0.0) as i32;
+                let inherited_alpha_scale = root_overrides
+                    .and_then(|ov| ov.inherited_alpha)
+                    .filter(|&a| a < 255.0 && (own_flags & RESET_ALPHA) == 0)
+                    .map(|a| a.clamp(0.0, 255.0) / 255.0);
+                let eff_alpha = if let Some(scale) = inherited_alpha_scale {
+                    let own_a = num(sym::ALPHA).unwrap_or(255.0).clamp(0.0, 255.0);
+                    Some((own_a * scale).clamp(0.0, 255.0))
+                } else {
+                    num(sym::ALPHA)
+                };
+                if let Some(a) = eff_alpha {
                     if a < 255.0 {
                         write_field(out, start_len, "a");
                         push_json_f32(out, a);
@@ -1615,7 +1717,9 @@ impl Vm {
                     _ => {}
                 }
                 let flags_val = if area_overlay {
-                    (num(sym::APPEARANCE_FLAGS).unwrap_or(0.0) as i32 | 14) as f32
+                    (own_flags | 14) as f32
+                } else if root_overrides.is_some_and(|ov| ov.force_reset_alpha) {
+                    (own_flags | RESET_ALPHA) as f32
                 } else {
                     num(sym::APPEARANCE_FLAGS).unwrap_or(0.0)
                 };
@@ -1625,7 +1729,7 @@ impl Vm {
                 }
                 {
                     let now = self.caches.view_time.unwrap_or(self.time);
-                    if let Some(an) = self.serialize_anim_tracks(id, now) {
+                    if let Some(an) = self.serialize_anim_tracks(id, now, inherited_alpha_scale) {
                         write_field(out, start_len, "an");
                         push_json_val(out, &Json::Array(an));
                     }
@@ -1722,7 +1826,7 @@ impl Vm {
                                 }
                             }
                             let now = self.caches.view_time.unwrap_or(self.time);
-                            if let Some(an) = self.serialize_anim_tracks(fid, now) {
+                            if let Some(an) = self.serialize_anim_tracks(fid, now, None) {
                                 data.insert("an".into(), Json::Array(an));
                             }
                             result.push(Json::Object(data));

@@ -256,6 +256,26 @@ export function appearanceEnd(app: App): number {
   return end;
 }
 
+/** Effective root alpha in `[0, 1]` for an appearance at world time `time` (or final value when null). */
+export function appEffectiveAlpha(app: App, time: number | null): number {
+  let a = app.a ?? 255;
+  if (time !== null && app.an?.length) {
+    const values = sample(app.an, time, app.as, app);
+    if (values && typeof values.a === 'number') a = values.a;
+  }
+  return Math.max(0, Math.min(255, a)) / 255;
+}
+
+/** When any root `alpha` animation track on `app` finishes (`-Infinity` if none). */
+export function appAlphaAnimationEnd(app: App): number {
+  if (!app.an?.length) return -Infinity;
+  const alphaTracks = app.an.filter(track =>
+    track.st.some(step => step.v.some(([key]) => key === 'a')),
+  );
+  if (!alphaTracks.length) return -Infinity;
+  return app.an[0]?.mode ? endTime(app.an, app.as) : endTime(alphaTracks, app.as);
+}
+
 /** Sample active `animate(filter, ...)` tracks for one appearance filter at `wt` (deciseconds). */
 export function sampleFilter(filter: AppearanceFilter, wt: number): AppearanceFilter {
   if (!filter.an?.length) return filter;

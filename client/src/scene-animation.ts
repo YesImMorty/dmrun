@@ -1,7 +1,7 @@
 // A binding owns the flattened slots for one animated atom at one screen location.
 // Static atoms and the plane/layer sort are independent of timeline sampling.
 import { invalidateOpKey } from './render-cache.js';
-import { appearanceEnd, animatesOnly, sample } from './animate.js';
+import { appAlphaAnimationEnd, appEffectiveAlpha, appearanceEnd, animatesOnly, sample } from './animate.js';
 import { sideMapOffsetRow } from './layer.js';
 import type { App, Atom } from './protocol.js';
 import { FLOAT_PLANE, flatten, flattenState, TILE, type DrawOp, type MaptextOp } from './sprites.js';
@@ -157,14 +157,23 @@ function copyValues(dest: Slot, src: Slot, dirty: Set<number>, scale?: readonly 
 
 export function bindAnimation(row: Atom, end: number, time: number | null, sequence: number,
   pos: [number, number] | undefined, sprites: DrawOp[], hits: DrawOp[] | undefined,
-  texts: MaptextOp[], sideMap = false): AnimationBinding | undefined {
+  texts: MaptextOp[], sideMap = false, locApp?: App): AnimationBinding | undefined {
   const app = row[5];
   // Under SIDE_MAP, animating pixel_y (`y`) only requires structural re-layout
   // when keyframes can cross a sideMapOffsetRow bucket boundary; small bobbing
   // (e.g. ghost pixel_y in [0, 2]) stays on the fast in-place binding.
   const anchorY = row[9] ?? 0;
   if (!supported(app, row[11] ?? 0, sideMap && !pos, false, anchorY, anchorY, true)) return;
-  const onlyRootOffsets = app.an && animatesOnly(app.an, offsets)
+  const locAlphaAnimated = !!locApp && appAlphaAnimationEnd(locApp) > -Infinity;
+  // A KEEP_TOGETHER root with children opens/closes a composite groupAnchor when
+  // its effective alpha crosses 1.0, so fall back to structural re-layout if a
+  // loc alpha animation starts without an anchor already open.
+  if (locAlphaAnimated && ((app.f ?? 0) & 32) !== 0
+      && ((app.o?.length ?? 0) > 0 || (app.u?.length ?? 0) > 0 || !!app.mt || !!app.particles)
+      && !sprites.some(op => op.groupAnchor)) {
+    return;
+  }
+  const onlyRootOffsets = !locAlphaAnimated && app.an && animatesOnly(app.an, offsets)
     && !(app.filters?.some(f => f.an?.length))
     && !(app.o ?? []).some(child => appearanceEnd(child) > -Infinity)
     && !(app.u ?? []).some(child => appearanceEnd(child) > -Infinity);
@@ -211,7 +220,8 @@ export function bindAnimation(row: Atom, end: number, time: number | null, seque
     flattenState.maptext = nextText;
     flattenState.sprite = select;
     try {
-      flatten(row, next, { n: sequence }, pos, hits && nextHits, false, sideMap);
+      const inheritedAlpha = locApp ? appEffectiveAlpha(locApp, wt) : 1;
+      flatten(row, next, { n: sequence }, pos, hits && nextHits, false, sideMap, 0, inheritedAlpha);
     } finally {
       flattenState.animTime = null;
       flattenState.maptext = null;

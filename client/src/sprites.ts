@@ -149,7 +149,7 @@ function isFloorLight(state: string, dx: number, dy: number): boolean {
  * per absolute-layer stack guarantees nested float children (e.g. a `-1`
  * accessory overlay inside a `-14.2` `LOW_NECK_LAYER` tie) never overflow past
  * closely spaced fractional sibling layers (e.g. `-14` `SUIT_LAYER`). */
-export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [number, number], hitBoxes?: DrawOp[], secondaryMap = false, sideMap = false, glideY = 0) {
+export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [number, number], hitBoxes?: DrawOp[], secondaryMap = false, sideMap = false, glideY = 0, inheritedAlpha = 1) {
   // An image in client.images draws, glides and is clicked as its loc (BYOND).
   const [, tx, ty, rank] = atom;
   const id = atom[7] ?? atom[0];
@@ -396,7 +396,7 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
   const rgy = !abs && sideMap ? Math.round(glideY) : 0;
   const glideRowDelta = rgy === 0 ? 0 : sideMapGlideRowDelta(rgy);
   const rootSideY = !abs && sideMap ? ty * TILE + anchorY + rgy : undefined;
-  walk(atom[5], 2, { layer: baseLayer, stack: { seq: 0, nextSub: 0 } }, atom[11] ?? 0, atom[8] ?? 0, anchorY, rootSideY, ty + glideRowDelta, ty, anchorY, undefined, rootSideY, false, 1, [], 0, undefined, true, []);
+  walk(atom[5], 2, { layer: baseLayer, stack: { seq: 0, nextSub: 0 } }, atom[11] ?? 0, atom[8] ?? 0, anchorY, rootSideY, ty + glideRowDelta, ty, anchorY, undefined, rootSideY, false, inheritedAlpha, [], 0, undefined, true, []);
 }
 
 export function blendMode(blend: number): GlobalCompositeOperation {

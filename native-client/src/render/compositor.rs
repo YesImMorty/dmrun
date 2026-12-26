@@ -45,12 +45,13 @@ use crate::scene::layer::{SideMapOverlapKey, resolve_side_map_overlaps};
 use crate::scene::{
     Affine2D, AnimationState, AssetManager, CameraFollow, ColorMatrix, DpiScale, DrawOp,
     FlattenAnimCtx, FogGrid, MaptextOp, PLANE_MASTER, PhysicalVec2, PlateMasterInfo, PlateRelayOp,
-    SIDE_MAP, SubmapBatch, ViewportConfig, ZoomMode, app_has_any_tracks, build_fog_grid,
-    compare_depth, compare_draw_ops, compute_stage_present_rect, extract_submap_batches_from_view,
-    flatten_atom_with_side_map, flatten_atom_with_side_map_glide, infer_side_map,
+    RESET_ALPHA, SIDE_MAP, SubmapBatch, ViewportConfig, ZoomMode, app_has_any_tracks,
+    app_has_root_alpha_tracks, build_fog_grid, compare_depth, compare_draw_ops,
+    compute_stage_present_rect, extract_submap_batches_from_view, flatten_atom_with_side_map,
+    flatten_atom_with_side_map_glide, flatten_atom_with_side_map_glide_alpha, infer_side_map,
     is_game_color_plate, is_secondary_map_screen_loc, order_grouped_ops, parse_color,
-    parse_screen_positions, sample_app_at, sample_filter_at, sampled_color_to_wire,
-    select_active_game_color_plate, side_map_offset_row, side_map_step_row,
+    parse_screen_positions, sample_app_at, sample_filter_at, sample_loc_effective_alpha,
+    sampled_color_to_wire, select_active_game_color_plate, side_map_offset_row, side_map_step_row,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -878,12 +879,13 @@ struct StaticAtomCacheKey {
     glide_bits: Option<u32>,
     loc_mouse: Option<u8>,
     loc_plane: Option<i32>,
+    inherited_alpha_bits: u32,
     side_map: bool,
 }
 
 impl StaticAtomCacheKey {
     #[inline]
-    fn from_atom(atom: &AtomRow, side_map: bool) -> Self {
+    fn from_atom(atom: &AtomRow, side_map: bool, inherited_alpha: f32) -> Self {
         Self {
             id: atom.id,
             app_ptr: Arc::as_ptr(&atom.app) as usize,
@@ -896,6 +898,7 @@ impl StaticAtomCacheKey {
             glide_bits: atom.glide.map(f32::to_bits),
             loc_mouse: atom.loc_mouse,
             loc_plane: atom.loc_plane,
+            inherited_alpha_bits: inherited_alpha.to_bits(),
             side_map,
         }
     }
@@ -1085,11 +1088,13 @@ impl StaticAtomCache {
 
     /// Flatten, cache, and emit a static world atom on cache miss.
     /// Returns `true` if any particle anchors were collected.
+    #[allow(clippy::too_many_arguments)]
     fn flatten_and_cache_atom(
         &mut self,
         atom: &AtomRow,
         key: StaticAtomCacheKey,
         side_map: bool,
+        inherited_alpha: f32,
         seq: &mut u64,
         out_ops: &mut Vec<StaticOpEntry>,
         out_mt: &mut Vec<MaptextOp>,
@@ -1105,7 +1110,7 @@ impl StaticAtomCache {
         } else {
             collect_nested_particle_anchors(atom, None, local_seq, side_map, &mut self.tmp_pa);
         }
-        flatten_atom_with_side_map(
+        flatten_atom_with_side_map_glide_alpha(
             atom,
             &mut self.tmp_ops,
             &mut self.tmp_mt,
@@ -1113,6 +1118,8 @@ impl StaticAtomCache {
             None,
             None,
             side_map,
+            0.0,
+            inherited_alpha,
         );
         if let Some(gid) = self
             .tmp_ops
@@ -1298,6 +1305,9 @@ struct DynamicAtomEntry {
     atom: AtomRow,
     abs: Option<[f32; 2]>,
     base_seq: u64,
+    /// Optional parent `loc` root appearance for `client.images` without `RESET_ALPHA`,
+    /// sampled live every frame so HUD overlays fade in lockstep with `animate(loc, alpha = ...)`.
+    loc_app: Option<Arc<App>>,
     /// `true` when this atom is in `dynamic_atoms` solely for live `SIDE_MAP` vertical glide sorting.
     glide_only: bool,
 }
@@ -1648,7 +1658,7 @@ pub struct WgpuCompositor {
     cached_static_departing_ops: Vec<DrawOp>,
     cached_static_departing_keys: Vec<OpSortKey>,
     cached_static_departing_maptext: Vec<MaptextOp>,
-    cached_dynamic_departing_atoms: Vec<(AtomRow, u64)>,
+    cached_dynamic_departing_atoms: Vec<(AtomRow, u64, Option<Arc<App>>)>,
 
     // Compiled Render Graph cache & Static-Frame GPU Skip cache
     cached_graph_key: Option<GraphCacheKey>,
@@ -2628,20 +2638,60 @@ impl WgpuCompositor {
                 self.cached_static_departing_keys.clear();
                 self.cached_static_departing_maptext.clear();
                 self.cached_dynamic_departing_atoms.clear();
+                let mut dep_loc_apps: HashMap<u64, Arc<App>> = HashMap::new();
+                for a in departing_atoms {
+                    if a.loc.is_none()
+                        && (a.app.a.is_some()
+                            || app_has_root_alpha_tracks(&a.app)
+                            || self.anim.has_standalone_for(a.id))
+                    {
+                        dep_loc_apps.insert(a.id, Arc::clone(&a.app));
+                    }
+                }
+                if let Some(v) = view {
+                    for a in &v.atoms {
+                        if a.loc.is_none() {
+                            if a.app.a.is_some()
+                                || app_has_root_alpha_tracks(&a.app)
+                                || self.anim.has_standalone_for(a.id)
+                            {
+                                dep_loc_apps.insert(a.id, Arc::clone(&a.app));
+                            } else {
+                                dep_loc_apps.remove(&a.id);
+                            }
+                        }
+                    }
+                }
                 let mut static_dep_raw = Vec::with_capacity(departing_atoms.len().saturating_mul(2));
                 let mut dep_seq = u64::MAX / 2;
                 for dep_atom in departing_atoms {
+                    let dep_loc_app = dep_atom
+                        .loc
+                        .filter(|_| (dep_atom.app.f.unwrap_or(0) & RESET_ALPHA) == 0)
+                        .and_then(|lid| dep_loc_apps.get(&lid));
+                    let dep_loc_alpha_dynamic = dep_loc_app.is_some_and(|la| {
+                        app_has_root_alpha_tracks(la)
+                            || dep_atom
+                                .loc
+                                .is_some_and(|lid| self.anim.has_standalone_for(lid))
+                    });
                     let is_dep_dynamic = app_has_any_tracks(&dep_atom.app)
+                        || dep_loc_alpha_dynamic
                         || self.anim.has_flick_for(dep_atom.id)
                         || self.anim.has_standalone_for(dep_atom.id)
                         || (side_map && camera.has_vertical_glide(dep_atom.id));
                     if is_dep_dynamic {
                         let base_seq = dep_seq;
                         dep_seq = dep_seq.saturating_add(1024);
-                        self.cached_dynamic_departing_atoms
-                            .push((dep_atom.clone(), base_seq));
+                        self.cached_dynamic_departing_atoms.push((
+                            dep_atom.clone(),
+                            base_seq,
+                            dep_loc_app.cloned(),
+                        ));
                     } else {
-                        flatten_atom_with_side_map(
+                        let inherited_alpha = dep_loc_app
+                            .map_or(1.0, |la| la.a.unwrap_or(255.0).clamp(0.0, 255.0) / 255.0);
+                        flatten_atom_with_side_map_glide_alpha(
                             dep_atom,
                             &mut static_dep_raw,
                             &mut self.cached_static_departing_maptext,
@@ -2649,6 +2699,8 @@ impl WgpuCompositor {
                             None,
                             None,
                             side_map,
+                            0.0,
+                            inherited_alpha,
                         );
                     }
                 }
@@ -2707,7 +2759,10 @@ impl WgpuCompositor {
                 } else {
                     0.0
                 };
-                flatten_atom_with_side_map_glide(
+                let inherited_alpha = entry.loc_app.as_deref().map_or(1.0, |la| {
+                    sample_loc_effective_alpha(la, entry.atom.loc.unwrap_or(0), Some(anim_ctx))
+                });
+                flatten_atom_with_side_map_glide_alpha(
                     &entry.atom,
                     &mut tmp_ops,
                     &mut self.scratch_dynamic_maptext,
@@ -2716,17 +2771,21 @@ impl WgpuCompositor {
                     Some(anim_ctx),
                     side_map,
                     glide_y,
+                    inherited_alpha,
                 );
             }
             if use_cached_departing {
-                for (dep_atom, base_seq) in &self.cached_dynamic_departing_atoms {
+                for (dep_atom, base_seq, dep_loc_app) in &self.cached_dynamic_departing_atoms {
                     let mut seq = *base_seq;
                     let glide_y = if side_map {
                         camera.atom_offset(dep_atom.id, now_ms)[1]
                     } else {
                         0.0
                     };
-                    flatten_atom_with_side_map_glide(
+                    let inherited_alpha = dep_loc_app.as_deref().map_or(1.0, |la| {
+                        sample_loc_effective_alpha(la, dep_atom.loc.unwrap_or(0), Some(anim_ctx))
+                    });
+                    flatten_atom_with_side_map_glide_alpha(
                         dep_atom,
                         &mut tmp_ops,
                         &mut self.scratch_dynamic_maptext,
@@ -2735,6 +2794,7 @@ impl WgpuCompositor {
                         Some(anim_ctx),
                         side_map,
                         glide_y,
+                        inherited_alpha,
                     );
                 }
             }
@@ -3439,6 +3499,18 @@ impl WgpuCompositor {
 
         let fog_grid: Option<FogGrid> = if let Some(v) = view {
             let eye_or_mob = v.eye_id.or(v.mob_id);
+            // Index only visible world atoms with custom static/animated alpha so non-override
+            // `client.images` without `RESET_ALPHA` inherit their `loc`'s live alpha (BYOND).
+            let mut loc_apps: HashMap<u64, Arc<App>> = HashMap::new();
+            for atom in &v.atoms {
+                if atom.loc.is_none()
+                    && (atom.app.a.is_some()
+                        || app_has_root_alpha_tracks(&atom.app)
+                        || self.anim.has_standalone_for(atom.id))
+                {
+                    loc_apps.insert(atom.id, Arc::clone(&atom.app));
+                }
+            }
             for atom in &v.atoms {
                 let is_glide_dynamic = side_map
                     && (camera.has_vertical_glide(atom.id)
@@ -3446,9 +3518,22 @@ impl WgpuCompositor {
                         || v.eye_mount == Some(atom.id));
                 let has_override = (has_any_flicks && self.anim.has_flick_for(atom.id))
                     || self.anim.has_standalone_for(atom.id);
+                let loc_app = atom
+                    .loc
+                    .filter(|_| (atom.app.f.unwrap_or(0) & RESET_ALPHA) == 0)
+                    .and_then(|lid| loc_apps.get(&lid));
+                let loc_alpha_dynamic = loc_app.is_some_and(|la| {
+                    app_has_root_alpha_tracks(la)
+                        || atom.loc.is_some_and(|lid| self.anim.has_standalone_for(lid))
+                });
+                let static_inherited_alpha = if !loc_alpha_dynamic {
+                    loc_app.map_or(1.0, |la| la.a.unwrap_or(255.0).clamp(0.0, 255.0) / 255.0)
+                } else {
+                    1.0
+                };
 
-                if !is_glide_dynamic && !has_override {
-                    let key = StaticAtomCacheKey::from_atom(atom, side_map);
+                if !is_glide_dynamic && !has_override && !loc_alpha_dynamic {
+                    let key = StaticAtomCacheKey::from_atom(atom, side_map, static_inherited_alpha);
                     if let Some(had_pa) = self.static_atom_cache.try_reuse_atom(
                         key,
                         &mut seq,
@@ -3466,6 +3551,7 @@ impl WgpuCompositor {
                             atom,
                             key,
                             side_map,
+                            static_inherited_alpha,
                             &mut seq,
                             &mut static_ops,
                             &mut maptext,
@@ -3478,7 +3564,7 @@ impl WgpuCompositor {
                     }
                 }
 
-                // Dynamic atom path (animated tracks, active flick/standalone, or SIDE_MAP vertical glide).
+                // Dynamic atom path (animated tracks, loc alpha animation, active flick/standalone, or SIDE_MAP vertical glide).
                 if let Some(p) = &atom.app.particles {
                     has_view_particles = true;
                     collect_particle_anchors(
@@ -3502,13 +3588,15 @@ impl WgpuCompositor {
                         has_view_particles = true;
                     }
                 }
-                let is_anim_dynamic = has_override || app_has_any_tracks(&atom.app);
+                let is_anim_dynamic =
+                    has_override || loc_alpha_dynamic || app_has_any_tracks(&atom.app);
                 let base_seq = seq;
                 seq += 1024;
                 dynamic_atoms.push(DynamicAtomEntry {
                     atom: atom.clone(),
                     abs: None,
                     base_seq,
+                    loc_app: loc_app.cloned(),
                     glide_only: !is_anim_dynamic,
                 });
             }
@@ -3644,6 +3732,7 @@ impl WgpuCompositor {
                                     atom: fake_atom,
                                     abs: Some(abs),
                                     base_seq,
+                                    loc_app: None,
                                     glide_only: false,
                                 });
                             }
@@ -3737,6 +3826,7 @@ impl WgpuCompositor {
                             atom: fake_atom,
                             abs: Some(abs),
                             base_seq,
+                            loc_app: None,
                             glide_only: false,
                         });
                     }
@@ -10781,6 +10871,21 @@ fn hash_dynamic_anim_state_impl(
     for entry in dynamic_atoms {
         anim_mix_u64(&mut h, entry.atom.id);
         anim_mix_u64(&mut h, entry.base_seq);
+        if let Some(loc_app) = entry.loc_app.as_deref() {
+            let anim_ctx = FlattenAnimCtx {
+                world_time,
+                now_sec: now_ms / 1000.0,
+                anim,
+            };
+            let loc_alpha_u8 = (sample_loc_effective_alpha(
+                loc_app,
+                entry.atom.loc.unwrap_or(0),
+                Some(anim_ctx),
+            ) * 255.0)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            anim_mix_u64(&mut h, u64::from(loc_alpha_u8));
+        }
         hash_dynamic_app_tree(
             &mut h,
             &entry.atom.app,
@@ -16436,12 +16541,12 @@ mod tests {
             let mut pa = Vec::new();
             let mut seq = 1u64;
             for atom in atoms {
-                let key = StaticAtomCacheKey::from_atom(atom, false);
+                let key = StaticAtomCacheKey::from_atom(atom, false, 1.0);
                 if cache
                     .try_reuse_atom(key, &mut seq, &mut ops, &mut mt, &mut pa)
                     .is_none()
                 {
-                    cache.flatten_and_cache_atom(atom, key, false, &mut seq, &mut ops, &mut mt, &mut pa);
+                    cache.flatten_and_cache_atom(atom, key, false, 1.0, &mut seq, &mut ops, &mut mt, &mut pa);
                 }
             }
             for scr in screens {
@@ -16943,6 +17048,7 @@ mod tests {
             atom: anim_atom.clone(),
             abs: None,
             base_seq: 1,
+            loc_app: None,
             glide_only: false,
         }];
         let mut icon_to_sheet = HashMap::new();
@@ -17044,6 +17150,7 @@ mod tests {
             },
             abs: None,
             base_seq: 1,
+            loc_app: None,
             glide_only: false,
         }];
         let hs0 = hash_dynamic_anim_state_impl(
@@ -17401,5 +17508,152 @@ mod tests {
             logical,
         );
         assert_eq!(teleport_px, None);
+    }
+
+    #[test]
+    fn client_image_static_cache_and_dynamic_hash_track_loc_alpha_fb300() {
+        // 1. StaticAtomCache key incorporates inherited loc alpha so reusing the exact same
+        //    Arc<App> SecHUD row across mob alpha transitions invalidates and updates op.alpha.
+        let sechud_row = AtomRow {
+            id: 201,
+            x: 5,
+            y: 5,
+            rank: 2,
+            name: Arc::from(""),
+            app: Arc::new(App {
+                i: Some("hud.dmi".into()),
+                s: Some("hudsec".into()),
+                f: Some(2 | 16 | 64), // RESET_COLOR | PIXEL_SCALE | KEEP_APART (no RESET_ALPHA)
+                ..Default::default()
+            }),
+            glide: None,
+            loc: Some(100),
+            anchor_x: Some(0.0),
+            anchor_y: Some(0.0),
+            loc_mouse: Some(1),
+            loc_plane: Some(0),
+        };
+        let mut cache = StaticAtomCache::new();
+        let run_static = |cache: &mut StaticAtomCache, inherited_alpha: f32| -> (f32, u64) {
+            cache.begin_view_rebuild();
+            let mut ops = Vec::new();
+            let mut mt = Vec::new();
+            let mut pa = Vec::new();
+            let mut seq = 1u64;
+            let key = StaticAtomCacheKey::from_atom(&sechud_row, false, inherited_alpha);
+            if cache
+                .try_reuse_atom(key, &mut seq, &mut ops, &mut mt, &mut pa)
+                .is_none()
+            {
+                cache.flatten_and_cache_atom(
+                    &sechud_row,
+                    key,
+                    false,
+                    inherited_alpha,
+                    &mut seq,
+                    &mut ops,
+                    &mut mt,
+                    &mut pa,
+                );
+            }
+            cache.finish_view_rebuild();
+            (ops[0].alpha, cache.atom_hits)
+        };
+
+        let (a_opaque, hits0) = run_static(&mut cache, 1.0);
+        assert!((a_opaque - 1.0).abs() < 1e-6);
+        assert_eq!(hits0, 0);
+
+        let (a_opaque_hit, hits1) = run_static(&mut cache, 1.0);
+        assert!((a_opaque_hit - 1.0).abs() < 1e-6);
+        assert_eq!(hits1, 1);
+
+        let (a_stealth, hits2) = run_static(&mut cache, 20.0 / 255.0);
+        assert!((a_stealth - 20.0 / 255.0).abs() < 1e-6);
+        assert_eq!(hits2, 1, "loc alpha change must miss StaticAtomCache and re-flatten");
+
+        let (a_stealth_hit, hits3) = run_static(&mut cache, 20.0 / 255.0);
+        assert!((a_stealth_hit - 20.0 / 255.0).abs() < 1e-6);
+        assert_eq!(hits3, 2, "steady stealth loc alpha hits StaticAtomCache");
+
+        let (a_restored, hits4) = run_static(&mut cache, 1.0);
+        assert!((a_restored - 1.0).abs() < 1e-6);
+        assert_eq!(hits4, 2, "unstealth must miss StaticAtomCache and restore alpha=1");
+
+        // 2. Dynamic anim hash wakes while loc animates alpha and settles once animation finishes.
+        let loc_app = Arc::new(App {
+            i: Some("human.dmi".into()),
+            s: Some("human".into()),
+            a: Some(20.0),
+            an: Some(vec![crate::protocol::AnimTrack {
+                s: 100.0,
+                l: Some(1),
+                st: vec![crate::protocol::AnimStep {
+                    t: 15.0,
+                    e: 0,
+                    f: None,
+                    v: vec![json!(["a", 255.0, 20.0])],
+                }],
+                parallel: None,
+                mode: None,
+            }]),
+            ..Default::default()
+        });
+        assert!(app_has_root_alpha_tracks(&loc_app));
+        let dyn_entries = vec![DynamicAtomEntry {
+            atom: sechud_row.clone(),
+            abs: None,
+            base_seq: 1,
+            loc_app: Some(Arc::clone(&loc_app)),
+            glide_only: false,
+        }];
+        let anim = AnimationState::new();
+        let base_pms = HashMap::new();
+        let mut icon_to_sheet = HashMap::new();
+        icon_to_sheet.insert("hud.dmi".to_string(), 0usize);
+        let resolved_sheets = vec![ResolvedSheet {
+            serial: 1,
+            width: 32,
+            height: 32,
+            meta: crate::scene::dmi::DmiMetadata::default(),
+            region: AtlasRegion {
+                layer: 0,
+                x: 0,
+                y: 0,
+                u0: 0.0,
+                v0: 0.0,
+                u1: 1.0,
+                v1: 1.0,
+                width: 32,
+                height: 32,
+            },
+            region_gen: 1,
+            sliced: false,
+            has_movement_states: false,
+        }];
+        let cam = CameraFollow::new(false);
+        let hash_at = |wt: f64| {
+            hash_dynamic_anim_state_impl(
+                &anim,
+                &[],
+                &base_pms,
+                &dyn_entries,
+                &icon_to_sheet,
+                &resolved_sheets,
+                None,
+                &cam,
+                wt * 100.0,
+                wt,
+                wt,
+            )
+        };
+        let h_start = hash_at(100.0);
+        let h_mid = hash_at(107.5);
+        let h_end = hash_at(115.0);
+        let h_after = hash_at(120.0);
+        assert!(h_start.is_some());
+        assert_ne!(h_start, h_mid, "hash must wake while loc fades alpha");
+        assert_ne!(h_mid, h_end, "hash must advance through end of fade");
+        assert_eq!(h_end, h_after, "hash must settle for stationary frame skip after fade");
     }
 }

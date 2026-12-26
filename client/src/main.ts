@@ -62,7 +62,7 @@ import {
   loadFonts, maptextDomPosition, maptextRasterPosition, maptextRevision, maptextSurfaceNodes, MaptextLayer,
   type MaptextItem,
 } from './maptext.js';
-import { appearanceEnd, sample, sampleFilter } from './animate.js';
+import { appAlphaAnimationEnd, appEffectiveAlpha, appearanceEnd, sample, sampleFilter } from './animate.js';
 import { bindAnimation, sameFilters, sameValue, type AnimationBinding } from './scene-animation.js';
 import { DevTools } from './devtools.js';
 import {
@@ -494,7 +494,7 @@ class Game extends InGameShellController {
   private nextStaticGroupId = 0;
   private leafColors = new WeakMap<Color[], { matrix?: Matrix; needsRaw: boolean; finite: boolean }>();
   private staticRows = new WeakMap<Atom, {
-    revision: number; sequence: number; count: number; ops: DrawOp[]; noMouseOps?: DrawOp[]; hits: DrawOp[]; texts: MaptextOp[]; relocatable: boolean; sideMap: boolean;
+    revision: number; sequence: number; count: number; ops: DrawOp[]; noMouseOps?: DrawOp[]; hits: DrawOp[]; texts: MaptextOp[]; relocatable: boolean; sideMap: boolean; inheritedAlpha: number;
   }>();
   private screenRows = new WeakMap<ViewMsg['screen'][number], {
     rx: number; ry: number; pipeline: ViewMsg['pipeline']; positions: [number, number][]; rows: Atom[]; grid: [number, number] | null;
@@ -2529,17 +2529,35 @@ class Game extends InGameShellController {
     };
     const sideMap = this.isSideMap(m);
     this.glideSideRows.clear();
+    // Map visible world atoms with custom static/animated alpha so non-override
+    // client.images without RESET_ALPHA inherit their loc's live alpha (BYOND).
+    let locApps: Map<number, App> | undefined;
+    for (let i = 0; i < atoms.length; i++) {
+      const row = atoms[i];
+      if (row[7] !== undefined) continue;
+      const app = row[5];
+      if (app.a !== undefined || app.an !== undefined) {
+        (locApps ??= new Map()).set(row[0], app);
+      } else if (locApps?.has(row[0])) {
+        locApps.delete(row[0]);
+      }
+    }
+    const locAppFor = (row: Atom, pos?: [number, number]): App | undefined =>
+      !pos && row[7] !== undefined && ((row[5].f ?? 0) & 4) === 0 ? locApps?.get(row[7]) : undefined;
     const add: typeof flatten = (row, target, order, pos, hits, particleSurface) => {
-      const end = appearanceEnd(row[5]);
+      const locApp = locAppFor(row, pos);
+      const inheritedAlpha = locApp ? appEffectiveAlpha(locApp, flattenState.animTime) : 1;
+      const locAlphaEnd = locApp ? appAlphaAnimationEnd(locApp) : -Infinity;
+      const end = Math.max(appearanceEnd(row[5]), locAlphaEnd);
       const start = target.length, hit = hits?.length ?? 0, text = maptexts.length, sequence = order.n;
       const glideY = sideMap && !pos ? glideAt(this.glides.get(row[0]), now)[1] : 0;
       const glideRowDelta = glideY ? sideMapGlideRowDelta(glideY) : 0;
       if (glideRowDelta !== 0) this.glideSideRows.set(row[0], glideRowDelta);
-      flatten(row, target, order, pos, hits, particleSurface, sideMap, glideY);
+      flatten(row, target, order, pos, hits, particleSurface, sideMap, glideY, inheritedAlpha);
       if (end === -Infinity || end <= (this.lastAnimationSample ?? -Infinity)) return;
       this.animEnd = Math.max(this.animEnd, end);
       const binding = bindAnimation(row, end, this.lastAnimationSample, sequence, pos,
-        target.slice(start), hits?.slice(hit), maptexts.slice(text), sideMap);
+        target.slice(start), hits?.slice(hit), maptexts.slice(text), sideMap, locApp);
       if (binding && target !== ops) {
         const secondaryPlanes = new Set<number>();
         this.bindings.push({ end, update: wt => binding.update(wt, secondaryPlanes) });
@@ -2552,11 +2570,14 @@ class Game extends InGameShellController {
     const addStatic = (row: Atom, pos?: [number, number], hits?: DrawOp[], noMouse = false) => {
       const sequence = seq.n;
       const glideY = sideMap && !pos ? glideAt(this.glides.get(row[0]), now)[1] : 0;
-      const eligible = !this.flicks.has(row[0]) && Math.round(glideY) === 0;
+      const locApp = locAppFor(row, pos);
+      const inheritedAlpha = locApp ? appEffectiveAlpha(locApp, flattenState.animTime) : 1;
+      const locAlphaAnimated = !!locApp && appAlphaAnimationEnd(locApp) > (this.lastAnimationSample ?? -Infinity);
+      const eligible = !this.flicks.has(row[0]) && Math.round(glideY) === 0 && !locAlphaAnimated;
       const cached = eligible ? this.staticRows.get(row) : undefined;
       // An unrelated decode or upload retry does not change this tree's playback.
       if (cached && cached.revision !== revision && this.spriteRevision(cached.ops) <= cached.revision) cached.revision = revision;
-      if (cached && cached.sideMap === sideMap && cached.revision === revision && (cached.sequence === sequence || cached.relocatable)) {
+      if (cached && cached.sideMap === sideMap && cached.inheritedAlpha === inheritedAlpha && cached.revision === revision && (cached.sequence === sequence || cached.relocatable)) {
         const offset = sequence - cached.sequence;
         let list = cached.ops;
         if (noMouse) {
@@ -2607,7 +2628,7 @@ class Game extends InGameShellController {
         }
         this.staticRows.set(row, { revision, sequence, count: seq.n - sequence, ops: entries,
           hits: hitEntries, texts: maptexts.slice(text),
-          relocatable: canRelocate, sideMap });
+          relocatable: canRelocate, sideMap, inheritedAlpha });
       }
     };
     const edgeGuard = m.edgeGuard?.length ? new Set(m.edgeGuard) : undefined;

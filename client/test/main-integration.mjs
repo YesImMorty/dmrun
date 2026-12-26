@@ -5568,6 +5568,125 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.equal(game.gpuFallback?.code, 'unsupported_filter');
   });
 
+  await t.test('client.images without RESET_ALPHA inherits loc static and animated alpha in lockstep (FB-300)', st => {
+    const prevView = game.view;
+    const prevClock = game.clock;
+    const prevNow = performance.now;
+    let fakeNow = 1000;
+    st.mock.method(performance, 'now', () => fakeNow);
+    const floorPath = 'fb300-floor.dmi';
+    const humanPath = 'fb300-human.dmi';
+    const hudPath = 'fb300-hud.dmi';
+    const cloakPath = 'fb300-cloak.dmi';
+    for (const [p, states] of [
+      [floorPath, { floor: { o: 0, f: 1, d: 1 } }],
+      [humanPath, { human: { o: 0, f: 1, d: 1 } }],
+      [hudPath, { hudsec: { o: 0, f: 1, d: 1 }, hudreset: { o: 0, f: 1, d: 1 } }],
+      [cloakPath, { curse: { o: 0, f: 1, d: 1 } }],
+    ]) {
+      icons.set(p, { img: {}, meta: { w: 32, h: 32, cols: 1, states } });
+    }
+    st.mock.property(game, 'gpuMode', 'webgl');
+    st.mock.property(game, 'webgpuStartup', undefined);
+    st.mock.property(game, 'camera', new CameraFollow());
+    st.mock.property(game, 'glides', new Map());
+    st.mock.property(game, 'departingAtoms', []);
+    const gpu = {
+      kind: 'webgl', canvas: new Element(document, 'canvas'),
+      create: (width, height) => ({ width, height }), dispose() {}, destroy() {},
+      sprites() {}, clear() {}, unpremultiply() {}, blend() {}, color() {}, present() {},
+    };
+    game.attachGpu(gpu);
+    st.mock.method(game.gpuTextures, 'frame', () => ({ image: { width: 32, height: 32 }, uv: [0, 0, 1, 1] }));
+    st.after(() => {
+      for (const p of [floorPath, humanPath, hudPath, cloakPath]) icons.delete(p);
+      game.disposeGpu();
+      game.view = prevView;
+      game.clock = prevClock;
+      performance.now = prevNow;
+    });
+
+    // 1. Direct flatten() check: inherits inheritedAlpha unless RESET_ALPHA (4) is set.
+    {
+      const opsInherit = [];
+      flatten([900, 5, 5, 2, '', { i: hudPath, s: 'hudsec', f: 2 | 16 | 64, mt: 'SEC' }, 0, 100, 0, 0, 1],
+        opsInherit, { n: 0 }, undefined, undefined, false, false, 0, 20 / 255);
+      assert.equal(opsInherit.length, 1);
+      assert.ok(Math.abs(opsInherit[0].alpha - 20 / 255) < 1e-6);
+
+      const opsMul = [];
+      flatten([901, 5, 5, 2, '', { i: hudPath, s: 'hudsec', a: 128, f: 2 | 16 | 64 }, 0, 100, 0, 0, 1],
+        opsMul, { n: 0 }, undefined, undefined, false, false, 0, 50 / 255);
+      assert.ok(Math.abs(opsMul[0].alpha - (50 / 255) * (128 / 255)) < 1e-6);
+
+      const opsReset = [];
+      flatten([902, 5, 5, 2, '', { i: hudPath, s: 'hudsec', f: 2 | 4 | 16 | 64 }, 0, 100, 0, 0, 1],
+        opsReset, { n: 0 }, undefined, undefined, false, false, 0, 20 / 255);
+      assert.equal(opsReset[0].alpha, 1);
+    }
+
+    // 2. Live MODsuit stealth fade: animate(mob, alpha = 20, time = 15) fades SecHUD (no RESET_ALPHA)
+    //    in sync during the 1.5s animation, holds 20/255 after finishing & after static view reuse,
+    //    goes to 0 on alpha=0, and restores to 1 on unstealth; RESET_ALPHA & override stay opaque.
+    const floor = [1, 5, 5, 0, 'floor', { i: floorPath, s: 'floor' }];
+    const mobAnim = [100, 5, 5, 2, 'Agent', {
+      i: humanPath,
+      s: 'human',
+      a: 20,
+      an: [{ s: 100, l: 1, st: [{ t: 15, e: 0, v: [['a', 255, 20]] }] }],
+    }];
+    const secHud = [201, 5, 5, 2, '', { i: hudPath, s: 'hudsec', f: 2 | 16 | 64 }, 0, 100, 0, 0, 1];
+    const resetHud = [202, 5, 5, 2, '', { i: hudPath, s: 'hudreset', f: 2 | 4 | 16 | 64 }, 0, 100, 0, 0, 1];
+    // Override image on hidden mob 300 (mob 300 absent from atoms) must stay opaque.
+    const overrideImg = [203, 5, 5, 2, '', { i: cloakPath, s: 'curse' }, 0, 300, 0, 0, 1];
+
+    ws.receive({ t: 'clock', wt: 100, tl: 0.5 });
+    const baseView = { t: 'view', cx: 5, cy: 5, rx: 2, ry: 2, wt: 100, tl: 0.5, pipeline: true, atoms: [floor, mobAnim, secHud, resetHud, overrideImg], screen: [] };
+    ws.receive(baseView);
+    game.layout(game.view, fakeNow);
+
+    const findState = s => game.ops.find(op => op.state === s);
+    // t = 100 (start of fade): both mob and SecHUD start at alpha = 1.0.
+    assert.ok(Math.abs(findState('human').alpha - 1) < 1e-6);
+    assert.ok(Math.abs(findState('hudsec').alpha - 1) < 1e-6);
+    assert.equal(findState('hudreset').alpha, 1);
+    assert.equal(findState('curse').alpha, 1);
+
+    // t = 107.5 (+750ms, halfway through 15ds fade): SecHUD tracks mob alpha (~137.5/255).
+    fakeNow = 1750;
+    game.draw(fakeNow);
+    const midExpected = (255 + 20) / 2 / 255;
+    assert.ok(Math.abs(findState('human').alpha - midExpected) < 0.01);
+    assert.ok(Math.abs(findState('hudsec').alpha - midExpected) < 0.01);
+    assert.equal(findState('hudreset').alpha, 1);
+    assert.equal(findState('curse').alpha, 1);
+
+    // t = 116 (+1600ms, just after animation ends, BEFORE any new view packet): settles at 20/255.
+    fakeNow = 2600;
+    game.draw(fakeNow);
+    assert.ok(Math.abs(findState('human').alpha - 20 / 255) < 1e-6);
+    assert.ok(Math.abs(findState('hudsec').alpha - 20 / 255) < 1e-6);
+    assert.equal(findState('hudreset').alpha, 1);
+
+    // Static follow-up view where server prunes mob.an and reuses the EXACT same secHud row reference!
+    const mobSettled = [100, 5, 5, 2, 'Agent', { i: humanPath, s: 'human', a: 20 }];
+    game.layout({ ...baseView, wt: 120, atoms: [floor, mobSettled, secHud, resetHud, overrideImg] }, fakeNow);
+    assert.ok(Math.abs(findState('hudsec').alpha - 20 / 255) < 1e-6);
+    assert.equal(findState('hudreset').alpha, 1);
+
+    // Static alpha = 0 (complete invisibility): SecHUD drops to 0 even with same secHud row object!
+    const mobZero = [100, 5, 5, 2, 'Agent', { i: humanPath, s: 'human', a: 0 }];
+    game.layout({ ...baseView, wt: 125, atoms: [floor, mobZero, secHud, resetHud, overrideImg] }, fakeNow);
+    assert.equal(findState('hudsec').alpha, 0);
+    assert.equal(findState('hudreset').alpha, 1);
+
+    // Unstealth back to opaque (a omitted = 255): staticRows cache invalidates and restores alpha = 1!
+    const mobVisible = [100, 5, 5, 2, 'Agent', { i: humanPath, s: 'human' }];
+    game.layout({ ...baseView, wt: 130, atoms: [floor, mobVisible, secHud, resetHud, overrideImg] }, fakeNow);
+    assert.equal(findState('hudsec').alpha, 1);
+    assert.equal(findState('hudreset').alpha, 1);
+  });
+
   await t.test('RTT uses the matching echo and disconnect releases input and cursor', st => {
     const rtt = st.mock.method(game.devtools, 'setNetworkRtt');
     const cursor = st.mock.method(game.mapCursor, 'set');

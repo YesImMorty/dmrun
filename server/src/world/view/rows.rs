@@ -24,13 +24,26 @@ pub(super) struct Budget {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Placement {
     World { x: i32, y: i32, z: i32, rank: u8, glide: Option<u32> },
-    Image { x: i32, y: i32, z: i32, rank: u8, glide: u32, loc: ObjId, anchor: [f32; 2], mouse: u8, loc_plane: u32 },
+    Image {
+        x: i32,
+        y: i32,
+        z: i32,
+        rank: u8,
+        glide: u32,
+        loc: ObjId,
+        anchor: [f32; 2],
+        mouse: u8,
+        loc_plane: u32,
+        loc_alpha: u32,
+        force_reset_alpha: bool,
+    },
     Screen,
     ScreenImage {
         host: ObjId,
         anchor_x: i32,
         anchor_y: i32,
         loc_plane: u32,
+        loc_alpha: u32,
         non_override: bool,
     },
 }
@@ -1338,10 +1351,17 @@ impl Builder {
         let same_app_overrides = |w: &Witness| -> bool {
             match (w.placement, placement) {
                 (
-                    Placement::ScreenImage { loc_plane: old_p, non_override: old_no, .. },
-                    Placement::ScreenImage { loc_plane: new_p, non_override: new_no, .. },
-                ) => old_p == new_p && old_no == new_no,
-                (Placement::ScreenImage { .. }, _) | (_, Placement::ScreenImage { .. }) => false,
+                    Placement::Image { loc_alpha: old_a, force_reset_alpha: old_r, .. },
+                    Placement::Image { loc_alpha: new_a, force_reset_alpha: new_r, .. },
+                ) => old_a == new_a && old_r == new_r,
+                (
+                    Placement::ScreenImage { loc_plane: old_p, loc_alpha: old_a, non_override: old_no, .. },
+                    Placement::ScreenImage { loc_plane: new_p, loc_alpha: new_a, non_override: new_no, .. },
+                ) => old_p == new_p && old_a == new_a && old_no == new_no,
+                (Placement::Image { .. }, _)
+                | (_, Placement::Image { .. })
+                | (Placement::ScreenImage { .. }, _)
+                | (_, Placement::ScreenImage { .. }) => false,
                 _ => true,
             }
         };
@@ -1479,13 +1499,31 @@ impl Builder {
             });
             let drew = match (placement, hidden_vis) {
                 (_, Some(excluded)) => vm.write_view_appearance_excluding(buf, id, excluded),
-                (Placement::ScreenImage { loc_plane, non_override, .. }, None) => {
-                    vm.write_view_appearance_screen_image(
+                (Placement::Image { loc_alpha, force_reset_alpha, .. }, None)
+                    if loc_alpha != 255.0_f32.to_bits() || force_reset_alpha =>
+                {
+                    let alpha = f32::from_bits(loc_alpha);
+                    vm.write_view_appearance_image(
                         buf,
                         id,
-                        crate::appearance::ScreenImageOverrides {
+                        crate::appearance::ImageAppearanceOverrides {
+                            resolved_plane: None,
+                            force_mouse_opacity: None,
+                            inherited_alpha: (alpha < 255.0).then_some(alpha),
+                            force_reset_alpha,
+                        },
+                    )
+                }
+                (Placement::ScreenImage { loc_plane, loc_alpha, non_override, .. }, None) => {
+                    let alpha = f32::from_bits(loc_alpha);
+                    vm.write_view_appearance_image(
+                        buf,
+                        id,
+                        crate::appearance::ImageAppearanceOverrides {
                             resolved_plane: Some(f32::from_bits(loc_plane)),
                             force_mouse_opacity: non_override.then_some(0),
+                            inherited_alpha: (non_override && alpha < 255.0).then_some(alpha),
+                            force_reset_alpha: false,
                         },
                     )
                 }
