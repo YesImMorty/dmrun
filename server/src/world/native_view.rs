@@ -838,7 +838,8 @@ fn encode_appearance(name: &str, slot: Option<u32>, flags: u8, app: &NativeAppea
         push_u16(&mut b, ids.len() as u16);
         for &id in ids { push_u32(&mut b, id); }
     }
-    b.extend(app.layer.to_le_bytes());
+    // DreamDaemon has already sorted by the exact layer, all floating ones go out as FLOAT_LAYER.
+    b.extend(if app.layer < 0.0 { -1f32 } else { app.layer }.to_le_bytes());
     push_str(&mut b, &app.screen_loc);
     let offsets = pixel_offsets(app);
     let mut ext = if offsets != [0; 4] { 8u32 } else { 0 };
@@ -966,6 +967,9 @@ impl LayerEncoder<'_> {
         self.unsupported |= app.unsupported;
         let mut layers = [Vec::new(), Vec::new()];
         for (ids, children) in layers.iter_mut().zip([&app.overlays, &app.underlays]) {
+            // DreamSeeker draws them in the order sent, whatever their layers are.
+            let mut children: Vec<_> = children.iter().collect();
+            children.sort_by(|a, b| a.layer.total_cmp(&b.layer));
             for child in children {
                 if ids.len() == usize::from(u16::MAX) {
                     self.unsupported |= TRUNCATED_LAYERS;
