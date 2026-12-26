@@ -15,6 +15,10 @@ pub const ANIMATE: u16 = 240;
 pub const LOAD_RESOURCE: u16 = 255;
 pub const NULL_SLOT: u32 = 0x0000_ffff;
 
+/// DreamDaemon folds a higher channel into this range and sends the real number after SOUND_CHANNEL.
+const MIXER_CHANNELS: u16 = 127;
+const SOUND_CHANNEL: u8 = 0x10;
+
 fn push_str(out: &mut Vec<u8>, s: &str) {
     out.extend(s.bytes().filter(|&b| b != 0));
     out.push(0);
@@ -66,6 +70,7 @@ pub struct SoundPacket {
     pub volume: f32,
     pub pan: f32,
     pub frequency: f32,
+    pub priority: u8,
     pub status: u8,
     pub environment: i8,
     pub x: f32,
@@ -85,6 +90,7 @@ impl Default for SoundPacket {
             volume: 100.0,
             pan: 0.0,
             frequency: 0.0,
+            priority: 0,
             status: 0,
             environment: -1,
             x: 0.0,
@@ -132,37 +138,35 @@ pub fn encode_sound(pkt: &SoundPacket) -> Vec<u8> {
     out.extend_from_slice(&pkt.slot.to_le_bytes());
     out.push(u8::from(pkt.repeat));
     out.push(u8::from(pkt.wait));
-    out.push((pkt.channel & 0xff) as u8);
+    let far_channel = pkt.channel > MIXER_CHANNELS;
+    out.push(if far_channel { (pkt.channel - 1) % MIXER_CHANNELS + 1 } else { pkt.channel } as u8);
     out.push(volume_to_u8(pkt.volume));
-    out.push((pkt.channel >> 8) as u8);
+    out.push(0);
 
-    let has_pos = pkt.x != 0.0 || pkt.y != 0.0 || pkt.z != 0.0 || pkt.falloff != 1.0;
-    let has_offset = pkt.offset != 0.0;
-    let has_ext = has_pos
-        || has_offset
-        || pkt.pan != 0.0
+    let playback = pkt.pan != 0.0
         || pkt.frequency != 0.0
+        || pkt.priority != 0
         || pkt.status != 0
         || pkt.environment != -1;
-    if has_ext {
-        let flags = 0x01u8 | if has_pos { 0x02 } else { 0 } | if has_offset { 0x40 } else { 0 };
-        out.push(flags);
+    let has_pos = pkt.x != 0.0 || pkt.y != 0.0 || pkt.z != 0.0;
+    let has_offset = pkt.offset != 0.0;
+    let flags = u8::from(playback)
+        | u8::from(has_pos) << 1
+        | if far_channel { SOUND_CHANNEL } else { 0 }
+        | if has_offset { 0x40 } else { 0 };
+    if flags == 0 { return out; }
+    out.push(flags);
+    if playback {
         out.push(pan_to_u8(pkt.pan));
         out.push(0);
         out.extend_from_slice(&pkt.frequency.to_le_bytes());
-        out.push(0);
-        out.push(pkt.status);
-        out.push(pkt.environment as u8);
-        if has_pos {
-            out.extend_from_slice(&pkt.x.to_le_bytes());
-            out.extend_from_slice(&pkt.y.to_le_bytes());
-            out.extend_from_slice(&pkt.z.to_le_bytes());
-            out.extend_from_slice(&pkt.falloff.to_le_bytes());
-        }
-        if has_offset {
-            out.extend_from_slice(&pkt.offset.to_le_bytes());
-        }
+        out.extend([pkt.priority, pkt.status, pkt.environment as u8]);
     }
+    if has_pos {
+        for v in [pkt.x, pkt.y, pkt.z, pkt.falloff] { out.extend_from_slice(&v.to_le_bytes()); }
+    }
+    if far_channel { out.extend_from_slice(&pkt.channel.to_le_bytes()); }
+    if has_offset { out.extend_from_slice(&pkt.offset.to_le_bytes()); }
     out
 }
 
@@ -170,39 +174,30 @@ pub fn decode_sound(mut body: &[u8]) -> Option<SoundPacket> {
     let slot = read_u32(&mut body)?;
     let repeat = read_u8(&mut body)? != 0;
     let wait = read_u8(&mut body)? != 0;
-    let ch_lo = read_u8(&mut body)?;
+    let channel = u16::from(read_u8(&mut body)?);
     let volume = u8_to_volume(read_u8(&mut body)?);
-    let ch_hi = read_u8(&mut body)?;
-    let mut pkt = SoundPacket {
-        slot,
-        repeat,
-        wait,
-        channel: u16::from(ch_lo) | (u16::from(ch_hi) << 8),
-        volume,
-        ..SoundPacket::default()
-    };
+    read_u8(&mut body)?;
+    let mut pkt = SoundPacket { slot, repeat, wait, channel, volume, ..SoundPacket::default() };
     if !body.is_empty() {
         let flags = read_u8(&mut body)?;
-        pkt.pan = u8_to_pan(read_u8(&mut body)?);
-        let _pad1 = read_u8(&mut body)?;
-        pkt.frequency = read_f32(&mut body)?;
-        let _pad2 = read_u8(&mut body)?;
-        pkt.status = read_u8(&mut body)?;
-        pkt.environment = read_u8(&mut body)? as i8;
+        if flags & 0x01 != 0 {
+            pkt.pan = u8_to_pan(read_u8(&mut body)?);
+            read_u8(&mut body)?;
+            pkt.frequency = read_f32(&mut body)?;
+            pkt.priority = read_u8(&mut body)?;
+            pkt.status = read_u8(&mut body)?;
+            pkt.environment = read_u8(&mut body)? as i8;
+        }
         if flags & 0x02 != 0 {
             pkt.x = read_f32(&mut body)?;
             pkt.y = read_f32(&mut body)?;
             pkt.z = read_f32(&mut body)?;
             pkt.falloff = read_f32(&mut body)?;
         }
-        if flags & 0x40 != 0 {
-            pkt.offset = read_f32(&mut body)?;
-        }
+        if flags & SOUND_CHANNEL != 0 { pkt.channel = read_u16(&mut body)?; }
+        if flags & 0x40 != 0 { pkt.offset = read_f32(&mut body)?; }
     }
-    if !body.is_empty() {
-        return None;
-    }
-    Some(pkt)
+    body.is_empty().then_some(pkt)
 }
 
 pub fn sound_to_json(pkt: &SoundPacket, file: Option<String>) -> Value {
@@ -847,6 +842,7 @@ mod tests {
             volume: 50.0,
             pan: 30.0,
             frequency: 1.5,
+            priority: 0,
             status: 0,
             environment: 1,
             x: 2.0,
@@ -899,6 +895,34 @@ mod tests {
         let j38 = sound_to_json(&decode_sound(&w38).unwrap(), Some("beep.wav".into()));
         assert_eq!(j38["channel"], 7);
         assert_eq!(j38["status"], 4);
+    }
+
+    // DreamDaemon 516.1689. A fold to 1..=127 keeps the last byte in the client's mixer range.
+    #[test]
+    fn sounds_on_high_channels_carry_the_real_number_after_the_other_fields() {
+        let on = |channel| SoundPacket { slot: 0, channel, ..SoundPacket::default() };
+        let near = |channel| SoundPacket { volume: 60.0, ..on(channel) };
+        for (packet, stock) in [
+            (on(127), "0000000000007fff00"),
+            (on(128), "00000000000001ff00108000"),
+            (on(254), "0000000000007fff0010fe00"),
+            (on(255), "00000000000001ff0010ff00"),
+            (on(300), "0000000000002eff00102c01"),
+            (on(1017), "00000000000001ff0010f903"),
+            (on(1024), "00000000000008ff00100004"),
+            (SoundPacket { slot: NULL_SLOT, ..on(1017) }, "ffff0000000001ff0010f903"),
+            (SoundPacket { frequency: 32000.0, ..near(1017) }, "0000000000000199001180000000fa460000fff903"),
+            (SoundPacket { x: 1.0, ..near(1017) }, "000000000000019900120000803f00000000000000000000803ff903"),
+            (SoundPacket { priority: 200, ..near(5) }, "00000000000005990001800000000000c800ff"),
+            (SoundPacket { offset: 2.5, ..near(1017) }, "00000000000001990050f90300002040"),
+            (SoundPacket { x: 3.0, y: 1.0, z: -2.0, falloff: 4.0, environment: 2, frequency: 0.9, ..near(1017) },
+             "0000000000000199001380006666663f000002000040400000803f000000c000008040f903"),
+        ] {
+            assert_eq!(encode_sound(&packet), hex(stock), "{packet:?}");
+            assert_eq!(decode_sound(&hex(stock)).unwrap(), packet);
+        }
+        // Falloff means nothing without a position.
+        assert_eq!(encode_sound(&SoundPacket { falloff: 4.0, ..near(5) }), hex("000000000000059900"));
     }
 
     #[test]

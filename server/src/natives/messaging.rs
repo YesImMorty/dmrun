@@ -275,6 +275,7 @@ impl Vm {
                     .any(|c| self.clients.get(c).is_some_and(|cl| cl.native.is_some()));
                 if any_native {
                     let env_sym = self.intern("environment");
+                    let priority_sym = self.intern("priority");
                     let o = self.obj(*id).unwrap();
                     let num = |ks: Sym, default: f32| {
                         o.vars.get_sym(ks).and_then(|v| v.as_num()).unwrap_or(default)
@@ -289,6 +290,7 @@ impl Vm {
                         volume: num(sym::VOLUME, 100.0),
                         pan: num(sym::PAN, 0.0),
                         frequency: num(sym::FREQUENCY, 0.0),
+                        priority: num(priority_sym, 0.0) as u8,
                         status,
                         environment: env.clamp(-128.0, 127.0) as i8,
                         x: num(sym::X, 0.0),
