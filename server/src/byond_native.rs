@@ -463,6 +463,15 @@ fn parse_mouse_params(tail: &str, msg: &mut serde_json::Value) -> Option<()> {
     Some(())
 }
 
+fn unread_click(kind: u16, data: &[u8]) -> bool {
+    kind == crate::byond_client::CLIENT_CMD && matches!(data, [3..=8, 0, ..])
+}
+
+pub(crate) fn click_stats() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::settings::env_var_os("DMRUN_NATIVE_CLICK_STATS").is_some())
+}
+
 /// Map/control mouse events sent by DreamSeeker 516 (`C>S type 2`, `sub` in
 /// `3..=8`). Supports arbitrary map controls (such as secondary `secmap` panes),
 /// nullable targets, hover (`sub=8`), drag/drop (`sub=7` `0x0093`/`0x0092`),
@@ -999,6 +1008,10 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
                             }
                         }
                         if !link_only && input_events.send(NetEvent::Input { conn, text: msg.to_string() }).is_err() { break; }
+                    } else if unread_click(packet.kind, &packet.data) {
+                        if click_stats() {
+                            eprintln!("[native-click] UNREAD {}", packet.data.iter().take(600).map(|b| format!("{b:02x}")).collect::<String>());
+                        }
                     } else if let Some((kind, body)) = unanswered(packet.kind) {
                         if reply_tx.send(crate::net::WsPayload::Native(kind, body)).is_err() { break; }
                     }

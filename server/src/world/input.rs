@@ -67,6 +67,27 @@ impl Vm {
         self.resolve_native_ref(client, mob, spec)
     }
 
+    pub(super) fn describe_native_click(&self, client: ObjId, mob: ObjId, msg: &serde_json::Value, refused: Option<&str>) -> String {
+        let spec = &msg[refused.unwrap_or("target")];
+        let id = match spec["kind"].as_str() {
+            Some("ref") => spec["id"].as_u64().and_then(|n| u32::try_from(n).ok())
+                .and_then(|wire| self.clients.get(&client)?.native.as_ref()?.wire_object(wire)),
+            Some("turf") => self.coords(mob).and_then(|(_, _, z)| {
+                self.grid.get(&(spec["x"].as_i64()? as i32, spec["y"].as_i64()? as i32, z)).copied()
+            }),
+            _ => None,
+        };
+        let what = match id.and_then(|id| Some((id, self.obj(id)?))) {
+            Some((id, o)) => format!(
+                "{} own={} screen={} view={} visible={}", self.type_path(o.ty), id == mob, self.client_screen_contains(client, id),
+                self.clients.get(&client).is_some_and(|c| c.view_contains(id)), self.visible_to(mob, id),
+            ),
+            None => "nothing by that number".into(),
+        };
+        let verdict = refused.map_or("passed on".into(), |part| format!("REFUSED for its {part}"));
+        format!("{} {verdict}: {spec} is {what}", msg["t"].as_str().unwrap_or(""))
+    }
+
     fn resolve_native_params(msg: &serde_json::Value) -> String {
         if let Some(raw) = msg["raw_params"].as_str() {
             raw.chars().take(512).collect()
@@ -804,8 +825,13 @@ impl Vm {
             }
             Some(kind @ ("native_click" | "native_dblclick" | "native_mouse_down" | "native_mouse_up")) => {
                 if self.clients.get(&client).is_none_or(|c| c.native.is_none()) { return; }
-                let Some((obj_opt, object, _)) = self.resolve_native_ref(client, mob, &msg["target"]) else { return };
-                let Some((_, location, _)) = self.resolve_native_mouse_loc(client, mob, obj_opt, &msg["loc"]) else { return };
+                let target = self.resolve_native_ref(client, mob, &msg["target"]);
+                let location = target.as_ref().and_then(|(id, ..)| self.resolve_native_mouse_loc(client, mob, *id, &msg["loc"]));
+                if crate::byond_native::click_stats() {
+                    let refused = if target.is_none() { Some("target") } else if location.is_none() { Some("loc") } else { None };
+                    eprintln!("[native-click] {}", self.describe_native_click(client, mob, &msg, refused));
+                }
+                let (Some((obj_opt, object, _)), Some((_, location, _))) = (target, location) else { return };
                 let Some(control) = msg["control"].as_str() else { return };
                 let params = Self::resolve_native_params(&msg);
                 let proc_name = match kind {

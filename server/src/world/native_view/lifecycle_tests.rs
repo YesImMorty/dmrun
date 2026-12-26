@@ -2030,6 +2030,39 @@ fn native_click(vm: &mut Vm, client: ObjId, target: ObjId, (x, y): (i32, i32)) -
 }
 
 #[test]
+fn a_screen_button_takes_the_click_dreamseeker_sends_for_it() {
+    let (_root, mut vm) = open_room("");
+    let (client, rx) = connect(&mut vm, "owner");
+    let mob = vm.client_mob(client).unwrap();
+    let button = create(&mut vm, "/obj/token");
+    vm.set_var(&Value::Ref(button), "screen_loc", Value::str("1,1")).unwrap();
+    vm.set_var(&Value::Ref(client), "screen", Value::list(vec![Value::Ref(button)])).unwrap();
+    view(&mut vm, client, &rx);
+    let number = wire(&vm, client, button);
+    // Recorded from the 516.1689 client engine: a click on a screen object has no location.
+    let click = |number: u32| [
+        &[3, 0, 255, 255, 1][..], &number.to_le_bytes(), &[3, 0, 0, 255, 255, 0, 0, 2],
+        b"mapwindow.map\0\x02icon-x=5;icon-y=14;left=1;screen-loc=7:29,1:20\0",
+    ].concat();
+    let press = |vm: &mut Vm, number| {
+        let msg = crate::byond_native::client_input(2, &click(number)).unwrap();
+        vm.handle_input(client, &msg.to_string());
+        (vm.get_var(&Value::Ref(client), "clicks").unwrap().as_num().unwrap(), msg)
+    };
+    let (clicks, msg) = press(&mut vm, number);
+    assert_eq!(clicks, 1.);
+    assert_eq!(vm.describe_native_click(client, mob, &msg, None), format!(
+        r#"native_click passed on: {{"kind":"ref","id":{number}}} is /obj/token own=false screen=true view=true visible=true"#
+    ));
+    vm.set_var(&Value::Ref(client), "screen", Value::Null).unwrap();
+    view(&mut vm, client, &rx);
+    let (clicks, msg) = press(&mut vm, number);
+    assert_eq!(clicks, 1.);
+    let line = vm.describe_native_click(client, mob, &msg, Some("target"));
+    assert!(line.starts_with("native_click REFUSED for its target"), "{line}");
+}
+
+#[test]
 fn client_settings_report_the_mouse_hooks_and_command_the_world_defines() {
     // DD 516.1689 records for ddcap rooms v1, v2, v4, x1, x3 and an empty-bodied client pair.
     for (hooks, head) in [
