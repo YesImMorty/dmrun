@@ -21,6 +21,7 @@ use crate::net::{ByondVersion, NetEvent, WsOut, CLOSE};
 pub(crate) mod browser_resource;
 
 const MAX_FRAME: usize = 16 << 20;
+const MAX_QUESTION_TEXT: usize = 4096;
 const HANDSHAKE: u16 = 0x0001;
 const AUTH: u16 = 0x001a;
 const CERT_REQUEST: u16 = 0x001c;
@@ -285,7 +286,7 @@ impl ListOffers {
                 let (kind, body) = self.answer(kind, data).or_else(|| unanswered(kind))?;
                 Some(WsPayload::Native(kind, body))
             }
-            98 if data.len() == 10 && data.starts_with(&[0, 0]) => {
+            98 if data.len() == 10 && data.starts_with(&[0, 0, 0xff, 0xff, 0, 0]) => {
                 self.0.remove(&u32::from_le_bytes(data[6..].try_into().ok()?));
                 None
             }
@@ -305,14 +306,22 @@ impl ListOffers {
 
     fn answer(&mut self, kind: u16, mut data: &[u8]) -> Option<(u16, Vec<u8>)> {
         use crate::byond_ui::name_like;
-        let asked = read_cstr(&mut data, MAX_FRAME)?;
+        let asked = read_cstr(&mut data, MAX_QUESTION_TEXT)?;
         if !matches!(data.len(), 6 | 8) { return None; }
         let id = u32::from_le_bytes(data[..4].try_into().ok()?);
         let (choices, selected) = self.0.get_mut(&id)?;
         if kind == 100 {
-            let names: Vec<_> = choices.iter().filter(|choice| name_like(choice, asked).is_some()).collect();
-            let mut body = (names.len() as u16).to_le_bytes().to_vec();
-            for name in names { push_string(&mut body, name); }
+            const MAX_LIST_OFFER_BYTES: usize = 1 << 20;
+            let mut body = vec![0, 0];
+            let mut count = 0u16;
+            for name in choices.iter().filter(|choice| name_like(choice, asked).is_some()) {
+                if count == u16::MAX || body.len() + name.len() >= MAX_LIST_OFFER_BYTES {
+                    break;
+                }
+                push_string(&mut body, name);
+                count += 1;
+            }
+            body[..2].copy_from_slice(&count.to_le_bytes());
             return Some((LIST_NAMES, body));
         }
         let value = asked.strip_suffix(' ').unwrap_or(asked);
@@ -418,7 +427,7 @@ fn argument_question(kind: u16, mut data: &[u8]) -> Option<serde_json::Value> {
         msg["list"] = u16::from_le_bytes(number.try_into().ok()?).into();
     }
     msg["mask"] = u32::from_le_bytes(mask.try_into().ok()?).into();
-    msg["text"] = read_cstr(&mut data, MAX_FRAME)?.into();
+    msg["text"] = read_cstr(&mut data, MAX_QUESTION_TEXT)?.into();
     msg["t"] = "native_question".into();
     msg["kind"] = kind.into();
     data.is_empty().then_some(msg)
@@ -1415,6 +1424,34 @@ var/entered = 0
         let Some(WsPayload::Json(reply)) = lists.handle(98, b"\0\x06\x02\0\0\0\x07\0\0\0") else { panic!() };
         assert_eq!(serde_json::from_str::<serde_json::Value>(&reply).unwrap()["value"], "Two");
         assert!(lists.0.is_empty());
+
+        // Non-CANCELLED [0, 0, ...] packet 98 must not delete a pending offer; exact CANCELLED does.
+        lists.0.insert(9, (vec!["Alpha".into()], None));
+        assert!(lists.handle(98, b"\0\0\x01\x02\x03\x04\x09\0\0\0").is_none());
+        assert!(lists.0.contains_key(&9), "non-CANCELLED packet 98 must leave offer intact");
+        assert!(lists.handle(98, b"\0\0\xff\xff\0\0\x09\0\0\0").is_none());
+        assert!(!lists.0.contains_key(&9), "exact CANCELLED packet 98 must clear offer");
+
+        // Oversized question strings (> MAX_QUESTION_TEXT) are refused in both ListOffers and argument_question.
+        lists.0.insert(10, (vec!["Alpha".into()], None));
+        let mut oversized = vec![b'a'; MAX_QUESTION_TEXT + 1];
+        oversized.push(0);
+        oversized.extend_from_slice(&10u32.to_le_bytes());
+        oversized.extend_from_slice(&[0; 4]);
+        refused(&mut lists, 99, &oversized);
+        refused(&mut lists, 100, &oversized);
+        let mut oversized_q45 = 0x123u32.to_le_bytes().to_vec();
+        oversized_q45.extend(std::iter::repeat_n(b'a', MAX_QUESTION_TEXT + 1));
+        oversized_q45.push(0);
+        assert!(argument_question(45, &oversized_q45).is_none());
+        assert!(argument_question(124, &oversized_q45).is_none());
+
+        // Packet 100 caps count cleanly at u16::MAX without silent header truncation.
+        let many: Vec<String> = (0..(usize::from(u16::MAX) + 10)).map(|_| "a".to_owned()).collect();
+        lists.0.insert(11, (many, None));
+        let Some(WsPayload::Native(63, body)) = lists.handle(100, b"\0\x0b\0\0\0\0\0") else { panic!() };
+        let parsed = crate::byond_ui::list_choices(&body).expect("capped list_choices must stay well-formed");
+        assert_eq!(parsed.len(), usize::from(u16::MAX));
     }
 
 

@@ -3466,3 +3466,418 @@ fn every_question_is_answered() {
     for _ in 0..5 { q.vm.tick(); }
     assert_eq!(q.log(), "PICKSLOW late");
 }
+
+#[test]
+fn atom_questions_filter_invisibility_nullspace_include_areas_and_deduplicate_names() {
+    let mut q = Questions::new();
+    let mob = q.vm.client_mob(q.client).unwrap();
+    let ghost = create(&mut q.vm, "/mob/npc");
+    q.vm.set_var(&Value::Ref(ghost), "name", Value::str("Spooky Ghost")).unwrap();
+    q.vm.set_var(&Value::Ref(ghost), "invisibility", Value::Num(101.)).unwrap();
+    q.vm.relocate(ghost, q.vm.grid.get(&(21, 20, 1)).copied());
+
+    let null_mob = create(&mut q.vm, "/mob/npc");
+    q.vm.set_var(&Value::Ref(null_mob), "name", Value::str("Null Mob")).unwrap();
+    q.vm.relocate(null_mob, None);
+
+    let null_obj = create(&mut q.vm, "/obj/marker");
+    q.vm.set_var(&Value::Ref(null_obj), "name", Value::str("Null Box")).unwrap();
+    q.vm.relocate(null_obj, None);
+
+    let names = |q: &mut Questions, mask: u32, text: &str| -> Vec<String> {
+        let body = [&mask.to_le_bytes()[..], text.as_bytes(), &[0]].concat();
+        let replies = q.ask(124, &body);
+        assert_eq!((replies.len(), replies[0].0), (1, 63));
+        crate::byond_ui::list_choices(&replies[0].1).unwrap()
+    };
+
+    // (a) Default see_invisible = 0: ghost and nullspace atoms are hidden in 124 and 45; Area is included.
+    let mobs = names(&mut q, 1, "");
+    assert!(!mobs.contains(&"Spooky Ghost".to_string()));
+    assert!(!mobs.contains(&"Null Mob".to_string()));
+    assert_eq!(q.name(1, "Spooky-Ghost"), NOTHING);
+    assert_eq!(q.name(1, "Null-Mob"), NOTHING);
+    assert!(!names(&mut q, 2, "").contains(&"Null Box".to_string()));
+    assert_eq!(q.name(2, "Null-Box"), NOTHING);
+
+    let areas = names(&mut q, 0x100, "");
+    assert_eq!(areas, ["area"]);
+    let area = q.vm.world_by_kind[Kind::Area as usize].iter().next().unwrap();
+    assert_eq!(q.name(0x100, "area"), answered(4, area.0));
+
+    // (b) Raising see_invisible = 101 reveals the ghost in 124 and 45, while nullspace stays hidden.
+    q.vm.set_var(&Value::Ref(mob), "see_invisible", Value::Num(101.)).unwrap();
+    assert!(names(&mut q, 1, "Spooky").contains(&"Spooky Ghost".to_string()));
+    let ghost_ans = q.name(1, "Spooky-Ghost");
+    assert_eq!(ghost_ans[0], 2);
+    assert_eq!(q.name(1, "Null-Mob"), NOTHING);
+
+    // (c) Stale menu pick (.0x...) on a now-invisible or nullspace atom is rejected with NOTHING (no existence oracle).
+    let door = q.find("red door");
+    let door_wire = q.wire("red door");
+    let door_ref = format!("red-door.{:#x}", 0x2000000 | door_wire);
+    q.vm.set_var(&Value::Ref(mob), "see_invisible", Value::Num(0.)).unwrap();
+    q.vm.set_var(&Value::Ref(door), "invisibility", Value::Num(101.)).unwrap();
+    assert_eq!(q.name(0x123, &door_ref), NOTHING);
+    q.vm.set_var(&Value::Ref(door), "invisibility", Value::Num(0.)).unwrap();
+    q.vm.relocate(door, None);
+    assert_eq!(q.name(0x123, &door_ref), NOTHING);
+
+    // (d) Packet 124 deduplicates repeated turf names (60*40 identical "turf" tiles -> 1 entry).
+    let turfs = names(&mut q, 0x20, "");
+    assert_eq!(turfs, ["turf"]);
+}
+
+#[test]
+fn inventory_verb_rejects_dropped_item_and_given_answers_are_bound_to_mob() {
+    let (_root, mut vm) = room_from(r#"
+/client/authenticate = 0
+/world
+    maxx = 20
+    maxy = 20
+    view = 5
+/var/log = ""
+/turf/icon = 'equipment.dmi'
+/obj/item/icon = 'equipment.dmi'
+/mob/icon = 'equipment.dmi'
+/mob/var/dummy = 0
+/mob/verb/use_inv(obj/O in usr)
+    set name = "Use Inv"
+    log = "INV [O.name]"
+/client/verb/pick_a(x as anything in list("one", "two"))
+    set name = "Pick A"
+    log = "PICKA [x]"
+/client/verb/jump(mob/M in world)
+    set name = "Jump"
+    log = "JUMP [M.name]"
+/mob/Login()
+    ..()
+    name = "Mob1"
+    loc = locate(10, 10, 1)
+"#);
+    let (client, rx) = connect(&mut vm, "inv");
+    let mob1 = vm.client_mob(client).unwrap();
+    let item = create(&mut vm, "/obj/item");
+    vm.set_var(&Value::Ref(item), "name", Value::str("keycard")).unwrap();
+    vm.relocate(item, Some(mob1));
+    let far_mob = create(&mut vm, "/mob");
+    vm.set_var(&Value::Ref(far_mob), "name", Value::str("Far Target")).unwrap();
+    vm.relocate(far_mob, vm.grid.get(&(19, 19, 1)).copied());
+
+    let verbs: HashMap<String, (u16, Vec<u8>)> = view(&mut vm, client, &rx)
+        .into_iter()
+        .filter(|f| f.0 == 17)
+        .map(|(_, body)| {
+            let end = 2 + body[2..].iter().position(|&b| b == 0).unwrap();
+            (
+                String::from_utf8(body[2..end].to_vec()).unwrap(),
+                (u16::from_le_bytes([body[0], body[1]]), body[end + 1..].to_vec()),
+            )
+        })
+        .collect();
+    let list_body = |verb: &str, source: (u8, u32), text: &str| -> Vec<u8> {
+        let tail = &verbs[verb].1;
+        let from = tail.len() - 6;
+        let number = u16::from_le_bytes([tail[from + 4], tail[from + 5]]);
+        assert_eq!(number & 0xf000, 0x4000, "{verb}");
+        [&(number & 0xfff).to_le_bytes()[..], &tail[from..from + 4], &[source.0], &source.1.to_le_bytes(), &[0], text.as_bytes(), &[0]].concat()
+    };
+    let ask = |vm: &mut Vm, kind: u16, body: &[u8]| -> Vec<(u16, Vec<u8>)> {
+        rx.try_iter().for_each(drop);
+        let msg = crate::byond_native::client_input(kind, body).unwrap();
+        vm.handle_input(client, &msg.to_string());
+        rx.try_iter()
+            .filter_map(|m| match m {
+                WsPayload::NativeBatch(f) => Some(f),
+                WsPayload::Native(k, b) => Some(vec![(k, b)]),
+                _ => None,
+            })
+            .flatten()
+            .filter(|(k, _)| matches!(k, 57 | 63))
+            .collect()
+    };
+    let call_verb = |vm: &mut Vm, verb: &str, source: (u8, u32), arg: &[u8]| -> String {
+        let log = vm.intern("log");
+        vm.globals.insert(log, Value::str(""));
+        let mut body = [&[2, 0][..], &verbs[verb].0.to_le_bytes(), &[source.0], &source.1.to_le_bytes(), &[1]].concat();
+        body.extend_from_slice(arg);
+        let msg = crate::byond_native::client_input(2, &body).unwrap();
+        vm.handle_input(client, &msg.to_string());
+        let val = vm.get_global_sym(log).unwrap().unwrap();
+        vm.flat(&val).to_string()
+    };
+
+    let mob1_wire = wire(&vm, client, mob1);
+    // (a) Valid in usr item succeeds while held.
+    let ans = ask(&mut vm, 57, &list_body("Use Inv", (2, mob1_wire), "keycard")).remove(0).1;
+    assert_eq!(ans[0], 1);
+    assert_eq!(call_verb(&mut vm, "Use Inv", (2, mob1_wire), &argument(&ans)), "INV keycard");
+
+    // (b) Dropping the item after packet 57 answered it causes Use Inv to reject it.
+    let ans2 = ask(&mut vm, 57, &list_body("Use Inv", (2, mob1_wire), "keycard")).remove(0).1;
+    vm.relocate(item, vm.grid.get(&(11, 10, 1)).copied());
+    assert_eq!(call_verb(&mut vm, "Use Inv", (2, mob1_wire), &argument(&ans2)), "");
+
+    // (c) Forging a "choice" argument for built-in atom scope (`in usr`) is rejected.
+    let choice = ask(&mut vm, 57, &list_body("Pick A", CLIENT, "one")).remove(0).1;
+    assert_eq!(choice[0], 6);
+    assert_eq!(call_verb(&mut vm, "Use Inv", (2, mob1_wire), &argument(&choice)), "");
+
+    // (d) Changing client.mob invalidates previously given answers (both choice and off-screen atom).
+    let far_ans = ask(&mut vm, 45, &[&1u32.to_le_bytes()[..], b"Far-Target\0"].concat()).remove(0).1;
+    assert_eq!(far_ans[0], 2);
+    let mob2 = create(&mut vm, "/mob");
+    vm.set_var(&Value::Ref(mob2), "name", Value::str("Mob2")).unwrap();
+    vm.relocate(mob2, vm.grid.get(&(10, 10, 1)).copied());
+    vm.set_var(&Value::Ref(client), "mob", Value::Ref(mob2)).unwrap();
+    view(&mut vm, client, &rx);
+    assert_eq!(call_verb(&mut vm, "Pick A", CLIENT, &argument(&choice)), "");
+    assert_eq!(call_verb(&mut vm, "Jump", CLIENT, &argument(&far_ans)), "");
+}
+
+#[test]
+fn async_list_questions_allow_one_in_flight_recheck_auth_and_validate_argc() {
+    let (_root, mut vm) = room_from(r#"
+/client/authenticate = 0
+/world
+    maxx = 20
+    maxy = 20
+    view = 5
+/var/log = ""
+/var/slow_runs = 0
+/turf/icon = 'equipment.dmi'
+/obj/box/icon = 'equipment.dmi'
+/obj/box/verb/box_slow(x in slow_list())
+    set name = "Box Slow"
+    set src in view(1)
+    log = "BOX [x]"
+/mob/icon = 'equipment.dmi'
+/client/verb/slow(x in slow_list())
+    set name = "Pick Slow"
+    log = "SLOW [x]"
+/client/verb/two(a as text, b in list("five", "six"))
+    set name = "Two"
+    log = "TWO [a] [b]"
+/proc/slow_list()
+    slow_runs += 1
+    sleep(2)
+    return list("late")
+/mob/Login()
+    ..()
+    loc = locate(10, 10, 1)
+"#);
+    let (client, rx) = connect(&mut vm, "async");
+    let box_obj = create(&mut vm, "/obj/box");
+    vm.relocate(box_obj, vm.grid.get(&(11, 10, 1)).copied());
+    let verbs: HashMap<String, (u16, Vec<u8>)> = view(&mut vm, client, &rx)
+        .into_iter()
+        .filter(|f| f.0 == 17)
+        .map(|(_, body)| {
+            let end = 2 + body[2..].iter().position(|&b| b == 0).unwrap();
+            (
+                String::from_utf8(body[2..end].to_vec()).unwrap(),
+                (u16::from_le_bytes([body[0], body[1]]), body[end + 1..].to_vec()),
+            )
+        })
+        .collect();
+    let list_body = |verb: &str, source: (u8, u32), args: &[u8], text: &str| -> Vec<u8> {
+        let tail = &verbs[verb].1;
+        let from = tail.len() - 6;
+        let number = u16::from_le_bytes([tail[from + 4], tail[from + 5]]);
+        [&(number & 0xfff).to_le_bytes()[..], &tail[from..from + 4], &[source.0], &source.1.to_le_bytes(), args, text.as_bytes(), &[0]].concat()
+    };
+    let drain_answers = || -> Vec<(u16, Vec<u8>)> {
+        rx.try_iter()
+            .filter_map(|m| match m {
+                WsPayload::NativeBatch(f) => Some(f),
+                WsPayload::Native(k, b) => Some(vec![(k, b)]),
+                _ => None,
+            })
+            .flatten()
+            .filter(|(k, _)| matches!(k, 57 | 63))
+            .collect()
+    };
+    let ask = |vm: &mut Vm, kind: u16, body: &[u8]| -> Vec<(u16, Vec<u8>)> {
+        rx.try_iter().for_each(drop);
+        let msg = crate::byond_native::client_input(kind, body).unwrap();
+        vm.handle_input(client, &msg.to_string());
+        drain_answers()
+    };
+    let tick_answers = |vm: &mut Vm| -> Vec<(u16, Vec<u8>)> {
+        let mut out = Vec::new();
+        for _ in 0..5 {
+            vm.tick();
+            out.extend(drain_answers());
+        }
+        out
+    };
+    let slow_runs = |vm: &mut Vm| -> f32 {
+        let sym = vm.intern("slow_runs");
+        vm.get_global_sym(sym).unwrap().unwrap().as_num().unwrap()
+    };
+
+    // (a) asked_list rejects wrong prior argument counts (fewer or more than arg=1 for Two).
+    assert_eq!(ask(&mut vm, 57, &list_body("Two", CLIENT, &[0], "five")), [(57, NOTHING.to_vec())]);
+    assert_eq!(ask(&mut vm, 57, &list_body("Two", CLIENT, b"\x02\x02a\0\x02b\0", "five")), [(57, NOTHING.to_vec())]);
+    let valid_two = ask(&mut vm, 57, &list_body("Two", CLIENT, b"\x01\x02ok\0", "five"));
+    assert_eq!(valid_two.len(), 1);
+    assert_eq!(valid_two[0].1[0], 6);
+
+    // (b) Concurrent second 57/63 while slow_list() sleeps gets immediate unanswered without re-running slow_list().
+    let slow_body = list_body("Pick Slow", CLIENT, &[0], "late");
+    assert!(ask(&mut vm, 57, &slow_body).is_empty());
+    assert_eq!(slow_runs(&mut vm), 1.);
+    assert_eq!(ask(&mut vm, 57, &slow_body), [(57, NOTHING.to_vec())]);
+    assert_eq!(ask(&mut vm, 63, &slow_body), [(63, vec![0, 0])]);
+    assert_eq!(slow_runs(&mut vm), 1., "second concurrent question must not spawn a second slow_list() task");
+
+    let replies = tick_answers(&mut vm);
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].0, 57);
+    assert_eq!(replies[0].1[0], 6);
+
+    // (c) After the first finishes, a subsequent 57 runs slow_list() again and succeeds.
+    assert!(ask(&mut vm, 57, &slow_body).is_empty());
+    assert_eq!(slow_runs(&mut vm), 2.);
+    let replies = tick_answers(&mut vm);
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].1[0], 6);
+
+    // (d) Post-sleep authorization check on atom target: moving out of set src in view(1) refuses the answer.
+    let box_wire = wire(&vm, client, box_obj);
+    let box_body = list_body("Box Slow", (1, box_wire), &[0], "late");
+    assert!(ask(&mut vm, 57, &box_body).is_empty());
+    vm.relocate(box_obj, vm.grid.get(&(15, 10, 1)).copied());
+    assert_eq!(tick_answers(&mut vm), [(57, NOTHING.to_vec())]);
+
+    // (e) Post-sleep authorization check on client verb: changing client.mob refuses the answer
+    // and clears in_flight_list_question so a new question for the new mob can run cleanly afterwards.
+    assert!(ask(&mut vm, 57, &slow_body).is_empty());
+    let mob2 = create(&mut vm, "/mob");
+    vm.relocate(mob2, vm.grid.get(&(10, 10, 1)).copied());
+    vm.set_var(&Value::Ref(client), "mob", Value::Ref(mob2)).unwrap();
+    assert_eq!(tick_answers(&mut vm), [(57, NOTHING.to_vec())]);
+    view(&mut vm, client, &rx);
+    assert!(ask(&mut vm, 57, &slow_body).is_empty());
+    let replies = tick_answers(&mut vm);
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].1[0], 6);
+}
+
+#[test]
+fn strict_los_restricts_atom_questions_to_view_unless_world_verb_covers_kind() {
+    let (_root, mut vm) = room_from(r#"
+/client/authenticate = 0
+/world
+    maxx = 40
+    maxy = 40
+    view = 3
+/turf/icon = 'equipment.dmi'
+/turf/wall
+    opacity = 1
+/obj/marker/icon = 'equipment.dmi'
+/mob/icon = 'equipment.dmi'
+/mob/npc
+/mob/verb/examine_it(atom/A as mob|obj|turf in view())
+/mob/Login()
+    ..()
+    name = "Player"
+    loc = locate(20, 20, 1)
+/world/New()
+    ..()
+    for(var/yy in 17 to 23)
+        new /turf/wall(locate(22, yy, 1))
+"#);
+    let place = |vm: &mut Vm, path: &str, name: &str, x, y| -> ObjId {
+        let id = create(vm, path);
+        vm.set_var(&Value::Ref(id), "name", Value::str(name)).unwrap();
+        vm.relocate(id, vm.grid.get(&(x, y, 1)).copied());
+        id
+    };
+    let near_obj = place(&mut vm, "/obj/marker", "near door", 19, 20);
+    let occluded_obj = place(&mut vm, "/obj/marker", "hidden door", 23, 20);
+    let far_mob = place(&mut vm, "/mob/npc", "far mob", 38, 38);
+    let far_obj = place(&mut vm, "/obj/marker", "far box", 38, 38);
+    let (client, rx) = connect(&mut vm, "strictq");
+    vm.send_native_view_with_strict_los(client, &mut HashMap::default(), true);
+    rx.try_iter().for_each(drop);
+
+    let ask_strict = |vm: &mut Vm, kind: u16, mask: u32, text: &str, strict: bool| -> Vec<(u16, Vec<u8>)> {
+        rx.try_iter().for_each(drop);
+        let body = [&mask.to_le_bytes()[..], text.as_bytes(), &[0]].concat();
+        let msg = crate::byond_native::client_input(kind, &body).unwrap();
+        vm.answer_native_question_with_strict_los(client, &msg, strict);
+        rx.try_iter()
+            .filter_map(|m| match m {
+                WsPayload::NativeBatch(f) => Some(f),
+                WsPayload::Native(k, b) => Some(vec![(k, b)]),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    };
+
+    // Under strict LOS with no `in world` verb: only in-view atoms are visible; occluded/far atoms are hidden.
+    let list_strict = crate::byond_ui::list_choices(&ask_strict(&mut vm, 124, 0x123, "", true)[0].1).unwrap();
+    assert!(list_strict.contains(&"near door".to_string()));
+    assert!(!list_strict.contains(&"hidden door".to_string()));
+    assert!(!list_strict.contains(&"far mob".to_string()));
+    assert!(!list_strict.contains(&"far box".to_string()));
+    assert_eq!(ask_strict(&mut vm, 45, 0x123, "near-door", true)[0].1, answered(1, wire(&vm, client, near_obj)));
+    assert_eq!(ask_strict(&mut vm, 45, 0x123, "hidden-door", true)[0].1, NOTHING);
+    assert_eq!(ask_strict(&mut vm, 45, 1, "far-mob", true)[0].1, NOTHING);
+    assert_eq!(ask_strict(&mut vm, 45, 2, "far-box", true)[0].1, NOTHING);
+    // In default mode (strict = false), stock BYOND 516 behavior answers across world for visible on-map atoms.
+    assert_eq!(ask_strict(&mut vm, 45, 1, "far-mob", false)[0].1[0], 2);
+    assert_eq!(ask_strict(&mut vm, 45, 2, "far-box", false)[0].1[0], 1);
+    let _ = (occluded_obj, far_mob, far_obj);
+
+    // With a `mob/M in world` verb (only MOB), strict LOS allows off-screen mobs while still hiding off-screen objs.
+    let (_root2, mut vm2) = room_from(r#"
+/client/authenticate = 0
+/world
+    maxx = 40
+    maxy = 40
+    view = 3
+/turf/icon = 'equipment.dmi'
+/obj/marker/icon = 'equipment.dmi'
+/mob/icon = 'equipment.dmi'
+/mob/npc
+/client/verb/jump(mob/M in world)
+/mob/Login()
+    ..()
+    name = "Admin"
+    loc = locate(20, 20, 1)
+"#);
+    let far_m = create(&mut vm2, "/mob/npc");
+    vm2.set_var(&Value::Ref(far_m), "name", Value::str("far mob")).unwrap();
+    vm2.relocate(far_m, vm2.grid.get(&(38, 38, 1)).copied());
+    let far_o = create(&mut vm2, "/obj/marker");
+    vm2.set_var(&Value::Ref(far_o), "name", Value::str("far box")).unwrap();
+    vm2.relocate(far_o, vm2.grid.get(&(38, 38, 1)).copied());
+    let (client2, rx2) = connect(&mut vm2, "admin");
+    vm2.send_native_view_with_strict_los(client2, &mut HashMap::default(), true);
+    rx2.try_iter().for_each(drop);
+
+    let ask2 = |vm: &mut Vm, kind: u16, mask: u32, text: &str| -> Vec<u8> {
+        rx2.try_iter().for_each(drop);
+        let body = [&mask.to_le_bytes()[..], text.as_bytes(), &[0]].concat();
+        let msg = crate::byond_native::client_input(kind, &body).unwrap();
+        vm.answer_native_question_with_strict_los(client2, &msg, true);
+        rx2.try_iter()
+            .filter_map(|m| match m {
+                WsPayload::NativeBatch(f) => Some(f),
+                WsPayload::Native(k, b) => Some(vec![(k, b)]),
+                _ => None,
+            })
+            .flatten()
+            .next()
+            .unwrap()
+            .1
+    };
+    let names2 = crate::byond_ui::list_choices(&ask2(&mut vm2, 124, 0x123, "")).unwrap();
+    assert!(names2.contains(&"far mob".to_string()));
+    assert!(!names2.contains(&"far box".to_string()));
+    assert_eq!(ask2(&mut vm2, 45, 1, "far-mob")[0], 2);
+    assert_eq!(ask2(&mut vm2, 45, 2, "far-box"), NOTHING);
+}

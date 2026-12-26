@@ -1327,7 +1327,7 @@ fn parse_native_strict_los(value: Option<&str>) -> bool {
     value.is_some_and(|raw| matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
-fn native_strict_los() -> bool {
+pub(super) fn native_strict_los() -> bool {
     static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *STRICT.get_or_init(|| {
         parse_native_strict_los(crate::settings::env_var("DMRUN_NATIVE_STRICT_LOS").ok().as_deref())
