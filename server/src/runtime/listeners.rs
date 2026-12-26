@@ -62,12 +62,6 @@ pub(super) fn start(
             Ok(value::Value::Text(text)) => text.flat().to_string(),
             _ => String::new(),
         };
-        let icon_size = match vm.get_var(&value::Value::Ref(vm.world), "icon_size") {
-            Ok(value::Value::Num(n)) if n >= 1.0 => {
-                n.round().clamp(1.0, f32::from(u16::MAX)) as u16
-            }
-            _ => 32,
-        };
         let tick_ms = (vm.tick_lag() * 100.0).round().clamp(1.0, u32::MAX as f32) as u32;
         let caps = vm.native_client_caps();
         byond_native::spawn(
@@ -81,7 +75,7 @@ pub(super) fn start(
             world_hub,
             byond_topic_port == Some(port),
             tick_ms,
-            icon_size,
+            vm.native_map_layout(),
             caps,
         )?;
         if byond_topic_port == Some(port) {

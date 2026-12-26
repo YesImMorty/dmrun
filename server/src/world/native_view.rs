@@ -1384,6 +1384,10 @@ struct DrawRow {
 }
 
 impl Vm {
+    pub(crate) fn native_map_layout(&self) -> crate::byond_native::MapLayout {
+        crate::byond_native::MapLayout { icon_size: self.world_icon_size(), format: self.world_map_format() as u16 }
+    }
+
     pub(crate) fn native_client_caps(&self) -> crate::byond_native::ClientCapabilities {
         let mut caps = crate::byond_native::ClientCapabilities::default();
         let Some(client_root) = self.find_type("/client") else { return caps };

@@ -217,13 +217,23 @@ fn send_initial<W: Write>(writer: &mut W, key: u32, resources: &Resources, caps:
     write_frame(writer, 205, &[], key)
 }
 
-fn send_ready_state<W: Write>(writer: &mut W, key: u32, tick_ms: u32, icon_size: u16) -> io::Result<()> {
+/// How DreamSeeker lays out the map and orders what stands on it.
+#[derive(Clone, Copy)]
+pub struct MapLayout {
+    pub icon_size: (u16, u16),
+    pub format: u16,
+}
+
+impl MapLayout {
+    fn body(self) -> Vec<u8> {
+        [self.icon_size.0, self.icon_size.1, self.format].map(u16::to_le_bytes).concat()
+    }
+}
+
+fn send_ready_state<W: Write>(writer: &mut W, key: u32, tick_ms: u32, layout: MapLayout) -> io::Result<()> {
     let lag = u64::from(tick_ms) | (u64::from(tick_ms) << 32);
     write_frame(writer, 55, &lag.to_le_bytes(), key)?;
-    let mut size = [0u8; 6];
-    size[..2].copy_from_slice(&icon_size.to_le_bytes());
-    size[2..4].copy_from_slice(&icon_size.to_le_bytes());
-    write_frame(writer, 200, &size, key)
+    write_frame(writer, 200, &layout.body(), key)
 }
 
 /// A stock 516.1688 skin definition is the verbatim DMF, hub and custom-skin flag.
@@ -851,7 +861,7 @@ fn wait_for_ready<S: Read + Write>(
     }
 }
 
-fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Handshake, conn: u64, events: Sender<NetEvent>, world_name: String, initial_view: Arc<std::sync::RwLock<Arc<Vec<u8>>>>, resources: Arc<Resources>, skin: Arc<EntrySkin>, allow_topic: bool, tick_ms: u32, icon_size: u16, caps: ClientCapabilities) -> io::Result<()> {
+fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Handshake, conn: u64, events: Sender<NetEvent>, world_name: String, initial_view: Arc<std::sync::RwLock<Arc<Vec<u8>>>>, resources: Arc<Resources>, skin: Arc<EntrySkin>, allow_topic: bool, tick_ms: u32, layout: MapLayout, caps: ClientCapabilities) -> io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(15)))?;
     stream.set_write_timeout(Some(Duration::from_secs(15)))?;
@@ -933,7 +943,7 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
     if crate::settings::env_var_os("DMRUN_NATIVE_RESOURCE_STATS").is_some() {
         eprintln!("[native-cache] announced={} requested={requested_slots} ready=1", resources.len());
     }
-    send_ready_state(&mut stream, key, tick_ms, icon_size).map_err(|e| phase_err("world_entry", e))?;
+    send_ready_state(&mut stream, key, tick_ms, layout).map_err(|e| phase_err("world_entry", e))?;
     let initial_view=initial_view.read().unwrap().clone();
     write_frame(&mut stream, 62, &initial_view, key).map_err(|e| phase_err("world_entry", e))?;
     send_world_entry(&mut stream, key, &world_name, &skin).map_err(|e| phase_err("world_entry", e))?;
@@ -1061,7 +1071,7 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
     result
 }
 
-pub fn spawn(bind: std::net::SocketAddr, events: Sender<NetEvent>, next_conn: Arc<AtomicU64>, world_name: String, initial_view: Arc<std::sync::RwLock<Arc<Vec<u8>>>>, resources: Arc<Resources>, skin_source: Option<String>, world_hub: String, allow_topic: bool, tick_ms: u32, icon_size: u16, caps: ClientCapabilities) -> anyhow::Result<()> {
+pub fn spawn(bind: std::net::SocketAddr, events: Sender<NetEvent>, next_conn: Arc<AtomicU64>, world_name: String, initial_view: Arc<std::sync::RwLock<Arc<Vec<u8>>>>, resources: Arc<Resources>, skin_source: Option<String>, world_hub: String, allow_topic: bool, tick_ms: u32, layout: MapLayout, caps: ClientCapabilities) -> anyhow::Result<()> {
     let skin = Arc::new(EntrySkin::new(skin_source, world_hub)?);
     let listener = TcpListener::bind(bind)?;
     thread::spawn(move || {
@@ -1076,7 +1086,7 @@ pub fn spawn(bind: std::net::SocketAddr, events: Sender<NetEvent>, next_conn: Ar
             let _ = thread::Builder::new()
                 .name("dmrun-byond-session".into())
                 .spawn(move || {
-                    if let Err(e) = native_session(stream, handshake, conn, events, world_name, initial_view, resources, skin, allow_topic, tick_ms, icon_size, caps) {
+                    if let Err(e) = native_session(stream, handshake, conn, events, world_name, initial_view, resources, skin, allow_topic, tick_ms, layout, caps) {
                         eprintln!("[byond] native session ended: {e}");
                     }
                 });
@@ -1519,6 +1529,19 @@ var/entered = 0
         assert_eq!(skin.definition, [source.as_bytes(), b"\0Example.Game\0\x01\0"].concat());
         assert_eq!(skin.map_control.as_deref(), Some("screen.view"));
         assert!(skin.custom);
+    }
+
+    // DreamDaemon 516.1689.
+    #[test]
+    fn the_map_format_follows_the_icon_size() {
+        for (icon_size, format, stock) in [
+            ((32, 32), 0, [0x20, 0, 0x20, 0, 0, 0]),
+            ((32, 32), 1, [0x20, 0, 0x20, 0, 1, 0]),
+            ((32, 32), 2, [0x20, 0, 0x20, 0, 2, 0]),
+            ((48, 32), 0x8000, [0x30, 0, 0x20, 0, 0, 0x80]),
+        ] {
+            assert_eq!(MapLayout { icon_size, format }.body(), stock);
+        }
     }
 
     #[test]
