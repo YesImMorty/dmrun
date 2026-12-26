@@ -173,7 +173,8 @@ pub(super) mod tests {
                 at += 1
                     + (mask & 3).count_ones() as usize
                     + if mask & 4 != 0 { 4 } else { 0 }
-                    + if mask & 0x70 != 0 { 20 } else { 0 };
+                    + if mask & 0x30 != 0 { 12 } else { 0 }
+                    + if mask & 0x40 != 0 { 8 } else { 0 };
             }
         }
         let header = body[..at].to_vec();
