@@ -510,6 +510,11 @@ function forgetSession() {
   api.worldDraft?.forget();
   recentSync.clear();
   desk?.forget();
+  try {
+    sessionStorage.removeItem("dmrun-studio-live-edits");
+  } catch {
+    /* ignore storage errors */
+  }
 }
 function unlock() {
   if (authDialog?.open) return;

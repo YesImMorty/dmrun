@@ -124,6 +124,10 @@ export class LiveSession {
   private wasReady = false;
   private pulledMaps = new WeakSet<MapFile>();
   private following?: { wanted?: Tile };
+  private tileSeq = 0;
+  private inspectedDoc?: MapDocument;
+  private inspectedRelation?: MapRelation;
+  private inspectedLive?: Tile;
 
   private asked = false;
   private pendingInstance = "";
@@ -408,6 +412,8 @@ export class LiveSession {
     this.missed = 0;
     this.missing.clear();
     this.pulledMaps = new WeakSet();
+    this.tileSeq++;
+    this.inspectedDoc = this.inspectedRelation = this.inspectedLive = undefined;
   }
 
   showGame(open: boolean): void {
@@ -447,7 +453,7 @@ export class LiveSession {
 
   private applyStatus(resp: LiveStatusResponse): void {
     const state = (resp.state ?? resp.status ?? "").toLowerCase();
-    const before = { phase: this.phase, key: this.drawnKey() };
+    const before = { phase: this.phase, key: this.drawnKey(), relation: this.relation() };
     const gone = state === "idle" || resp.active === false;
 
     if (Array.isArray(resp.studio_instances)) this.takeInstances(resp.studio_instances);
@@ -523,19 +529,22 @@ export class LiveSession {
       const tile = this.cb.getSelectedTile();
       if (tile) void this.inspectTile(tile.x, tile.y);
       void this.refreshClients(true);
+    } else if (this.phase === "ready" && before.relation !== this.relation()) {
+      const tile = this.cb.getSelectedTile() ?? this.tile;
+      if (tile) void this.inspectTile(tile.x, tile.y);
     }
 
     this.view.drawControls(before.phase !== this.phase || before.key !== this.drawnKey());
-    if (before.phase !== this.phase) {
+    if (before.phase !== this.phase || before.relation !== this.relation()) {
       this.view.drawObjects();
-      this.cb.onStateChanged();
+      if (before.phase !== this.phase) this.cb.onStateChanged();
     }
     this.attachPending();
   }
 
   private drawnKey(): string {
     return [
-      this.url, this.currentMap?.name ?? "", this.levels.length, this.space.maxZ, ...this.instances.map(({ id, name }) => `${id}:${name}`),
+      this.url, this.currentMap?.name ?? "", this.relation(), this.levels.length, this.space.maxZ, ...this.instances.map(({ id, name }) => `${id}:${name}`),
     ].join("|");
   }
 
@@ -1007,10 +1016,18 @@ export class LiveSession {
     toast(this.view.text("nativeOpened", { name: remote ? this.instanceName || this.url : "Mapper" }));
   }
 
+  documentChanged(): void {
+    const tile = this.cb.getSelectedTile() ?? this.tile;
+    if (tile) this.selectTile(tile);
+    else this.view.drawObjects();
+  }
+
   selectTile(tile: Point | null): void {
     if (!tile) return;
-    const { z } = this.cb.getDoc();
-    const changed = this.tile?.x !== tile.x || this.tile.y !== tile.y || this.tile.z !== z;
+    const doc = this.cb.getDoc(), { z } = doc, relation = this.relation(doc), liveAt = this.toLive(tile.x, tile.y, z);
+    const changed = this.tile?.x !== tile.x || this.tile.y !== tile.y || this.tile.z !== z
+      || this.inspectedDoc !== doc || this.inspectedRelation !== relation
+      || this.inspectedLive?.x !== liveAt.x || this.inspectedLive?.y !== liveAt.y || this.inspectedLive?.z !== liveAt.z;
     this.tile = { x: tile.x, y: tile.y, z };
     if (!changed) return;
     if (this.phase === "ready") void this.inspectTile(tile.x, tile.y, z);
@@ -1022,10 +1039,16 @@ export class LiveSession {
   }
 
   async inspectTile(x: number, y: number, z = this.cb.getDoc().z): Promise<void> {
+    const doc = this.cb.getDoc(), relation = this.relation(doc), liveAt = this.toLive(x, y, z);
+    const seq = ++this.tileSeq;
     this.tile = { x, y, z };
     if (this.phase !== "ready") return this.view.drawObjects();
-    if (this.view.onlyItsMap && this.relation() === "other") {
+    this.inspectedDoc = doc;
+    this.inspectedRelation = relation;
+    this.inspectedLive = liveAt;
+    if (this.view.onlyItsMap && relation === "other") {
       this.forgetTile();
+      this.tileLoading = false;
       this.tileError = "";
       return this.view.drawObjects();
     }
@@ -1033,8 +1056,12 @@ export class LiveSession {
     this.tileError = "";
     this.view.drawObjects();
     try {
-      const resp = await api.request<unknown>("atelier/live/vv/tile", { query: { ...this.toLive(x, y, z) }, signal: this.signal });
-      if (this.signal.aborted || this.tile?.x !== x || this.tile.y !== y || this.tile.z !== z) return;
+      const resp = await api.request<unknown>("atelier/live/vv/tile", { query: { ...liveAt }, signal: this.signal });
+      if (
+        this.signal.aborted || seq !== this.tileSeq
+        || this.cb.getDoc() !== doc || this.relation(doc) !== relation
+        || this.tile?.x !== x || this.tile.y !== y || this.tile.z !== z
+      ) return;
       this.missing.delete("objects");
       this.atoms = parseLiveVvTileResponse(resp);
       const kept = this.objectId && this.atoms.some(({ id }) => String(id) === this.objectId);
@@ -1043,13 +1070,15 @@ export class LiveSession {
       if (next) void this.inspectObject(next);
       else this.object = null;
     } catch (err) {
-      if (this.signal.aborted) return;
+      if (this.signal.aborted || seq !== this.tileSeq) return;
       this.noteMissing("objects", err);
       this.tileError = (err as Error).message || this.view.text("error");
       this.forgetTile();
     } finally {
-      this.tileLoading = false;
-      this.view.drawObjects();
+      if (seq === this.tileSeq) {
+        this.tileLoading = false;
+        this.view.drawObjects();
+      }
     }
   }
 

@@ -463,6 +463,23 @@ test("locked screen clears stale server list and tabs, and sign-out/token-switch
     assert.equal(pageRoot2.querySelector(".dk-srv-sync").textContent, "");
     assert.equal(pageRoot2.querySelector('input[aria-label="srv_f_branch"]').value, "master");
 
+    // 4. "Edit its map live" button requires use_atelier + operate_instance + edit_vv
+    const liveHiddenFor = (perms) => {
+      const root = services.el("div");
+      const p = shell.page();
+      p.view({
+        root, signal: pageLife.signal, instances: [serverInst], info: {}, selected: "s1", embedded: false,
+        can: (perm) => perms.includes(perm), navigate: () => {}, refresh: async () => {}, sampleFleet: async () => [serverInst], create: () => {}, ...p.ctx,
+      });
+      const btn = [...root.querySelectorAll(".dk-srv-acts button")].find((b) => b.textContent.includes("lv_editLive"));
+      assert.ok(btn);
+      return btn.hidden;
+    };
+    assert.equal(liveHiddenFor(["view_fleet", "use_atelier", "inspect_vv", "read_configs"]), true, "Developer must not see Edit its map live");
+    assert.equal(liveHiddenFor(["view_fleet", "operate_instance", "edit_vv"]), true, "Operator without use_atelier must not see Edit its map live");
+    assert.equal(liveHiddenFor(["view_fleet", "use_atelier", "operate_instance"]), true, "Missing edit_vv must hide Edit its map live");
+    assert.equal(liveHiddenFor(["view_fleet", "use_atelier", "operate_instance", "edit_vv"]), false, "Role with all three permissions sees Edit its map live");
+
     pageLife.abort();
     shell.close();
   });

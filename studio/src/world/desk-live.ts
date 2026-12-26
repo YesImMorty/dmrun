@@ -1,4 +1,4 @@
-import { confirmModal, el, field, form, input, t, toast } from "../tools-host";
+import { api, confirmModal, el, field, form, input, t, toast } from "../tools-host";
 import type { MapTab } from "../desk/app";
 import { deskIcon } from "../desk/buttons";
 import { icon } from "../desk/icons";
@@ -61,10 +61,15 @@ export class DeskLive implements LiveView {
     goLive.replaceChildren(this.lamp, this.state, icon("down", 12));
     toggles(goLive, ed.act.goLive);
     this.top.append(this.tray, goLive);
-    const remember = () => rememberEdits((doc) => ed.isOpen(doc));
+    const openedAt = forgetCount, openedSession = api.session;
+    const remember = () => {
+      if (openedAt !== forgetCount || openedSession !== api.session) return;
+      rememberEdits((doc) => ed.isOpen(doc));
+    };
     window.addEventListener("pagehide", remember, { signal: ed.signal });
     ed.signal.addEventListener("abort", () => {
       clearTimeout(this.followTimer);
+      if (openedAt !== forgetCount || openedSession !== api.session) return;
       remember();
       liveLeftOpen = this.live.active;
     }, { once: true });
@@ -361,6 +366,7 @@ export class DeskLive implements LiveView {
 
   documentChanged(): void {
     this.pending?.update();
+    this.live.documentChanged();
     this.draw();
   }
 
@@ -495,6 +501,14 @@ export class DeskLive implements LiveView {
 }
 
 let liveLeftOpen = false;
+let forgetCount = 0;
+
+/** Clears pending live edits and resets cross-style open state on sign-out or session switch */
+export function forgetLive(): void {
+  forgetCount++;
+  liveLeftOpen = false;
+  forgetEdits();
+}
 
 /** True once after a switch of the style with a running session, the default style shows it at once then */
 export function takeLeftOpen(): boolean {

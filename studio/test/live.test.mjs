@@ -228,10 +228,88 @@ test("the state is not made up before the server told it", async () => {
   });
 });
 
+test("switching maps or save-merged at identical coordinates refreshes live panel and re-inspects tile", async () => {
+  await withLive(async (kit) => {
+    const mine = kit.map(FILE, 128, 128), other = kit.map("maps/other.dmm", 128, 128), merged = kit.map(null, 128, 128);
+    kit.selectedTile = { x: 128, y: 128 };
+    let tileCalls = 0;
+    kit.server.vvTile = () => {
+      tileCalls++;
+      return { atoms: [{ id: 42, name: "Chair", path: "/obj/structure/chair", kind: "obj" }] };
+    };
+    kit.server.vvObj = () => ({ id: "42", path: "/obj/structure/chair", kind: "obj", vars: [] });
+    const live = kit.open(mine);
+    await kit.attach({ ...ready, current_map: { name: "station", map_files: [FILE] } });
+    assert.equal(tileCalls, 1);
+    assert.equal(live.live.atoms.length, 1);
+    assert.doesNotMatch(live.panel.root.textContent, /lv_otherMap/);
+
+    // Switch to another map with the exact same (128, 128, 1) coordinates
+    kit.show(other);
+    live.live.selectTile({ x: 128, y: 128 });
+    live.documentChanged();
+    await kit.settle();
+    assert.equal(tileCalls, 1);
+    assert.equal(live.live.atoms.length, 0);
+    assert.match(live.panel.root.textContent, /lv_otherMap/);
+
+    // Switch back to the server's map at the exact same (128, 128, 1) coordinates
+    kit.show(mine);
+    live.live.selectTile({ x: 128, y: 128 });
+    live.documentChanged();
+    await kit.settle();
+    assert.equal(tileCalls, 2);
+    assert.equal(live.live.atoms.length, 1);
+    assert.doesNotMatch(live.panel.root.textContent, /lv_otherMap/);
+
+    // Same document changing path via save-merged at identical (128, 128, 1) coordinates
+    kit.show(merged);
+    live.live.selectTile({ x: 128, y: 128 });
+    live.documentChanged();
+    await kit.settle();
+    assert.equal(live.live.atoms.length, 0);
+    assert.match(live.panel.root.textContent, /lv_otherMap/);
+    merged.path = FILE;
+    live.documentChanged();
+    await kit.settle();
+    assert.equal(tileCalls, 3);
+    assert.equal(live.live.atoms.length, 1);
+    assert.doesNotMatch(live.panel.root.textContent, /lv_otherMap/);
+  });
+});
+
+test("forgetLive clears live-edits storage and resets liveLeftOpen before or after editor close", async () => {
+  await withLive(async (kit) => {
+    const doc = kit.map(FILE), live = kit.open(doc);
+    await kit.attach({ ...ready, current_map: { map_files: [FILE] } });
+    doc.setTileStack(2, 2, wall);
+    live.documentChanged();
+    await live.push();
+    // Simulate sign-out order: forgetLive() runs BEFORE editor abort
+    kit.forgetLive();
+    kit.close();
+    assert.equal(kit.takeLeftOpen(), false);
+    assert.equal(sessionStorage.getItem("dmrun-studio-live-edits"), null);
+
+    // Also verify forgetLive() after editor already closed resets liveLeftOpen and storage
+    const live2 = kit.open(doc);
+    await kit.settle();
+    doc.setTileStack(3, 3, wall);
+    live2.documentChanged();
+    await live2.push();
+    kit.close();
+    assert.ok(sessionStorage.getItem("dmrun-studio-live-edits"));
+    kit.forgetLive();
+    assert.equal(kit.takeLeftOpen(), false);
+    assert.equal(sessionStorage.getItem("dmrun-studio-live-edits"), null);
+  });
+});
+
 const ready = { active: true, session_id: "one", mode: "attached", status: "running", paused: false, tick: 9, http_url: "http://127.0.0.1:1/" };
 
 async function withLive(run) {
   const dom = new JSDOM("<!doctype html><body></body>", { url: "http://127.0.0.1:2/", pretendToBeVisual: true }), { window } = dom;
+  window.HTMLCanvasElement.prototype.getContext = () => null;
   const names = ["window", "document", "HTMLElement", "Node", "CustomEvent", "Event", "AbortController", "AbortSignal", "location", "sessionStorage", "localStorage", "requestAnimationFrame"];
   const before = new Map(names.map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
   const values = { ...Object.fromEntries(names.map((name) => [name, window[name]])), window, document: window.document };
@@ -254,17 +332,19 @@ async function answer(kit, path, { method = "GET", body } = {}) {
   if (name === "status") return kit.server.status;
   if (name === "start") return kit.server.start ?? kit.server.status;
   if (name === "clients") return { clients: [{ ckey: "someone", key: "Someone" }] };
+  if (name === "vv/tile" && kit.server.vvTile) return kit.server.vvTile();
+  if (name === "vv/obj" && kit.server.vvObj) return kit.server.vvObj();
   return {};
 }
 
 function liveKit(window, modules) {
   let controller, shown, maps = [];
   const kit = {
-    ...modules, requests: [], asked: [], answer: true, server: { status: { active: false, status: "idle" } },
+    ...modules, requests: [], asked: [], answer: true, selectedTile: null, server: { status: { active: false, status: "idle" } },
     sent: (name) => kit.requests.filter(([method, path]) => method === "POST" && path === name).map(([, , body]) => body),
     settle: () => new Promise((done) => setTimeout(done, 20)),
-    map(path) {
-      const doc = modules.MapDocument.createBlank(8, 8);
+    map(path, w = 8, h = 8) {
+      const doc = modules.MapDocument.createBlank(w, h);
       doc.path = path;
       maps.push(doc);
       return doc;
@@ -277,15 +357,17 @@ function liveKit(window, modules) {
       controller = new window.AbortController();
       const { signal } = controller, nothing = () => {};
       const session = new modules.LiveSession({
-        getDoc: () => shown, getIndex: nothing, getActiveBrush: () => ({ path: "/obj", vars: [] }), getSelectedTile: () => null, getSelectionRect: () => null,
+        getDoc: () => shown, getIndex: nothing, getActiveBrush: () => ({ path: "/obj", vars: [] }), getSelectedTile: () => kit.selectedTile, getSelectionRect: () => null,
         getViewportCaptureBounds: () => ({ x: 1, y: 1, z: 1, width: 1, height: 1 }), onDocMutated: nothing, onStateChanged: nothing, onRequestVvFocus: nothing,
       }, signal);
       const layout = { ...defaultLayout(), gameView: false };
       kit.live = new modules.DeskLive({
-        live: session, signal, tr: (key) => key, atlas: {}, isOpen: (one) => maps.includes(one), maps: () => [],
+        live: session, signal, tr: (key) => key, atlas: { resolveVisual: () => undefined, getSprite: () => undefined, getTypeThumbnail: () => undefined, watch: () => () => {} },
+        inspector: { defaultsFor: async () => () => ({}) },
+        isOpen: (one) => maps.includes(one), maps: () => [],
         parts: { goLive: document.createElement("button") },
-        state: () => ({ doc: shown, camera: { x: 1, y: 1 }, brush: { path: "/obj", vars: [] }, selection: null, tile: null }),
-        act: { redraw: nothing, goLive: nothing }, desk: { layout, saveLayout: (part) => Object.assign(layout, part), fit: nothing, changed: nothing },
+        state: () => ({ doc: shown, camera: { x: 1, y: 1 }, brush: { path: "/obj", vars: [] }, selection: null, tile: kit.selectedTile }),
+        act: { redraw: nothing, goLive: nothing, setBrush: nothing }, desk: { layout, saveLayout: (part) => Object.assign(layout, part), fit: nothing, changed: nothing },
       }, nothing);
       return kit.live;
     },
@@ -327,7 +409,7 @@ async function load(window, request, kit) {
   const { outputFiles } = esbuild.buildSync({
     stdin: {
       contents: `
-        export { DeskLive, takeLeftOpen } from "./desk-live";
+        export { DeskLive, forgetLive, takeLeftOpen } from "./desk-live";
         export { LivePending, pushParts } from "./live-pending";
         export { LiveSession } from "./live-session";
         export { MapDocument } from "./map-doc";

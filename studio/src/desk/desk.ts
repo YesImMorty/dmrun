@@ -178,6 +178,7 @@ function open(app: DeskApp): DeskShell {
       servers = [];
       listed = undefined;
       sampled.textContent = "";
+      delete document.documentElement.dataset.pendingLiveInstance;
       closeMenus();
     },
     close() {

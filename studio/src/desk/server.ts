@@ -94,7 +94,7 @@ export function serverPage(outer: Context, desk: ServerDesk) {
       main.replaceChildren(...(pick ? [mainButton(pick.action, pick.label)] : []));
     }
     game.hidden = !shown || !status.allowed.game;
-    live.hidden = shown?.runtime.state !== "running" || !can("use_atelier");
+    live.hidden = shown?.runtime.state !== "running" || !can("use_atelier") || !can("operate_instance") || !can("edit_vv");
     if (shown) game.href = gameLink(ctx, shown).href;
     power.hidden = !shown || !powerChoices(shown, status, can).length;
     tables.hidden = !shown;

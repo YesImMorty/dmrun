@@ -92,7 +92,7 @@ import { tr } from "./copy";
 import { DraftStore, tabStorage } from "./drafts";
 import { clampShift, moveArea, moveObject, nudgeObject, type ObjectPlace, type Shift } from "./move";
 import { type MapSession, OpenMaps, type SelectionRect, sessionName } from "./sessions";
-import { takeLeftOpen } from "./desk-live";
+import { forgetLive, takeLeftOpen } from "./desk-live";
 import { createDeskView, type DeskView, type EditorHandle } from "./desk-view";
 import { DeskInspector } from "./desk-inspector";
 import { drawDeskThumb } from "./desk-look";
@@ -274,7 +274,9 @@ api.worldDraft = {
   confirmSwitch: () => !maps.unsaved.length || confirmModal(tr("discard"), { danger: true }),
   forget: () => {
     maps.forget();
+    forgetLive();
     delete document.documentElement.dataset.worldDirty;
+    delete document.documentElement.dataset.pendingLiveInstance;
   },
   recovery: () => {
     const { unsaved } = maps;
@@ -2174,6 +2176,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     syncTreeAndHotbar();
     inspectorPanel.setTile(selectedTile);
     live.selectTile(selectedTile);
+    (liveMode ?? deskView?.live)?.documentChanged();
     updateUI();
     ensureLowerZForPreview();
     if (desk) maps.remember();
@@ -2996,6 +2999,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
           if (desk) maps.remember();
           updateUI();
           inspectorPanel.refresh();
+          (liveMode ?? deskView?.live)?.documentChanged();
           scheduleRender(true);
           toast(
             tr("saveMergedSuccess")

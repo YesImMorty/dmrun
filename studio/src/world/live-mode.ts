@@ -98,6 +98,7 @@ export class LiveMappingController implements LiveView {
   }
 
   documentChanged(): void {
+    this.live.documentChanged();
     if (this.barOpen && this.live.ready) this.drawControls();
   }
 
