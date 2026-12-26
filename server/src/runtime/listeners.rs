@@ -57,7 +57,7 @@ pub(super) fn start(
         let (rx, ry) = vm.world_view_extent();
         let dimensions = [vm.maxx, vm.maxy, rx, ry].map(|v| v.clamp(0, i32::from(u16::MAX)) as u16);
         let [mx, my, rx, ry] = dimensions;
-        let view = world::native_view::encode_view_resize(mx, my, rx, ry, 1);
+        let view = world::native_view::encode_view_resize(mx, my, rx, ry, [1; 4]);
         let world_hub = match vm.get_var(&value::Value::Ref(vm.world), "hub") {
             Ok(value::Value::Text(text)) => text.flat().to_string(),
             _ => String::new(),

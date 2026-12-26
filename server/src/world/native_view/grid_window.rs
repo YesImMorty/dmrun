@@ -13,20 +13,19 @@ pub(super) struct GridWindow {
     pub size: [u16; 2],
 }
 
-pub(super) fn outer_size(radius: u16, margin: u16) -> u16 {
-    radius
-        .saturating_add(margin)
-        .saturating_mul(2)
-        .saturating_add(9)
+/// Cells the client keeps past the margin on every side.
+const BUFFER: u16 = 4;
+
+pub(super) fn outer_size(radius: u16, margins: [u16; 2]) -> u16 {
+    [radius, radius, margins[0], margins[1], 2 * BUFFER + 1].into_iter().fold(0, u16::saturating_add)
 }
 
 impl GridWindow {
-    pub fn new(world: [u16; 2], radius: [u16; 2], center: [u16; 3], margin: u16) -> Self {
-        let size = [0, 1].map(|i| world[i].min(outer_size(radius[i], margin)));
+    /// `margins` are left, bottom, right and top.
+    pub fn new(world: [u16; 2], radius: [u16; 2], center: [u16; 3], margins: [u16; 4]) -> Self {
+        let size = [0, 1].map(|i| world[i].min(outer_size(radius[i], [margins[i], margins[i + 2]])));
         let [x, y] = [0, 1].map(|i| {
-            center[i]
-                .saturating_sub(1)
-                .saturating_sub(size[i] / 2)
+            [1, radius[i], margins[i], BUFFER].into_iter().fold(center[i], u16::saturating_sub)
                 .min(world[i] - size[i])
         });
         Self {
@@ -35,22 +34,22 @@ impl GridWindow {
         }
     }
 
-    // DreamDaemon recentres once the inner margin, widened here by a pixel `shift`, would leave the rectangle.
-    pub fn follow(previous: Option<&Self>, world: [u16; 2], radius: [u16; 2], center: [u16; 3], margin: u16, shift: [u16; 2]) -> Self {
-        let fresh = Self::new(world, radius, center, margin);
+    // DreamDaemon recentres once the inner margin would leave the rectangle.
+    pub fn follow(previous: Option<&Self>, world: [u16; 2], radius: [u16; 2], center: [u16; 3], margins: [u16; 4]) -> Self {
+        let fresh = Self::new(world, radius, center, margins);
         match previous {
             Some(old) if old.size == fresh.size && old.origin[2] == fresh.origin[2]
-                && old.holds(world, radius, center, margin, shift) => old.clone(),
+                && old.holds(world, radius, center, margins) => old.clone(),
             _ => fresh,
         }
     }
 
-    fn holds(&self, world: [u16; 2], radius: [u16; 2], center: [u16; 3], margin: u16, shift: [u16; 2]) -> bool {
+    fn holds(&self, world: [u16; 2], radius: [u16; 2], center: [u16; 3], margins: [u16; 4]) -> bool {
         (0..2).all(|i| {
             let c = i32::from(center[i]) - 1;
-            let reach = i32::from(radius[i]) + i32::from(margin) + i32::from(shift[i]);
-            let low = (c - reach).max(0);
-            let high = (c + reach).min(i32::from(world[i]) - 1);
+            let reach = |margin: u16| i32::from(radius[i]) + i32::from(margin);
+            let low = (c - reach(margins[i])).max(0);
+            let high = (c + reach(margins[i + 2])).min(i32::from(world[i]) - 1);
             let origin = i32::from(self.origin[i]);
             low >= origin && high < origin + i32::from(self.size[i])
         })
@@ -198,10 +197,12 @@ fn size(frames: &[(u16, Vec<u8>)]) -> usize {
 mod tests {
     use super::*;
 
+    const STILL: [u16; 4] = [2; 4];
+
     #[test]
     fn stock_large_map_turf_block() {
         // DD 516's 80x55 world, 7x7 view and captured type-97 header.
-        let grid = GridWindow::new([80, 55], [3, 3], [39, 25, 1], 2);
+        let grid = GridWindow::new([80, 55], [3, 3], [39, 25, 1], STILL);
         assert_eq!(grid.origin, [29, 15, 0]);
         assert_eq!(grid.size, [19, 19]);
         assert_eq!(grid.index(30, 16), Some(0));
@@ -215,19 +216,19 @@ mod tests {
 
     #[test]
     fn clamps_at_map_edges_and_preserves_level() {
-        let grid = GridWindow::new([15, 240], [6, 7], [2, 239, 4], 2);
+        let grid = GridWindow::new([15, 240], [6, 7], [2, 239, 4], STILL);
         assert_eq!(grid.origin, [0, 213, 3]);
         assert_eq!(grid.size, [15, 27]);
         assert_eq!(grid.index(15, 240), Some(404));
     }
 
     fn follow_path(world: [u16; 2], start: [u16; 3], steps: &[(i16, i16)]) -> Vec<(usize, [u16; 3])> {
-        let mut window = GridWindow::follow(None, world, [7, 7], start, 2, [0, 0]);
+        let mut window = GridWindow::follow(None, world, [7, 7], start, STILL);
         let mut at = start;
         let mut moves = Vec::new();
         for (n, &(dx, dy)) in steps.iter().enumerate() {
             at = [at[0].wrapping_add_signed(dx), at[1].wrapping_add_signed(dy), at[2]];
-            let next = GridWindow::follow(Some(&window), world, [7, 7], at, 2, [0, 0]);
+            let next = GridWindow::follow(Some(&window), world, [7, 7], at, STILL);
             if next != window { moves.push((n + 1, next.origin)); }
             window = next;
         }
@@ -242,24 +243,37 @@ mod tests {
         steps.extend([(-1, -1); 7]);
         let moves = follow_path([70, 70], [20, 20, 1], &steps);
         assert_eq!(moves, [(5, [6, 11, 0]), (10, [9, 16, 0])]);
-        let window = GridWindow::follow(None, [70, 70], [7, 7], [20, 27, 1], 2, [0, 0]);
-        assert_eq!(GridWindow::follow(Some(&window), [70, 70], [7, 7], [50, 50, 1], 2, [0, 0]).origin, [36, 36, 0]);
+        let window = GridWindow::follow(None, [70, 70], [7, 7], [20, 27, 1], STILL);
+        assert_eq!(GridWindow::follow(Some(&window), [70, 70], [7, 7], [50, 50, 1], STILL).origin, [36, 36, 0]);
         // The 60x40 capture walked east from 20,20 and recentred at 25 and 30.
         assert_eq!(follow_path([60, 40], [20, 20, 1], &[(1, 0); 12]), [(5, [11, 6, 0]), (10, [16, 6, 0])]);
     }
 
     #[test]
     fn edge_of_the_map_keeps_the_clamped_window() {
-        let window = GridWindow::new([30, 30], [7, 7], [28, 28, 1], 2);
+        let window = GridWindow::new([30, 30], [7, 7], [28, 28, 1], STILL);
         assert_eq!(window.origin, [3, 3, 0]);
-        assert_eq!(GridWindow::follow(Some(&window), [30, 30], [7, 7], [30, 30, 1], 2, [0, 0]), window);
+        assert_eq!(GridWindow::follow(Some(&window), [30, 30], [7, 7], [30, 30, 1], STILL), window);
+    }
+
+    // DreamDaemon 516.1689, 100x100 world, view 4: client.pixel_x 70, then -70, then pixel_x 300 with pixel_y -300.
+    #[test]
+    fn a_pixel_offset_widens_the_window_on_the_side_it_slides_to() {
+        let window = |margins| {
+            let w = GridWindow::new([100, 100], [4, 4], [50, 50, 1], margins);
+            (w.origin, w.size)
+        };
+        assert_eq!(window([2, 2, 5, 2]), ([39, 39, 0], [24, 21]));
+        assert_eq!(window([5, 2, 2, 2]), ([36, 39, 0], [24, 21]));
+        assert_eq!(window([2, 12, 12, 2]), ([39, 29, 0], [31, 31]));
     }
 
     #[test]
     fn a_pixel_offset_view_recentres_before_it_slides_past_the_cache() {
-        let window = GridWindow::new([70, 70], [7, 7], [20, 20, 1], 2);
-        assert_eq!(GridWindow::follow(Some(&window), [70, 70], [7, 7], [22, 20, 1], 2, [0, 0]), window);
-        assert_eq!(GridWindow::follow(Some(&window), [70, 70], [7, 7], [22, 20, 1], 2, [3, 0]).origin, [8, 6, 0]);
+        let slid = [2, 2, 5, 2];
+        let window = GridWindow::new([70, 70], [7, 7], [20, 20, 1], slid);
+        assert_eq!(GridWindow::follow(Some(&window), [70, 70], [7, 7], [24, 20, 1], slid), window);
+        assert_eq!(GridWindow::follow(Some(&window), [70, 70], [7, 7], [25, 20, 1], slid).origin, [11, 6, 0]);
     }
 
     fn labelled(window: GridWindow) -> Cells {
