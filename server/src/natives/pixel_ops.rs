@@ -242,39 +242,6 @@ fn ray_aabb_hit_with_normal(seg: [f64; 4], aabb: [f64; 4]) -> Option<(f64, f64, 
     Some((t_min, t_max, hit_nx, hit_ny))
 }
 
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn clamp_corner_normal(
-    rnx: f64,
-    rny: f64,
-    dx: f64,
-    dy: f64,
-    h_nx: f64,
-    v_ny: f64,
-    h_bit: i32,
-    v_bit: i32,
-    ghost_mask: i32,
-) -> (f64, f64) {
-    let h_ghost = (ghost_mask & h_bit) != 0;
-    let v_ghost = (ghost_mask & v_bit) != 0;
-    match (h_ghost, v_ghost) {
-        (false, false) => (rnx, rny),
-        (true, false) => (0.0, v_ny),
-        (false, true) => (h_nx, 0.0),
-        (true, true) => {
-            let dot_h = dx * h_nx;
-            let dot_v = dy * v_ny;
-            if dot_h < dot_v - 1e-12 {
-                (h_nx, 0.0)
-            } else if dot_v < dot_h - 1e-12 {
-                (0.0, v_ny)
-            } else {
-                (rnx, rny)
-            }
-        }
-    }
-}
-
 /// Exact analytical swept circle `(cx, cy) -> (cx + dx, cy + dy)` of `radius > 0`
 /// against AABB `[x1, y1, x2, y2]` with optional BYOND cardinal `ghost_mask`.
 /// Returns `Some([toi, nx, ny, hit_kind])` where `hit_kind` is `0.0` (face),
@@ -307,19 +274,27 @@ fn sweep_circle_aabb(
     if dist_sq < r_sq - eps_sq {
         let (nx, ny) = if dist_sq > 1e-12 {
             let inv_d = 1.0 / dist_sq.sqrt();
-            let rnx = ox * inv_d;
-            let rny = oy * inv_d;
-            if cx < xmin && cy > ymax {
-                clamp_corner_normal(rnx, rny, dx, dy, -1.0, 1.0, DIR_WEST, DIR_NORTH, ghost_mask)
-            } else if cx > xmax && cy > ymax {
-                clamp_corner_normal(rnx, rny, dx, dy, 1.0, 1.0, DIR_EAST, DIR_NORTH, ghost_mask)
-            } else if cx < xmin && cy < ymin {
-                clamp_corner_normal(rnx, rny, dx, dy, -1.0, -1.0, DIR_WEST, DIR_SOUTH, ghost_mask)
-            } else if cx > xmax && cy < ymin {
-                clamp_corner_normal(rnx, rny, dx, dy, 1.0, -1.0, DIR_EAST, DIR_SOUTH, ghost_mask)
-            } else {
-                (rnx, rny)
+            let mut nx = ox * inv_d;
+            let mut ny = oy * inv_d;
+            if ghost_mask != 0 {
+                if ox < 0.0 && (ghost_mask & DIR_WEST) != 0 {
+                    nx = 0.0;
+                } else if ox > 0.0 && (ghost_mask & DIR_EAST) != 0 {
+                    nx = 0.0;
+                }
+                if oy < 0.0 && (ghost_mask & DIR_SOUTH) != 0 {
+                    ny = 0.0;
+                } else if oy > 0.0 && (ghost_mask & DIR_NORTH) != 0 {
+                    ny = 0.0;
+                }
+                let nlen = nx.hypot(ny);
+                if nlen <= 1e-6 {
+                    return None;
+                }
+                nx /= nlen;
+                ny /= nlen;
             }
+            (nx, ny)
         } else {
             aabb_nearest_unmasked_face_normal(cx, cy, xmin, ymin, xmax, ymax, ghost_mask)
         };
@@ -411,6 +386,11 @@ fn sweep_circle_aabb(
         (xmax, ymin, 1.0, -1.0, DIR_EAST, DIR_SOUTH), // SE
     ];
     for (kx, ky, h_nx, v_ny, h_bit, v_bit) in corners {
+        let h_ghost = (ghost_mask & h_bit) != 0;
+        let v_ghost = (ghost_mask & v_bit) != 0;
+        if h_ghost && v_ghost {
+            continue;
+        }
         let rx = cx - kx;
         let ry = cy - ky;
         let half_b = rx * dx + ry * dy;
@@ -446,10 +426,13 @@ fn sweep_circle_aabb(
         if rnx * h_nx < -1e-9 || rny * v_ny < -1e-9 {
             continue;
         }
-        if dx * rnx + dy * rny >= -1e-9 {
-            continue;
-        }
-        let (nx, ny) = clamp_corner_normal(rnx, rny, dx, dy, h_nx, v_ny, h_bit, v_bit, ghost_mask);
+        let (nx, ny) = if h_ghost {
+            (0.0, v_ny)
+        } else if v_ghost {
+            (h_nx, 0.0)
+        } else {
+            (rnx, rny)
+        };
         if dx * nx + dy * ny >= -1e-9 {
             continue;
         }
@@ -505,7 +488,7 @@ fn sweep_circle_circle(
         } else {
             let vlen = dx.hypot(dy);
             if vlen > 1e-12 {
-                (-dx / vlen, -dy / vlen)
+                (dx / vlen, dy / vlen)
             } else {
                 (1.0, 0.0)
             }
@@ -2924,17 +2907,57 @@ mod tests {
         assert_eq!((h_se[1], h_se[2]), (1.0, 0.0), "SE+SOUTH ghost: {h_se:?}");
         let h_sw = sweep(&mut vm, 20.0, 20.0, 20.0, 6.0, 10.0, 32.0, 32.0, 64.0, 64.0, DIR_WEST).expect("SW seam");
         assert_eq!((h_sw[1], h_sw[2]), (0.0, -1.0), "SW+WEST ghost: {h_sw:?}");
-        // (f) Inner concave corner (both WEST and NORTH set on NW corner): clamps to face opposing velocity more strongly.
-        let h_concave = sweep(&mut vm, 20.0, 76.0, 12.0, -4.0, 10.0, 32.0, 32.0, 64.0, 64.0, DIR_WEST | DIR_NORTH)
-            .expect("concave hit");
-        assert_eq!((h_concave[1], h_concave[2]), (-1.0, 0.0), "concave strongly east -> (-1, 0): {h_concave:?}");
+        // (f) Inner concave corners (both adjacent faces ghosted): buried behind the two adjacent solid tiles,
+        // so both sweep and initial overlap skip them (matching pure DM), while the adjacent tiles' unghosted faces block.
+        assert!(sweep(&mut vm, 20.0, 76.0, 12.0, -4.0, 10.0, 32.0, 32.0, 64.0, 64.0, DIR_WEST | DIR_NORTH).is_none());
+        assert!(sweep(&mut vm, 20.0, 76.0, 12.0, -12.0, 10.0, 32.0, 32.0, 64.0, 64.0, DIR_WEST | DIR_NORTH).is_none());
+        assert!(sweep(&mut vm, 76.0, 76.0, -12.0, -12.0, 10.0, 32.0, 32.0, 64.0, 64.0, DIR_EAST | DIR_NORTH).is_none());
+        assert!(sweep(&mut vm, 20.0, 20.0, 12.0, 12.0, 10.0, 32.0, 32.0, 64.0, 64.0, DIR_WEST | DIR_SOUTH).is_none());
+        assert!(sweep(&mut vm, 76.0, 20.0, -12.0, 12.0, 10.0, 32.0, 32.0, 64.0, 64.0, DIR_EAST | DIR_SOUTH).is_none());
+        // Initial overlap in buried NW concave corner (dist = sqrt(50) < 10) also returns None.
+        for (dx, dy) in [(5.0, -5.0), (5.0, 0.0), (0.0, -5.0), (-5.0, 5.0), (0.0, 0.0)] {
+            assert!(
+                sweep(&mut vm, 27.0, 69.0, dx, dy, 10.0, 32.0, 32.0, 64.0, 64.0, DIR_WEST | DIR_NORTH).is_none(),
+                "buried concave initial overlap must return None for ({dx}, {dy})"
+            );
+        }
+        // Adjacent L-wall tiles still cleanly block the same diagonal approach with unghosted faces (no leak).
+        // West neighbor [0, 32, 32, 64] (ghost EAST) blocks south on north face; North neighbor [32, 64, 64, 96] (ghost SOUTH) blocks east on west face.
+        let l_north = sweep(&mut vm, 20.0, 76.0, 12.0, -12.0, 10.0, 0.0, 32.0, 32.0, 64.0, DIR_EAST).expect("L-wall west neighbor north face blocks");
+        assert_eq!((l_north[1], l_north[2]), (0.0, 1.0));
+        let l_west = sweep(&mut vm, 20.0, 76.0, 12.0, -12.0, 10.0, 32.0, 64.0, 64.0, 96.0, DIR_SOUTH).expect("L-wall north neighbor west face blocks");
+        assert_eq!((l_west[1], l_west[2]), (-1.0, 0.0));
 
-        // 4. Initial overlap: escape vs deepening vs interior start.
+        // 4. Initial overlap: escape vs deepening vs ghosted flat faces vs single-ghosted corner vs interior start.
         // Overlapping west face at (25, 48) (dist=7 < r=10): moving west (-5, 0) escapes -> Null!
         assert!(sweep(&mut vm, 25.0, 48.0, -5.0, 0.0, 10.0, 32.0, 32.0, 64.0, 64.0, 0).is_none());
         // Moving east (+5, 0) deepens -> (0, -1, 0, 2)!
         let ov_deep = sweep(&mut vm, 25.0, 48.0, 5.0, 0.0, 10.0, 32.0, 32.0, 64.0, 64.0, 0).expect("overlap deepen");
         assert_eq!(ov_deep, vec![0.0, -1.0, 0.0, 2.0]);
+        // Overlapping a GHOSTED flat face returns None on all 4 sides (no snagging across internal wall seams).
+        for (dx, dy) in [(5.0, 0.0), (-5.0, 0.0), (0.0, 5.0), (0.0, -5.0), (0.0, 0.0)] {
+            assert!(sweep(&mut vm, 25.0, 48.0, dx, dy, 10.0, 32.0, 32.0, 64.0, 64.0, DIR_WEST).is_none());
+            assert!(sweep(&mut vm, 71.0, 48.0, dx, dy, 10.0, 32.0, 32.0, 64.0, 64.0, DIR_EAST).is_none());
+            assert!(sweep(&mut vm, 48.0, 25.0, dx, dy, 10.0, 32.0, 32.0, 64.0, 64.0, DIR_SOUTH).is_none());
+            assert!(sweep(&mut vm, 48.0, 71.0, dx, dy, 10.0, 32.0, 32.0, 64.0, 64.0, DIR_NORTH).is_none());
+        }
+        // Unghosted flat face (other 3 faces ghosted): still blocks inward & parallel, allows outward escape.
+        let unghosted_west_mask = DIR_NORTH | DIR_SOUTH | DIR_EAST;
+        assert_eq!(
+            sweep(&mut vm, 25.0, 48.0, 5.0, 0.0, 10.0, 32.0, 32.0, 64.0, 64.0, unghosted_west_mask),
+            Some(vec![0.0, -1.0, 0.0, 2.0])
+        );
+        assert_eq!(
+            sweep(&mut vm, 25.0, 48.0, 0.0, 5.0, 10.0, 32.0, 32.0, 64.0, 64.0, unghosted_west_mask),
+            Some(vec![0.0, -1.0, 0.0, 2.0])
+        );
+        assert!(sweep(&mut vm, 25.0, 48.0, -5.0, 0.0, 10.0, 32.0, 32.0, 64.0, 64.0, unghosted_west_mask).is_none());
+        // Single-ghosted corner initial overlap: NW corner with WEST ghost clamps normal to pure north (0, 1).
+        assert_eq!(
+            sweep(&mut vm, 27.0, 69.0, 0.0, -5.0, 10.0, 32.0, 32.0, 64.0, 64.0, DIR_WEST),
+            Some(vec![0.0, 0.0, 1.0, 2.0])
+        );
+        assert!(sweep(&mut vm, 27.0, 69.0, 0.0, 5.0, 10.0, 32.0, 32.0, 64.0, 64.0, DIR_WEST).is_none());
         // Center strictly inside box near top edge (48, 62): moving north escapes, moving south deepens with (0, 1, 2).
         assert!(sweep(&mut vm, 48.0, 62.0, 0.0, 5.0, 10.0, 32.0, 32.0, 64.0, 64.0, 0).is_none());
         let ov_in = sweep(&mut vm, 48.0, 62.0, 0.0, -5.0, 10.0, 32.0, 32.0, 64.0, 64.0, 0).expect("interior deepen");
@@ -2979,9 +3002,22 @@ mod tests {
         assert!(sweep(&mut vm, 20.0, 0.0, -5.0, 0.0, 8.0, 30.0, 0.0, 8.0).is_none(), "moving outward escapes");
         let deep = sweep(&mut vm, 20.0, 0.0, 5.0, 0.0, 8.0, 30.0, 0.0, 8.0).expect("deepening overlap");
         assert_eq!(deep, vec![0.0, -1.0, 0.0, 2.0]);
-        // Concentric with velocity (0, 5) -> fallback normal (0, -1), kind 2.
-        let conc_v = sweep(&mut vm, 30.0, 0.0, 0.0, 5.0, 8.0, 30.0, 0.0, 8.0).expect("concentric moving");
-        assert_eq!(conc_v, vec![0.0, 0.0, -1.0, 2.0]);
+        // Concentric moving in any cardinal or diagonal direction escapes freely (returns None, matching pure DM).
+        for (dx, dy) in [
+            (5.0, 0.0),
+            (-5.0, 0.0),
+            (0.0, 5.0),
+            (0.0, -5.0),
+            (3.0, 4.0),
+            (-3.0, 4.0),
+            (3.0, -4.0),
+            (-3.0, -4.0),
+        ] {
+            assert!(
+                sweep(&mut vm, 30.0, 0.0, dx, dy, 8.0, 30.0, 0.0, 8.0).is_none(),
+                "concentric circle moving ({dx}, {dy}) must escape"
+            );
+        }
         // Concentric stationary -> fallback normal (1, 0), kind 2.
         let conc_0 = sweep(&mut vm, 30.0, 0.0, 0.0, 0.0, 8.0, 30.0, 0.0, 8.0).expect("concentric zero");
         assert_eq!(conc_0, vec![0.0, 1.0, 0.0, 2.0]);
