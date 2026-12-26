@@ -17,18 +17,14 @@ const CHUNK: usize = 523_776;
 const NO_TRANSLATION: u32 = u32::MAX;
 pub const RESOURCE_SOUND: u8 = 2;
 pub const RESOURCE_ICON: u8 = 3;
+pub const RESOURCE_FONT: u8 = 14;
 
 pub fn resource_kind_for_path(path: &str) -> Option<u8> {
-    let ext = Path::new(path).extension()?.to_str()?;
-    if ext.eq_ignore_ascii_case("dmi") {
-        Some(RESOURCE_ICON)
-    } else if matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "wav" | "ogg" | "mp3" | "mid" | "midi" | "mod" | "xm" | "s3m" | "it" | "raw"
-    ) {
-        Some(RESOURCE_SOUND)
-    } else {
-        None
+    match Path::new(path).extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "dmi" => Some(RESOURCE_ICON),
+        "wav" | "ogg" | "mp3" | "mid" | "midi" | "mod" | "xm" | "s3m" | "it" | "raw" => Some(RESOURCE_SOUND),
+        "ttf" | "otf" => Some(RESOURCE_FONT),
+        _ => None,
     }
 }
 
@@ -147,7 +143,7 @@ impl Resources {
             let is_icon = rtype == RESOURCE_ICON;
             let min_len = if is_icon { 8 } else { 1 };
             if header[4] == 1
-                && matches!(rtype, RESOURCE_SOUND | RESOURCE_ICON)
+                && matches!(rtype, RESOURCE_SOUND | RESOURCE_ICON | RESOURCE_FONT)
                 && len <= ICON_LIMIT
                 && len <= SNAPSHOT_LIMIT - size
                 && result.icons.len() < 65535
@@ -935,6 +931,26 @@ mod tests {
         assert_eq!(&b.chunk(&ack).unwrap()[20..], &[2; 16]);
         assert!(a.is_finished());
         assert!(b.is_finished());
+    }
+
+    // Announced by DreamDaemon 516.1689, which goes by the extension alone.
+    #[test]
+    fn fonts_are_announced_for_text_on_the_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let files: [(&str, &[u8], &str); 6] = [
+            ("CAPS.TTF", b"\0\x01\0\0caps", "d60af6ab0e"),
+            ("junk.ttf", b"junk", "c9a7fb300e"),
+            ("one.ttf", b"\0\x01\0\0font", "c56260be0e"),
+            ("three.ttf", b"OTTOfont2", "2a3c07290e"),
+            ("two.otf", b"OTTOfont", "4c0729ec0e"),
+            ("web.woff", b"wOFFfont", ""),
+        ];
+        for (name, bytes, _) in files {
+            std::fs::write(dir.path().join(name), bytes).unwrap();
+        }
+        let resources = Resources::from_sources(dir.path(), files.map(|(name, ..)| name.into()).to_vec()).unwrap();
+        let announced: String = resources.announcement().iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(announced, files.map(|(.., record)| record).concat());
     }
 
     #[test]

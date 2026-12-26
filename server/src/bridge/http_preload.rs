@@ -373,7 +373,6 @@ fn kind_from_name(name: &str) -> Option<u8> {
             "png" => Some(PNG),
             "jpg" | "jpeg" => Some(11),
             "gif" => Some(13),
-            "ttf" | "otf" => Some(14),
             _ => None,
         }
     })

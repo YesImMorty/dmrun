@@ -45,8 +45,7 @@ impl VmShell<'_> {
             } else {
                 if !headless
                     && byond_native_port.is_some()
-                    && byond_resources::resource_kind_for_path(path)
-                        == Some(byond_resources::RESOURCE_SOUND)
+                    && byond_resources::resource_kind_for_path(path).is_some()
                 {
                     if let Some(resources) = resources.as_deref_mut() {
                         resources.icons.push(path.clone());
