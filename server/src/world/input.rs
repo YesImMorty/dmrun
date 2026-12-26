@@ -1309,33 +1309,42 @@ impl Vm {
                     Ok(Some(v)) => v,
                     _ => return,
                 };
+                let resolve_hsrc_text = |t: &crate::text::Text| -> Option<ObjId> {
+                    let raw = t.flat();
+                    crate::interp::parse_ref(&raw)
+                        .filter(|id| self.obj(*id).is_some())
+                        .or_else(|| {
+                            let tag = match raw.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
+                                Some(inner) if inner.contains(['%', '+']) => {
+                                    std::borrow::Cow::Owned(crate::natives::url_decode(inner))
+                                }
+                                Some(inner) => std::borrow::Cow::Borrowed(inner),
+                                None => std::borrow::Cow::Borrowed(raw.as_ref()),
+                            };
+                            self.tags.get(tag.as_ref()).copied().filter(|id| {
+                                self.obj(*id).is_some_and(|o| {
+                                    matches!(o.vars.get_sym(sym::TAG), Some(Value::Text(x)) if x.as_str() == tag)
+                                })
+                            })
+                        })
+                };
                 let hsrc = match &params {
                     Value::List(l) => {
                         let src = l.borrow().assoc.get(&Value::str("src").key()).cloned().unwrap_or(Value::Null);
                         match src {
-                            Value::Text(t) => {
-                                let raw = t.flat();
-                                crate::interp::parse_ref(&raw)
-                                    .filter(|id| self.obj(*id).is_some())
-                                    .or_else(|| {
-                                        let tag = match raw.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
-                                            Some(inner) if inner.contains(['%', '+']) => {
-                                                std::borrow::Cow::Owned(crate::natives::url_decode(inner))
-                                            }
-                                            Some(inner) => std::borrow::Cow::Borrowed(inner),
-                                            None => std::borrow::Cow::Borrowed(raw.as_ref()),
-                                        };
-                                        self.tags.get(tag.as_ref()).copied().filter(|id| {
-                                            self.obj(*id).is_some_and(|o| {
-                                                matches!(o.vars.get_sym(sym::TAG), Some(Value::Text(x)) if x.as_str() == tag)
-                                            })
-                                        })
-                                    })
-                                    .map(Value::Ref)
-                                    .unwrap_or(Value::Null)
-                            }
-                            _ => Value::Null,
+                            Value::Text(t) => resolve_hsrc_text(&t),
+                            Value::List(src_list) => src_list
+                                .borrow()
+                                .items
+                                .iter()
+                                .find_map(|item| match item {
+                                    Value::Text(t) => resolve_hsrc_text(t),
+                                    _ => None,
+                                }),
+                            _ => None,
                         }
+                        .map(Value::Ref)
+                        .unwrap_or(Value::Null)
                     }
                     _ => Value::Null,
                 };
@@ -3289,6 +3298,74 @@ world/maxz = 1
         );
         let last_act = vm.get_var(&Value::Ref(high_panel_id), "last_act").unwrap();
         assert_eq!(vm.flat(&last_act).as_ref(), "observe");
+    }
+
+    #[test]
+    fn topic_resolves_duplicate_src_param_list() {
+        let mut vm = test_vm(r#"
+/datum/ban_panel
+    var/hits = 0
+    var/last_token = ""
+    Topic(href, list/href_list)
+        hits += 1
+        last_token = href_list["admin_token"]
+/client
+    var/datum/ban_panel/panel
+    var/saw_hsrc = 0
+    Topic(href, list/href_list, hsrc)
+        if(hsrc == panel)
+            saw_hsrc += 1
+        ..()
+/mob
+    Login()
+        client.panel = new /datum/ban_panel()
+"#);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let client = vm.connect(
+            &Login {
+                key: "Admin".into(),
+                locale: "en".into(),
+                token: String::new(),
+                cid: String::new(),
+                address: "127.0.0.1".into(),
+                view_delta: false,
+            },
+            crate::net::WsOut::from_native_channel(tx),
+        );
+        vm.tick();
+        let Value::Ref(panel_id) = vm.get_var(&Value::Ref(client), "panel").unwrap() else {
+            panic!("expected ban_panel datum ref");
+        };
+        let panel_ref = crate::interp::ref_string(panel_id);
+        let encoded_ref = panel_ref.replace('[', "%5B").replace(']', "%5D");
+
+        // Duplicate `src` params (e.g. legacy cached client submitting <form action="?src=[ref]"> with hidden src)
+        // turn params["src"] into Value::List; server must still resolve hsrc and forward to /datum/ban_panel/Topic.
+        let href = format!("?src={panel_ref}&admin_token=tok_ban_1&src={encoded_ref}");
+        vm.handle_input(client, &json!({"t": "topic", "href": href}).to_string());
+        vm.tick();
+
+        assert_eq!(
+            vm.get_var(&Value::Ref(client), "saw_hsrc").unwrap().as_num(),
+            Some(1.0),
+            "duplicate src param list must resolve hsrc == panel"
+        );
+        assert_eq!(
+            vm.get_var(&Value::Ref(panel_id), "hits").unwrap().as_num(),
+            Some(1.0),
+            "client/Topic ..() must forward duplicate src topic to datum/Topic"
+        );
+        let tok = vm.get_var(&Value::Ref(panel_id), "last_token").unwrap();
+        assert_eq!(vm.flat(&tok).as_ref(), "tok_ban_1");
+
+        // Also verify empty first src followed by valid ref in list resolves cleanly.
+        let href2 = format!("?src=&admin_token=tok_ban_2&src={encoded_ref}");
+        vm.handle_input(client, &json!({"t": "topic", "href": href2}).to_string());
+        vm.tick();
+        assert_eq!(vm.get_var(&Value::Ref(client), "saw_hsrc").unwrap().as_num(), Some(2.0));
+        assert_eq!(vm.get_var(&Value::Ref(panel_id), "hits").unwrap().as_num(), Some(2.0));
+        let tok2 = vm.get_var(&Value::Ref(panel_id), "last_token").unwrap();
+        assert_eq!(vm.flat(&tok2).as_ref(), "tok_ban_2");
     }
 
     #[test]

@@ -332,6 +332,40 @@ for (const fn of listeners.window.submit ?? []) {
 assert.equal(formPrevented, true);
 assert.deepEqual(takePosted(), { dmrunCall: 'byond://?src=0x3&msg=hi+there', generation: 7 });
 
+// SS13 GET forms like Ban Panel put ?src=[ref] in action AND include hidden src / admin_token inputs.
+// Strip colliding action query keys so src/admin_token are sent once (not duplicated into a DM list),
+// while preserving non-overlapping action params and repeated checkbox fields inside FormData.
+for (const [action, entries, expected] of [
+  [
+    '?src=[0x00017a62]',
+    [['admin_token', 'tok123'], ['src', '[0x00017a62]'], ['ban_submit', '1']],
+    { dmrunTopic: '?admin_token=tok123&src=%5B0x00017a62%5D&ban_submit=1', generation: 7 },
+  ],
+  [
+    'byond://?src=[0x00017a62];mode=edit&admin_token=old',
+    [['admin_token', 'new'], ['src', '[0x00017a62]'], ['role', 'sec'], ['role', 'med']],
+    { dmrunCall: 'byond://?mode=edit&admin_token=new&src=%5B0x00017a62%5D&role=sec&role=med', generation: 7 },
+  ],
+  [
+    '?src=[0x00017a62]',
+    [],
+    { dmrunTopic: '?src=[0x00017a62]', generation: 7 },
+  ],
+]) {
+  let dedupPrevented = false;
+  for (const fn of listeners.window.submit ?? []) {
+    fn({
+      target: {
+        getAttribute(name) { return name === 'action' ? action : (name === 'method' ? 'get' : null); },
+        entries,
+      },
+      preventDefault() { dedupPrevented = true; },
+    });
+  }
+  assert.equal(dedupPrevented, true);
+  assert.deepEqual(takePosted(), expected);
+}
+
 let origRunByondCalled = 0;
 sandbox.runByond = () => { origRunByondCalled++; };
 for (const fn of listeners.document.DOMContentLoaded ?? []) fn();

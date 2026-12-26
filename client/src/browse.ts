@@ -1524,15 +1524,42 @@ function forwardByondForm(form, submitter) {
   var action = byondFormAction(form, submitter);
   if (!action) return false;
   var params = new URLSearchParams();
+  var formKeys = new Set();
   if (typeof FormData !== 'undefined') {
     var data = submitter ? new FormData(form, submitter) : new FormData(form);
     data.forEach(function (val, key) {
-      if (typeof val === 'string') params.append(key, val);
+      if (typeof val === 'string') {
+        params.append(key, val);
+        formKeys.add(key);
+      }
     });
   }
   var extra = params.toString();
-  var sep = action.indexOf('?') < 0 ? '?' : (action.slice(-1) === '?' || action.slice(-1) === '&' || action.slice(-1) === ';' ? '' : '&');
-  return forwardByondUrl(extra ? action + sep + extra : action);
+  var hashIdx = action.indexOf('#');
+  var hash = hashIdx >= 0 ? action.slice(hashIdx) : '';
+  var baseAction = hashIdx >= 0 ? action.slice(0, hashIdx) : action;
+  var qIdx = baseAction.indexOf('?');
+  if (qIdx >= 0 && formKeys.size > 0) {
+    var parts = baseAction.slice(qIdx + 1).split(/[&;]/);
+    var kept = [];
+    var stripped = false;
+    for (var i = 0; i < parts.length; i++) {
+      var part = parts[i];
+      if (!part) continue;
+      var eq = part.indexOf('=');
+      var rawKey = eq < 0 ? part : part.slice(0, eq);
+      var key = rawKey;
+      try { key = decodeURIComponent(rawKey.split('+').join(' ')); } catch (_) {}
+      if (formKeys.has(key)) {
+        stripped = true;
+        continue;
+      }
+      kept.push(part);
+    }
+    if (stripped) baseAction = baseAction.slice(0, qIdx + 1) + kept.join('&');
+  }
+  var sep = baseAction.indexOf('?') < 0 ? '?' : (baseAction.slice(-1) === '?' || baseAction.slice(-1) === '&' || baseAction.slice(-1) === ';' ? '' : '&');
+  return forwardByondUrl((extra ? baseAction + sep + extra : baseAction) + hash);
 }
 // Sandboxed forms can be blocked before the browser fires a submit event.
 // Handle BYOND submit buttons and requestSubmit without enabling native forms.
