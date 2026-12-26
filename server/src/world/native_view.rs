@@ -1319,6 +1319,13 @@ impl Vm {
         caps.hide_popup_menus = self.tree.find("/client").and_then(|t| t.get_value("show_popup_menus"))
             .and_then(|v| v.constant.as_ref())
             .is_some_and(|c| matches!(c, dm::constants::Constant::Float(n) if *n == 0.0) || matches!(c, dm::constants::Constant::Null(_)));
+        use crate::byond_native::ResourceLoading;
+        caps.resources = match self.tree.find("/client").and_then(|t| t.get_value("preload_rsc")).and_then(|v| v.constant.as_ref()) {
+            Some(dm::constants::Constant::Float(n)) if *n == 0.0 => ResourceLoading::OnDemand,
+            Some(dm::constants::Constant::Float(n)) if *n == 2.0 => ResourceLoading::PreloadAll,
+            Some(dm::constants::Constant::String(_)) => ResourceLoading::OnDemand,
+            _ => ResourceLoading::Preload,
+        };
         caps
     }
 

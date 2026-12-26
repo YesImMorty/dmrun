@@ -2048,6 +2048,10 @@ fn client_settings_report_the_mouse_hooks_and_command_the_world_defines() {
             "0100010100010000010000000421e001",
         ),
         ("/client/show_popup_menus = 0", "00000101000100000100000000210010"),
+        ("/client/preload_rsc = 0", "00000101000101000100000000290000"),
+        ("/client/preload_rsc = 1", "00000101000100000100000000210000"),
+        ("/client/preload_rsc = 2", "00000101000100010100000000310000"),
+        ("/client/preload_rsc = \"http://127.0.0.1:9/a.zip\"", "00000101000101000100000000290000"),
     ] {
         let (_root, vm) = hook_room(hooks);
         let settings = crate::byond_native::client_settings(1, 0, vm.native_client_caps(), "");
