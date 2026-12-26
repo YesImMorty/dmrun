@@ -19,6 +19,8 @@ export interface Context {
 }
 export interface DeskPage {
   path?: string;
+  /** Start with the dialog for a new file */
+  create?: boolean;
   opened: (path: string) => void;
   openMap: (crop?: Crop) => void;
 }

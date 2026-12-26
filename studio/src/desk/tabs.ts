@@ -57,7 +57,21 @@ export class TabList {
     const same = this.active.kind === kind && (!path || this.active.path === path) ? this.active : undefined;
     const found = same ?? this.tabs.find((tab) => tab.kind === kind && (!path || tab.path === path));
     if (found) return this.active = found;
+    if (path && this.active.kind === kind && !this.active.path) {
+      this.active.path = path;
+      return this.active;
+    }
     return this.active = this.add(path ? { kind, path } : { kind });
+  }
+
+  /** A tab of this kind that still waits for a file */
+  showEmpty(kind: TabKind): Tab {
+    return this.active = this.tabs.find((tab) => tab.kind === kind && !tab.path) ?? this.add({ kind });
+  }
+
+  /** Adds tabs for files with unsaved edits without leaving the tab in front */
+  keepFiles(kind: TabKind, paths: readonly string[]): void {
+    for (const path of paths) if (!this.has({ kind, path })) this.add({ kind, path });
   }
 
   showServer(server?: string): Tab {

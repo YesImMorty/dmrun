@@ -14,9 +14,10 @@ import {
 } from "../tools-host";
 import type { Context } from "../context";
 import { createDmi } from "../sprites/create";
-import { dmiEditor } from "./dmi";
+import { dmiEditor, files } from "./dmi";
 import { dmm, gags } from "./inspectors";
 
+import { sprites } from "../load-sprites";
 import { world } from "../load-world";
 import type { Crop } from "../world/model";
 
@@ -24,6 +25,11 @@ let current = "world";
 const last: Record<string, string> = {};
 export function atelier(ctx: Context) {
   if (ctx.initialTool) current = ctx.initialTool;
+  if (ctx.desk && current === "dmi") {
+    const { desk } = ctx;
+    const opened = (path: string) => desk.opened(last.dmi = path);
+    return run(() => sprites({ ...ctx, desk: { ...desk, opened } }, files));
+  }
   const tabs = el("div", ctx.embedded ? "embed-subtabs" : ""), work = el("div", "atelier-layout");
   const heading = !ctx.embedded ? el("h1", "", t("atelier")) : null;
   if (ctx.desk) ctx.root.append(work);

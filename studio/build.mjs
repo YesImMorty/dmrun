@@ -34,10 +34,14 @@ async function shortHash(path) {
 bundle("src/world/editor.ts", "world.js", ["--format=iife", "--target=es2022", "--loader:.css=text"]);
 const worldHash = await shortHash("dist/world.js");
 
+bundle("src/sprites/page.ts", "sprites.js", ["--format=iife", "--target=es2022", "--loader:.css=text"]);
+const spritesHash = await shortHash("dist/sprites.js");
+
 bundle("src/tools.ts", "tools.js", [
   "--format=iife",
   "--target=es2022",
   "--loader:.css=text",
+  `--define:__SPRITES_ASSET_VER__=${JSON.stringify(spritesHash)}`,
   `--define:__WORLD_ASSET_VER__=${JSON.stringify(worldHash)}`,
 ]);
 const toolsHash = await shortHash("dist/tools.js");

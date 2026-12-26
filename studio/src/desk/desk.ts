@@ -9,7 +9,9 @@ import {
 import type { Instance } from "../types";
 import { DraftStore, tabStorage } from "../world/drafts";
 import type { Crop } from "../world/model";
-import type { DeskApp, DeskBridge, DeskShell, MapSide, MapTab, ThemeMode } from "./app";
+import { shared } from "../sprites/shared";
+import type { DeskApp, DeskBridge, DeskShell, MapSide, MapTab, SpriteSide, ThemeMode } from "./app";
+import { askClose } from "./close-ask";
 import { icon } from "./icons";
 import { KEY_PRESETS, type KeyName, keyLabel, parseKeys } from "./keys";
 import { clampSize, defaultLayout, fitLayout, type Layout, LIMITS, type ListId, parseLayout } from "./layout";
@@ -61,7 +63,7 @@ function open(app: DeskApp): DeskShell {
   let layout = parseLayout(app.preference("desk_layout"));
   let keys = parseKeys(app.preference("desk_keys"));
   const tabs = TabList.parse(app.preference("desk_tabs"));
-  let side: MapSide | undefined;
+  let side: MapSide | undefined, sprite: SpriteSide | undefined, createSprite = false;
   let mapLife: AbortController | undefined, mapSession = -1, mapCrop: Crop | undefined;
   let mapWanted: { id: string; close?: boolean } | undefined;
   let consoleLife: AbortController | undefined, consoleSession = -1;
@@ -111,6 +113,13 @@ function open(app: DeskApp): DeskShell {
       mapCrop = mapWanted = undefined;
       draw();
     },
+    attachSprite(next, pageSignal) {
+      sprite = next;
+      pageSignal.addEventListener("abort", () => {
+        if (sprite === next) sprite = undefined;
+      }, { once: true });
+      draw();
+    },
     maps: () => side?.maps() ?? storedMaps(),
     changed: drawMapState,
     showList,
@@ -144,8 +153,10 @@ function open(app: DeskApp): DeskShell {
       if (status === "locked") closeMenus();
       if (mapLife && (status === "connecting" || status === "locked" || mapSession !== api.session)) dropMap();
       if (consoleLife && (!isReady(status) || consoleSession !== api.session)) dropConsole();
+      const returning = mapHost.hidden && shell.onMap;
       mapHost.hidden = !shell.onMap;
       app.main.hidden = shell.onMap;
+      if (side && returning) window.dispatchEvent(new CustomEvent("dmrun-desk-layout"));
       if (shownLanguage !== document.documentElement.lang) {
         shownLanguage = document.documentElement.lang;
         if (side && !shell.onMap) window.dispatchEvent(new CustomEvent("dmrun-studio-lang-changed"));
@@ -158,7 +169,8 @@ function open(app: DeskApp): DeskShell {
       const tab = view === "operator" ? tabs.showServer(selected || undefined) : tabs.show(viewTab(view, tool));
       rememberTabs();
       drawTabs();
-      const page = { path: tab.path, opened: (path: string) => rename(tab, path), openMap };
+      const page = { path: tab.path, create: createSprite, opened: (path: string) => rename(tab, path), openMap };
+      createSprite = false;
       if (view === "operator") {
         sampled.textContent = "";
         return { host: app.main, ctx: { desk: page }, view: (ctx) => serverPage({ ...ctx, instances: servers }, serverDesk) };
@@ -211,16 +223,22 @@ function open(app: DeskApp): DeskShell {
   window.addEventListener("beforeunload", (e) => {
     if (app.state().status === "locked") return;
     const scope = authScope(), session = api.session;
-    if ([...edits.values()].some((entry) => entry.scope === scope && entry.session === session && entry.edits.unsaved)) {
+    if ([...edits.values()].some((entry) => entry.scope === scope && entry.session === session && entry.edits.unsaved) || shared.sprites?.anyUnsaved) {
       e.preventDefault();
     }
   }, { signal });
   poll(signal, 5000, sampleServers);
+  // Edits made in the default style get a tab, or nobody would see that they are there
+  tabs.keepFiles("dmi", shared.sprites?.unsaved ?? []);
   if (!location.hash && !new URLSearchParams(location.search).has("persona")) {
     const { view, tool } = tabView(tabs.active.kind);
     if (app.state().view === "overview") app.open(view, tool, tabs.active.server);
   } else if (app.state().view === "operator" && !app.state().selected && tabs.active.server) {
     app.open("operator", undefined, tabs.active.server);
+  } else if (app.state().view === "atelier" && !app.state().tool && app.state().status === "connecting") {
+    // The address does not say which editor was open
+    const { view, tool } = tabView(tabs.active.kind);
+    if (view === "atelier") app.open(view, tool);
   }
   applyLayout();
   return shell;
@@ -259,11 +277,23 @@ function open(app: DeskApp): DeskShell {
       const server = servers.find(({ id }) => id === tab.server);
       if (server && unsaved(server.id)) return run(async () => await maySkip([server]) && dropTab(tab));
     }
+    if (tab.kind === "dmi" && tab.path && shared.sprites?.isUnsaved(tab.path)) return run(() => closeSprite(tab, tab.path!));
     dropTab(tab);
+  }
+
+  async function closeSprite(tab: Tab, path: string) {
+    const files = shared.sprites!, file = files.get(path)!, readonly = app.state().info.workspace_readonly;
+    const answer = await askClose(path.split("/").at(-1)!, t("dk_unsaved"), t(readonly ? "dk_download" : "dk_saveAndClose"));
+    if (answer === "save") {
+      if (readonly) await files.download(file);
+      else if (!await files.save(file) || file.doc.dirty) return;
+    }
+    if (answer !== "cancel") dropTab(tab);
   }
 
   function dropTab(tab: Tab) {
     const wasActive = tabs.active === tab;
+    if (tab.kind === "dmi" && tab.path) shared.sprites?.drop(tab.path);
     tabs.close(tab);
     rememberTabs();
     if (wasActive) activate(tabs.active);
@@ -416,9 +446,11 @@ function open(app: DeskApp): DeskShell {
     const { info, status } = app.state();
     label(account, [t(status), info.principal && t("role_" + info.principal.role)].filter(Boolean).join(", "));
     live.replaceChildren(...onMapOnly(side?.top.live));
-    history.replaceChildren(...onMapOnly(side?.top.history));
-    save.replaceChildren(...onMapOnly(side?.top.save));
-    statusMap.replaceChildren(...app.state().view === "operator" ? [sampled] : onMapOnly(side?.status));
+    const parts = sprite ?? { history: side?.top.history, save: side?.top.save, status: side?.status };
+    for (const [slot, part] of [[history, parts.history], [save, parts.save], [statusMap, parts.status]] as const) {
+      slot.replaceChildren(...sprite && part ? [part] : onMapOnly(part));
+    }
+    if (app.state().view === "operator") statusMap.replaceChildren(sampled);
     drawMapState();
     drawLists();
   }
@@ -466,7 +498,7 @@ function open(app: DeskApp): DeskShell {
         mark.title = t("lv_tab_ready");
         item.append(mark);
       }
-      if (map?.dirty) {
+      if (map?.dirty || (tab.kind === "dmi" && tab.path && shared.sprites?.isUnsaved(tab.path))) {
         const dot = el("span", "dk-dot");
         dot.title = t("dk_unsaved");
         item.append(dot);
@@ -547,7 +579,15 @@ function open(app: DeskApp): DeskShell {
     if (can("manage_instances")) pages.push({ label: t("srv_new"), icon: "plus", run: createServer });
     if (!app.canView("atelier")) return pages;
     const maps = side?.openMenu() ?? [{ label: t("dk_map"), icon: "map", run: bridge.showMap }];
-    return [...maps, { line: true }, page("dmi"), page("gags"), page("dmm"), { line: true }, ...pages];
+    const openSprite = (create: boolean) => () => {
+      createSprite = create;
+      activate(tabs.showEmpty("dmi"));
+    };
+    const sprites: MenuItem[] = [
+      { label: t("dk_openSprite"), icon: "image", run: openSprite(false) },
+      { label: t("dk_newSprite"), icon: "plus", off: app.state().info.workspace_readonly, run: openSprite(true) },
+    ];
+    return [...maps, { line: true }, ...sprites, page("gags"), page("dmm"), { line: true }, ...pages];
   }
 
   function createServer() {

@@ -209,3 +209,16 @@ test("a long history is limited by the size of a frame", () => {
   while (doc.travel(false)) steps++;
   assert.equal(steps, 200);
 });
+
+test("every text of the sprite page exists in seven languages", async () => {
+  const { spriteMessages } = await import("../src/sprites/messages.ts");
+  const texts = new Map(spriteMessages.split("\n").map((line) => [line.split("|")[0], line.split("|").slice(1)]));
+  for (const [key, list] of texts) {
+    assert.equal(list.length, 7, key);
+    const holes = (text) => [...text.matchAll(/\{\w+\}/g)].map(String).sort().join();
+    for (const text of list) assert.ok(text && holes(text) === holes(list[1]), key + ": " + text);
+  }
+  const dir = new URL("../src/sprites/", import.meta.url);
+  const code = (await Promise.all(["look", "page", "state-list", "state-dock", "strip"].map((name) => readFile(new URL(name + ".ts", dir), "utf8")))).join("");
+  for (const [, key] of code.matchAll(/"(spr_\w+)"/g)) if (key !== "spr_") assert.ok(texts.has(key), key);
+});

@@ -9,6 +9,12 @@ dk_access|访问与令牌|Access and tokens|存取與權杖|アクセスとト�
 dk_newTab|打开|Open|開啟|開く|열기|Открыть|Abrir
 dk_closeTab|关闭标签页|Close tab|關閉分頁|タブを閉じる|탭 닫기|Закрыть вкладку|Cerrar pestaña
 dk_unsaved|有未保存的更改|Unsaved changes|有未儲存的變更|未保存の変更あり|저장하지 않은 변경 사항|Есть несохранённые изменения|Cambios sin guardar
+dk_openSprite|打开图标文件|Open sprite file|開啟圖示檔|スプライトを開く|스프라이트 열기|Открыть файл спрайтов|Abrir archivo de sprites
+dk_newSprite|新建图标文件|New sprite file|新增圖示檔|新しいスプライト|새 스프라이트 파일|Новый файл спрайтов|Nuevo archivo de sprites
+dk_diskChanged|{name} 打开后在磁盘上已更改。保存会替换那些更改|{name} changed on disk since it was opened. Saving replaces those changes|{name} 開啟後在磁碟上已變更。儲存會取代那些變更|{name} は開いた後にディスク上で変更されました。保存するとその変更は置き換えられます|{name} 파일을 연 뒤 디스크에서 바뀌었습니다. 저장하면 그 변경 사항이 덮어써집니다|{name}: файл на диске изменился после открытия. Сохранение заменит эти изменения|{name} cambió en el disco después de abrirlo. Al guardar se reemplazan esos cambios
+dk_overwrite|仍然保存|Save anyway|仍要儲存|それでも保存|그래도 저장|Всё равно сохранить|Guardar de todos modos
+dk_tooLarge|{name} 太大，服务器不接受。更改已保留，可以下载|{name} is too large for the server. The changes are kept and can be downloaded|{name} 太大，伺服器不接受。變更已保留，可以下載|{name} は大きすぎてサーバーが受け付けません。変更は残っており、ダウンロードできます|{name} 파일이 너무 커서 서버가 받지 않습니다. 변경 사항은 남아 있으며 다운로드할 수 있습니다|{name}: файл слишком большой для сервера. Изменения остались, их можно скачать|{name} es demasiado grande para el servidor. Los cambios se conservan y se pueden descargar
+dk_downloaded|已下载 {name}|Downloaded {name}|已下載 {name}|{name} をダウンロードしました|{name} 다운로드함|Скачано: {name}|Se descargó {name}
 dk_opening|正在打开 {name}|Opening {name}|正在開啟 {name}|{name} を開いています|{name} 여는 중|Открывается {name}|Abriendo {name}
 dk_closeAsk|保存对 {name} 的更改？|Save changes to {name}?|儲存對 {name} 的變更？|{name} の変更を保存しますか？|{name}의 변경 사항을 저장할까요?|Сохранить изменения в {name}?|¿Guardar los cambios de {name}?
 dk_saveAndClose|保存并关闭|Save and close|儲存並關閉|保存して閉じる|저장하고 닫기|Сохранить и закрыть|Guardar y cerrar

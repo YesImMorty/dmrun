@@ -1,6 +1,7 @@
 export type ListId = "problems" | "search" | "console";
 export type LeftTab = "types" | "prefabs" | "files";
 export type RightTab = "inspector" | "live";
+export type SpriteTab = "states" | "files";
 
 export interface Layout {
   left: number;
@@ -16,6 +17,10 @@ export interface Layout {
   gameView: boolean;
   /** Part of the space of the map */
   gameShare: number;
+  spriteTab: SpriteTab;
+  /** Show the states of a sprite file as a grid of pictures when it is opened */
+  spriteGrid: boolean;
+  pixelGrid: boolean;
   sections: Record<string, boolean>;
 }
 
@@ -44,6 +49,9 @@ export const defaultLayout = (): Layout => ({
   rightTab: "inspector",
   gameView: true,
   gameShare: .5,
+  spriteTab: "states",
+  spriteGrid: false,
+  pixelGrid: true,
   sections: {},
 });
 
@@ -57,13 +65,14 @@ export function parseLayout(raw: string | null | undefined): Layout {
   }
   if (!saved || typeof saved !== "object") return layout;
   for (const side of Object.keys(LIMITS) as (keyof typeof LIMITS)[]) layout[side] = clampSize(side, saved[side]);
-  for (const flag of ["leftOpen", "rightOpen", "overviewOpen", "gameView"] as const) {
+  for (const flag of ["leftOpen", "rightOpen", "overviewOpen", "gameView", "spriteGrid", "pixelGrid"] as const) {
     if (typeof saved[flag] === "boolean") layout[flag] = saved[flag] as boolean;
   }
   layout.gameShare = clampShare(saved.gameShare);
   layout.list = oneOf<ListId>(["problems", "search", "console"], saved.list) ?? null;
   layout.leftTab = oneOf(["types", "prefabs", "files"], saved.leftTab) ?? layout.leftTab;
   layout.rightTab = oneOf(["inspector", "live"], saved.rightTab) ?? layout.rightTab;
+  layout.spriteTab = oneOf(["states", "files"], saved.spriteTab) ?? layout.spriteTab;
   if (saved.sections && typeof saved.sections === "object") {
     for (const [key, open] of Object.entries(saved.sections)) if (typeof open === "boolean") layout.sections[key] = open;
   }

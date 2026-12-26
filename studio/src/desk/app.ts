@@ -72,6 +72,12 @@ export interface MapSide {
   beside(): number;
 }
 
+export interface SpriteSide {
+  history: HTMLElement;
+  save: HTMLElement;
+  status: HTMLElement;
+}
+
 export interface DeskBridge {
   readonly onMap: boolean;
   readonly layout: Layout;
@@ -80,6 +86,7 @@ export interface DeskBridge {
   resetLayout(): void;
   fit(): void;
   attach(side: MapSide, signal: AbortSignal): void;
+  attachSprite(side: SpriteSide, signal: AbortSignal): void;
   maps(): MapTab[];
   changed(): void;
   showList(id: ListId | null): void;

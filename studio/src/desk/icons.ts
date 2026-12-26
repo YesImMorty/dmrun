@@ -67,6 +67,8 @@ const PATHS: Record<string, string> = {
   swap: "M4 8h14M14 4l4 4l-4 4M20 16H6M10 12l-4 4l4 4",
 };
 
+export const addIcons = (more: Record<string, string>) => void Object.assign(PATHS, more);
+
 export function icon(name: string, size = 15): SVGSVGElement {
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg"), path = document.createElementNS(ns, "path");
