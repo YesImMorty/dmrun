@@ -236,7 +236,7 @@ impl Vm {
             "dmrun_pixel_movement_enabled" => {
                 if let [Value::Text(probe)] = a {
                     if probe.as_str() == "pixel_ops_version" {
-                        return Ok(Value::Num(4.0));
+                        return Ok(Value::Num(5.0));
                     }
                 }
                 Ok(Value::bool(crate::world::player_pixel_movement_enabled()))
@@ -248,6 +248,9 @@ impl Vm {
             "dmrun_native_sprite_box_overlap" => Ok(self.native_sprite_box_overlap(a)),
             "dmrun_native_sprite_ray_hit" => Ok(self.native_sprite_ray_hit(a)),
             "dmrun_native_oversized_atoms" => Ok(self.native_oversized_atoms(a)),
+            "dmrun_native_sweep_circle_aabb" => Ok(self.native_sweep_circle_aabb(a)),
+            "dmrun_native_sweep_circle_circle" => Ok(self.native_sweep_circle_circle(a)),
+            "dmrun_native_ray_aabb" => Ok(self.native_ray_aabb(a)),
             "dmrun_begin_move_trace" => {
                 let [Value::Ref(client), Value::Ref(body)] = a else { return Ok(Value::Null); };
                 if f.src.as_ref() != Some(*client) { return Ok(Value::Null); }

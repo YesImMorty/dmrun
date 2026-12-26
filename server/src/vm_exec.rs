@@ -1175,6 +1175,13 @@ impl Vm {
                                     if crate::interp::VarStore::is_visual_sym(sym) {
                                         self.mark_replay_dirty(id);
                                     }
+                                    if kind.is_movable()
+                                        && matches!(sym, sym::PIXEL_X | sym::PIXEL_Y | sym::PIXEL_W | sym::PIXEL_Z)
+                                        && !self.ext.oversized_entries.is_empty()
+                                        && self.ext.oversized_entries.contains_key(&id)
+                                    {
+                                        self.sync_oversized_transform(id);
+                                    }
                                     stack.push(Value::Num(val));
                                     break 'step Ok(false);
                                 }
@@ -3737,6 +3744,13 @@ impl Vm {
                         }
                         if crate::interp::VarStore::is_visual_sym(name) {
                             self.mark_replay_dirty(id);
+                        }
+                        if kind.is_movable()
+                            && matches!(name, sym::PIXEL_X | sym::PIXEL_Y | sym::PIXEL_W | sym::PIXEL_Z)
+                            && !self.ext.oversized_entries.is_empty()
+                            && self.ext.oversized_entries.contains_key(&id)
+                        {
+                            self.sync_oversized_transform(id);
                         }
                         if let Some(old) = old {
                             if old.is_gc() {

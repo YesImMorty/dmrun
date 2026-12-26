@@ -15,8 +15,8 @@ pub(crate) fn mat_is_non_identity(m: Mat) -> bool {
 
 #[inline]
 pub(crate) fn mat_is_oversized(m: Mat) -> bool {
-    (m[0].abs() + m[1].abs() > 1.25)
-        || (m[3].abs() + m[4].abs() > 1.25)
+    m[0].hypot(m[3]) > 1.25
+        || m[1].hypot(m[4]) > 1.25
         || m[2].abs() > 8.0
         || m[5].abs() > 8.0
 }
@@ -103,28 +103,72 @@ fn transform_aabb(base: [f64; 2], local: [f64; 4], m: Mat, max_half: f64) -> [f6
     [tcx - thw, tcy - thh, tcx + thw, tcy + thh]
 }
 
+const DIR_NORTH: i32 = 1;
+const DIR_SOUTH: i32 = 2;
+const DIR_EAST: i32 = 4;
+const DIR_WEST: i32 = 8;
+
+#[inline]
+fn aabb_nearest_face_normal(x0: f64, y0: f64, xmin: f64, ymin: f64, xmax: f64, ymax: f64) -> (f64, f64) {
+    let d_left = (x0 - xmin).abs();
+    let d_right = (xmax - x0).abs();
+    let d_bot = (y0 - ymin).abs();
+    let d_top = (ymax - y0).abs();
+    if d_left <= d_right && d_left <= d_bot && d_left <= d_top {
+        (-1.0, 0.0)
+    } else if d_right <= d_bot && d_right <= d_top {
+        (1.0, 0.0)
+    } else if d_bot <= d_top {
+        (0.0, -1.0)
+    } else {
+        (0.0, 1.0)
+    }
+}
+
+#[inline]
+fn aabb_nearest_unmasked_face_normal(
+    x0: f64,
+    y0: f64,
+    xmin: f64,
+    ymin: f64,
+    xmax: f64,
+    ymax: f64,
+    ghost_mask: i32,
+) -> (f64, f64) {
+    let candidates = [
+        ((x0 - xmin).abs(), -1.0, 0.0, DIR_WEST),
+        ((xmax - x0).abs(), 1.0, 0.0, DIR_EAST),
+        ((y0 - ymin).abs(), 0.0, -1.0, DIR_SOUTH),
+        ((ymax - y0).abs(), 0.0, 1.0, DIR_NORTH),
+    ];
+    let mut best: Option<(f64, f64, f64)> = None;
+    for (dist, nx, ny, bit) in candidates {
+        if (ghost_mask & bit) != 0 {
+            continue;
+        }
+        if best.is_none_or(|(bd, _, _)| dist < bd) {
+            best = Some((dist, nx, ny));
+        }
+    }
+    if let Some((_, nx, ny)) = best {
+        (nx, ny)
+    } else {
+        aabb_nearest_face_normal(x0, y0, xmin, ymin, xmax, ymax)
+    }
+}
+
 /// Exact Liang-Barsky 2D segment-vs-AABB intersection for `t in [0, 1]`.
 /// Returns `Some((t_enter, t_exit, nx, ny))` with outward AABB face normal `(±1, 0)` or `(0, ±1)`.
 fn ray_aabb_hit_with_normal(seg: [f64; 4], aabb: [f64; 4]) -> Option<(f64, f64, f64, f64)> {
     let [x0, y0, x1, y1] = seg;
-    let [xmin, ymin, xmax, ymax] = aabb;
+    let [ax1, ay1, ax2, ay2] = aabb;
+    let (xmin, xmax) = if ax1 <= ax2 { (ax1, ax2) } else { (ax2, ax1) };
+    let (ymin, ymax) = if ay1 <= ay2 { (ay1, ay2) } else { (ay2, ay1) };
     let dx = x1 - x0;
     let dy = y1 - y0;
     if dx.abs() < 1e-12 && dy.abs() < 1e-12 {
         if x0 >= xmin && x0 <= xmax && y0 >= ymin && y0 <= ymax {
-            let d_left = (x0 - xmin).abs();
-            let d_right = (xmax - x0).abs();
-            let d_bot = (y0 - ymin).abs();
-            let d_top = (ymax - y0).abs();
-            let (nx, ny) = if d_left <= d_right && d_left <= d_bot && d_left <= d_top {
-                (-1.0, 0.0)
-            } else if d_right <= d_bot && d_right <= d_top {
-                (1.0, 0.0)
-            } else if d_bot <= d_top {
-                (0.0, -1.0)
-            } else {
-                (0.0, 1.0)
-            };
+            let (nx, ny) = aabb_nearest_face_normal(x0, y0, xmin, ymin, xmax, ymax);
             return Some((0.0, 0.0, nx, ny));
         }
         return None;
@@ -187,39 +231,368 @@ fn ray_aabb_hit_with_normal(seg: [f64; 4], aabb: [f64; 4]) -> Option<(f64, f64, 
     }
 
     if !hit_face {
-        // Segment starts inside the AABB: pick outward face normal opposing dominant direction.
-        if dx.abs() >= dy.abs() {
-            hit_nx = if dx >= 0.0 { -1.0 } else { 1.0 };
-            hit_ny = 0.0;
-        } else {
-            hit_nx = 0.0;
-            hit_ny = if dy >= 0.0 { -1.0 } else { 1.0 };
-        }
+        // Segment starts on or strictly inside the AABB: return the outward normal of
+        // the nearest face to `(x0, y0)` so rays originating inside thin directional
+        // border slabs pointing away never get a fake opposing normal.
+        let (nx, ny) = aabb_nearest_face_normal(x0, y0, xmin, ymin, xmax, ymax);
+        hit_nx = nx;
+        hit_ny = ny;
     }
 
     Some((t_min, t_max, hit_nx, hit_ny))
 }
 
 #[inline]
-fn cell_hits(mask: &AlphaMask, ix: i32, iy: i32, rad_x: i32, rad_y: i32) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn clamp_corner_normal(
+    rnx: f64,
+    rny: f64,
+    dx: f64,
+    dy: f64,
+    h_nx: f64,
+    v_ny: f64,
+    h_bit: i32,
+    v_bit: i32,
+    ghost_mask: i32,
+) -> (f64, f64) {
+    let h_ghost = (ghost_mask & h_bit) != 0;
+    let v_ghost = (ghost_mask & v_bit) != 0;
+    match (h_ghost, v_ghost) {
+        (false, false) => (rnx, rny),
+        (true, false) => (0.0, v_ny),
+        (false, true) => (h_nx, 0.0),
+        (true, true) => {
+            let dot_h = dx * h_nx;
+            let dot_v = dy * v_ny;
+            if dot_h < dot_v - 1e-12 {
+                (h_nx, 0.0)
+            } else if dot_v < dot_h - 1e-12 {
+                (0.0, v_ny)
+            } else {
+                (rnx, rny)
+            }
+        }
+    }
+}
+
+/// Exact analytical swept circle `(cx, cy) -> (cx + dx, cy + dy)` of `radius > 0`
+/// against AABB `[x1, y1, x2, y2]` with optional BYOND cardinal `ghost_mask`.
+/// Returns `Some([toi, nx, ny, hit_kind])` where `hit_kind` is `0.0` (face),
+/// `1.0` (corner), or `2.0` (initial overlap).
+fn sweep_circle_aabb(
+    cx: f64,
+    cy: f64,
+    dx: f64,
+    dy: f64,
+    radius: f64,
+    aabb: [f64; 4],
+    ghost_mask: i32,
+) -> Option<[f64; 4]> {
+    if radius <= 0.0 {
+        return None;
+    }
+    let [ax1, ay1, ax2, ay2] = aabb;
+    let (xmin, xmax) = if ax1 <= ax2 { (ax1, ax2) } else { (ax2, ax1) };
+    let (ymin, ymax) = if ay1 <= ay2 { (ay1, ay2) } else { (ay2, ay1) };
+
+    let qx = cx.clamp(xmin, xmax);
+    let qy = cy.clamp(ymin, ymax);
+    let ox = cx - qx;
+    let oy = cy - qy;
+    let dist_sq = ox * ox + oy * oy;
+    let r_sq = radius * radius;
+    let eps_sq = (r_sq * 1e-6).min(1e-6);
+
+    // 1. Initial overlap check (`dist_sq < r^2 - 1e-6`).
+    if dist_sq < r_sq - eps_sq {
+        let (nx, ny) = if dist_sq > 1e-12 {
+            let inv_d = 1.0 / dist_sq.sqrt();
+            let rnx = ox * inv_d;
+            let rny = oy * inv_d;
+            if cx < xmin && cy > ymax {
+                clamp_corner_normal(rnx, rny, dx, dy, -1.0, 1.0, DIR_WEST, DIR_NORTH, ghost_mask)
+            } else if cx > xmax && cy > ymax {
+                clamp_corner_normal(rnx, rny, dx, dy, 1.0, 1.0, DIR_EAST, DIR_NORTH, ghost_mask)
+            } else if cx < xmin && cy < ymin {
+                clamp_corner_normal(rnx, rny, dx, dy, -1.0, -1.0, DIR_WEST, DIR_SOUTH, ghost_mask)
+            } else if cx > xmax && cy < ymin {
+                clamp_corner_normal(rnx, rny, dx, dy, 1.0, -1.0, DIR_EAST, DIR_SOUTH, ghost_mask)
+            } else {
+                (rnx, rny)
+            }
+        } else {
+            aabb_nearest_unmasked_face_normal(cx, cy, xmin, ymin, xmax, ymax, ghost_mask)
+        };
+        if dx * nx + dy * ny > 1e-6 {
+            return None;
+        }
+        return Some([0.0, nx, ny, 2.0]);
+    }
+
+    let a = dx * dx + dy * dy;
+    if a < 1e-24 {
+        return None;
+    }
+
+    let mut best: Option<[f64; 4]> = None;
+    let mut consider_face = |t: f64, nx: f64, ny: f64| {
+        if best.is_none_or(|prev| t < prev[0]) {
+            best = Some([t, nx, ny, 0.0]);
+        }
+    };
+
+    // 2. Check the 4 outer face slabs (skipping faces masked by `ghost_mask`).
+    // West face: x = xmin - radius, normal (-1, 0), requires vel · (-1, 0) = -dx < -1e-9 => dx > 1e-9.
+    if (ghost_mask & DIR_WEST) == 0 && dx > 1e-9 {
+        let plane = xmin - radius;
+        if cx <= plane {
+            let t = (plane - cx) / dx;
+            if t <= 1.0 {
+                let hy = cy + dy * t;
+                if hy >= ymin && hy <= ymax {
+                    consider_face(t.max(0.0), -1.0, 0.0);
+                }
+            }
+        } else if (cx - plane) <= 1e-5 && cy >= ymin && cy <= ymax {
+            consider_face(0.0, -1.0, 0.0);
+        }
+    }
+    // East face: x = xmax + radius, normal (1, 0), requires dx < -1e-9.
+    if (ghost_mask & DIR_EAST) == 0 && dx < -1e-9 {
+        let plane = xmax + radius;
+        if cx >= plane {
+            let t = (plane - cx) / dx;
+            if t <= 1.0 {
+                let hy = cy + dy * t;
+                if hy >= ymin && hy <= ymax {
+                    consider_face(t.max(0.0), 1.0, 0.0);
+                }
+            }
+        } else if (plane - cx) <= 1e-5 && cy >= ymin && cy <= ymax {
+            consider_face(0.0, 1.0, 0.0);
+        }
+    }
+    // South face: y = ymin - radius, normal (0, -1), requires dy > 1e-9.
+    if (ghost_mask & DIR_SOUTH) == 0 && dy > 1e-9 {
+        let plane = ymin - radius;
+        if cy <= plane {
+            let t = (plane - cy) / dy;
+            if t <= 1.0 {
+                let hx = cx + dx * t;
+                if hx >= xmin && hx <= xmax {
+                    consider_face(t.max(0.0), 0.0, -1.0);
+                }
+            }
+        } else if (cy - plane) <= 1e-5 && cx >= xmin && cx <= xmax {
+            consider_face(0.0, 0.0, -1.0);
+        }
+    }
+    // North face: y = ymax + radius, normal (0, 1), requires dy < -1e-9.
+    if (ghost_mask & DIR_NORTH) == 0 && dy < -1e-9 {
+        let plane = ymax + radius;
+        if cy >= plane {
+            let t = (plane - cy) / dy;
+            if t <= 1.0 {
+                let hx = cx + dx * t;
+                if hx >= xmin && hx <= xmax {
+                    consider_face(t.max(0.0), 0.0, 1.0);
+                }
+            }
+        } else if (plane - cy) <= 1e-5 && cx >= xmin && cx <= xmax {
+            consider_face(0.0, 0.0, 1.0);
+        }
+    }
+
+    // 3. Check the 4 corner circles of radius `radius` in their outer Voronoi quadrants.
+    let corners = [
+        (xmin, ymax, -1.0, 1.0, DIR_WEST, DIR_NORTH), // NW
+        (xmax, ymax, 1.0, 1.0, DIR_EAST, DIR_NORTH),  // NE
+        (xmin, ymin, -1.0, -1.0, DIR_WEST, DIR_SOUTH), // SW
+        (xmax, ymin, 1.0, -1.0, DIR_EAST, DIR_SOUTH), // SE
+    ];
+    for (kx, ky, h_nx, v_ny, h_bit, v_bit) in corners {
+        let rx = cx - kx;
+        let ry = cy - ky;
+        let half_b = rx * dx + ry * dy;
+        if half_b >= 0.0 {
+            continue;
+        }
+        let c = rx * rx + ry * ry - r_sq;
+        let t = if c <= 0.0 {
+            if c < -eps_sq - 1e-9 {
+                continue;
+            }
+            0.0
+        } else {
+            let disc = half_b * half_b - a * c;
+            if disc < 0.0 {
+                continue;
+            }
+            let t_hit = (-half_b - disc.sqrt()) / a;
+            if t_hit > 1.0 {
+                continue;
+            }
+            t_hit.max(0.0)
+        };
+        let hx = rx + dx * t;
+        let hy = ry + dy * t;
+        let hlen = hx.hypot(hy);
+        if hlen <= 1e-12 {
+            continue;
+        }
+        let rnx = hx / hlen;
+        let rny = hy / hlen;
+        // Restrict to this corner's outer Voronoi quadrant on the Minkowski boundary.
+        if rnx * h_nx < -1e-9 || rny * v_ny < -1e-9 {
+            continue;
+        }
+        if dx * rnx + dy * rny >= -1e-9 {
+            continue;
+        }
+        let (nx, ny) = clamp_corner_normal(rnx, rny, dx, dy, h_nx, v_ny, h_bit, v_bit, ghost_mask);
+        if dx * nx + dy * ny >= -1e-9 {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some(prev) => {
+                if prev[3] == 0.0 {
+                    t < prev[0] - 1e-12
+                } else {
+                    t < prev[0]
+                }
+            }
+        };
+        if better {
+            best = Some([t, nx, ny, 1.0]);
+        }
+    }
+
+    best
+}
+
+/// Exact analytical swept circle `(cx, cy, r1)` moving by `(dx, dy)` against
+/// static circle `(ox, oy, r2)`. Returns `Some([toi, nx, ny, hit_kind])` where
+/// `hit_kind` is `1.0` (moving hit) or `2.0` (initial overlap).
+#[allow(clippy::too_many_arguments)]
+fn sweep_circle_circle(
+    cx: f64,
+    cy: f64,
+    dx: f64,
+    dy: f64,
+    r1: f64,
+    ox: f64,
+    oy: f64,
+    r2: f64,
+) -> Option<[f64; 4]> {
+    if r1 < 0.0 || r2 < 0.0 {
+        return None;
+    }
+    let r_sum = r1 + r2;
+    if r_sum <= 0.0 {
+        return None;
+    }
+    let rx = cx - ox;
+    let ry = cy - oy;
+    let dist_sq = rx * rx + ry * ry;
+    let r_sq = r_sum * r_sum;
+    let eps_sq = (r_sq * 1e-6).min(1e-6);
+
+    if dist_sq < r_sq - eps_sq {
+        let (nx, ny) = if dist_sq > 1e-12 {
+            let inv_d = 1.0 / dist_sq.sqrt();
+            (rx * inv_d, ry * inv_d)
+        } else {
+            let vlen = dx.hypot(dy);
+            if vlen > 1e-12 {
+                (-dx / vlen, -dy / vlen)
+            } else {
+                (1.0, 0.0)
+            }
+        };
+        if dx * nx + dy * ny > 1e-6 {
+            return None;
+        }
+        return Some([0.0, nx, ny, 2.0]);
+    }
+
+    let a = dx * dx + dy * dy;
+    if a < 1e-24 {
+        return None;
+    }
+    let half_b = rx * dx + ry * dy;
+    if half_b >= 0.0 {
+        return None;
+    }
+    let c = dist_sq - r_sq;
+    let t = if c <= 0.0 {
+        0.0
+    } else {
+        let disc = half_b * half_b - a * c;
+        if disc < 0.0 {
+            return None;
+        }
+        let t_hit = (-half_b - disc.sqrt()) / a;
+        if t_hit > 1.0 {
+            return None;
+        }
+        t_hit.max(0.0)
+    };
+    let hx = rx + dx * t;
+    let hy = ry + dy * t;
+    let hlen = hx.hypot(hy);
+    if hlen <= 1e-12 {
+        return None;
+    }
+    let nx = hx / hlen;
+    let ny = hy / hlen;
+    if dx * nx + dy * ny >= -1e-9 {
+        return None;
+    }
+    Some([t, nx, ny, 1.0])
+}
+
+#[inline]
+fn cell_hits(mask: &AlphaMask, bbox: [u16; 4], ix: i32, iy: i32, rad_x: i32, rad_y: i32) -> bool {
     if rad_x == 0 && rad_y == 0 {
         return u16::try_from(ix)
             .ok()
             .zip(u16::try_from(iy).ok())
             .is_some_and(|(bx, by)| mask.get(bx, by));
     }
-    let w = i32::from(mask.w);
-    let h = i32::from(mask.h);
-    let x_lo = (ix - rad_x).max(1);
-    let x_hi = (ix + rad_x).min(w);
-    let y_lo = (iy - rad_y).max(1);
-    let y_hi = (iy + rad_y).min(h);
+    let [bx1, by1, bx2, by2] = bbox;
+    let x_lo = (ix - rad_x).max(i32::from(bx1));
+    let x_hi = (ix + rad_x).min(i32::from(bx2));
+    let y_lo = (iy - rad_y).max(i32::from(by1));
+    let y_hi = (iy + rad_y).min(i32::from(by2));
     if x_lo > x_hi || y_lo > y_hi {
         return false;
     }
+    let w = mask.w as usize;
+    let x_lo_0 = (x_lo - 1) as usize;
+    let x_hi_0 = (x_hi - 1) as usize;
     for py in y_lo..=y_hi {
-        for px in x_lo..=x_hi {
-            if mask.get_unchecked_1based(px as u16, py as u16) {
+        let row_base = (py as usize - 1) * w;
+        let start_bit = row_base + x_lo_0;
+        let end_bit = row_base + x_hi_0;
+        let w0 = start_bit >> 6;
+        let w1 = end_bit >> 6;
+        let lo_mask = !0u64 << (start_bit & 63);
+        let hi_mask = !0u64 >> (63 - (end_bit & 63));
+        if w0 == w1 {
+            if (mask.bits[w0] & lo_mask & hi_mask) != 0 {
+                return true;
+            }
+        } else {
+            if (mask.bits[w0] & lo_mask) != 0 {
+                return true;
+            }
+            for &word in &mask.bits[(w0 + 1)..w1] {
+                if word != 0 {
+                    return true;
+                }
+            }
+            if (mask.bits[w1] & hi_mask) != 0 {
                 return true;
             }
         }
@@ -382,8 +755,16 @@ fn sprite_ray_hit_mask(
     let scale_y = b.hypot(e).max(1e-4);
     let lpad_x = if pad > 0.0 { pad / scale_x } else { 0.0 };
     let lpad_y = if pad > 0.0 { pad / scale_y } else { 0.0 };
-    let rad_x = if pad > 0.0 && lpad_x >= 0.5 { 1 } else { 0 };
-    let rad_y = if pad > 0.0 && lpad_y >= 0.5 { 1 } else { 0 };
+    let rad_x = if pad > 0.0 && lpad_x >= 0.5 {
+        (lpad_x.min(64.0).round() as i32).clamp(1, 64)
+    } else {
+        0
+    };
+    let rad_y = if pad > 0.0 && lpad_y >= 0.5 {
+        (lpad_y.min(64.0).round() as i32).clamp(1, 64)
+    } else {
+        0
+    };
 
     let clip_gx_min = i32::from(bx1) - 1 - rad_x;
     let clip_gx_max = i32::from(bx2) - 1 + rad_x;
@@ -400,7 +781,7 @@ fn sprite_ray_hit_mask(
     if sdx.abs() < 1e-12 && sdy.abs() < 1e-12 {
         let gx = (sx0.floor() as i32).clamp(clip_gx_min, clip_gx_max);
         let gy = (sy0.floor() as i32).clamp(clip_gy_min, clip_gy_max);
-        if cell_hits(mask, gx + 1, gy + 1, rad_x, rad_y) {
+        if cell_hits(mask, bbox, gx + 1, gy + 1, rad_x, rad_y) {
             let (nx, ny) = forward_normal(enter_lnx, enter_lny, a, b, d, e, det);
             return Some([0.0, x0, y0, nx, ny]);
         }
@@ -448,7 +829,7 @@ fn sprite_ray_hit_mask(
         {
             break;
         }
-        if cell_hits(mask, gx + 1, gy + 1, rad_x, rad_y) {
+        if cell_hits(mask, bbox, gx + 1, gy + 1, rad_x, rad_y) {
             let t_hit = t.clamp(0.0, 1.0);
             let hx = x0 + (x1 - x0) * t_hit;
             let hy = y0 + (y1 - y0) * t_hit;
@@ -543,13 +924,16 @@ impl Vm {
 
         let a = if m[0].is_finite() { f64::from(m[0]).abs() } else { 1.0 };
         let b = if m[1].is_finite() { f64::from(m[1]).abs() } else { 0.0 };
-        let c = if m[2].is_finite() { f64::from(m[2]).abs() } else { 0.0 };
+        let c = if m[2].is_finite() { f64::from(m[2]) } else { 0.0 };
         let d = if m[3].is_finite() { f64::from(m[3]).abs() } else { 0.0 };
         let e = if m[4].is_finite() { f64::from(m[4]).abs() } else { 1.0 };
-        let f = if m[5].is_finite() { f64::from(m[5]).abs() } else { 0.0 };
+        let f = if m[5].is_finite() { f64::from(m[5]) } else { 0.0 };
 
-        let sprite_dx = pivot_dx.abs() + c + (a * half_w + b * half_h);
-        let sprite_dy = pivot_dy.abs() + f + (d * half_w + e * half_h);
+        let px = obj_num(o, sym::PIXEL_X) + obj_num(o, sym::PIXEL_W);
+        let py = obj_num(o, sym::PIXEL_Y) + obj_num(o, sym::PIXEL_Z);
+
+        let sprite_dx = (pivot_dx + px + c).abs() + (a * half_w + b * half_h);
+        let sprite_dy = (pivot_dy + py + f).abs() + (d * half_w + e * half_h);
 
         let bx = obj_num(o, sym::BOUND_X);
         let by = obj_num(o, sym::BOUND_Y);
@@ -1165,6 +1549,105 @@ impl Vm {
         }
         Value::list(out)
     }
+
+    /// `dmrun_native_sweep_circle_aabb(cx, cy, dx, dy, radius, x1, y1, x2, y2, ghost_mask = 0)`
+    pub(crate) fn native_sweep_circle_aabb(&self, a: &[Value]) -> Value {
+        let (
+            Some(cx),
+            Some(cy),
+            Some(dx),
+            Some(dy),
+            Some(radius),
+            Some(x1),
+            Some(y1),
+            Some(x2),
+            Some(y2),
+        ) = (
+            arg_finite_f64(a, 0),
+            arg_finite_f64(a, 1),
+            arg_finite_f64(a, 2),
+            arg_finite_f64(a, 3),
+            arg_finite_f64(a, 4),
+            arg_finite_f64(a, 5),
+            arg_finite_f64(a, 6),
+            arg_finite_f64(a, 7),
+            arg_finite_f64(a, 8),
+        )
+        else {
+            return Value::Null;
+        };
+        let ghost_mask = a
+            .get(9)
+            .and_then(Value::as_num)
+            .filter(|v| v.is_finite())
+            .map_or(0, |v| v as i32);
+        let Some([toi, nx, ny, hit_kind]) =
+            sweep_circle_aabb(cx, cy, dx, dy, radius, [x1, y1, x2, y2], ghost_mask)
+        else {
+            return Value::Null;
+        };
+        Value::list(vec![
+            Value::Num(toi as f32),
+            Value::Num(nx as f32),
+            Value::Num(ny as f32),
+            Value::Num(hit_kind as f32),
+        ])
+    }
+
+    /// `dmrun_native_sweep_circle_circle(cx, cy, dx, dy, r1, ox, oy, r2)`
+    pub(crate) fn native_sweep_circle_circle(&self, a: &[Value]) -> Value {
+        let (Some(cx), Some(cy), Some(dx), Some(dy), Some(r1), Some(ox), Some(oy), Some(r2)) = (
+            arg_finite_f64(a, 0),
+            arg_finite_f64(a, 1),
+            arg_finite_f64(a, 2),
+            arg_finite_f64(a, 3),
+            arg_finite_f64(a, 4),
+            arg_finite_f64(a, 5),
+            arg_finite_f64(a, 6),
+            arg_finite_f64(a, 7),
+        ) else {
+            return Value::Null;
+        };
+        let Some([toi, nx, ny, hit_kind]) = sweep_circle_circle(cx, cy, dx, dy, r1, ox, oy, r2)
+        else {
+            return Value::Null;
+        };
+        Value::list(vec![
+            Value::Num(toi as f32),
+            Value::Num(nx as f32),
+            Value::Num(ny as f32),
+            Value::Num(hit_kind as f32),
+        ])
+    }
+
+    /// `dmrun_native_ray_aabb(x0, y0, x1, y1, bx1, by1, bx2, by2)`
+    pub(crate) fn native_ray_aabb(&self, a: &[Value]) -> Value {
+        let (Some(x0), Some(y0), Some(x1), Some(y1), Some(bx1), Some(by1), Some(bx2), Some(by2)) = (
+            arg_finite_f64(a, 0),
+            arg_finite_f64(a, 1),
+            arg_finite_f64(a, 2),
+            arg_finite_f64(a, 3),
+            arg_finite_f64(a, 4),
+            arg_finite_f64(a, 5),
+            arg_finite_f64(a, 6),
+            arg_finite_f64(a, 7),
+        ) else {
+            return Value::Null;
+        };
+        let Some((t, _, nx, ny)) = ray_aabb_hit_with_normal([x0, y0, x1, y1], [bx1, by1, bx2, by2])
+        else {
+            return Value::Null;
+        };
+        let hx = x0 + (x1 - x0) * t;
+        let hy = y0 + (y1 - y0) * t;
+        Value::list(vec![
+            Value::Num(t as f32),
+            Value::Num(hx as f32),
+            Value::Num(hy as f32),
+            Value::Num(nx as f32),
+            Value::Num(ny as f32),
+        ])
+    }
 }
 
 #[cfg(test)]
@@ -1258,7 +1741,7 @@ mod tests {
         };
         let expected_enabled = Value::bool(crate::world::player_pixel_movement_enabled());
         assert_eq!(get(&mut vm, "probe_zero").as_num(), expected_enabled.as_num());
-        assert_eq!(get(&mut vm, "probe_ver").as_num(), Some(4.0));
+        assert_eq!(get(&mut vm, "probe_ver").as_num(), Some(5.0));
         assert_eq!(get(&mut vm, "probe_other").as_num(), expected_enabled.as_num());
     }
 
@@ -1939,6 +2422,12 @@ mod tests {
 /var/global/res_oversized_aabb_hit
 /var/global/res_oversized_aabb_miss
 /var/global/res_after_reset_len
+/var/global/res_sweep_aabb_toi
+/var/global/res_sweep_aabb_nx
+/var/global/res_sweep_circle_toi
+/var/global/res_ray_aabb_t
+/var/global/res_ray_aabb_nx
+/var/global/res_pixel_shift_hit
 /world/New()
     res_ver = dmrun_pixel_movement_enabled("pixel_ops_version")
     var/obj/test_item/I = new(locate(1, 1, 1))
@@ -1960,10 +2449,22 @@ mod tests {
     res_oversized_aabb_hit = ov_hit.len
     var/list/ov_miss = dmrun_native_oversized_atoms(1, 5, 5, 5, 5)
     res_oversized_aabb_miss = ov_miss.len
+    I.pixel_x = 128
+    var/list/ov_shift = dmrun_native_oversized_atoms(1, 5, 1, 5, 1)
+    res_pixel_shift_hit = ov_shift.len
+    I.pixel_x = 0
     var/obj/test_item/J = new(locate(1, 1, 1))
     I.appearance = J.appearance
     var/list/ov2 = dmrun_native_oversized_atoms(1)
     res_after_reset_len = ov2.len
+    var/list/sa = dmrun_native_sweep_circle_aabb(0, 16, 40, 0, 10, 32, 0, 64, 32, 0)
+    res_sweep_aabb_toi = sa[1]
+    res_sweep_aabb_nx = sa[2]
+    var/list/sc = dmrun_native_sweep_circle_circle(0, 0, 40, 0, 10, 30, 0, 10)
+    res_sweep_circle_toi = sc[1]
+    var/list/ra = dmrun_native_ray_aabb(0, 16, 40, 16, 20, 0, 40, 32)
+    res_ray_aabb_t = ra[1]
+    res_ray_aabb_nx = ra[4]
 "#,
             )
             .unwrap();
@@ -1978,7 +2479,7 @@ mod tests {
                 let sym = vm.syms.get(name).unwrap();
                 vm.get_global_sym(sym).unwrap().unwrap().as_num().unwrap()
             };
-            assert_eq!(num("res_ver"), 4.0, "bytecode={bytecode}");
+            assert_eq!(num("res_ver"), 5.0, "bytecode={bytecode}");
             assert_eq!(num("res_alpha_w"), 9.0, "bytecode={bytecode}");
             assert_eq!(num("res_box_x1"), -5.0, "bytecode={bytecode}");
             assert_eq!(num("res_overlap_hit"), 1.0, "bytecode={bytecode}");
@@ -1987,7 +2488,13 @@ mod tests {
             assert_eq!(num("res_oversized_len"), 1.0, "bytecode={bytecode}");
             assert_eq!(num("res_oversized_aabb_hit"), 1.0, "bytecode={bytecode}");
             assert_eq!(num("res_oversized_aabb_miss"), 0.0, "bytecode={bytecode}");
+            assert_eq!(num("res_pixel_shift_hit"), 1.0, "bytecode={bytecode}");
             assert_eq!(num("res_after_reset_len"), 0.0, "bytecode={bytecode}");
+            assert!((num("res_sweep_aabb_toi") - 0.55).abs() < 1e-4, "bytecode={bytecode}");
+            assert_eq!(num("res_sweep_aabb_nx"), -1.0, "bytecode={bytecode}");
+            assert!((num("res_sweep_circle_toi") - 0.25).abs() < 1e-4, "bytecode={bytecode}");
+            assert!((num("res_ray_aabb_t") - 0.5).abs() < 1e-4, "bytecode={bytecode}");
+            assert_eq!(num("res_ray_aabb_nx"), -1.0, "bytecode={bytecode}");
         }
     }
 
@@ -2216,5 +2723,311 @@ mod tests {
         let bx_entry = vm.ext.oversized_entries[&giant];
         assert!(bx_entry.reach_tiles > bw_reach, "bound_x offset must widen reach");
         assert_eq!(query_aabb(&mut vm, 1, 22, 16, 22, 16), vec![giant]);
+    }
+
+    #[test]
+    fn sprite_ray_hit_dilated_pad_8_and_16() {
+        let root = tempfile::tempdir().unwrap();
+        let dmi_path = root.path().join("dilated.dmi");
+        // Single opaque pixel at (16, 16) -> local cell sx in [15..16], sy in [15..16]
+        // -> world [-1..0] x [-1..0] at turf (1, 1, 1) (cx = 0, cy = 0).
+        let dot = make_sprite(32, 32, 1, 1, |_, _, bx, by| bx == 16 && by == 16);
+        // Wide 96x32 sprite with single pixel at far right (90, 16) to exercise multi-u64-word row scan.
+        let wide_dot = make_sprite(96, 32, 1, 1, |_, _, bx, by| bx == 90 && by == 16);
+        write_test_dmi(&dmi_path, 32, 32, vec![("dot", dot)]);
+        let wide_path = root.path().join("dilated_wide.dmi");
+        write_test_dmi(&wide_path, 96, 32, vec![("wide", wide_dot)]);
+
+        let mut vm = setup_vm(
+            root.path(),
+            r#"
+/world
+    maxx = 5
+    maxy = 5
+    maxz = 1
+/obj/pin
+"#,
+        );
+        let turf = *vm.grid.get(&(1, 1, 1)).unwrap();
+        let pin = vm.instantiate(vm.find_type("/obj/pin").unwrap()).unwrap();
+        vm.relocate(pin, Some(turf));
+        let rsc = Value::Resource(ResourceFile::Filesystem(dmi_path.to_string_lossy().into_owned().into()));
+        vm.set_var(&Value::Ref(pin), "icon", rsc).unwrap();
+        vm.set_var(&Value::Ref(pin), "icon_state", Value::str("dot")).unwrap();
+
+        let ray = |vm: &mut Vm, x0: f32, y0: f32, x1: f32, y1: f32, pad: f32| -> Option<Vec<f32>> {
+            let v = call_global(vm, "dmrun_native_sprite_ray_hit", &[
+                Value::Ref(pin), Value::Num(x0), Value::Num(y0), Value::Num(x1), Value::Num(y1), Value::Num(pad), Value::Num(10.0),
+            ]);
+            if matches!(v, Value::Null) { None } else { Some(list_nums(&v)) }
+        };
+
+        // At pad=8 (rad=8), dilated box around [-1..0] x [-1..0] is [-9..+8] x [-9..+8].
+        // Ray at y = 7.5 must HIT at x = -9; ray at y = 9.5 must MISS!
+        let h8 = ray(&mut vm, -30.0, 7.5, 30.0, 7.5, 8.0).expect("pad=8 must hit at y=7.5");
+        assert!((h8[1] - (-9.0)).abs() < 1e-3, "pad=8 hx={}", h8[1]);
+        assert!((h8[3] - (-1.0)).abs() < 1e-3, "pad=8 nx={}", h8[3]);
+        assert!((h8[4] - 0.0).abs() < 1e-3, "pad=8 ny={}", h8[4]);
+        assert!(ray(&mut vm, -30.0, 9.5, 30.0, 9.5, 8.0).is_none(), "pad=8 must miss at y=9.5");
+
+        // At pad=16 (rad=16), dilated box around [-1..0] x [-1..0] is [-17..+16] x [-17..+16].
+        // Ray at y = 15.5 must HIT at x = -17; ray at y = 17.5 must MISS!
+        let h16 = ray(&mut vm, -40.0, 15.5, 40.0, 15.5, 16.0).expect("pad=16 must hit at y=15.5");
+        assert!((h16[1] - (-17.0)).abs() < 1e-3, "pad=16 hx={}", h16[1]);
+        assert!((h16[3] - (-1.0)).abs() < 1e-3, "pad=16 nx={}", h16[3]);
+        assert!(ray(&mut vm, -40.0, 17.5, 40.0, 17.5, 16.0).is_none(), "pad=16 must miss at y=17.5");
+
+        // Multi-u64-word row scan (96px wide sprite, pixel at bx=90 -> world x in [73..74], y in [-1..0]).
+        let wide_rsc = Value::Resource(ResourceFile::Filesystem(wide_path.to_string_lossy().into_owned().into()));
+        vm.set_var(&Value::Ref(pin), "icon", wide_rsc).unwrap();
+        vm.set_var(&Value::Ref(pin), "icon_state", Value::str("wide")).unwrap();
+        // With pad=16, dilated box around [73..74] x [-1..0] is [57..90] x [-17..16].
+        let hw = ray(&mut vm, 0.0, 14.5, 100.0, 14.5, 16.0).expect("wide pad=16 must hit");
+        assert!((hw[1] - 57.0).abs() < 1e-3, "wide hx={}", hw[1]);
+        assert!(ray(&mut vm, 0.0, 18.0, 100.0, 18.0, 16.0).is_none(), "wide pad=16 must miss at y=18");
+    }
+
+    #[test]
+    fn mat_is_oversized_uses_l2_scale_and_pixel_offset_reach() {
+        // Pure 45°, 135°, 225°, 315° rotations at 1x scale MUST NOT be oversized (L2 == 1.0 <= 1.25).
+        for deg in [15.0, 45.0, 90.0, 135.0, 180.0, 225.0, 315.0] {
+            let rot = crate::natives::matrix::mat_turn(deg);
+            assert!(!mat_is_oversized(rot), "{deg}° 1x rotation must NOT be oversized");
+        }
+        // 1.25x scale boundary is NOT oversized; 1.3x scale IS oversized (including when rotated 45°).
+        assert!(!mat_is_oversized([1.25, 0.0, 0.0, 0.0, 1.25, 0.0]));
+        assert!(mat_is_oversized([1.3, 0.0, 0.0, 0.0, 1.0, 0.0]));
+        assert!(mat_is_oversized([1.0, 0.0, 0.0, 0.0, 1.3, 0.0]));
+        let rot45_scaled = crate::natives::matrix::mat_mul(
+            crate::natives::matrix::mat_turn(45.0),
+            [1.3, 0.0, 0.0, 0.0, 1.3, 0.0],
+        );
+        assert!(mat_is_oversized(rot45_scaled), "45° rotated 1.3x scale must be oversized");
+        // Translation > 8px IS oversized.
+        assert!(!mat_is_oversized([1.0, 0.0, 8.0, 0.0, 1.0, -8.0]));
+        assert!(mat_is_oversized([1.0, 0.0, 8.5, 0.0, 1.0, 0.0]));
+        assert!(mat_is_oversized([1.0, 0.0, 0.0, 0.0, 1.0, -8.5]));
+
+        // Verify in live VM: 45°-rotated 1x prop stays out of oversized_entries;
+        // 1.3x scaled prop enters oversized_entries and large pixel_x/w/y/z widens reach & chunks.
+        let root = tempfile::tempdir().unwrap();
+        let mut vm = setup_vm(
+            root.path(),
+            r#"
+/world
+    maxx = 30
+    maxy = 30
+    maxz = 1
+/obj/prop
+"#,
+        );
+        let turf = *vm.grid.get(&(10, 10, 1)).unwrap();
+        let prop = vm.instantiate(vm.find_type("/obj/prop").unwrap()).unwrap();
+        vm.relocate(prop, Some(turf));
+
+        let m_rot = vm.new_matrix(crate::natives::matrix::mat_turn(45.0)).unwrap();
+        vm.set_var(&Value::Ref(prop), "transform", m_rot).unwrap();
+        assert!(!vm.ext.oversized_entries.contains_key(&prop), "45° 1x item must not enter oversized_entries");
+
+        // Changing pixel_x on a non-oversized atom must not insert it into oversized_entries.
+        vm.set_var(&Value::Ref(prop), "pixel_x", Value::Num(128.0)).unwrap();
+        assert!(!vm.ext.oversized_entries.contains_key(&prop));
+        vm.set_var(&Value::Ref(prop), "pixel_x", Value::Num(0.0)).unwrap();
+
+        // Scaling to 2x enters oversized_entries with reach = 1 tile; adding pixel_x + pixel_w = 160 expands reach!
+        let m_scale = vm.new_matrix([2.0, 0.0, 0.0, 0.0, 2.0, 0.0]).unwrap();
+        vm.set_var(&Value::Ref(prop), "transform", m_scale).unwrap();
+        let r_base = vm.ext.oversized_entries[&prop].reach_tiles;
+        assert_eq!(r_base, 1);
+        vm.set_var(&Value::Ref(prop), "pixel_x", Value::Num(96.0)).unwrap();
+        vm.set_var(&Value::Ref(prop), "pixel_w", Value::Num(64.0)).unwrap();
+        let r_shifted = vm.ext.oversized_entries[&prop].reach_tiles;
+        assert!(r_shifted >= 6, "pixel_x+pixel_w=160 with 2x scale must reach >= 6 tiles, got {r_shifted}");
+        let found = list_refs(&call_global(
+            &mut vm,
+            "dmrun_native_oversized_atoms",
+            &[Value::Num(1.0), Value::Num(16.0), Value::Num(10.0), Value::Num(16.0), Value::Num(10.0)],
+        ));
+        assert_eq!(found, vec![prop]);
+    }
+
+    #[test]
+    fn sweep_circle_aabb_faces_corners_ghost_seams_overlaps_and_zero_delta() {
+        let root = tempfile::tempdir().unwrap();
+        let mut vm = setup_vm(root.path(), "/world\n    maxx = 5\n    maxy = 5\n    maxz = 1\n");
+        let sweep = |vm: &mut Vm,
+                     cx: f32,
+                     cy: f32,
+                     dx: f32,
+                     dy: f32,
+                     r: f32,
+                     x1: f32,
+                     y1: f32,
+                     x2: f32,
+                     y2: f32,
+                     ghost: i32|
+         -> Option<Vec<f32>> {
+            let v = call_global(vm, "dmrun_native_sweep_circle_aabb", &[
+                Value::Num(cx), Value::Num(cy), Value::Num(dx), Value::Num(dy), Value::Num(r),
+                Value::Num(x1), Value::Num(y1), Value::Num(x2), Value::Num(y2), Value::Num(ghost as f32),
+            ]);
+            if matches!(v, Value::Null) { None } else { Some(list_nums(&v)) }
+        };
+
+        // 1. Cardinal face hits on all 4 sides of [32, 32, 64, 64], radius = 10.
+        // West face at x = 22.
+        let hw = sweep(&mut vm, 0.0, 48.0, 40.0, 0.0, 10.0, 32.0, 32.0, 64.0, 64.0, 0).expect("west hit");
+        assert!((hw[0] - 0.55).abs() < 1e-4 && hw[1] == -1.0 && hw[2] == 0.0 && hw[3] == 0.0, "{hw:?}");
+        // East face at x = 74.
+        let he = sweep(&mut vm, 100.0, 48.0, -40.0, 0.0, 10.0, 32.0, 32.0, 64.0, 64.0, 0).expect("east hit");
+        assert!((he[0] - 0.65).abs() < 1e-4 && he[1] == 1.0 && he[2] == 0.0 && he[3] == 0.0, "{he:?}");
+        // South face at y = 22.
+        let hs = sweep(&mut vm, 48.0, 0.0, 0.0, 40.0, 10.0, 32.0, 32.0, 64.0, 64.0, 0).expect("south hit");
+        assert!((hs[0] - 0.55).abs() < 1e-4 && hs[1] == 0.0 && hs[2] == -1.0 && hs[3] == 0.0, "{hs:?}");
+        // North face at y = 74.
+        let hn = sweep(&mut vm, 48.0, 100.0, 0.0, -40.0, 10.0, 32.0, 32.0, 64.0, 64.0, 0).expect("north hit");
+        assert!((hn[0] - 0.65).abs() < 1e-4 && hn[1] == 0.0 && hn[2] == 1.0 && hn[3] == 0.0, "{hn:?}");
+
+        // 2. Oblique Voronoi corner deflection (SW corner (32, 32), radius = 10, diagonal approach).
+        let hc = sweep(&mut vm, 22.0, 22.0, 10.0, 10.0, 10.0, 32.0, 32.0, 64.0, 64.0, 0).expect("SW corner hit");
+        let exp_t = 1.0 - std::f32::consts::FRAC_1_SQRT_2;
+        let s2 = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((hc[0] - exp_t).abs() < 1e-4, "corner toi={}", hc[0]);
+        assert!((hc[1] + s2).abs() < 1e-4 && (hc[2] + s2).abs() < 1e-4, "corner normal={hc:?}");
+        assert_eq!(hc[3], 1.0, "corner hit_kind must be 1");
+
+        // Oblique horizontal graze on NW corner (32, 64) at y = 70 (6px above corner, 4px below top of Minkowski):
+        // hits corner at x = 32 - 8 = 24 (t = 0.2) with radial normal (-0.8, 0.6)!
+        let hnw = sweep(&mut vm, 20.0, 70.0, 20.0, 0.0, 10.0, 32.0, 32.0, 64.0, 64.0, 0).expect("NW oblique hit");
+        assert!((hnw[0] - 0.2).abs() < 1e-4 && (hnw[1] - (-0.8)).abs() < 1e-4 && (hnw[2] - 0.6).abs() < 1e-4 && hnw[3] == 1.0);
+
+        // 3. Ghost-vertex suppression along flat multi-tile wall seams!
+        // Tile B = [32, 32, 64, 64] with solid neighbor to its WEST (ghost_mask = WEST = 8).
+        // (a) Direct approach to ghosted WEST face slab is skipped!
+        assert!(sweep(&mut vm, 0.0, 48.0, 40.0, 0.0, 10.0, 32.0, 32.0, 64.0, 64.0, DIR_WEST).is_none());
+        // Even near corner (y = 58, strictly below y2=64) approaching ghosted WEST face must NOT catch buried NW corner arc!
+        assert!(sweep(&mut vm, 0.0, 58.0, 40.0, 0.0, 10.0, 32.0, 32.0, 64.0, 64.0, DIR_WEST).is_none());
+        // (b) Parallel slide along north face (y = 73.99, tiny float sink, dx = +20, dy = 0) MUST NOT snag on NW ghost seam!
+        assert!(sweep(&mut vm, 20.0, 73.99, 20.0, 0.0, 10.0, 32.0, 32.0, 64.0, 64.0, DIR_WEST).is_none());
+        // (c) Diagonal move INTO north wall across NW ghost seam clamps corner normal to pure north (0, 1)!
+        let h_seam = sweep(&mut vm, 20.0, 76.0, 20.0, -6.0, 10.0, 32.0, 32.0, 64.0, 64.0, DIR_WEST)
+            .expect("diagonal into north seam must still hit");
+        assert_eq!((h_seam[1], h_seam[2]), (0.0, 1.0), "WEST ghost on NW corner must clamp normal to (0, 1): {h_seam:?}");
+        // (d) Symmetrically, NORTH ghost on NW corner clamps diagonal hit to pure west (-1, 0)!
+        let h_vseam = sweep(&mut vm, 20.0, 76.0, 6.0, -20.0, 10.0, 32.0, 32.0, 64.0, 64.0, DIR_NORTH)
+            .expect("diagonal into west seam must still hit");
+        assert_eq!((h_vseam[1], h_vseam[2]), (-1.0, 0.0), "NORTH ghost on NW corner must clamp normal to (-1, 0): {h_vseam:?}");
+        // (e) NE corner with EAST ghost clamps to (0, 1); SE corner with SOUTH ghost clamps to (1, 0); SW with WEST clamps to (0, -1).
+        let h_ne = sweep(&mut vm, 76.0, 76.0, -20.0, -6.0, 10.0, 32.0, 32.0, 64.0, 64.0, DIR_EAST).expect("NE seam");
+        assert_eq!((h_ne[1], h_ne[2]), (0.0, 1.0), "NE+EAST ghost: {h_ne:?}");
+        let h_se = sweep(&mut vm, 76.0, 20.0, -6.0, 20.0, 10.0, 32.0, 32.0, 64.0, 64.0, DIR_SOUTH).expect("SE seam");
+        assert_eq!((h_se[1], h_se[2]), (1.0, 0.0), "SE+SOUTH ghost: {h_se:?}");
+        let h_sw = sweep(&mut vm, 20.0, 20.0, 20.0, 6.0, 10.0, 32.0, 32.0, 64.0, 64.0, DIR_WEST).expect("SW seam");
+        assert_eq!((h_sw[1], h_sw[2]), (0.0, -1.0), "SW+WEST ghost: {h_sw:?}");
+        // (f) Inner concave corner (both WEST and NORTH set on NW corner): clamps to face opposing velocity more strongly.
+        let h_concave = sweep(&mut vm, 20.0, 76.0, 12.0, -4.0, 10.0, 32.0, 32.0, 64.0, 64.0, DIR_WEST | DIR_NORTH)
+            .expect("concave hit");
+        assert_eq!((h_concave[1], h_concave[2]), (-1.0, 0.0), "concave strongly east -> (-1, 0): {h_concave:?}");
+
+        // 4. Initial overlap: escape vs deepening vs interior start.
+        // Overlapping west face at (25, 48) (dist=7 < r=10): moving west (-5, 0) escapes -> Null!
+        assert!(sweep(&mut vm, 25.0, 48.0, -5.0, 0.0, 10.0, 32.0, 32.0, 64.0, 64.0, 0).is_none());
+        // Moving east (+5, 0) deepens -> (0, -1, 0, 2)!
+        let ov_deep = sweep(&mut vm, 25.0, 48.0, 5.0, 0.0, 10.0, 32.0, 32.0, 64.0, 64.0, 0).expect("overlap deepen");
+        assert_eq!(ov_deep, vec![0.0, -1.0, 0.0, 2.0]);
+        // Center strictly inside box near top edge (48, 62): moving north escapes, moving south deepens with (0, 1, 2).
+        assert!(sweep(&mut vm, 48.0, 62.0, 0.0, 5.0, 10.0, 32.0, 32.0, 64.0, 64.0, 0).is_none());
+        let ov_in = sweep(&mut vm, 48.0, 62.0, 0.0, -5.0, 10.0, 32.0, 32.0, 64.0, 64.0, 0).expect("interior deepen");
+        assert_eq!(ov_in, vec![0.0, 0.0, 1.0, 2.0]);
+
+        // 5. Zero-delta move: outside -> Null; overlapping -> initial overlap (0, nx, ny, 2).
+        assert!(sweep(&mut vm, 0.0, 48.0, 0.0, 0.0, 10.0, 32.0, 32.0, 64.0, 64.0, 0).is_none());
+        let z_ov = sweep(&mut vm, 25.0, 48.0, 0.0, 0.0, 10.0, 32.0, 32.0, 64.0, 64.0, 0).expect("zero-delta overlap");
+        assert_eq!(z_ov, vec![0.0, -1.0, 0.0, 2.0]);
+    }
+
+    #[test]
+    fn sweep_circle_circle_head_on_glancing_miss_and_overlap() {
+        let root = tempfile::tempdir().unwrap();
+        let mut vm = setup_vm(root.path(), "/world\n    maxx = 5\n    maxy = 5\n    maxz = 1\n");
+        let sweep = |vm: &mut Vm, cx: f32, cy: f32, dx: f32, dy: f32, r1: f32, ox: f32, oy: f32, r2: f32| -> Option<Vec<f32>> {
+            let v = call_global(vm, "dmrun_native_sweep_circle_circle", &[
+                Value::Num(cx), Value::Num(cy), Value::Num(dx), Value::Num(dy),
+                Value::Num(r1), Value::Num(ox), Value::Num(oy), Value::Num(r2),
+            ]);
+            if matches!(v, Value::Null) { None } else { Some(list_nums(&v)) }
+        };
+
+        // 1. Head-on hit: (0,0,r=8) -> (+30,0) vs (30,0,r=8), R=16 -> hits at x=14 (t = 14/30), normal (-1, 0), kind 1.
+        let h1 = sweep(&mut vm, 0.0, 0.0, 30.0, 0.0, 8.0, 30.0, 0.0, 8.0).expect("head-on hit");
+        assert!((h1[0] - 14.0 / 30.0).abs() < 1e-4 && h1[1] == -1.0 && h1[2] == 0.0 && h1[3] == 1.0, "{h1:?}");
+
+        // 2. Glancing hit: (0,10,r=8) -> (+30,0) vs (30,0,r=8), R=16 -> hits at x = 30 - sqrt(156).
+        let h2 = sweep(&mut vm, 0.0, 10.0, 30.0, 0.0, 8.0, 30.0, 0.0, 8.0).expect("glancing hit");
+        let sx = 156.0_f32.sqrt();
+        assert!((h2[0] - (30.0 - sx) / 30.0).abs() < 1e-4, "glancing toi={}", h2[0]);
+        assert!((h2[1] - (-sx / 16.0)).abs() < 1e-4 && (h2[2] - (10.0 / 16.0)).abs() < 1e-4, "glancing n={h2:?}");
+        assert_eq!(h2[3], 1.0);
+
+        // 3. Tangent graze and wide miss and short-segment miss.
+        assert!(sweep(&mut vm, 0.0, 16.0, 30.0, 0.0, 8.0, 30.0, 0.0, 8.0).is_none(), "tangent graze must miss");
+        assert!(sweep(&mut vm, 0.0, 17.0, 30.0, 0.0, 8.0, 30.0, 0.0, 8.0).is_none(), "wide miss");
+        assert!(sweep(&mut vm, 0.0, 0.0, 10.0, 0.0, 8.0, 30.0, 0.0, 8.0).is_none(), "too short to reach");
+
+        // 4. Overlap escape vs deepening vs concentric.
+        // At (20, 0) vs (30, 0), dist=10 < R=16, outward normal = (-1, 0).
+        assert!(sweep(&mut vm, 20.0, 0.0, -5.0, 0.0, 8.0, 30.0, 0.0, 8.0).is_none(), "moving outward escapes");
+        let deep = sweep(&mut vm, 20.0, 0.0, 5.0, 0.0, 8.0, 30.0, 0.0, 8.0).expect("deepening overlap");
+        assert_eq!(deep, vec![0.0, -1.0, 0.0, 2.0]);
+        // Concentric with velocity (0, 5) -> fallback normal (0, -1), kind 2.
+        let conc_v = sweep(&mut vm, 30.0, 0.0, 0.0, 5.0, 8.0, 30.0, 0.0, 8.0).expect("concentric moving");
+        assert_eq!(conc_v, vec![0.0, 0.0, -1.0, 2.0]);
+        // Concentric stationary -> fallback normal (1, 0), kind 2.
+        let conc_0 = sweep(&mut vm, 30.0, 0.0, 0.0, 0.0, 8.0, 30.0, 0.0, 8.0).expect("concentric zero");
+        assert_eq!(conc_0, vec![0.0, 1.0, 0.0, 2.0]);
+    }
+
+    #[test]
+    fn ray_aabb_face_hits_misses_and_interior_nearest_face_normal() {
+        let root = tempfile::tempdir().unwrap();
+        let mut vm = setup_vm(root.path(), "/world\n    maxx = 5\n    maxy = 5\n    maxz = 1\n");
+        let ray = |vm: &mut Vm, x0: f32, y0: f32, x1: f32, y1: f32, bx1: f32, by1: f32, bx2: f32, by2: f32| -> Option<Vec<f32>> {
+            let v = call_global(vm, "dmrun_native_ray_aabb", &[
+                Value::Num(x0), Value::Num(y0), Value::Num(x1), Value::Num(y1),
+                Value::Num(bx1), Value::Num(by1), Value::Num(bx2), Value::Num(by2),
+            ]);
+            if matches!(v, Value::Null) { None } else { Some(list_nums(&v)) }
+        };
+
+        // 1. Cardinal face hits on [10, 20, 30, 40].
+        let hl = ray(&mut vm, 0.0, 30.0, 20.0, 30.0, 10.0, 20.0, 30.0, 40.0).expect("left face");
+        assert_eq!(hl, vec![0.5, 10.0, 30.0, -1.0, 0.0]);
+        let hr = ray(&mut vm, 50.0, 30.0, 10.0, 30.0, 10.0, 20.0, 30.0, 40.0).expect("right face");
+        assert_eq!(hr, vec![0.5, 30.0, 30.0, 1.0, 0.0]);
+        let hb = ray(&mut vm, 20.0, 0.0, 20.0, 40.0, 10.0, 20.0, 30.0, 40.0).expect("bottom face");
+        assert_eq!(hb, vec![0.5, 20.0, 20.0, 0.0, -1.0]);
+        let ht = ray(&mut vm, 20.0, 60.0, 20.0, 20.0, 10.0, 20.0, 30.0, 40.0).expect("top face");
+        assert_eq!(ht, vec![0.5, 20.0, 40.0, 0.0, 1.0]);
+
+        // 2. Misses (parallel outside, stops short, oblique miss).
+        assert!(ray(&mut vm, 0.0, 50.0, 40.0, 50.0, 10.0, 20.0, 30.0, 40.0).is_none());
+        assert!(ray(&mut vm, 0.0, 30.0, 9.0, 30.0, 10.0, 20.0, 30.0, 40.0).is_none());
+        assert!(ray(&mut vm, 0.0, 0.0, 5.0, 50.0, 10.0, 20.0, 30.0, 40.0).is_none());
+
+        // 3. Interior start inside a thin 2px EAST directional border slab [30, 0, 32, 32]:
+        // Starting at (31.6, 16) (closest to right face x=32) pointing EAST (away!) must yield (+1, 0),
+        // NOT a fake opposing (-1, 0) normal!
+        let thin_east = ray(&mut vm, 31.6, 16.0, 60.0, 16.0, 30.0, 0.0, 32.0, 32.0).expect("interior east");
+        assert_eq!(thin_east, vec![0.0, 31.6, 16.0, 1.0, 0.0]);
+        // Starting at (30.4, 16) (closest to left face x=30) pointing WEST (away!) must yield (-1, 0)!
+        let thin_west = ray(&mut vm, 30.4, 16.0, 0.0, 16.0, 30.0, 0.0, 32.0, 32.0).expect("interior west");
+        assert_eq!(thin_west, vec![0.0, 30.4, 16.0, -1.0, 0.0]);
+        // Thin 2px NORTH slab [0, 30, 32, 32]: starting at (16, 31.7) pointing NORTH yields (0, 1)!
+        let thin_north = ray(&mut vm, 16.0, 31.7, 16.0, 60.0, 0.0, 30.0, 32.0, 32.0).expect("interior north");
+        assert_eq!(thin_north, vec![0.0, 16.0, 31.7, 0.0, 1.0]);
+        // Zero-length segment inside matches nearest-face normal; outside returns Null.
+        let z_in = ray(&mut vm, 31.6, 16.0, 31.6, 16.0, 30.0, 0.0, 32.0, 32.0).expect("zero inside");
+        assert_eq!(z_in, vec![0.0, 31.6, 16.0, 1.0, 0.0]);
+        assert!(ray(&mut vm, 40.0, 16.0, 40.0, 16.0, 30.0, 0.0, 32.0, 32.0).is_none());
     }
 }

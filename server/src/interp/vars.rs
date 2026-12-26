@@ -2202,8 +2202,10 @@ impl Vm {
         self.gc_assign_own_sym(id, sym, v);
         if k.is_movable()
             && (matches!(sym, sym::TRANSFORM | sym::ICON | sym::BOUND_WIDTH | sym::BOUND_HEIGHT)
-                || (matches!(sym, sym::BOUND_X | sym::BOUND_Y)
-                    && !self.ext.oversized_entries.is_empty()
+                || (matches!(
+                    sym,
+                    sym::BOUND_X | sym::BOUND_Y | sym::PIXEL_X | sym::PIXEL_Y | sym::PIXEL_W | sym::PIXEL_Z
+                ) && !self.ext.oversized_entries.is_empty()
                     && self.ext.oversized_entries.contains_key(&id)))
         {
             self.sync_oversized_transform(id);

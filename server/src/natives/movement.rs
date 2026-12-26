@@ -2216,7 +2216,7 @@ mod tests {
                 let sym = vm.syms.get(name).unwrap();
                 vm.get_global_sym(sym).unwrap().unwrap().as_num().unwrap()
             };
-            assert_eq!(num("res_ver"), 4.0, "bytecode={bytecode}");
+            assert_eq!(num("res_ver"), 5.0, "bytecode={bytecode}");
             assert_eq!(num("res_dist_px"), 2.0, "bytecode={bytecode}");
             assert_eq!(num("res_dist_grid"), 1.0, "bytecode={bytecode}");
             assert_eq!(num("res_dir_px"), 4.0, "bytecode={bytecode}");
