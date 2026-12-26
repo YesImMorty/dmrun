@@ -1,7 +1,7 @@
 import { el, input, t } from "../tools-host";
 import { icon } from "../desk/icons";
 import { keyLabel } from "../desk/keys";
-import { deskButton, deskIcon } from "./desk-look";
+import { deskButton, deskIcon } from "../desk/buttons";
 import type { EditorHandle } from "./desk-view";
 import type { LintIssue } from "./project-types";
 

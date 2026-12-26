@@ -95,6 +95,7 @@ import { createDeskView, type DeskView, type EditorHandle } from "./desk-view";
 import { DeskInspector } from "./desk-inspector";
 import { drawDeskThumb } from "./desk-look";
 import { copiedNote, objectMenu, tileMenu, topIndex } from "./desk-menu";
+import { askClose, type CloseAnswer } from "../desk/close-ask";
 import { icon as deskGlyph } from "../desk/icons";
 import css from "./style.css";
 
@@ -2214,7 +2215,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     if (maps.dirty(target)) {
       if (target !== session) await showSession(target);
       if (signal.aborted || (target.doc && target !== session)) return;
-      const answer = await askClose(target);
+      const answer = await askCloseMap(target);
       if (answer === "save") await saveCurrentMap();
       if (signal.aborted || answer === "cancel" || (answer === "save" && maps.dirty(target))) return;
     }
@@ -2235,29 +2236,14 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     if (!session.camera) fitCamera();
   }
 
-  function askClose(target: MapSession): Promise<"save" | "drop" | "cancel"> {
+  function askCloseMap(target: MapSession): Promise<CloseAnswer> {
     const { doc } = target;
     const inPlace = doc?.path && doc.sha256 && !doc.isMerged && !workspaceReadonly && !api.demo;
-    return new Promise((resolve) => {
-      const choice = (label: string, cls: string, answer: "save" | "drop" | "cancel") => {
-        const button = el("button", cls, label);
-        button.type = "button";
-        button.onclick = () => {
-          resolve(answer);
-          dialog.close();
-        };
-        return button;
-      };
-      const save = doc && choice(t(inPlace ? "dk_saveAndClose" : "dk_download"), "primary", "save");
-      const drop = choice(t("dk_closeWithoutSaving"), "danger", "drop"), cancel = choice(t("cancel"), "", "cancel");
-      const dialog = modal(
-        t("dk_closeAsk", { name: sessionName(target) || tr("untitled") }),
-        el("p", "muted", doc ? t("dk_tilesChanged", { n: doc.totalChangedTiles }) : t("dk_unsaved")),
-        el("div", "row dk-close-ask", save ?? "", drop, cancel),
-      );
-      dialog.addEventListener("close", () => resolve("cancel"), { once: true });
-      (save ?? cancel).focus();
-    });
+    return askClose(
+      sessionName(target) || tr("untitled"),
+      doc ? t("dk_tilesChanged", { n: doc.totalChangedTiles }) : t("dk_unsaved"),
+      doc && t(inPlace ? "dk_saveAndClose" : "dk_download"),
+    );
   }
 
   async function jumpToCoord(x: number, y: number, z: number): Promise<void> {
