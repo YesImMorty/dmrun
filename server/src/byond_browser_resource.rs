@@ -1,5 +1,5 @@
 //! Per-connection, post-READY browse_rsc announcements and cold downloads.
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -309,18 +309,25 @@ pub(crate) fn late_sound_slot(out: &crate::net::WsOut, root: &Path, path: &str) 
     out.generated_icon_slot(root, path)
 }
 
+enum Active {
+    Late(Transfer),
+    Icons(crate::byond_resources::Transfer),
+}
+
 #[derive(Default)]
 pub(super) struct Session {
     catalog: Arc<Mutex<Catalog>>,
+    icons: Arc<crate::byond_resources::Resources>,
     announced: usize,
     queue: Vec<Arc<Asset>>,
     queued: HashSet<usize>,
-    active: Option<Transfer>,
+    wanted_icons: BTreeSet<u32>,
+    active: Option<Active>,
 }
 
 impl Session {
-    pub(super) fn new(catalog: Arc<Mutex<Catalog>>) -> Self {
-        Self { catalog, ..Self::default() }
+    pub(super) fn new(catalog: Arc<Mutex<Catalog>>, icons: Arc<crate::byond_resources::Resources>) -> Self {
+        Self { catalog, icons, ..Self::default() }
     }
 
     pub(super) fn handle(&mut self, event: Event) -> io::Result<Frames> {
@@ -340,6 +347,10 @@ impl Session {
                 let catalog = self.catalog.lock().unwrap();
                 for word in body.chunks_exact(4) {
                     let slot = u32::from_le_bytes(word.try_into().unwrap());
+                    if slot < catalog.first_slot {
+                        self.wanted_icons.insert(slot);
+                        continue;
+                    }
                     let index = slot
                         .checked_sub(catalog.first_slot)
                         .map(|n| n as usize)
@@ -355,19 +366,30 @@ impl Session {
                     .active
                     .as_mut()
                     .ok_or_else(|| io::Error::other("unsolicited native resource ack"))?;
-                out.push((159, active.chunk(&body)?));
-                if active.next == active.count {
-                    self.active = None;
-                }
+                let (chunk, finished) = match active {
+                    Active::Late(transfer) => (transfer.chunk(&body)?, transfer.next == transfer.count),
+                    Active::Icons(transfer) => {
+                        let chunk = transfer.chunk(&body)
+                            .ok_or_else(|| io::Error::other("invalid native icon acknowledgement"))?;
+                        (chunk, transfer.is_finished())
+                    }
+                };
+                out.push((159, chunk));
+                if finished { self.active = None; }
             }
         }
         if self.active.is_none() {
-            if !self.queue.is_empty() {
+            if !self.wanted_icons.is_empty() {
+                let slots: Vec<u8> = std::mem::take(&mut self.wanted_icons).into_iter().flat_map(u32::to_le_bytes).collect();
+                let transfer = self.icons.transfer(&slots)?;
+                out.push((159, transfer.offer()));
+                self.active = Some(Active::Icons(transfer));
+            } else if !self.queue.is_empty() {
                 let (transfer, offer) = Transfer::new(&self.queue)?;
                 self.queue.clear();
                 self.queued.clear();
                 out.push((159, offer));
-                self.active = Some(transfer);
+                self.active = Some(Active::Late(transfer));
             }
         }
         Ok(out)
@@ -379,7 +401,7 @@ mod tests {
     use super::*;
 
     fn session(first_slot: u32) -> Session {
-        Session::new(Arc::new(Mutex::new(Catalog::new(first_slot))))
+        Session::new(Arc::new(Mutex::new(Catalog::new(first_slot))), Default::default())
     }
 
     fn publish(s: &mut Session, alias: &str, asset: Arc<Asset>) -> io::Result<Frames> {
@@ -453,6 +475,42 @@ mod tests {
         };
         let changed = publish(&mut s, "a.js", Arc::new(changed_asset)).unwrap();
         assert_eq!(&changed[1].1[..4], &8u32.to_le_bytes());
+    }
+
+    #[test]
+    fn login_icons_can_be_requested_after_login() {
+        // DD 516.1689: a late request for login slots gets the same archive form.
+        let root = tempfile::tempdir().unwrap();
+        let mut icons = Vec::new();
+        for (name, pixels) in [
+            ("a.dmi", include_bytes!("../../tests/native/garments.dmi").as_slice()),
+            ("b.dmi", include_bytes!("../../examples/hello/icons/toy.dmi").as_slice()),
+        ] {
+            std::fs::write(root.path().join(name), pixels).unwrap();
+            icons.push((name, pixels));
+        }
+        let resources = Arc::new(crate::byond_resources::Resources::load(root.path(), icons.iter().map(|(n, _)| (*n).to_string()).collect(), &root.path().join("room.rsc"), false).unwrap());
+        assert_eq!(resources.len(), 2);
+        let mut s = Session::new(Arc::new(Mutex::new(Catalog::new(2))), resources);
+        publish(&mut s, "x.js", Arc::new(Asset { name: "x.js".into(), id: content_id(b"js"), kind: 0, bytes: b"js"[..].into() })).unwrap();
+        let ask = |slots: &[u32]| Event::Request(slots.iter().flat_map(|s| s.to_le_bytes()).collect());
+        let ack = |offer: &[u8]| Event::Ack([&offer[..8], &[0, 1, 0, 0, 0]].concat());
+
+        let offers = s.handle(ask(&[1, 0, 1, 2])).unwrap();
+        assert_eq!(offers.len(), 1);
+        assert!(offers[0].1[21..].starts_with(b"\x0aresources\0##action=load_rsc\0\x01"));
+        let replies = s.handle(ack(&offers[0].1)).unwrap();
+        let mut raw = Vec::new();
+        flate2::read::GzDecoder::new(&replies[0].1[20..]).read_to_end(&mut raw).unwrap();
+        for (_, pixels) in &icons {
+            assert!(raw.windows(pixels.len()).any(|part| part == *pixels));
+        }
+        // The late file asked for in the same request follows as its own transfer.
+        assert_eq!(replies.len(), 2);
+        let replies = s.handle(ack(&replies[1].1)).unwrap();
+        assert_eq!(&replies[0].1[20..], b"js");
+        assert_eq!(replies.len(), 1);
+        assert_eq!(s.handle(ask(&[0])).unwrap().len(), 1);
     }
 
     #[test]
