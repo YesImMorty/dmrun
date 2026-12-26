@@ -1902,6 +1902,66 @@ fn workspace_readonly_blocks_atelier_disk_writes_and_reports_flag() {
 }
 
 #[test]
+fn atelier_saves_a_sprite_sheet_larger_than_one_mebibyte() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let web_dir = tmp.path().join("web");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&web_dir).unwrap();
+    fs::write(web_dir.join("index.html"), "<!doctype html>").unwrap();
+    let studio = spawn_for_test(StudioConfig {
+        http_port: 0,
+        data_dir: tmp.path().join("data"),
+        workspace_root: ws.clone(),
+        web_dir,
+        no_auth: true,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let png = noise_png(640);
+    let body = json!({
+        "path": "large.dmi",
+        "width": 640,
+        "height": 640,
+        "states": [{ "name": "noise", "dirs": 1, "frames": 1 }],
+        "png_base64": dmrun_atelier::base64::encode(&png),
+    });
+    assert!(body.to_string().len() > 2 << 20);
+    let (st, saved) =
+        http_json("POST", &format!("{}/api/v1/atelier/dmi/save", studio.base_url()), None, &[], Some(&body));
+    assert_eq!(st, 200, "{saved}");
+    assert!(fs::metadata(ws.join("large.dmi")).unwrap().len() > 1 << 20);
+}
+
+fn noise_png(side: u32) -> Vec<u8> {
+    let mut seed = 1u32;
+    let mut rows = Vec::new();
+    for _ in 0..side {
+        rows.push(0);
+        for _ in 0..side * 4 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            rows.push((seed >> 24) as u8);
+        }
+    }
+    let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    zlib.write_all(&rows).unwrap();
+    let mut head = [side.to_be_bytes(), side.to_be_bytes()].concat();
+    head.extend([8, 6, 0, 0, 0]);
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    for (name, data) in [(b"IHDR", head), (b"IDAT", zlib.finish().unwrap()), (b"IEND", Vec::new())] {
+        let mut crc = flate2::Crc::new();
+        crc.update(name);
+        crc.update(&data);
+        png.extend((data.len() as u32).to_be_bytes());
+        png.extend(name);
+        png.extend(&data);
+        png.extend(crc.sum().to_be_bytes());
+    }
+    png
+}
+
+#[test]
 fn external_managed_git_sync_webhook_preserves_config_and_triggers_hot_reload() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
