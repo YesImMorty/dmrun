@@ -1584,6 +1584,8 @@ fn cached_render(slot: usize, key: &FrameDigest, root: &Path) -> Option<String> 
 
 /// Where generated icons go (relative to the game directory), named by content.
 pub const GENERATED_DIR: &str = "data/dmrun-rsc";
+pub(crate) const INLINE_ICON_HEAD: &str = r#"<img class="icon dmrun-inline-icon" src="/rsc/"#;
+pub(crate) const INLINE_ICON_TAIL: &str = r#"" alt="">"#;
 
 pub(crate) fn generated_resource_name(path: &str) -> Option<&str> {
     path.strip_prefix(GENERATED_DIR)?.strip_prefix('/')

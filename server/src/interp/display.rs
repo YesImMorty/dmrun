@@ -61,8 +61,9 @@ impl Vm {
             let state = if state.is_empty() { String::new() } else { format!(" ICONSTATE='{state}'") };
             return Text::plain(&format!("<IMG CLASS=icon SRC={reference}{state}>"));
         }
+        use crate::icons::{INLINE_ICON_HEAD, INLINE_ICON_TAIL};
         self.inline_icon_frame(value).map_or_else(|| Text::plain(""), |path| {
-            Text::plain(&format!(r#"<img class="icon dmrun-inline-icon" src="/rsc/{path}" alt="">"#))
+            Text::plain(&format!("{INLINE_ICON_HEAD}{path}{INLINE_ICON_TAIL}"))
         })
     }
 
