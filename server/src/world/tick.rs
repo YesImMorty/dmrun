@@ -736,16 +736,17 @@ mod adaptive_budget_tests {
         vm.tick_start = Instant::now() - Duration::from_millis(45);
         assert_eq!(vm.gc_tick_budget(), crate::gc::GC_MIN_SLACK_BUDGET);
 
-        // 6. world.tick_usage reflects reserved map headroom only when avg_map_ms > 2.0 and !fast_init.
+        // 6. world.tick_usage reports real elapsed percentage of tick_lag (without
+        // double-deducting avg_map_ms on top of DM MCs that already subtract world.map_cpu).
         vm.avg_map_ms = 1.5;
         vm.tick_start = Instant::now() - Duration::from_millis(25);
-        let unreserved = vm.get_var(&world, "tick_usage").unwrap().as_num().unwrap();
-        vm.avg_map_ms = 12.0; // budget_ms = 33.2ms
+        let low_map = vm.get_var(&world, "tick_usage").unwrap().as_num().unwrap();
+        vm.avg_map_ms = 12.0;
         vm.tick_start = Instant::now() - Duration::from_millis(25);
-        let reserved = vm.get_var(&world, "tick_usage").unwrap().as_num().unwrap();
+        let high_map = vm.get_var(&world, "tick_usage").unwrap().as_num().unwrap();
         assert!(
-            reserved > unreserved + 15.0,
-            "expected higher tick_usage with 12ms map reserve: unreserved={unreserved} reserved={reserved}"
+            low_map >= 48.0 && low_map <= 65.0 && (high_map - low_map).abs() < 10.0,
+            "expected world.tick_usage to stay based on real 50ms tick: low_map={low_map} high_map={high_map}"
         );
     }
 

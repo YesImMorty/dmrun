@@ -1604,13 +1604,11 @@ impl Vm {
                 sym::TICK_USAGE => {
                     let lag = o.vars.get_sym(sym::TICK_LAG).and_then(|v| v.as_num()).unwrap_or(1.0).max(0.01);
                     let scale = self.fast_init_tick_budget_scale();
-                    let budget_ms = if !self.clients.is_empty() && scale <= 1.0 && self.avg_map_ms > 2.0 {
-                        let raw_ms = lag * 100.0;
-                        let reserve_ms = self.avg_map_ms * 1.15 + 3.0;
-                        (raw_ms - reserve_ms).clamp(raw_ms * 0.55, raw_ms)
-                    } else {
-                        lag * 100.0 * scale
-                    };
+                    // Report elapsed percentage of the real tick duration (matching BYOND).
+                    // Game MCs (such as /tg/) already subtract `world.map_cpu` via
+                    // TICK_LIMIT_RUNNING; shrinking this denominator by `avg_map_ms`
+                    // double-deducts map time and starves subsystems under high pop.
+                    let budget_ms = lag * 100.0 * scale;
                     let used = self.tick_start.elapsed().as_secs_f32() * 1000.0 / budget_ms * 100.0;
                     return Ok(Value::Num(used));
                 }
