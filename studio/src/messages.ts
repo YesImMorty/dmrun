@@ -78,29 +78,12 @@ deploy|回合结束部署|Deploy at round end||||Развернуть в кон�
 prewarm|预热缓存|Prewarm cache|預熱缓存|||Прогреть кэш
 roundControls|下回合待命与回放|Next-Round Standby & Replay||||Резерв на следующий раунд и записи
 standby|内存待命|In-memory standby||||Резерв в памяти
-warmNext|预热下回合|Prewarm Next Round||||Прогреть следующий раунд
 warming|预热中|Warming||||Прогрев
 snapshotReady|快照就绪|Snapshot ready||||Снимок готов
 liveReady|下回合已在内存中就绪|Live standby ready||||Резерв в памяти готов
-standbyDisabled|此实例未启用回合待命。|Warm standby is disabled on this instance.||||Тёплый резерв на этом сервере отключён.
 recording|录制中|Recording||||Запись
-liveReplay|本回合录制|Round recording||||Запись раунда
-replayDropped|丢弃 {n}|Dropped {n}||||Потеряно: {n}
-startReplay|开始录制|Start recording||||Начать запись
-stopReplay|停止录制|Stop recording||||Остановить запись
-bookmarkName|书签名称|Bookmark label||||Название закладки
-addBookmark|添加书签|Add Bookmark||||Добавить закладку
 archives|回合存档|Archived rounds||||Архив раундов
-unpublished|回放发布未开启或服务器版本不支持。|Replay publishing is disabled or unsupported.||||Публикация записей отключена или не поддерживается.
-downloadReplay|下载 .dmrec|Download .dmrec||||Скачать .dmrec
-watchReplay|在客户端观看|Watch in Client||||Смотреть в клиенте
-copyReplay|复制回放链接|Copy replay URL||||Копировать ссылку на запись
 replays|工作区回放|Workspace Replays||||Записи раундов
-verifyReplay|验证确定性|Verify Determinism||||Проверить детерминизм
-verifyingReplay|正在验证…|Verifying…||||Проверка…
-verifyPass|验证通过|Passed||||Пройдено
-verifyFail|验证失败|Failed||||Не пройдено
-verifyTimeout|验证超时|Timed out||||Время истекло
 rollback|回退版本|Roll back||||Откатить
 game|打开游戏|Open game|打開游戏|||Открыть игру
 git|Git 与定时更新|Git & scheduling|Git 与定時更新|||Git и расписание

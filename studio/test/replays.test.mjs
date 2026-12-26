@@ -3,7 +3,8 @@ import test from "node:test";
 import { api, replayLinks } from "../src/api.ts";
 import { demoTransport } from "../src/demo.ts";
 import { byteSize, replaySummary, standbyKey } from "../src/replays.ts";
-import { setLanguage, t } from "../src/i18n.ts";
+import { addMessages, setLanguage, t } from "../src/i18n.ts";
+import { toolsMessages } from "../src/tools-messages.ts";
 
 test("public archive links stay on the game origin and never inherit Studio credentials", () => {
   const game = "http://127.0.0.1:8380/";
@@ -39,6 +40,7 @@ test("archive metadata handles partial recordings and long rounds", () => {
   assert.equal(standbyKey({ next_round_standby: false }), "idle");
   assert.deepEqual([0, 1, 2, 3].map(warm_standby_state => standbyKey({ warm_standby_state })),
     ["idle", "warming", "snapshotReady", "liveReady"]);
+  addMessages(toolsMessages);
   setLanguage("zh");
   assert.equal(t("verifyReplay"), "验证确定性");
   setLanguage("en");

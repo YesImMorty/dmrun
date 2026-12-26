@@ -1,4 +1,21 @@
 export const toolsMessages = `editRegion|在此建造|Build here|在此建造|ここで建築|여기서 건축|Строить здесь|Construir aquí
+warmNext|预热下回合|Prewarm Next Round||||Прогреть следующий раунд
+standbyDisabled|此实例未启用回合待命。|Warm standby is disabled on this instance.||||Тёплый резерв на этом сервере отключён.
+liveReplay|本回合录制|Round recording||||Запись раунда
+replayDropped|丢弃 {n}|Dropped {n}||||Потеряно: {n}
+startReplay|开始录制|Start recording||||Начать запись
+stopReplay|停止录制|Stop recording||||Остановить запись
+bookmarkName|书签名称|Bookmark label||||Название закладки
+addBookmark|添加书签|Add Bookmark||||Добавить закладку
+unpublished|回放发布未开启或服务器版本不支持。|Replay publishing is disabled or unsupported.||||Публикация записей отключена или не поддерживается.
+downloadReplay|下载 .dmrec|Download .dmrec||||Скачать .dmrec
+watchReplay|在客户端观看|Watch in Client||||Смотреть в клиенте
+copyReplay|复制回放链接|Copy replay URL||||Копировать ссылку на запись
+verifyReplay|验证确定性|Verify Determinism||||Проверить детерминизм
+verifyingReplay|正在验证…|Verifying…||||Проверка…
+verifyPass|验证通过|Passed||||Пройдено
+verifyFail|验证失败|Failed||||Не пройдено
+verifyTimeout|验证超时|Timed out||||Время истекло
 selectInstance|目标实例|Target instance|目標實例
 detected|已检测到|Detected
 roundTick|回合 Tick {n}|Round tick {n}
