@@ -26,7 +26,7 @@
   :is(.dk-game, .dk-live) .dk-btn.primary:enabled { background: var(--accent); color: #fff; }
   :is(.dk-game, .dk-live) .dk-btn.primary:hover:enabled { background: var(--accent-h); }
   @container game (max-width: 430px) { .dk-game-bar > :is(b, .dk-i) { display: none; } .dk-game-bar { padding-left: 6px; } }
-  @container game (max-width: 330px) { .dk-game-bar .dk-btn { padding: 0 7px; } .dk-game-bar > .dk-btn > .dk-i:first-child { display: none; } }
+  @container game (max-width: 380px) { .dk-game-bar .dk-btn { padding: 0 7px; } .dk-game-bar > .dk-btn > .dk-i:first-child { display: none; } }
   .dk-game-note { flex: none; padding: 7px 12px; background: var(--gap); color: var(--warn); }
   .dk-game-note[hidden] { display: none; }
   .dk-game-frame { flex: 1; width: 100%; min-height: 0; border: 0; background: var(--void); }
@@ -70,7 +70,7 @@
   .dk-live-foot { display: flex; flex-direction: column; gap: 6px; flex: none; padding: 6px 8px 6px 10px; border-top: 1px solid var(--gap); }
   .dk-live-foot > .dk-row { gap: 8px; }
   .dk-live-foot b { flex: 0 1 auto; color: var(--fg); }
-  .dk-live-foot .dk-note { flex: 0 1000 auto; }
+  .dk-live-foot .dk-note { flex: 0 1000000 auto; }
   .dk-live-address { width: 270px; }
   .dk-panel form.dk-live-address { flex-direction: column; align-items: stretch; gap: 10px; }
 

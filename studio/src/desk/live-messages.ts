@@ -1,5 +1,5 @@
 export const liveMessages = `
-lv_test|测试服务器|Test server|測試伺服器|テストサーバー|테스트 서버|Тестовый сервер|Servidor de prueba
+lv_test|测试服务器|Test server|測試伺服器|テストサーバー|테스트 서버|Тест-сервер|Servidor de prueba
 lv_startTest|启动测试服务器|Start a test server|啟動測試伺服器|テストサーバーを起動|테스트 서버 시작|Запустить тестовый сервер|Iniciar un servidor de prueba
 lv_servers|此 Studio 的服务器|Servers of this Studio|此 Studio 的伺服器|この Studio のサーバー|이 Studio의 서버|Серверы этой Studio|Servidores de este Studio
 lv_byAddress|按地址连接|Attach by address|依位址連接|アドレスで接続|주소로 연결|Подключить по адресу|Conectar por dirección
@@ -21,7 +21,7 @@ lv_pause|暂停|Pause|暫停|一時停止|일시 정지|Пауза|Pausar
 lv_step1|前进 1 刻|Step 1 tick|前進 1 刻|1 ティック進める|1틱 진행|Шаг на 1 тик|Avanzar 1 tick
 lv_step10|前进 10 刻|Step 10 ticks|前進 10 刻|10 ティック進める|10틱 진행|Шаг на 10 тиков|Avanzar 10 ticks
 lv_showLive|在“实机”页查看服务器|Show the server in the Live tab|在「實機」頁檢視伺服器|ライブタブでサーバーを表示|라이브 탭에서 서버 보기|Показать сервер на вкладке "На сервере"|Ver el servidor en la pestaña En vivo
-lv_game|游戏画面|Game view|遊戲畫面|ゲーム画面|게임 화면|Окно игры|Vista del juego
+lv_game|游戏画面|Game view|遊戲畫面|ゲーム画面|게임 화면|Игра|Juego
 lv_showGame|显示游戏画面|Show the game view|顯示遊戲畫面|ゲーム画面を表示|게임 화면 표시|Показать окно игры|Mostrar la vista del juego
 lv_closeGame|关闭游戏画面，连接保持|Close the game view, the server stays connected|關閉遊戲畫面，連線保持|ゲーム画面を閉じる（接続は維持）|게임 화면 닫기, 연결은 유지|Закрыть окно игры, связь останется|Cerrar la vista del juego, la conexión sigue
 lv_reload|重新加载画面|Reload the view|重新載入畫面|画面を再読み込み|화면 새로 고침|Перезагрузить окно|Recargar la vista
@@ -68,9 +68,9 @@ lv_nobody|没有玩家|Nobody is connected|沒有玩家|接続中のプレイヤ
 lv_choosePlayer|选择一名玩家|Choose a player|選擇一名玩家|プレイヤーを選択|플레이어를 선택하세요|Выберите игрока|Elige un jugador
 lv_noPlayerList|此服务器不提供玩家列表|This server does not list its players|此伺服器不提供玩家清單|このサーバーはプレイヤー一覧を提供しません|이 서버는 플레이어 목록을 제공하지 않습니다|Этот сервер не отдаёт список игроков|Este servidor no da la lista de jugadores
 lv_locate|定位|Locate|定位|位置を表示|위치 보기|Найти|Localizar
-lv_teleport|传送到此处|Teleport here|傳送到此處|ここへテレポート|여기로 순간이동|Телепорт сюда|Teletransportar aquí
+lv_teleport|传送到此处|Teleport here|傳送到此處|ここへテレポート|여기로 순간이동|Телепорт сюда|Traer aquí
 lv_ghost|自由视角|Free ghost|自由視角|自由視点|자유 시점|Призрак|Fantasma libre
-lv_human|生成人物|Spawn human|生成人物|人間を生成|인간 생성|Создать человека|Crear humano
+lv_human|生成人物|Spawn human|生成人物|人間を生成|인간 생성|Человек|Crear humano
 lv_possess|附身|Possess|附身|憑依|빙의|Вселиться|Poseer
 lv_actionAt|{action}：{who}，{x}, {y}|{action}: {who}, {x}, {y}|{action}：{who}，{x}, {y}|{action}: {who}, {x}, {y}|{action}: {who}, {x}, {y}|{action}: {who}, {x}, {y}|{action}: {who}, {x}, {y}
 lv_possessAs|由 {who} 附身|Possess as {who}|由 {who} 附身|{who} として憑依|{who}(으)로 빙의|Вселить игрока {who}|Poseer como {who}
