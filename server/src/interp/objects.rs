@@ -2275,6 +2275,7 @@ impl Vm {
             }
         }
         self.ext.animations.remove(&id);
+        self.ext.chains.remove(&id);
         self.remove_oversized_entry(id);
         self.non_default_bounds.remove(&id);
         self.area_var_coords_cache.borrow_mut().remove(&id);

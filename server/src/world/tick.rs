@@ -365,6 +365,13 @@ impl Vm {
                 !tracks.is_empty()
             });
         }
+        if !self.ext.chains.is_empty() {
+            let animations = &self.ext.animations;
+            self.ext.chains.retain(|id, chains| {
+                crate::natives::sweep_chains(chains, frame_time);
+                !chains.is_empty() || animations.contains_key(id)
+            });
+        }
         if self.tick_count % 20 == 1 && !self.clients.is_empty() {
             let clock: std::sync::Arc<str> = json!({ "t": "clock", "wt": frame_time, "tl": self.tick_lag() }).to_string().into();
             for c in self.clients.values() {
