@@ -6,6 +6,7 @@ use super::state::{anim_key, filter_anim_key, AnimStep, AnimTrack};
 pub(crate) const FILTER_FIELDS: &[&str] = &["type", "size", "color", "x", "y", "offset", "flags", "border", "render_source", "icon", "space", "transform", "blend_mode", "density", "threshold", "factor", "repeat", "radius", "falloff", "alpha", "name"];
 
 const FILTER_HANDLE_SYM_NAME: &str = "__dm_filter_handle";
+const FILTER_NUMBER_SYM_NAME: &str = "__dm_filter_number";
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -340,7 +341,7 @@ impl Vm {
         let Some(id) = value.as_ref() else { return Ok(value.clone()) };
         let Some(obj) = self.obj(id) else { return Ok(value.clone()) };
         if self.ty_dm_filter != Some(obj.ty) { return Ok(value.clone()); }
-        let fields: Vec<(Sym, Value)> = FILTER_FIELDS.iter().filter_map(|key| {
+        let fields: Vec<(Sym, Value)> = FILTER_FIELDS.iter().chain(&[FILTER_NUMBER_SYM_NAME]).filter_map(|key| {
             let sym = self.intern(key);
             self.obj(id)?.vars.get_sym(sym).cloned().map(|v| (sym, v))
         }).collect();
@@ -459,6 +460,44 @@ impl Vm {
         }
     }
 
+    /// Numbers of an atom's filters in list order.
+    pub(crate) fn filter_numbers(&self, atom: ObjId) -> smallvec::SmallVec<[u8; 8]> {
+        let Some(Value::List(list)) = self.obj(atom).and_then(|o| o.vars.get_sym(sym::FILTERS)) else {
+            return Default::default();
+        };
+        let list = list.borrow();
+        list.items.iter().filter_map(Value::as_ref).filter(|&id| self.filter_kind_of(id).is_some())
+            .map(|id| self.filter_number(id).unwrap_or(1)).collect()
+    }
+
+    fn filter_number(&self, id: ObjId) -> Option<u8> {
+        self.obj(id)?.vars.get(&self.syms, FILTER_NUMBER_SYM_NAME)?.as_num().map(|n| n as u8)
+    }
+
+    /// The client tells filters of one type apart by number: one more than the highest before it.
+    fn number_filter(&mut self, id: ObjId, before: &[Value]) {
+        let kind = self.filter_kind_of(id);
+        let highest = before.iter().filter_map(Value::as_ref)
+            .filter(|&other| self.filter_kind_of(other) == kind)
+            .filter_map(|other| self.filter_number(other)).max().unwrap_or(0);
+        let sym = self.intern(FILTER_NUMBER_SYM_NAME);
+        if let Some(o) = self.obj_mut(id) {
+            o.vars.insert_sym(sym, Value::Num(f32::from(highest.saturating_add(1))));
+        }
+    }
+
+    /// A filter keeps its number however often the list it sits in is assigned.
+    fn number_new_filters(&mut self, value: &Value) {
+        let items = match value {
+            Value::List(list) => self.list_items_vec(list),
+            item => vec![item.clone()],
+        };
+        for (at, item) in items.iter().enumerate() {
+            let Some(id) = item.as_ref().filter(|&id| self.filter_kind_of(id).is_some()) else { continue };
+            if self.filter_number(id).is_none() { self.number_filter(id, &items[..at]); }
+        }
+    }
+
     /// Returns `Ok(peers)` if `id` is either a standalone filter or a live attached filter;
     /// returns `err("bad filter")` if `id` was removed or replaced from its owner's filter list.
     fn check_filter_handle_live(&self, id: ObjId) -> RtResult<smallvec::SmallVec<[ObjId; 2]>> {
@@ -564,6 +603,7 @@ impl Vm {
         if let (Some(old_id), Some(on), Some(nn)) = (old_val.as_ref(), old_name.as_deref(), new_name.as_deref()) {
             if on == nn {
                 self.copy_filter_fields_into(copied_id, old_id)?;
+                self.number_filter(old_id, &self.list_items_vec(target));
                 let mut released = Vec::new();
                 let mut idx = 0;
                 loop {
@@ -583,6 +623,7 @@ impl Vm {
                 return Ok(());
             }
         }
+        self.number_filter(copied_id, &self.list_items_vec(target));
         self.attach_filter_handle(copied_id, target, smallvec::SmallVec::new());
         let mut released = Vec::new();
         self.gc_list_retain_item(target, &copied);
@@ -626,6 +667,13 @@ impl Vm {
             }
             if let Some(fid) = item.as_ref() {
                 if self.obj(fid).is_some_and(|o| self.ty_dm_filter == Some(o.ty)) {
+                    let present = self.list_items_vec(target);
+                    let (kind, number) = (self.filter_kind_of(fid), self.filter_number(fid));
+                    if number.is_none() || present.iter().filter_map(Value::as_ref)
+                        .any(|other| self.filter_kind_of(other) == kind && self.filter_number(other) == number)
+                    {
+                        self.number_filter(fid, &present);
+                    }
                     self.attach_filter_handle(fid, target, smallvec::SmallVec::new());
                 }
             }
@@ -637,6 +685,7 @@ impl Vm {
 
     /// Assignment collapses duplicate names at the first position.
     pub fn assign_filters(&mut self, value: &Value) -> RtResult<Value> {
+        self.number_new_filters(value);
         let copy = self.copy_filter(value)?;
         if let Value::List(list) = &copy {
             let items = std::mem::take(&mut list.borrow_mut().items);

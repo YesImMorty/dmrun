@@ -229,6 +229,7 @@ pub(super) const FIRST_VERB: u16 = 5;
 pub struct NativeFilter {
     pub kind: String,
     pub name: String,
+    pub number: u8,
     pub x: f32,
     pub y: f32,
     pub size: f32,
@@ -458,6 +459,7 @@ fn parse_filter(raw: RawFilter) -> Option<NativeFilter> {
     Some(NativeFilter {
         kind: raw.kind,
         name: raw.name.unwrap_or_default(),
+        number: 1,
         x: raw.x.unwrap_or(0.0),
         y: raw.y.unwrap_or(0.0),
         size: raw.size.unwrap_or(default_size),
@@ -550,7 +552,8 @@ fn resolve_appearance(raw: RawAppearance, child: bool, default_maptext: (u16, u1
             for item in items {
                 if let Some(ftype) = filter_type_id(&item.kind) {
                     let _ = ftype;
-                    if let Some(f) = parse_filter(item) {
+                    if let Some(mut f) = parse_filter(item) {
+                        f.number = 1 + out.filters.iter().filter(|other| other.kind == f.kind).count().min(254) as u8;
                         out.filters.push(f);
                     }
                 } else {
@@ -685,6 +688,12 @@ fn animation_fingerprint(tracks: &[crate::natives::AnimTrack]) -> u64 {
     h.finish()
 }
 
+fn set_filter_numbers(app: &mut NativeAppearance, numbers: &[u8]) {
+    if numbers.len() == app.filters.len() {
+        for (filter, &number) in app.filters.iter_mut().zip(numbers) { filter.number = number; }
+    }
+}
+
 fn filter_type_id(kind: &str) -> Option<u8> {
     Some(match kind {
         "blur" => 1,
@@ -742,7 +751,7 @@ fn encode_filter(b: &mut Vec<u8>, f: &NativeFilter) {
         _ => return,
     };
     b.push(ftype);
-    b.push(1);
+    b.push(f.number);
     push_u32(b, filter_name_id(&f.name));
     push_var_mask(b, mask);
     if mask & 0x0001 != 0 {
@@ -1562,6 +1571,7 @@ impl Vm {
         scene.hash(&mut h);
         for image in &images {
             if let Some(tracks) = self.ext.animations.get(&image.id) { animation_fingerprint(tracks).hash(&mut h); }
+            self.filter_numbers(image.id).hash(&mut h);
         }
         omitted.hash(&mut h);
         let senses = Senses::of(self, mob);
@@ -1583,7 +1593,7 @@ impl Vm {
             let name = self.view_name(row.id, cat);
             let (glide, movement) = native_motion(self, row.id);
             row.revision = foldhash::fast::FixedState::default().hash_one((
-                row.app_json.as_bytes(), name.as_ref(), row.mouse_track, row.mouse_flags,
+                row.app_json.as_bytes(), name.as_ref(), row.mouse_track, row.mouse_flags, self.filter_numbers(row.id),
                 row.invisibility, (row.flags, luminosity), &row.hud, vis, icon_size,
                 row.kind == Kind::Area, (row.id == mob, glide.to_bits(), movement, step),
             ));
@@ -1732,6 +1742,7 @@ impl Vm {
             } else {
                 let name = self.view_name(row.id, cat);
                 let mut app = parse_appearance_with_defaults(&row.app_json, false, icon_size);
+                set_filter_numbers(&mut app, &self.filter_numbers(row.id));
                 app.invisibility = row.invisibility;
                 app.vis_flags = self
                     .obj(row.id)
@@ -1843,6 +1854,7 @@ impl Vm {
             .iter()
             .map(|image| {
                 let mut app = parse_appearance_with_defaults(&image.appearance, true, icon_size);
+                set_filter_numbers(&mut app, &self.filter_numbers(image.id));
                 app.invisibility = image.invisibility;
                 app.image_override = image.image_override;
                 app.explicit_layer_dir = image.explicit_dir;
