@@ -194,6 +194,10 @@ pub struct ExtState {
     pub sql: crate::rustg_sql::Pools,
     /// animate() timelines by object, for the client to play.
     pub animations: HashMap<ObjId, Vec<AnimTrack>>,
+    /// Native clients play an atom's animations and those of its filters as one list.
+    /// Kept only for atoms whose filters were animated.
+    pub chains: HashMap<ObjId, Vec<AnimChain>>,
+    pub last_chain: u16,
     /// Visual events are delivered after the next view, so newly visible
     /// objects can be animated as well as objects in the previous view.
     pub flicks: Vec<(ObjId, Flick)>,
@@ -247,7 +251,29 @@ pub struct AnimStep {
     pub vars: Vec<(&'static str, serde_json::Value, serde_json::Value)>,
 }
 
+/// One entry of an atom's list, which outlives the filter objects it names.
+#[derive(Clone, Debug)]
+pub struct AnimChain {
+    pub id: u16,
+    pub filter: Option<FilterKey>,
+    pub tag: Option<String>,
+    /// A later animation took over. A loop ends with the next animate() after that.
+    pub superseded: bool,
+    pub track: AnimTrack,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilterKey {
+    pub kind: &'static str,
+    pub name: String,
+    pub number: u8,
+}
+
 impl AnimTrack {
+    pub fn running(&self, now: f32) -> bool {
+        self.loops <= 0 || self.start + self.duration() * self.loops as f32 > now
+    }
+
     pub fn duration(&self) -> f32 {
         self.steps.iter().map(|s| s.time).sum()
     }

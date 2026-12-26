@@ -1,7 +1,8 @@
 use crate::interp::*;
 use crate::value::*;
 use super::color::color_bytes;
-use super::state::{anim_key, filter_anim_key, AnimStep, AnimTrack};
+use super::chains::{continued_start, Sequence};
+use super::state::{anim_key, filter_anim_key, AnimStep, AnimTrack, FilterKey};
 
 pub(crate) const FILTER_FIELDS: &[&str] = &["type", "size", "color", "x", "y", "offset", "flags", "border", "render_source", "icon", "space", "transform", "blend_mode", "density", "threshold", "factor", "repeat", "radius", "falloff", "alpha", "name"];
 
@@ -458,6 +459,18 @@ impl Vm {
         if let Some(o) = self.obj_mut(id) {
             o.vars.insert_sym(hsym, Value::Num(tag as f32));
         }
+    }
+
+    /// The atom an attached filter belongs to and what identifies the filter there.
+    pub(crate) fn attached_filter(&self, id: ObjId) -> Option<(ObjId, FilterKey)> {
+        let tag = self.obj(id)?.vars.get(&self.syms, FILTER_HANDLE_SYM_NAME)?.as_num()? as u32;
+        let list = FILTER_HANDLES.with_borrow(|map| map.get(&tag)?.list.upgrade())?;
+        let owner = list.borrow().filters_of()?;
+        Some((owner, FilterKey {
+            kind: self.filter_kind_of(id)?.as_str(),
+            name: self.filter_name(&Value::Ref(id)).map_or_else(String::new, |name| name.to_string()),
+            number: self.filter_number(id).unwrap_or(1),
+        }))
     }
 
     /// Numbers of an atom's filters in list order.
@@ -944,11 +957,12 @@ impl Vm {
             }
             pos += 1;
         }
-        self.apply_animate(f, target, Vec::new(), time, loops, easing, flags, delay)
+        self.apply_animate(f, target, Vec::new(), time, loops, easing, flags, delay, None)
     }
 
     pub(crate) fn native_animate(&mut self, f: &mut Frame, args: Vec<(Option<String>, Value)>) -> RtResult<Value> {
         let mut target = None;
+        let mut tag = None;
         let mut changes = Vec::new();
         let (mut time, mut loops, mut easing, mut flags, mut delay) = (0.0f32, 1i32, 0i32, 0i32, 0.0f32);
         let mut pos = 0;
@@ -977,7 +991,10 @@ impl Vm {
                     delay = value.as_num().unwrap_or(0.0);
                     pos = pos.max(5);
                 }
-                Some("tag" | "command" | "space") => {}
+                Some("tag") => {
+                    if let Value::Text(text) = &value { tag = Some(text.flat().to_string()); }
+                }
+                Some("command" | "space") => {}
                 Some(name) => changes.push((name.to_owned(), value)),
                 None if pos == 0 && target.is_none() => match &value {
                     Value::Ref(id) => {
@@ -1014,7 +1031,7 @@ impl Vm {
                 }
             }
         }
-        self.apply_animate(f, target, changes, time, loops, easing, flags, delay)
+        self.apply_animate(f, target, changes, time, loops, easing, flags, delay, tag)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1028,6 +1045,7 @@ impl Vm {
         easing: i32,
         flags: i32,
         delay: f32,
+        tag: Option<String>,
     ) -> RtResult<Value> {
         // ANIMATION_PARALLEL can start a new track on the previous target.
         let new_sequence = target.is_some() || flags & 4 != 0;
@@ -1067,6 +1085,15 @@ impl Vm {
             }
         }
         let now = self.time;
+        let atom = if is_filter {
+            self.attached_filter(id).map(|(atom, filter)| (atom, Some(filter)))
+        } else {
+            self.ext.chains.contains_key(&id).then_some((id, None))
+        };
+        if let Some((atom, filter)) = atom {
+            let step = AnimStep { time, easing, vars: vars.clone() };
+            self.extend_chains(atom, filter, step, new_sequence.then_some(Sequence { loops, flags, delay, tag }));
+        }
         let tracks = self.ext.animations.entry(id).or_default();
         if new_sequence {
             // ANIMATION_PARALLEL (4) and ANIMATION_CONTINUE (512) keep what runs;
@@ -1094,23 +1121,7 @@ impl Vm {
                 // instead of starting an overlapping duplicate track at `t = now`.
                 // Calls on disjoint vars (e.g. runechat pixel_z alongside alpha) or
                 // alongside infinite loops still start at `now + delay`.
-                let chain_start = if flags & 512 != 0 {
-                    tracks
-                        .iter()
-                        .filter(|t| {
-                            t.loops > 0
-                                && (vars.is_empty()
-                                    || t.steps.iter().any(|s| {
-                                        s.vars.iter().any(|(k, _, _)| {
-                                            vars.iter().any(|(vk, _, _)| vk == k)
-                                        })
-                                    }))
-                        })
-                        .map(|t| t.start + t.duration() * t.loops as f32)
-                        .fold(now, f32::max)
-                } else {
-                    now
-                };
+                let chain_start = if flags & 512 != 0 { continued_start(tracks.iter(), &vars, now) } else { now };
                 tracks.push(AnimTrack {
                     parallel: flags & 4 != 0,
                     start: chain_start + delay,

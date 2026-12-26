@@ -6,7 +6,7 @@ use crate::net::{Login, WsOut, WsPayload};
 use serde_json::json;
 use std::sync::mpsc::{channel, Receiver};
 
-fn view(vm: &mut Vm, client: ObjId, rx: &Receiver<WsPayload>) -> Vec<(u16, Vec<u8>)> {
+pub(super) fn view(vm: &mut Vm, client: ObjId, rx: &Receiver<WsPayload>) -> Vec<(u16, Vec<u8>)> {
     vm.send_native_view(client, &mut HashMap::default());
     rx.try_iter()
         .filter_map(|msg| match msg {
@@ -15,7 +15,7 @@ fn view(vm: &mut Vm, client: ObjId, rx: &Receiver<WsPayload>) -> Vec<(u16, Vec<u
         })
         .collect()
 }
-fn connect(vm: &mut Vm, key: &str) -> (ObjId, Receiver<WsPayload>) {
+pub(super) fn connect(vm: &mut Vm, key: &str) -> (ObjId, Receiver<WsPayload>) {
     let (tx, rx) = channel();
     let client = vm.connect(
         &Login {
@@ -30,7 +30,7 @@ fn connect(vm: &mut Vm, key: &str) -> (ObjId, Receiver<WsPayload>) {
     );
     (client, rx)
 }
-fn create(vm: &mut Vm, path: &str) -> ObjId {
+pub(super) fn create(vm: &mut Vm, path: &str) -> ObjId {
     vm.create(vm.tree.find(path).unwrap().index(), Vec::new(), Value::Null)
         .unwrap()
 }
@@ -64,7 +64,7 @@ fn room() -> (tempfile::TempDir, Vm) {
 "#,
     )
 }
-fn packets(frames: &[(u16, Vec<u8>)]) -> Vec<AnimatePacket> {
+pub(super) fn packets(frames: &[(u16, Vec<u8>)]) -> Vec<AnimatePacket> {
     frames
         .iter()
         .filter(|(t, _)| *t == ANIMATE)
@@ -1957,7 +1957,7 @@ fn open_room(extra: &str) -> (tempfile::TempDir, Vm) {
 "#))
 }
 
-fn room_from(source: &str) -> (tempfile::TempDir, Vm) {
+pub(super) fn room_from(source: &str) -> (tempfile::TempDir, Vm) {
     let root = tempfile::tempdir().unwrap();
     let dme = root.path().join("room.dme");
     std::fs::write(

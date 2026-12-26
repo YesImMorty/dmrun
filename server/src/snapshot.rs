@@ -2644,6 +2644,7 @@ fn restore_heap_into_vm(
     }
 
     vm.ext.animations.clear();
+    vm.ext.chains.clear();
     for (id, tracks) in &heap.ext_animations {
         let mut out_tracks = Vec::with_capacity(tracks.len());
         for tr in tracks {

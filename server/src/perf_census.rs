@@ -489,7 +489,8 @@ pub(crate) fn dump(vm: &Vm) {
         + map_bytes(&vm.ext.regexes)
         + map_bytes(&vm.ext.generators)
         + map_bytes(&vm.ext.bound_locs)
-        + map_bytes(&vm.ext.animations);
+        + map_bytes(&vm.ext.animations)
+        + map_bytes(&vm.ext.chains);
     eprintln!(
         "[heap-extra] caches_mib={:.2} vm_tables_mib={:.2} ext_mib={:.2} own_vars_slack_mib={:.2} lazy_empty_in_own={} cprocs={} tree_types={} contents_hist={}/{}/{}/{}/{}",
         mib(caches_bytes), mib(vm_tables_bytes), mib(ext_bytes), mib(own_vars_slack_bytes),

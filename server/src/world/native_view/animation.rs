@@ -1,9 +1,48 @@
 use super::*;
 use crate::byond_media::{encode_animate, AnimatePacket, AnimateStep};
-use crate::natives::AnimTrack;
+use crate::natives::{AnimTrack, FilterKey};
 
 type Target = (u8, u32);
 pub(super) type Sent = HashMap<Target, (ObjId, u64, u16)>;
+
+/// One animation of an atom or of one of its filters.
+pub(super) struct Chain<'a> {
+    id: u16,
+    track: &'a AnimTrack,
+    filter: Option<&'a FilterKey>,
+    tag: Option<&'a str>,
+    replaces: bool,
+}
+
+pub(super) fn chains(vm: &Vm, id: ObjId) -> Option<Vec<Chain<'_>>> {
+    if let Some(list) = vm.ext.chains.get(&id) {
+        return Some(list.iter().map(|c| Chain {
+            id: c.id, track: &c.track, filter: c.filter.as_ref(), tag: c.tag.as_deref(), replaces: !c.track.parallel,
+        }).collect());
+    }
+    let tracks = vm.ext.animations.get(&id)?;
+    Some(tracks.iter().enumerate().map(|(at, track)| Chain {
+        id: at as u16 + 1, track, filter: None, tag: None, replaces: false,
+    }).collect())
+}
+
+pub(super) fn fingerprint(chains: &[Chain]) -> u64 {
+    let mut h = foldhash::fast::FixedState::default().build_hasher();
+    chains.len().hash(&mut h);
+    for chain in chains {
+        let t = chain.track;
+        (chain.id, t.start.to_bits(), t.loops, t.steps.len()).hash(&mut h);
+        for s in &t.steps {
+            (s.time.to_bits(), s.easing, s.vars.len()).hash(&mut h);
+            for (k, from_v, to_v) in &s.vars {
+                k.hash(&mut h);
+                from_v.to_string().hash(&mut h);
+                to_v.to_string().hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
 
 pub(super) struct Updates<'a> {
     pub previous: &'a Sent,
@@ -19,21 +58,19 @@ impl Updates<'_> {
         id: ObjId,
         target: Target,
         serial: u16,
-        tracks: &[AnimTrack],
+        chains: &[Chain],
         app: &NativeAppearance,
         name: &str,
         flags: u8,
         verbs: &[u16],
     ) {
-        let active: Vec<_> = tracks
+        let active: Vec<_> = chains
             .iter()
-            .filter(|t| {
-                !t.steps.is_empty()
-                    && (t.loops <= 0 || t.start + t.duration() * t.loops as f32 > self.now)
-            })
+            .filter(|c| !c.track.steps.is_empty() && c.track.running(self.now))
+            .filter(|c| c.filter.is_none_or(|key| app.filters.iter().any(|f| f.is(key))))
             .collect();
         let Some(first) = active.first() else { return };
-        if active.iter().map(|t| t.steps.len()).sum::<usize>() > u16::MAX as usize {
+        if active.iter().map(|c| c.track.steps.len()).sum::<usize>() > u16::MAX as usize {
             encoder.unsupported |= OMIT_ANIMATIONS;
             return;
         }
@@ -41,7 +78,13 @@ impl Updates<'_> {
         // until DreamSeeker finishes using them, including on unrelated updates.
         let mut steps = Vec::new();
         let mut fingerprint = foldhash::fast::FixedState::default().build_hasher();
-        for (ti, track) in active.iter().enumerate() {
+        for (ti, chain) in active.iter().enumerate() {
+            let track = chain.track;
+            let patch = |app: &mut NativeAppearance, key: &str, value: &serde_json::Value| match chain.filter {
+                Some(filter) => app.filters.iter_mut().filter(|f| f.is(filter)).for_each(|f| patch_filter_var(f, key, value)),
+                None => patch_native_app_var(app, key, value),
+            };
+            chain.id.hash(&mut fingerprint);
             track.start.to_bits().hash(&mut fingerprint);
             track.loops.hash(&mut fingerprint);
             // DM already exposes the final values. Walk the sequence backwards
@@ -50,11 +93,11 @@ impl Updates<'_> {
             let mut endpoints = Vec::with_capacity(track.steps.len());
             for step in track.steps.iter().rev() {
                 for (key, _, to) in &step.vars {
-                    patch_native_app_var(&mut after, key, to);
+                    patch(&mut after, key, to);
                 }
                 let to = encoder.appearance(&after, name, flags, verbs);
                 for (key, from, _) in &step.vars {
-                    patch_native_app_var(&mut after, key, from);
+                    patch(&mut after, key, from);
                 }
                 let from = encoder.appearance(&after, name, flags, verbs);
                 endpoints.push((from, to));
@@ -66,7 +109,8 @@ impl Updates<'_> {
                 .enumerate()
             {
                 let head = si == 0;
-                let parallel = head && ti > 0;
+                let replaces = head && ti > 0 && chain.replaces;
+                let parallel = head && ti > 0 && !chain.replaces;
                 (head, from_app, to_app, s.time.to_bits(), s.easing).hash(&mut fingerprint);
                 steps.push(AnimateStep {
                     from_app,
@@ -74,11 +118,11 @@ impl Updates<'_> {
                     duration_ds: s.time,
                     loops: if head { track.loops } else { 1 },
                     easing: s.easing as u8,
-                    flags: if parallel { 4 } else { 0 },
-                    step_ext: None,
+                    flags: if parallel { 4 } else if replaces { 0x80 } else { 0 },
+                    step_ext: replaces.then_some((0x4000, track.start - self.now)),
                     start_offset_ds: parallel.then_some(track.start - self.now),
-                    chain_tag: if head { (ti + 1) as u16 } else { 0 },
-                    chain_target: head.then_some(0),
+                    chain_tag: if head { chain.id } else { 0 },
+                    chain_target: head.then(|| filter_name_id(chain.tag.unwrap_or_default())),
                 });
             }
         }
@@ -89,7 +133,7 @@ impl Updates<'_> {
                 atom_kind: target.0,
                 atom_id: target.1,
                 serial,
-                elapsed_ds: first.start - self.now,
+                elapsed_ds: first.track.start - self.now,
                 active: 1,
                 steps,
                 slice: None,

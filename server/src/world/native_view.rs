@@ -1,6 +1,8 @@
 //! Per-connection DreamSeeker 516 map, screen, visual membership and animation updates.
 
 mod animation;
+#[cfg(test)]
+mod filter_tests;
 mod grid_window;
 mod hud;
 mod images;
@@ -253,6 +255,12 @@ pub struct NativeFilter {
     pub transform: Option<[f32; 6]>,
 }
 
+impl NativeFilter {
+    fn is(&self, key: &crate::natives::FilterKey) -> bool {
+        self.kind == key.kind && self.name == key.name && (!key.name.is_empty() || self.number == key.number)
+    }
+}
+
 /// Scalar appearance fields the native wire can carry. Parsed from the VM's
 /// appearance JSON, including the resolved icon of a text overlay.
 #[derive(Debug, Default, Clone)]
@@ -420,35 +428,17 @@ fn diagonal_rgba(m: &[f32; 20]) -> Option<[u8; 4]> {
 }
 
 fn parse_filter(raw: RawFilter) -> Option<NativeFilter> {
-    let color_matrix = raw.color.as_ref().and_then(json_to_color_matrix).unwrap_or(IDENTITY_CM);
-    let color_rgba = match &raw.color {
-        Some(serde_json::Value::String(s)) => crate::icons::parse_color(s)
-            .map(|c| [c.r, c.g, c.b, c.a]).unwrap_or([255, 255, 255, 255]),
-        Some(serde_json::Value::Array(_)) => diagonal_rgba(&color_matrix).unwrap_or([255, 255, 255, 255]),
-        _ => match raw.kind.as_str() {
+    let (color_rgba, color_matrix) = raw.color.as_ref().and_then(filter_color).unwrap_or_else(|| {
+        let rgba = match raw.kind.as_str() {
             "drop_shadow" => [0, 0, 0, 128],
             "outline" => [0, 0, 0, 255],
-            _ => [255, 255, 255, 255],
-        },
-    };
+            _ => [255; 4],
+        };
+        (rgba, IDENTITY_CM)
+    });
     let is_rays = raw.kind == "rays";
-    let (threshold_rgb, threshold_num) = match &raw.threshold {
-        Some(serde_json::Value::String(s)) => {
-            let c = crate::icons::parse_color(s).unwrap_or(crate::icons::RGBA::new(0, 0, 0, 255));
-            ([c.r, c.g, c.b], 0.0)
-        }
-        Some(serde_json::Value::Number(n)) => {
-            let f = n.as_f64().unwrap_or(0.0) as f32;
-            if raw.kind == "bloom" && f.fract() == 0.0 {
-                let [_, r, g, b] = (f.clamp(0.0, 16777215.0) as u32).to_be_bytes();
-                ([r, g, b], f)
-            } else {
-                let b = (f.clamp(0.0, 1.0) * 255.0).round() as u8;
-                ([b, b, b], f)
-            }
-        }
-        _ => ([0, 0, 0], if is_rays { 0.5 } else { 0.0 }),
-    };
+    let (threshold_rgb, threshold_num) = raw.threshold.as_ref().and_then(|v| filter_threshold(&raw.kind, v))
+        .unwrap_or(([0; 3], if is_rays { 0.5 } else { 0.0 }));
     let default_size = match raw.kind.as_str() {
         "blur" | "outline" | "radial_blur" | "ripple" | "wave" => 1.0,
         "angular_blur" => 0.01,
@@ -482,6 +472,35 @@ fn parse_filter(raw: RawFilter) -> Option<NativeFilter> {
         blend_mode: raw.blend_mode.unwrap_or(0.0).clamp(0.0, 255.0) as u8,
         transform,
     })
+}
+
+fn filter_color(v: &serde_json::Value) -> Option<([u8; 4], [f32; 20])> {
+    let matrix = json_to_color_matrix(v).unwrap_or(IDENTITY_CM);
+    let rgba = match v {
+        serde_json::Value::String(s) => crate::icons::parse_color(s).map(|c| [c.r, c.g, c.b, c.a]),
+        serde_json::Value::Array(_) => diagonal_rgba(&matrix),
+        _ => return None,
+    };
+    Some((rgba.unwrap_or([255; 4]), matrix))
+}
+
+fn filter_threshold(kind: &str, v: &serde_json::Value) -> Option<([u8; 3], f32)> {
+    match v {
+        serde_json::Value::String(s) => {
+            let c = crate::icons::parse_color(s).unwrap_or(crate::icons::RGBA::new(0, 0, 0, 255));
+            Some(([c.r, c.g, c.b], 0.0))
+        }
+        serde_json::Value::Number(n) => {
+            let f = n.as_f64().unwrap_or(0.0) as f32;
+            if kind == "bloom" && f.fract() == 0.0 {
+                let [_, r, g, b] = (f.clamp(0.0, 16777215.0) as u32).to_be_bytes();
+                Some(([r, g, b], f))
+            } else {
+                Some(([(f.clamp(0.0, 1.0) * 255.0).round() as u8; 3], f))
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Parse the VM's compact appearance JSON into native wire fields.
@@ -667,25 +686,44 @@ fn patch_native_app_var(app: &mut NativeAppearance, key: &str, v: &serde_json::V
     }
 }
 
-fn animation_fingerprint(tracks: &[crate::natives::AnimTrack]) -> u64 {
-    let mut h = foldhash::fast::FixedState::default().build_hasher();
-    tracks.len().hash(&mut h);
-    for t in tracks {
-        t.start.to_bits().hash(&mut h);
-        t.loops.hash(&mut h);
-        t.steps.len().hash(&mut h);
-        for s in &t.steps {
-            s.time.to_bits().hash(&mut h);
-            s.easing.hash(&mut h);
-            s.vars.len().hash(&mut h);
-            for (k, from_v, to_v) in &s.vars {
-                k.hash(&mut h);
-                from_v.to_string().hash(&mut h);
-                to_v.to_string().hash(&mut h);
+fn patch_filter_var(filter: &mut NativeFilter, key: &str, v: &serde_json::Value) {
+    let number = v.as_f64().map(|n| n as f32);
+    let field = match key {
+        "x" => &mut filter.x,
+        "y" => &mut filter.y,
+        "size" => &mut filter.size,
+        "offset" => &mut filter.offset,
+        "radius" => &mut filter.radius,
+        "falloff" => &mut filter.falloff,
+        "factor" => &mut filter.factor,
+        "density" => &mut filter.density,
+        "repeat" => &mut filter.repeat,
+        "a" => {
+            if let Some(alpha) = number {
+                filter.alpha = alpha.clamp(0.0, 255.0) as u8;
+                filter.color_rgba[3] = filter.alpha;
             }
+            return;
         }
-    }
-    h.finish()
+        "c" => {
+            if let Some((rgba, matrix)) = filter_color(v) {
+                (filter.color_rgba, filter.color_matrix) = (rgba, matrix);
+            }
+            return;
+        }
+        "threshold" => {
+            if let Some((rgb, number)) = filter_threshold(&filter.kind, v) {
+                (filter.threshold_rgb, filter.threshold_num) = (rgb, number);
+            }
+            return;
+        }
+        "tr" => {
+            if let Ok(matrix) = serde_json::from_value(v.clone()) { filter.transform = Some(matrix); }
+            return;
+        }
+        _ => return,
+    };
+    if let Some(number) = number { *field = number; }
 }
 
 fn set_filter_numbers(app: &mut NativeAppearance, numbers: &[u8]) {
@@ -1505,7 +1543,7 @@ impl Vm {
                 Some(json) => json,
                 // The client needs opaque and luminous objects to work out what is hidden or dark.
                 None if matches!(kind, Kind::Area | Kind::Turf) || image_hosts.contains(&id) ||
-                    id == mob || flags & !6 != 0 || self.ext.animations.contains_key(&id) => visual::blank(self, id),
+                    id == mob || flags & !6 != 0 || self.ext.animations.contains_key(&id) || self.ext.chains.contains_key(&id) => visual::blank(self, id),
                 None => continue,
             };
             let rank = match kind {
@@ -1570,7 +1608,7 @@ impl Vm {
         images.hash(&mut h);
         scene.hash(&mut h);
         for image in &images {
-            if let Some(tracks) = self.ext.animations.get(&image.id) { animation_fingerprint(tracks).hash(&mut h); }
+            if let Some(chains) = animation::chains(self, image.id) { animation::fingerprint(&chains).hash(&mut h); }
             self.filter_numbers(image.id).hash(&mut h);
         }
         omitted.hash(&mut h);
@@ -1578,7 +1616,7 @@ impl Vm {
         (perspective, senses, popup_menus_hidden, strict_los).hash(&mut h);
         (&mob_verbs, &client_verbs, client_mouse, tick_ms).hash(&mut h);
         (geometry, camera, &window, mob.0, rows.len()).hash(&mut h);
-        if let Some(tracks) = self.ext.animations.get(&client) { animation_fingerprint(tracks).hash(&mut h); }
+        if let Some(chains) = animation::chains(self, client) { animation::fingerprint(&chains).hash(&mut h); }
         let icon_size = self.world_icon_size();
         let default_step_size = f32::from(icon_size.0);
         icon_size.hash(&mut h);
@@ -1601,8 +1639,8 @@ impl Vm {
             if row.id != mob && obj.is_some_and(|o| matches!(o.vars.get_sym(sym::VERBS), Some(Value::List(_)))) {
                 self.object_verbs(row.id).hash(&mut h);
             }
-            if let Some(tracks) = self.ext.animations.get(&row.id) {
-                animation_fingerprint(tracks).hash(&mut h);
+            if let Some(chains) = animation::chains(self, row.id) {
+                animation::fingerprint(&chains).hash(&mut h);
             }
         }
         let hash = h.finish();
@@ -1719,9 +1757,9 @@ impl Vm {
             // At the next tick's time a one-tick animation would already be over.
             now: self.caches.view_time.unwrap_or(self.time),
         };
-        if let Some(tracks) = self.ext.animations.get(&client) {
+        if let Some(chains) = animation::chains(self, client) {
             [client_app.pixel_x, client_app.pixel_y, client_app.pixel_w, client_app.pixel_z] = pixel;
-            animations.track(&mut encoder, client, CLIENT_TARGET, 0, tracks, &client_app, "client", 0, &client_verb_ids);
+            animations.track(&mut encoder, client, CLIENT_TARGET, 0, &chains, &client_app, "client", 0, &client_verb_ids);
         }
         let mut attachments = particles::Attachments::default();
         for row in &mut rows {
@@ -1730,7 +1768,8 @@ impl Vm {
                 object_verb_ids.get(&row.id).map_or(&[], |ids| ids)
             };
             let revision = foldhash::fast::FixedState::default().hash_one((row.revision, verbs));
-            let animated = self.ext.animations.contains_key(&row.id);
+            let chains = animation::chains(self, row.id);
+            let animated = chains.is_some();
             if let Some(hit) = cached_rows.get_mut(&key).filter(|r| !animated && r.revision == revision) {
                 hit.used = true;
                 row.dir = hit.dir;
@@ -1792,14 +1831,14 @@ impl Vm {
                     k if k.is_movable() => Some((2, wire.wire(row.id))),
                     _ => None,
                 };
-                if let (Some(target), Some(tracks)) = (target, self.ext.animations.get(&row.id)) {
+                if let (Some(target), Some(chains)) = (target, &chains) {
                     let serial = if row.kind.is_movable() { wire.serial(target.1) } else { 0 };
                     animations.track(
                         &mut encoder,
                         row.id,
                         target,
                         serial,
-                        tracks,
+                        chains,
                         &app,
                         &name,
                         row.flags,
@@ -1859,8 +1898,8 @@ impl Vm {
                 app.image_override = image.image_override;
                 app.explicit_layer_dir = image.explicit_dir;
                 let appearance = encoder.appearance(&app, "", 4, &[]);
-                if self.ext.animations.contains_key(&image.id) {
-                    image_apps.push((image.id, app));
+                if let Some(chains) = animation::chains(self, image.id) {
+                    image_apps.push((image.id, app, chains));
                 }
                 let host = match image.host_kind {
                     1 | 2 => wire.wire(ObjId(image.host)),
@@ -1874,14 +1913,14 @@ impl Vm {
             })
             .collect::<Vec<_>>();
         membership.update(&bindings, &mut image_edits);
-        for (id, app) in image_apps {
+        for (id, app, chains) in image_apps {
             let handle = membership.handle(id).unwrap();
             animations.track(
                 &mut encoder,
                 id,
                 (13, handle),
                 0,
-                &self.ext.animations[&id],
+                &chains,
                 &app,
                 "",
                 4,

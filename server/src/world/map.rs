@@ -1098,6 +1098,7 @@ impl Vm {
     /// slot, keeping its id, location, area, contents, vis_contents and vis_locs.
     pub fn replace_turf(&mut self, old: ObjId, fresh: ObjId) {
         self.ext.animations.remove(&old);
+        self.ext.chains.remove(&old);
         self.ext.icons.remove(&old);
         self.ext.regexes.remove(&old);
         if let Some(generator) = self.ext.generators.remove(&old) {

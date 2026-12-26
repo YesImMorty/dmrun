@@ -7,6 +7,7 @@
 //! directly instead of loading them.
 
 pub(crate) mod appearance;
+mod chains;
 mod client;
 mod color;
 mod dispatch_ext;
@@ -41,6 +42,7 @@ mod util;
 mod vector;
 
 pub(crate) use client::{input_prompt_kind, normalize_prompt_hex_color};
+pub(crate) use chains::sweep_chains;
 pub use encoding::*;
 pub use rand::*;
 pub use state::*;
