@@ -85,6 +85,7 @@ import {
   type TilePoint,
 } from "./smart-connect";
 import { LiveMappingController } from "./live-mode";
+import { LiveSession } from "./live-session";
 import { createDragGrip, makeFloatingPanelDraggable } from "./floating-panel";
 import { parseAllDmmZLevels } from "./dmm-client-parse";
 import { tr } from "./copy";
@@ -647,7 +648,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     };
   }
 
-  const liveMode = new LiveMappingController(
+  const live = new LiveSession(
     {
       getDoc: () => doc,
       getIndex: () => projectIndex,
@@ -690,6 +691,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     },
     signal,
   );
+  const liveMode = new LiveMappingController(live, signal);
 
   // --- Layout Elements ---
   const frame = el("section", "wb wb2");
@@ -1172,8 +1174,8 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     tabLiveVvBtn.classList.toggle("is-active", next === "live_vv");
     inspectorPanel.root.hidden = next !== "inspector";
     liveMode.vvPanelEl.hidden = next !== "live_vv";
-    if (next === "live_vv" && selectedTile && liveMode.isReady) {
-      void liveMode.inspectLiveTile(selectedTile.x, selectedTile.y, doc.z);
+    if (next === "live_vv" && selectedTile && live.ready) {
+      void live.inspectTile(selectedTile.x, selectedTile.y, doc.z);
     }
   }
   tabInspBtn.onclick = () => switchRightTab("inspector");
@@ -2093,7 +2095,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     applyLintHighlights();
     syncTreeAndHotbar();
     inspectorPanel.refresh();
-    liveMode.onTileSelected(selectedTile);
+    live.selectTile(selectedTile);
     updateUI();
     scheduleRender(true);
   }
@@ -2166,7 +2168,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     renderer.invalidateAll();
     syncTreeAndHotbar();
     inspectorPanel.setTile(selectedTile);
-    liveMode.onTileSelected(selectedTile);
+    live.selectTile(selectedTile);
     updateUI();
     ensureLowerZForPreview();
     if (desk) maps.remember();
@@ -2258,7 +2260,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     selectedTile = { x, y };
     selectedTileExplicit = true;
     inspectorPanel.setTile(selectedTile);
-    liveMode.onTileSelected(selectedTile);
+    live.selectTile(selectedTile);
     updateStatusBar();
     scheduleRender(true);
   }
@@ -3150,7 +3152,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     selectedTile = { x, y };
     selectedTileExplicit = true;
     inspectorPanel.setTile(selectedTile);
-    liveMode.onTileSelected(selectedTile);
+    live.selectTile(selectedTile);
     scheduleRender(false);
   }
 
@@ -3204,7 +3206,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     ensureLowerZForPreview();
     updateUI();
     inspectorPanel.refresh();
-    liveMode.notifyDocDirtyChanged();
+    liveMode.documentChanged();
     queueAutosave();
     scheduleRender(true);
   }
@@ -3448,7 +3450,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
         selectedTile = { x: tile.x, y: tile.y };
         selectedTileExplicit = true;
         inspectorPanel.setTile(selectedTile);
-        liveMode.onTileSelected(selectedTile);
+        live.selectTile(selectedTile);
         scheduleRender(false);
       }
       return;
@@ -3486,7 +3488,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
         selectedTile = { x: tile.x, y: tile.y };
         selectedTileExplicit = true;
         inspectorPanel.setTile(selectedTile);
-        liveMode.onTileSelected(selectedTile);
+        live.selectTile(selectedTile);
         const changed = doc.pasteBlock(tile.x, tile.y, clipboard, pasteMergeMode, projectIndex);
         if (changed > 0) onDocMutated();
       }
@@ -3499,7 +3501,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       selectedTile = { x: tile.x, y: tile.y };
       selectedTileExplicit = true;
       inspectorPanel.setTile(selectedTile);
-      liveMode.onTileSelected(selectedTile);
+      live.selectTile(selectedTile);
       const originStack = doc.getStack(tile.x, tile.y);
       if (!originStack) return;
       const targetKind = activeStamp ? "turf" : activeBrush.kind;
@@ -3580,7 +3582,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
         selectedTile = { x: tile.x, y: tile.y };
         selectedTileExplicit = true;
         inspectorPanel.setTile(selectedTile);
-        liveMode.onTileSelected(selectedTile);
+        live.selectTile(selectedTile);
       }
       if (paintSingleTile(tile.x, tile.y)) {
         onDocMutated();
@@ -3773,7 +3775,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
         selectedTile = { x: cur.lastX, y: cur.lastY };
         selectedTileExplicit = true;
         inspectorPanel.setTile(selectedTile);
-        liveMode.onTileSelected(selectedTile);
+        live.selectTile(selectedTile);
       }
       if (changed > 0) onDocMutated();
       else scheduleRender(false);
@@ -3788,7 +3790,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
         selectedTile = { x: pts[pts.length - 1].x, y: pts[pts.length - 1].y };
         selectedTileExplicit = true;
         inspectorPanel.setTile(selectedTile);
-        liveMode.onTileSelected(selectedTile);
+        live.selectTile(selectedTile);
         onDocMutated();
       } else {
         scheduleRender(false);
@@ -3808,7 +3810,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
         selectedTile = { x: cur.lastX, y: cur.lastY };
         selectedTileExplicit = true;
         inspectorPanel.setTile(selectedTile);
-        liveMode.onTileSelected(selectedTile);
+        live.selectTile(selectedTile);
       }
       if (changed > 0) onDocMutated();
       else scheduleRender(false);
@@ -3821,7 +3823,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
         selectedTile = { x: cur.lastX, y: cur.lastY };
         selectedTileExplicit = true;
         inspectorPanel.setTile(selectedTile);
-        liveMode.onTileSelected(selectedTile);
+        live.selectTile(selectedTile);
       }
       if (count > 0) onDocMutated();
       else scheduleRender(false);
@@ -3837,7 +3839,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       selectedTile = { x: x1, y: y1 };
       selectedTileExplicit = true;
       inspectorPanel.setTile(selectedTile);
-      liveMode.onTileSelected(selectedTile);
+      live.selectTile(selectedTile);
       updateUI();
       if (leftTab === "prefabs") renderPrefabsPane();
       toast(copiedText(clipboard));
@@ -4344,10 +4346,10 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       : `${tr("saveMap")} (Ctrl+S)`;
     workspaceBtn.hidden = Boolean(api.demo) || workspaceReadonly;
     saveBtn.classList.toggle("is-dirty", dirty);
-    liveBtn.setAttribute("aria-pressed", String(liveMode.isOpen || liveMode.isActive));
-    liveBtn.classList.toggle("is-live-ready", liveMode.isReady);
-    liveBtn.classList.toggle("is-live-booting", liveMode.currentPhase === "booting");
-    vvTabDot.hidden = !liveMode.isReady;
+    liveBtn.setAttribute("aria-pressed", String(liveMode.isOpen || live.active));
+    liveBtn.classList.toggle("is-live-ready", live.ready);
+    liveBtn.classList.toggle("is-live-booting", live.phase === "booting");
+    vvTabDot.hidden = !live.ready;
     updateModifierBadge();
     updateStatusBar();
     deskView?.sync();
@@ -4439,7 +4441,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   }
   syncTreeAndHotbar();
   inspectorPanel.setTile(selectedTile);
-  liveMode.onTileSelected(selectedTile);
+  live.selectTile(selectedTile);
   updateUI();
 
   // Check crash-safe autosave recovery on fresh boot
