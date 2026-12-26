@@ -699,9 +699,13 @@ fn patch_filter_var(filter: &mut NativeFilter, key: &str, v: &serde_json::Value)
         "density" => &mut filter.density,
         "repeat" => &mut filter.repeat,
         "a" => {
-            if let Some(alpha) = number {
-                filter.alpha = alpha.clamp(0.0, 255.0) as u8;
-                filter.color_rgba[3] = filter.alpha;
+            match (filter.kind.as_str(), number) {
+                ("color" | "layer" | "rays", Some(alpha)) => filter.color_matrix[15] = alpha,
+                (_, Some(alpha)) => {
+                    filter.alpha = alpha.clamp(0.0, 255.0).round() as u8;
+                    filter.color_rgba[3] = filter.alpha;
+                }
+                _ => {}
             }
             return;
         }
@@ -714,11 +718,14 @@ fn patch_filter_var(filter: &mut NativeFilter, key: &str, v: &serde_json::Value)
         "threshold" => {
             if let Some((rgb, number)) = filter_threshold(&filter.kind, v) {
                 (filter.threshold_rgb, filter.threshold_num) = (rgb, number);
+                if let Some(color) = v.as_str().and_then(crate::icons::parse_color) { filter.alpha = color.a; }
             }
             return;
         }
         "tr" => {
-            if let Ok(matrix) = serde_json::from_value(v.clone()) { filter.transform = Some(matrix); }
+            if let Ok(matrix) = serde_json::from_value(v.clone()) {
+                filter.transform = Some(matrix).filter(|m| *m != [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+            }
             return;
         }
         _ => return,
