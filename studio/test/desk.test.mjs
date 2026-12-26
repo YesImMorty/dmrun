@@ -1,11 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 import { keyLabel, KEY_PRESETS, parseKeys, strongCommand } from "../src/desk/keys.ts";
 import { clampSize, defaultLayout, fitLayout, LIMITS, parseLayout } from "../src/desk/layout.ts";
 import { deskMessages } from "../src/desk/messages.ts";
 import { TabList, tabView, viewTab } from "../src/desk/tabs.ts";
 import { dmText, readText } from "../src/world/dm-text.ts";
+
+const require = createRequire(new URL("../../client/package.json", import.meta.url));
+const esbuild = require("esbuild");
+const { JSDOM } = require("jsdom");
 
 const file = (path) => readFile(new URL(path, import.meta.url), "utf8");
 const press = (code, key, mods = {}) =>
@@ -138,4 +144,293 @@ test("every string of the flat style is there in all languages", () => {
     const holes = row.slice(1).map((cell) => (cell.match(/\{\w+\}/g) ?? []).sort().join());
     assert.equal(new Set(holes).size, 1, row[0]);
   }
+});
+
+function withDom(fn) {
+  const dom = new JSDOM("<!doctype html><html><body><aside class='demo-banner'></aside><main class='main'></main></body></html>", {
+    url: "https://studio.test/",
+  });
+  dom.window.HTMLElement.prototype.scrollIntoView = () => {};
+  dom.window.HTMLCanvasElement.prototype.getContext = () => null;
+  const keys = [
+    "window", "document", "HTMLElement", "Node", "CustomEvent", "AbortController", "AbortSignal",
+    "location", "innerWidth", "innerHeight", "CSS", "sessionStorage", "localStorage",
+  ];
+  const prev = new Map();
+  for (const k of keys) prev.set(k, Object.getOwnPropertyDescriptor(globalThis, k));
+  const install = (k, value) => Object.defineProperty(globalThis, k, { value, configurable: true, writable: true });
+  install("window", dom.window);
+  install("document", dom.window.document);
+  install("HTMLElement", dom.window.HTMLElement);
+  install("Node", dom.window.Node);
+  install("CustomEvent", dom.window.CustomEvent);
+  install("AbortController", dom.window.AbortController);
+  install("AbortSignal", dom.window.AbortSignal);
+  install("location", dom.window.location);
+  install("innerWidth", 1440);
+  install("innerHeight", 900);
+  install("CSS", { escape: (s) => String(s) });
+  install("sessionStorage", dom.window.sessionStorage);
+  install("localStorage", dom.window.localStorage);
+
+  const el = (tag, cls = "", ...children) => {
+    const node = dom.window.document.createElement(tag);
+    if (cls) node.className = cls;
+    for (const c of children) if (c != null && c !== false) node.append(c);
+    return node;
+  };
+  const select = (opts, val) => {
+    const s = el("select");
+    for (const entry of opts) {
+      const [v, text] = Array.isArray(entry) ? entry : [entry, entry];
+      const o = el("option", "", text);
+      o.value = v;
+      s.append(o);
+    }
+    s.value = val;
+    return s;
+  };
+  const input = (val = "", type = "text") => {
+    const i = el("input");
+    i.type = type;
+    i.value = val;
+    return i;
+  };
+  const api = { session: 1, demo: undefined, request: async () => ({}) };
+  const services = {
+    api,
+    el,
+    select,
+    input,
+    field: (k, c) => el("label", "", k, c),
+    run: (work) => { void Promise.resolve().then(work); },
+    t: (k) => k,
+    addMessages: () => {},
+    toast: () => {},
+    withBridgeToken: (u) => u,
+    consoleView: () => {},
+  };
+  const script = dom.window.document.createElement("script");
+  script.services = services;
+  Object.defineProperty(dom.window.document, "currentScript", { value: script, configurable: true });
+
+  return Promise.resolve()
+    .then(() => fn({ dom, services, api }))
+    .finally(() => {
+      dom.window.close();
+      for (const [k, desc] of prev) {
+        if (desc) Object.defineProperty(globalThis, k, desc);
+        else delete globalThis[k];
+      }
+    });
+}
+
+function bundleModule(contents, resolveDir) {
+  const { outputFiles } = esbuild.buildSync({
+    stdin: { contents, resolveDir: fileURLToPath(new URL(resolveDir, import.meta.url)), loader: "ts" },
+    bundle: true, write: false, format: "esm", target: "es2022",
+    define: { __DESK_CSS_VER__: '"test"' },
+  });
+  return "data:text/javascript;base64," + Buffer.from(outputFiles[0].text).toString("base64");
+}
+
+test("console drawer aborts on lock/sign-out/session switch and recovers from locked boot", async () => {
+  await withDom(async ({ dom, services, api }) => {
+    const calls = [];
+    services.consoleView = (instance, path, body, signal) => {
+      calls.push({ id: instance.id, path, signal, body });
+      body.textContent = `secret-log-${instance.id}`;
+    };
+    const mod = await import(bundleModule('export { desk } from "./desk";', "../src/desk/") + "#console-lifecycle");
+    const prefs = new Map([["desk_layout", JSON.stringify({ ...defaultLayout(), list: "console" })]]);
+    let state = { view: "overview", tool: undefined, status: "connecting", info: {}, instances: [], selected: "", themeMode: "dark" };
+    const shell = mod.desk.open({
+      banner: dom.window.document.querySelector(".demo-banner"),
+      main: dom.window.document.querySelector(".main"),
+      state: () => state,
+      canView: () => true,
+      open: () => {},
+      unlock: () => {},
+      preference: (k, v) => (v === undefined ? prefs.get(k) ?? null : (prefs.set(k, v), v)),
+      chooseLanguage: () => {},
+      chooseTheme: () => {},
+      styleField: () => services.el("div"),
+    });
+    const lists = dom.window.document.querySelector(".dk-lists");
+    const flush = () => new Promise((r) => setTimeout(r, 0));
+
+    // 1. Booting connecting -> locked must NOT mount a dead consoleLife stuck on "No servers"
+    shell.sync();
+    state = { ...state, status: "locked" };
+    shell.sync();
+    await flush();
+    assert.equal(calls.length, 0);
+    assert.equal(lists.hidden, true);
+    assert.equal(lists.textContent, "");
+
+    // 2. Unlocking to online mounts and connects the console drawer
+    api.session++;
+    state = { ...state, status: "online", instances: [{ id: "s1", name: "Alpha" }], selected: "s1" };
+    shell.sync();
+    await flush();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].id, "s1");
+    assert.equal(calls[0].signal.aborted, false);
+    assert.equal(lists.hidden, false);
+    assert.match(lists.textContent, /secret-log-s1/);
+
+    // 3. Locking (e.g. 401) aborts the active stream and clears console DOM content
+    state = { ...state, status: "locked" };
+    shell.sync();
+    assert.equal(calls[0].signal.aborted, true);
+    assert.equal(lists.hidden, true);
+    assert.equal(lists.textContent, "");
+
+    // 4. Re-unlocking mounts cleanly again
+    api.session++;
+    state = { ...state, status: "online" };
+    shell.sync();
+    await flush();
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].signal.aborted, false);
+
+    // 5. Session switch while staying online aborts old stream and reconnects for the new session
+    api.session++;
+    state = { ...state, status: "online", instances: [{ id: "s2", name: "Beta" }], selected: "s2" };
+    shell.sync();
+    await flush();
+    assert.equal(calls[1].signal.aborted, true);
+    assert.equal(calls.length, 3);
+    assert.equal(calls[2].id, "s2");
+    assert.equal(calls[2].signal.aborted, false);
+
+    // 6. Sign-out (session++ and connecting -> locked) aborts stream and clears DOM
+    api.session++;
+    state = { ...state, status: "connecting", instances: [] };
+    shell.sync();
+    assert.equal(calls[2].signal.aborted, true);
+    assert.equal(lists.hidden, true);
+    assert.equal(lists.textContent, "");
+
+    shell.close();
+  });
+});
+
+test("locked layer objects cannot be mutated via context menu or DeskInspector row actions", async () => {
+  await withDom(async ({ dom }) => {
+    const mod = await import(
+      bundleModule(
+        'export * from "./map-doc"; export * from "./layers"; export * from "./desk-menu"; export * from "./desk-inspector";',
+        "../src/world/",
+      ) + "#locked-actions",
+    );
+    const floor = mod.makePrefab("/turf/open/floor"), hall = mod.makePrefab("/area/hall");
+    const chair = mod.makePrefab("/obj/structure/chair", [{ key: "dir", value: "4" }]);
+    const table = mod.makePrefab("/obj/structure/table");
+    const doc = mod.MapDocument.fromFullMap({
+      path: "a.dmm", sha256: "a".repeat(64), tgm: true, width: 3, height: 3, z: 1, z_levels: [1],
+      dictionary: { a: [floor, hall] }, keys: new Array(9).fill("a"),
+    });
+    doc.setTileStack(1, 1, [chair, table, floor, hall]);
+    doc.markSaved("b".repeat(64));
+    const filter = mod.defaultLayerFilter();
+    filter.locked.objects = true;
+
+    let mutated = 0;
+    const atlas = {
+      resolveVisual: () => undefined,
+      getSprite: () => undefined,
+      getTypeThumbnail: () => undefined,
+      getSheetStates: () => undefined,
+      watch: () => () => {},
+    };
+    const ed = {
+      desk: { keys: "studio", openSprite: () => {} },
+      signal: new AbortController().signal,
+      atlas,
+      tr: (k) => k,
+      state: () => ({
+        doc, filter, brush: table, stamp: null, clipboard: null, index: undefined,
+      }),
+      inspector: {
+        select: () => {},
+        defaultsFor: async () => () => ({ dir: "4" }),
+      },
+      act: {
+        mutated: () => { mutated++; },
+        setBrush: () => {},
+        copyTile: () => {},
+        pasteAt: () => {},
+        findAll: () => {},
+        showInTypes: () => {},
+        saveTile: () => {},
+        stampTile: () => {},
+      },
+    };
+
+    const items = mod.objectMenu(ed, 1, 1, 0);
+    const byLabel = new Map(items.filter((i) => i.label).map((i) => [i.label, i]));
+    for (const key of ["dk_duplicate", "dk_delete", "dk_moveUp", "dk_moveDown", "dk_rotate", "dk_clean", "dk_replaceAll"]) {
+      const item = byLabel.get(key);
+      assert.ok(item, key);
+      assert.equal(item.off, true, `${key} should be disabled when layer is locked`);
+      item.run?.();
+    }
+    // Also cleanTile via tileMenu must skip locked objects
+    const tileItems = mod.tileMenu(ed, 1, 1);
+    tileItems.find((i) => i.label === "dk_cleanTile")?.run?.();
+    await new Promise((r) => setTimeout(r, 0));
+
+    assert.equal(mutated, 0);
+    assert.deepEqual(doc.getStack(1, 1).map((p) => p.path), ["/obj/structure/chair", "/obj/structure/table", "/turf/open/floor", "/area/hall"]);
+    assert.deepEqual(doc.getStack(1, 1)[0].vars, [{ key: "dir", value: "4" }]);
+
+    // Verify DeskInspector stack row disables duplicate/delete/drag when locked
+    const inspectorLife = new dom.window.AbortController();
+    const inspector = new mod.DeskInspector(atlas, {
+      getDoc: () => doc,
+      getIndex: () => undefined,
+      getFilter: () => filter,
+      getActiveBrush: () => table,
+      onPickPrefab: () => {},
+      onCopyTileStamp: () => {},
+      onMutated: () => { mutated++; },
+      sections: () => ({ tile: true }),
+      onSection: () => {},
+      isStarred: () => false,
+      onStar: () => {},
+      onOpenIcon: () => {},
+      objectMenu: () => [],
+      tileMenu: () => [],
+    }, inspectorLife.signal);
+    dom.window.document.body.append(inspector.root);
+    inspector.setTile({ x: 1, y: 1 });
+    inspector.select(0);
+    const activeRow = inspector.root.querySelector(".dk-li.on");
+    assert.ok(activeRow);
+    const dupBtn = activeRow.querySelector('button[aria-label="dk_duplicate"]');
+    const delBtn = activeRow.querySelector('button[aria-label="dk_delete"]');
+    assert.equal(dupBtn.disabled, true);
+    assert.equal(delBtn.disabled, true);
+    assert.equal(activeRow.draggable, false);
+    dupBtn.click();
+    delBtn.click();
+    assert.equal(mutated, 0);
+    assert.equal(doc.getStack(1, 1).length, 4);
+
+    // Unlocking re-enables row actions and allows mutation
+    filter.locked.objects = false;
+    inspector.select(0);
+    const unlockedRow = inspector.root.querySelector(".dk-li.on");
+    const unlockedDup = unlockedRow.querySelector('button[aria-label="dk_duplicate"]');
+    const unlockedDel = unlockedRow.querySelector('button[aria-label="dk_delete"]');
+    assert.equal(unlockedDup.disabled, false);
+    assert.equal(unlockedDel.disabled, false);
+    assert.equal(unlockedRow.draggable, true);
+    unlockedDup.click();
+    assert.equal(mutated, 1);
+    assert.equal(doc.getStack(1, 1).length, 5);
+    inspectorLife.abort();
+    await new Promise((r) => setTimeout(r, 0));
+  });
 });

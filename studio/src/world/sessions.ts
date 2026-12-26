@@ -92,7 +92,7 @@ export class OpenMaps {
 
   /** Writes the draft of an edited map, or removes the one of a map without edits */
   keep(session: MapSession): void {
-    if (!session.touched || !session.doc) return;
+    if (!session.touched || !session.doc || !this.list.includes(session)) return;
     session.touched = false;
     session.draftFailed = false;
     if (session.doc.dirty) session.draftFailed = !this.drafts.write(session.id, session.doc);

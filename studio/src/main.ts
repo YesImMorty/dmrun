@@ -163,21 +163,29 @@ const app: DeskApp = {
 function styleField() {
   const look = select([["default", t("styleDefault")], ["flat", t("styleFlat")]], desk ? "flat" : "default");
   look.onchange = () => run(async () => {
+    const next = look.value === "flat";
+    let current = true;
     try {
-      await setFlat(look.value === "flat");
-      preference("style", look.value);
+      current = await setFlat(next);
+      if (current) preference("style", next ? "flat" : "default");
     } finally {
-      look.value = desk ? "flat" : "default";
+      if (current) look.value = desk ? "flat" : "default";
     }
   });
   return field("look", look);
 }
-async function setFlat(on: boolean) {
+let wantFlat = false, flatSeq = 0;
+async function setFlat(on: boolean): Promise<boolean> {
+  const seq = ++flatSeq;
+  wantFlat = on;
   const kit = on ? await loadDesk() : undefined;
-  if (on === !!desk) return;
-  desk?.close();
-  desk = kit?.open(app);
-  render();
+  if (seq !== flatSeq || wantFlat !== on) return false;
+  if (on !== !!desk) {
+    desk?.close();
+    desk = kit?.open(app);
+    render();
+  }
+  return true;
 }
 function chooseLanguage(next: Locale) {
   setLanguage(next);

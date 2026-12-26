@@ -1872,6 +1872,7 @@ export class MapDocument implements MapRenderSource {
     for (const [zl, diffSet] of this.diffByZ.entries()) {
       const layer = this.layers.get(zl);
       if (!layer) continue;
+      if (saved && !saved.has(zl)) continue;
       const base = saved?.get(zl) ?? layer;
       this.originals.set(zl, base);
       diffSet.clear();

@@ -180,17 +180,18 @@ export class DeskInspector extends TileInspectorPanel {
       row.append(sign);
     };
     if (!isPrefabVisible(prefab, this.desk.getFilter(), meta)) mark("hidden", t("dk_hidden"));
-    if (isPrefabLocked(prefab, this.desk.getFilter(), meta)) mark("lock", t("dk_locked"));
+    const locked = isPrefabLocked(prefab, this.desk.getFilter(), meta);
+    if (locked) mark("lock", t("dk_locked"));
     if (index === this.selectedStackIdx) {
-      const copy = deskIcon("duplicate", t("dk_duplicate"), () => this.change(doc.duplicateStackItem(x, y, index), index + 1));
-      const remove = deskIcon("trash", t("dk_delete"), () => this.change(doc.deleteStackItem(x, y, index), index - 1));
-      copy.disabled = ground;
-      remove.disabled = ground && stack.filter((item) => item.kind === prefab.kind).length < 2;
+      const copy = deskIcon("duplicate", t("dk_duplicate"), () => !locked && this.change(doc.duplicateStackItem(x, y, index), index + 1));
+      const remove = deskIcon("trash", t("dk_delete"), () => !locked && this.change(doc.deleteStackItem(x, y, index), index - 1));
+      copy.disabled = locked || ground;
+      remove.disabled = locked || (ground && stack.filter((item) => item.kind === prefab.kind).length < 2);
       row.append(deskIcon("pick", t("dk_useAsBrush"), () => this.desk.onPickPrefab(prefab)), copy, remove);
     } else if (ground) {
       row.append(el("span", "dk-note", prefab.kind));
     }
-    if (!ground) this.allowOrder(row, x, y, index);
+    if (!ground && !locked) this.allowOrder(row, x, y, index);
     return row;
   }
 
@@ -208,7 +209,13 @@ export class DeskInspector extends TileInspectorPanel {
       e.preventDefault();
       row.classList.remove("dk-drop");
       const from = Number(e.dataTransfer?.getData(kind) || NaN);
-      if (Number.isInteger(from)) this.change(this.desk.getDoc().reorderStack(x, y, from, index), index);
+      const doc = this.desk.getDoc(), stack = doc.getStack(x, y);
+      const source = Number.isInteger(from) ? stack?.[from] : undefined, target = stack?.[index];
+      const types = this.desk.getIndex()?.types;
+      if (!source || !target) return;
+      if (isPrefabLocked(source, this.desk.getFilter(), types?.[source.path])) return;
+      if (isPrefabLocked(target, this.desk.getFilter(), types?.[target.path])) return;
+      this.change(doc.reorderStack(x, y, from, index), index);
     };
   }
 

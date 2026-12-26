@@ -45,7 +45,8 @@ function open(app: DeskApp): DeskShell {
   let side: MapSide | undefined;
   let mapLife: AbortController | undefined, mapSession = -1, mapCrop: Crop | undefined;
   let mapWanted: { id: string; close?: boolean } | undefined;
-  let consoleLife: AbortController | undefined;
+  let consoleLife: AbortController | undefined, consoleSession = -1;
+  const isReady = (stateStatus: string) => stateStatus === "online" || stateStatus === "demo";
   let savedTabs = "";
   let shownLanguage = document.documentElement.lang;
 
@@ -102,6 +103,7 @@ function open(app: DeskApp): DeskShell {
     sync() {
       const { status } = app.state();
       if (mapLife && (status === "connecting" || status === "locked" || mapSession !== api.session)) dropMap();
+      if (consoleLife && (!isReady(status) || consoleSession !== api.session)) dropConsole();
       mapHost.hidden = !shell.onMap;
       app.main.hidden = shell.onMap;
       if (shownLanguage !== document.documentElement.lang) {
@@ -127,7 +129,7 @@ function open(app: DeskApp): DeskShell {
       closeMenus();
       dropMap();
       life.abort();
-      consoleLife?.abort();
+      dropConsole();
       api.desk = undefined;
       delete document.documentElement.dataset.style;
       app.main.hidden = false;
@@ -212,6 +214,13 @@ function open(app: DeskApp): DeskShell {
     mapLife?.abort();
     mapLife = undefined;
     mapHost.replaceChildren();
+  }
+
+  function dropConsole() {
+    consoleLife?.abort();
+    consoleLife = undefined;
+    consoleSession = -1;
+    if (lists.querySelector(".dk-console")) lists.replaceChildren();
   }
 
   function saveLayout(change: Partial<Layout>) {
@@ -315,22 +324,22 @@ function open(app: DeskApp): DeskShell {
 
   function drawLists() {
     const id = layout.list;
+    const { status } = app.state();
+    const consoleReady = id === "console" && isReady(status);
     const node = id === "console" ? undefined : id && side?.lists[id];
-    if (id !== "console") {
-      consoleLife?.abort();
-      consoleLife = undefined;
-    }
-    lists.hidden = listSash.hidden = !id || (id !== "console" && !node);
+    if (!consoleReady || (consoleLife && consoleSession !== api.session)) dropConsole();
+    lists.hidden = listSash.hidden = !id || (id === "console" ? !consoleReady : !node);
     if (node && lists.firstChild !== node) lists.replaceChildren(node);
-    if (id === "console" && !consoleLife) drawConsole();
+    if (consoleReady && !consoleLife) drawConsole();
     drawStatusLists();
   }
 
   function drawConsole(wanted = app.state().selected) {
-    consoleLife?.abort();
+    dropConsole();
     const { instances, status } = app.state();
-    if (status === "connecting") return;
+    if (!isReady(status)) return;
     consoleLife = new AbortController();
+    consoleSession = api.session;
     const instance = instances.find((item) => item.id === wanted) ?? instances[0];
     const body = el("div", "dk-console");
     lists.replaceChildren(body);

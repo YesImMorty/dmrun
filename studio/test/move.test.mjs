@@ -121,3 +121,58 @@ test("replacing a type counts it first and is one undo step", () => {
   assert.equal(undoAll(doc), 1);
   assert.equal(all(doc), before);
 });
+
+test("moveArea onto a sparse DMM null hole leaves the lifted source tile intact", () => {
+  const keys = new Array(20).fill("a");
+  keys[2] = null; // (3, 1) is a sparse null hole
+  const doc = MapDocument.fromFullMap({
+    path: "sparse.dmm", sha256: "a".repeat(64), tgm: true, width: 5, height: 4, z: 1, z_levels: [1],
+    dictionary: { a: [floor, hall] }, keys,
+  });
+  const before = start(doc, [1, 1, chair, wall], [2, 1, table]);
+  assert.equal(doc.getStack(3, 1), null);
+
+  // Moving a single tile directly onto a null hole must be a no-op and preserve the source tile
+  assert.equal(moveArea(doc, { x: 2, y: 1, width: 1, height: 1 }, { x: 1, y: 0 }, 1, defaultLayerFilter()), false);
+  assert.deepEqual(names(doc, 2, 1), ["table", "floor", "hall"]);
+  assert.equal(doc.getStack(3, 1), null);
+
+  // Moving a 2x1 selection where (1,1)->(3,1)[null] and (2,1)->(4,1)[valid] keeps (1,1) intact and moves (2,1)
+  doc.beginBatch("move_sparse");
+  assert.equal(moveArea(doc, { x: 1, y: 1, width: 2, height: 1 }, { x: 2, y: 0 }, 1, defaultLayerFilter()), true);
+  doc.commitBatch();
+  assert.deepEqual(names(doc, 1, 1), ["chair", "wall", "hall"]);
+  assert.deepEqual(names(doc, 2, 1), ["space", "space"]);
+  assert.equal(doc.getStack(3, 1), null);
+  assert.deepEqual(names(doc, 4, 1), ["table", "floor", "hall"]);
+  assert.equal(undoAll(doc), 1);
+  assert.equal(all(doc), before);
+});
+
+test("moveArea respects path-filtered hidden ground atoms on destination tiles", () => {
+  // Path-excluded hidden wall turf on destination must not be overwritten by visible floor turf
+  const doc = map(), filter = defaultLayerFilter();
+  start(doc, [1, 1, chair, floor], [2, 1, table, wall]);
+  filter.excludePaths = ["wall"];
+  moveArea(doc, { x: 1, y: 1, width: 1, height: 1 }, { x: 1, y: 0 }, 1, filter);
+  assert.deepEqual(names(doc, 1, 1), ["floor", "space"]);
+  assert.deepEqual(names(doc, 2, 1), ["chair", "wall", "hall"]);
+
+  // Path-excluded hidden area on destination must not be overwritten by visible area
+  const bridge = makePrefab("/area/bridge");
+  const docArea = map(), areaFilter = defaultLayerFilter();
+  docArea.setTileStack(1, 1, [chair, floor, hall]);
+  docArea.setTileStack(2, 1, [table, floor, bridge]);
+  docArea.markSaved("c".repeat(64));
+  areaFilter.excludePaths = ["bridge"];
+  moveArea(docArea, { x: 1, y: 1, width: 1, height: 1 }, { x: 1, y: 0 }, 1, areaFilter);
+  assert.deepEqual(names(docArea, 1, 1), ["space", "hall"]);
+  assert.deepEqual(names(docArea, 2, 1), ["chair", "floor", "bridge"]);
+
+  // Overlapping move with includePaths must not treat Loop-2 placeholder space as a protected turf
+  const docInc = map(), incFilter = defaultLayerFilter();
+  start(docInc, [1, 1, floor], [2, 1, floor], [3, 1, floor]);
+  incFilter.includePaths = ["floor"];
+  moveArea(docInc, { x: 1, y: 1, width: 2, height: 1 }, { x: 1, y: 0 }, 1, incFilter);
+  assert.deepEqual([1, 2, 3].map((x) => names(docInc, x, 1)), [["space", "hall"], ["floor", "hall"], ["floor", "hall"]]);
+});

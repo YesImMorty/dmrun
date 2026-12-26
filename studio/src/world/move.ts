@@ -53,20 +53,30 @@ export function moveArea(
     const meta = index?.types[item.path];
     return isPrefabVisible(item, filter, meta) && !isPrefabLocked(item, filter, meta);
   };
-  const lifted: { x: number; y: number; items: PrefabDto[] }[] = [];
+  const lifted: { x: number; y: number; items: PrefabDto[]; kept: PrefabDto[]; destProtected: Set<PrefabDto["kind"]> }[] = [];
   for (let y = area.y; y < area.y + area.height; y++) {
     for (let x = area.x; x < area.x + area.width; x++) {
-      const stack = doc.getStack(x, y, z);
-      if (stack) lifted.push({ x, y, items: stack.filter(free) });
+      const stack = doc.getStack(x, y, z), dest = doc.getStack(x + by.x, y + by.y, z);
+      if (!stack || !dest) continue;
+      const destProtected = new Set(dest.filter((item) => isGround(item) && !free(item)).map((item) => item.kind));
+      const canMove = (item: PrefabDto) => free(item) && !destProtected.has(item.kind);
+      lifted.push({
+        x, y,
+        items: stack.filter(canMove),
+        kept: stack.filter((item) => !canMove(item)),
+        destProtected,
+      });
     }
   }
-  for (const { x, y } of lifted) doc.setTileStack(x, y, grounded(doc.getStack(x, y, z)!.filter((item) => !free(item))), z);
   let moved = false;
-  for (const { x, y, items } of lifted) {
+  for (const { x, y, kept } of lifted) {
+    moved = doc.setTileStack(x, y, grounded(kept), z) || moved;
+  }
+  for (const { x, y, items, destProtected } of lifted) {
     const target = doc.getStack(x + by.x, y + by.y, z);
     if (!target) continue;
     const has = (kind: PrefabDto["kind"]) => items.some((item) => item.kind === kind);
-    const stays = target.filter((item) => isGround(item) ? !has(item.kind) : !free(item));
+    const stays = target.filter((item) => isGround(item) ? destProtected.has(item.kind) || !has(item.kind) : !free(item));
     const all = [...stays, ...items];
     const next = [...all.filter((item) => !isGround(item)), ...all.filter(isTurf), ...all.filter((item) => item.kind === "area")];
     moved = doc.setTileStack(x + by.x, y + by.y, next, z) || moved;
