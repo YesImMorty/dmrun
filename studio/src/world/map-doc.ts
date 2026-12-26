@@ -1867,6 +1867,10 @@ export class MapDocument implements MapRenderSource {
     return new Map([...this.layers].map(([z, layer]) => [z, layer === this.originals.get(z) ? layer : layer.slice()]));
   }
 
+  *changedTiles(): Generator<{ x: number; y: number; z: number }> {
+    for (const [z, tiles] of this.diffByZ) for (const index of tiles) yield { ...this.tileCoords(index), z };
+  }
+
   markSaved(newSha256?: string, saved?: ReadonlyMap<number, (PrefabDto[] | null)[]>): void {
     if (newSha256) this.sha256 = newSha256;
     for (const [zl, diffSet] of this.diffByZ.entries()) {

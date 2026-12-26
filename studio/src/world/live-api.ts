@@ -127,6 +127,7 @@ export interface LiveAreaInfo {
 }
 
 export interface LiveStatusResponse {
+  session_id?: string;
   active?: boolean;
   state?: string;
   status?: string;

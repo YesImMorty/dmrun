@@ -123,6 +123,10 @@ export class LiveMappingController implements LiveView {
     this.drawControls();
   }
 
+  ended(): void {
+    toast(this.text("stopped"));
+  }
+
   private launch(): Promise<void> {
     this.logsExpanded = true;
     return this.live.startManaged();
@@ -135,6 +139,7 @@ export class LiveMappingController implements LiveView {
   }
 
   ask(question: LiveQuestion): Promise<boolean> {
+    if (question.do !== "pause" && question.do !== "step") return Promise.resolve(true);
     const { live } = this;
     const targetLabel = live.instanceName || live.instanceId || live.url || liveText("在线服务器", "Live Server");
     const onlineCount = live.clients.length;

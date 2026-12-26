@@ -44,6 +44,15 @@ export class LiveFrame {
     this.frame.src = "about:blank";
   }
 
+  /** Set when the address makes the game join by itself, under this name */
+  get joinsAs(): string {
+    try {
+      return new URL(this.loadedUrl).searchParams.get("player") ?? "";
+    } catch {
+      return "";
+    }
+  }
+
   reload(isShown: () => boolean): void {
     if (!this.loadedUrl) return;
     const url = this.loadedUrl;

@@ -299,10 +299,13 @@ export function openPullDialog(live: LiveSession, startWith: PullScope = "ruin_a
       });
       if (live.signal.aborted || running.signal.aborted) return;
       if (target === "virtual" && live.cb.onAdoptVirtualDoc) {
-        await live.cb.onAdoptVirtualDoc(snapshotOf(at, tiles, levels.find((level) => level.z === at.z)?.name));
+        const snapshot = snapshotOf(at, tiles, levels.find((level) => level.z === at.z)?.name);
+        live.adopted(snapshot);
+        await live.cb.onAdoptVirtualDoc(snapshot);
         toast(text("pulledSnapshot", { z: at.z, w: at.width, h: at.height, n: captured }));
       } else {
-        const n = mergeTiles(doc, at, tiles, live.toMapZ(at.z, doc.z));
+        const mapZ = live.toMapZ(at.z, doc.z), n = mergeTiles(doc, at, tiles, mapZ);
+        live.view.pulled?.(doc, { ...at, z: mapZ });
         if (n > 0) live.cb.onDocMutated();
         toast(text("pulledTiles", { n, ...ends(at), z: at.z }));
       }
