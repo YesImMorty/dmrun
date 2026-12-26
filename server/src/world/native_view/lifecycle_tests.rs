@@ -436,7 +436,8 @@ fn unchanged_atoms_keep_their_appearance_until_any_input_changes() {
         }
         vm.call_proc(Value::Ref(step), "change", vec![(None, Value::Num(n as f32))], Value::Null).unwrap();
         let next = looks(&mut vm);
-        assert_ne!(next, previous, "change {n} was missed");
+        // An area reaches DreamSeeker on its own, its tiles stay as they are.
+        assert_eq!(next == previous, n == 11, "change {n}");
         previous = next;
     }
 }
@@ -943,6 +944,18 @@ fn stock_png_icon_slot_is_announced_before_its_screen_appearance() {
         }
     }
     assert!(definition.is_some());
+}
+
+#[test]
+fn an_area_overlay_stays_out_of_the_tiles_under_it() {
+    let (_root, mut vm) = open_room("/client/proc/rain()\n    var/area/A = mob.loc.loc\n    A.overlays += image('equipment.dmi', \"badge\")");
+    let (client, rx) = connect(&mut vm, "wet");
+    view(&mut vm, client, &rx);
+    vm.call_proc(Value::Ref(client), "rain", vec![], Value::Null).unwrap();
+    let frames = view(&mut vm, client, &rx);
+    assert_eq!(kinds(&frames), [241]);
+    let looks = drawn(&frames);
+    assert_eq!((looks.len(), looks.values().filter(|look| look.layers[0].len() == 1).count()), (2, 1));
 }
 
 #[test]

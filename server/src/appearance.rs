@@ -1283,6 +1283,14 @@ impl Vm {
         }
     }
 
+    /// DreamSeeker draws an area itself, so a tile's look must not repeat it.
+    pub(crate) fn turf_appearance_without_area(&mut self, turf: ObjId, area: ObjId) -> Option<Rc<str>> {
+        let hidden = [area].into_iter().collect();
+        let mut out = String::with_capacity(128);
+        self.appearance_json_str_inner(&mut out, &Value::Ref(turf), None, 0, None, None, true, Some(&hidden), false, None)
+            .then(|| Rc::from(out))
+    }
+
     /// Write directly into a new wire row after its exact dependency check missed.
     pub(crate) fn write_view_appearance(&mut self, out: &mut String, id: ObjId) -> bool {
         self.appearance_json_str_inner(out, &Value::Ref(id), None, 0, None, None, false, None, false, None)
@@ -1849,7 +1857,8 @@ impl Vm {
                         .or_else(|| o.vars.get_sym(sym::VIS_CONTENTS).cloned());
                     let area_overlay_id = (depth == 0 && o.kind == Kind::Turf)
                         .then(|| o.loc.filter(|&aid| self.area_has_visuals(aid)))
-                        .flatten();
+                        .flatten()
+                        .filter(|aid| hidden_vis.is_none_or(|hidden| !hidden.contains(aid)));
                     let pi = if area_overlay { icon } else { icon.or(parent_icon) };
                     let parent = VisParent { icon, state, dir, layer, plane, offset: [0.0, 0.0], from_turf: false };
 

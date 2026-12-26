@@ -52,7 +52,11 @@ pub(super) fn appearance(
 }
 
 fn serialize(vm: &mut Vm, id: ObjId) -> Option<Rc<str>> {
-    let raw = vm.appearance_json_str(&Value::Ref(id), None, 0);
+    let area = vm.obj(id).filter(|o| o.kind == Kind::Turf).and_then(|o| o.loc).filter(|&area| vm.area_has_visuals(area));
+    let raw = match area {
+        Some(area) => vm.turf_appearance_without_area(id, area),
+        None => vm.appearance_json_str(&Value::Ref(id), None, 0),
+    };
     let has_visual = has_contents(vm, id);
     let obj = vm.obj(id)?;
     let layers = [sym::OVERLAYS, sym::UNDERLAYS].map(|k| match obj.vars.get_sym(k) {

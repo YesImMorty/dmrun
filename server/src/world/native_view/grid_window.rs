@@ -145,10 +145,10 @@ fn incremental(old: &Cells, current: &Cells, world: [u16; 2]) -> Option<Vec<(u16
         push_area_table(&mut areas, &std::mem::take(&mut table));
         frames.push((T_AREA_GRID, areas));
     }
-    if !changed.is_empty() {
-        frames.push((T_TURF_PATCH, encode_patch(current, &changed, &std::mem::take(&mut table), world)?));
+    if !changed.is_empty() || !table.is_empty() {
+        frames.push((T_TURF_PATCH, encode_patch(current, &changed, &table, world)?));
     }
-    table.is_empty().then_some(frames)
+    Some(frames)
 }
 
 // The turf ids are world cell indices, the same references a turf has elsewhere on the wire.
@@ -358,7 +358,7 @@ mod tests {
     }
 
     #[test]
-    fn unchanged_cells_send_nothing_and_a_bare_area_change_resends_the_grid() {
+    fn unchanged_cells_send_nothing_and_a_bare_area_change_sends_no_cells() {
         let window = GridWindow { origin: [6, 6, 0], size: [27, 27] };
         let old = labelled(window.clone());
         let mut frames = Vec::new();
@@ -367,7 +367,8 @@ mod tests {
         let mut areas = labelled(window);
         areas.area_apps.insert(5, 9);
         update(Some(&old), &areas, [70, 70], &mut frames);
-        assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<_>>(), [97, 32]);
+        // DD 516.1689, an overlay added to an area.
+        assert_eq!(frames, [(241, hex("000001000500000009000000"))]);
     }
 
     #[test]
