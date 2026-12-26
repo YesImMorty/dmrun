@@ -7,6 +7,7 @@ import {
 } from "./live-api";
 import type { LiveText, LiveValues } from "./live-copy";
 import { LiveFrame } from "./live-frame";
+import { type MapFile, type MapRelation, relationOf } from "./live-home";
 import { levelsOf, type LiveSpace, toLiveTile, toLiveZ, toMapZ } from "./live-space";
 import { clonePrefab, type MapDocument, type SaveTileEdit } from "./map-doc";
 import type { PrefabDto, ProjectIndexV2 } from "./project-types";
@@ -41,9 +42,18 @@ export interface LiveMappingCallbacks {
   isWorkspaceReadonly?: () => boolean;
 }
 
-export type LiveQuestion = { do: "pause" } | { do: "step"; ticks: number };
+export type LiveQuestion =
+  | { do: "pause" }
+  | { do: "step"; ticks: number }
+  | { do: "rewind"; name: string }
+  | { do: "delete"; id: string }
+  | { do: "end" }
+  | { do: "replace" };
+export type LivePart = "players" | "objects";
 
 export interface LiveView {
+  /** Objects are not asked for tiles of a map the game does not run */
+  readonly onlyItsMap?: boolean;
   text(key: LiveText, values?: LiveValues): string;
   ask(question: LiveQuestion): Promise<boolean>;
   open(): void;
@@ -54,6 +64,11 @@ export interface LiveView {
   drawObjects(): void;
   drawPlayers(changed: boolean): void;
   askForPlayer(): void;
+  ended(worked: boolean): void;
+  begins?(): void;
+  drawConnection?(): void;
+  rewound?(checkpoint: string): void;
+  pulled?(doc: MapDocument, rect: Area & { z: number }): void;
 }
 
 export class LiveSession {
@@ -63,6 +78,8 @@ export class LiveSession {
   phase: LiveSessionPhase = "idle";
   mode: "managed" | "attached" | "" = "";
   paused = true;
+  /** The first answer after attaching does not say it */
+  pauseKnown = false;
   tick = 0;
   url = "";
   error = "";
@@ -96,6 +113,17 @@ export class LiveSession {
   tileLoading = false;
   objectLoading = false;
   tileError = "";
+
+  /** Answers of the server that it does not know a request */
+  readonly missing = new Set<LivePart>();
+  /** Polls in a row that the Studio did not answer */
+  missed = 0;
+  sessionId = "";
+  /** The map a test server was started with */
+  private startedMap = "";
+  private wasReady = false;
+  private pulledMaps = new WeakSet<MapFile>();
+  private following?: { wanted?: Tile };
 
   private asked = false;
   private pendingInstance = "";
@@ -143,6 +171,11 @@ export class LiveSession {
     return this.phase === "ready";
   }
 
+  /** It answered before and does not any more */
+  get lost(): boolean {
+    return this.phase === "booting" && this.wasReady;
+  }
+
   get attached(): boolean {
     return this.phase === "ready" && this.mode === "attached";
   }
@@ -153,6 +186,22 @@ export class LiveSession {
 
   get mapFiles(): string[] {
     return this.currentMap?.map_files?.filter((file) => Boolean(file?.trim())) ?? [];
+  }
+
+  relation(doc: MapFile = this.cb.getDoc()): MapRelation {
+    const files = this.mapFiles;
+    return relationOf(files.length || !this.startedMap ? files : [this.startedMap], doc, this.pulledMaps.has(doc));
+  }
+
+  adopted(doc: MapFile): void {
+    this.pulledMaps.add(doc);
+  }
+
+  /** The player of the game view, when that one joined by itself */
+  get ownPlayer(): LiveClientInfo | undefined {
+    if (!this.gameShown || !this.frame.joinsAs) return;
+    const name = this.frame.joinsAs.toLowerCase();
+    return this.clients.find(({ ckey }) => ckey === name);
   }
 
   get zLevels(): LiveZLevelInfo[] {
@@ -238,7 +287,10 @@ export class LiveSession {
     body: Record<string, unknown>, assumed: LiveStatusResponse, done: "started" | "attached", timeout: "startTimeout" | "attachTimeout",
   ): Promise<void> {
     if (this.busy || this.stopping || this.refusesDemo()) return;
+    if (this.active && !(await this.view.ask({ do: "replace" }))) return;
+    if (this.busy || this.stopping || this.signal.aborted) return;
     const operation = ++this.operation;
+    this.forget();
     const timed = this.timedSignal(START_REQUEST_TIMEOUT_MS);
     this.startAbort = timed.controller;
     this.busy = true;
@@ -247,6 +299,7 @@ export class LiveSession {
     this.bootStartedAt = Date.now();
     this.elapsed = 0;
     this.phase = "booting";
+    this.view.begins?.();
     this.startBootTimer();
     this.view.drawControls();
     this.cb.onStateChanged();
@@ -287,7 +340,7 @@ export class LiveSession {
   }
 
   async stop(): Promise<void> {
-    if (this.stopping) return;
+    if (this.stopping || !(await this.view.ask({ do: "end" })) || this.stopping) return;
     this.operation++;
     this.stopping = true;
     this.stopPolling();
@@ -297,6 +350,7 @@ export class LiveSession {
     this.busy = true;
     this.view.drawControls();
     const timed = this.timedSignal(STOP_REQUEST_TIMEOUT_MS), { signal } = timed.controller;
+    let worked = false;
     try {
       if (!api.demo) {
         if (this.attached && this.paused) {
@@ -310,6 +364,7 @@ export class LiveSession {
         }
         await api.request("atelier/live/stop", { method: "POST", body: {}, signal });
       }
+      worked = true;
     } catch (err) {
       if (!timed.isTimedOut()) this.fail(err);
     } finally {
@@ -319,7 +374,7 @@ export class LiveSession {
       this.view.drawControls();
       this.view.drawObjects();
       this.cb.onStateChanged();
-      toast(this.view.text("stopped"));
+      this.view.ended(worked);
     }
   }
 
@@ -337,9 +392,22 @@ export class LiveSession {
     this.levels = [];
     this.error = "";
     this.closeGame();
+    this.forgetTile();
+    this.forget();
+  }
+
+  private forgetTile(): void {
     this.atoms = [];
     this.objectId = null;
     this.object = null;
+  }
+
+  private forget(): void {
+    this.wasReady = this.pauseKnown = false;
+    this.startedMap = "";
+    this.missed = 0;
+    this.missing.clear();
+    this.pulledMaps = new WeakSet();
   }
 
   showGame(open: boolean): void {
@@ -363,9 +431,13 @@ export class LiveSession {
     try {
       const resp = await api.request<LiveStatusResponse>("atelier/live/status", { signal: this.signal });
       if (this.signal.aborted || operation !== this.operation) return;
+      this.missed = 0;
       this.applyStatus(resp ?? {});
     } catch (err) {
-      if (this.signal.aborted || operation !== this.operation || silent) return;
+      if (this.signal.aborted || operation !== this.operation) return;
+      this.missed++;
+      this.view.drawConnection?.();
+      if (silent) return;
       const { status } = err as { status?: number };
       if (status === 404 || status === 501) this.stopPolling();
     } finally {
@@ -385,6 +457,8 @@ export class LiveSession {
     else if (gone) this.instanceId = "";
     if (typeof resp.instance_name === "string") this.instanceName = resp.instance_name;
     else if (gone) this.instanceName = "";
+    if (typeof resp.session_id === "string") this.sessionId = resp.session_id;
+    if (typeof resp.map_path === "string" && resp.mode === "managed") this.startedMap = resp.map_path;
     const logs = resp.boot_logs ?? resp.logs;
     if (Array.isArray(logs)) this.logs = logs.slice(-200);
 
@@ -406,6 +480,7 @@ export class LiveSession {
       this.startBootTimer();
     } else if (state === "ready" || state === "paused" || state === "running" || resp.active === true) {
       this.phase = "ready";
+      this.wasReady = true;
       this.error = "";
       this.stopBootTimer();
       this.bootStartedAt = 0;
@@ -418,6 +493,7 @@ export class LiveSession {
     if (typeof resp.paused === "boolean") this.paused = resp.paused;
     else if (state === "paused") this.paused = true;
     else if (state === "running" || resp.running === true) this.paused = false;
+    if (typeof resp.paused === "boolean" || state === "paused" || state === "running") this.pauseKnown = true;
     this.takeTick(resp);
 
     const instance = this.instances.find(({ id, base_url }) =>
@@ -498,6 +574,7 @@ export class LiveSession {
 
   private end(phase: "error" | "idle", error: string): void {
     this.phase = phase;
+    this.wasReady = false;
     this.error = error;
     this.stopPolling();
     this.stopBootTimer();
@@ -591,8 +668,10 @@ export class LiveSession {
 
   async rewind(name = this.snapshot || this.snapshots[this.snapshots.length - 1]): Promise<void> {
     if (!name) return toast(this.view.text("noCheckpoint"), true);
+    if (!(await this.view.ask({ do: "rewind", name }))) return;
     if (!(await this.post("snapshot/restore", { name }, this.view.text("rewound", { name })))) return;
     this.paused = true;
+    this.view.rewound?.(name);
     await this.fetchStatus(true);
     this.inspectAgain();
   }
@@ -600,6 +679,10 @@ export class LiveSession {
   async push(): Promise<void> {
     const edits = this.editsToPush();
     if (edits.length === 0) return toast(this.view.text("nothingToPush"));
+    await this.send(edits);
+  }
+
+  async send(edits: SaveTileEdit[], quiet = false): Promise<boolean> {
     const live = edits.map((edit) => ({
       ...edit,
       ...this.toLive(edit.x, edit.y, edit.z),
@@ -610,7 +693,9 @@ export class LiveSession {
         }),
       }),
     }));
-    if (await this.post("patch", { edits: live }, this.view.text("pushed", { n: live.length }))) this.inspectAgain();
+    const sent = await this.post("patch", { edits: live }, quiet ? undefined : this.view.text("pushed", { n: live.length }));
+    if (sent) this.inspectAgain();
+    return sent;
   }
 
   // Without changes the selection or the selected tile is sent
@@ -734,11 +819,21 @@ export class LiveSession {
       // Only the single player of a test server is chosen without asking
       if (!this.selectedClient) this.player = this.mode === "managed" && this.clients.length === 1 ? this.clients[0].ckey : "";
       this.view.drawPlayers(before !== clientsKey(this.clients));
-    } catch {
+      this.missing.delete("players");
+    } catch (err) {
       // The next poll tries again
+      this.noteMissing("players", err);
     } finally {
       this.clientsInFlight = false;
     }
+  }
+
+  private noteMissing(part: LivePart, err: unknown): boolean {
+    const { status } = err as { status?: number };
+    if (status !== 404 && status !== 405 && status !== 501) return false;
+    this.missing.add(part);
+    this.view.drawConnection?.();
+    return true;
   }
 
   locate(): void {
@@ -769,6 +864,29 @@ export class LiveSession {
       this.view.text(action),
       (resp) => this.view.text(`${action}Done`, { path: resp.mob_path || "/mob", x: resp.x ?? at.x, y: resp.y ?? at.y, z: resp.z ?? at.z }),
     );
+  }
+
+  /** Takes the player of the game view along with the map, always to the last wanted place */
+  async follow(x: number, y: number, z: number): Promise<void> {
+    if (this.following) {
+      this.following.wanted = { x, y, z };
+      return;
+    }
+    const player = this.ownPlayer;
+    if (!player || this.busy || this.signal.aborted || this.relation() === "other") return;
+    const state: { wanted?: Tile } = this.following = {};
+    try {
+      const relative = !this.cb.getDoc().isLiveSnapshot && this.space.stationZ.length === 0;
+      await api.request("atelier/live/control", {
+        method: "POST", signal: this.signal,
+        body: { action: "teleport", ckey: player.ckey, ...this.toLive(x, y, z), ...(relative ? { relative_z: true } : {}), resume: false },
+      });
+    } catch {
+      // The next move of the map tries again
+    } finally {
+      this.following = undefined;
+    }
+    if (state.wanted) await this.follow(state.wanted.x, state.wanted.y, state.wanted.z);
   }
 
   controlTarget(): Tile {
@@ -906,12 +1024,18 @@ export class LiveSession {
   async inspectTile(x: number, y: number, z = this.cb.getDoc().z): Promise<void> {
     this.tile = { x, y, z };
     if (this.phase !== "ready") return this.view.drawObjects();
+    if (this.view.onlyItsMap && this.relation() === "other") {
+      this.forgetTile();
+      this.tileError = "";
+      return this.view.drawObjects();
+    }
     this.tileLoading = true;
     this.tileError = "";
     this.view.drawObjects();
     try {
       const resp = await api.request<unknown>("atelier/live/vv/tile", { query: { ...this.toLive(x, y, z) }, signal: this.signal });
       if (this.signal.aborted || this.tile?.x !== x || this.tile.y !== y || this.tile.z !== z) return;
+      this.missing.delete("objects");
       this.atoms = parseLiveVvTileResponse(resp);
       const kept = this.objectId && this.atoms.some(({ id }) => String(id) === this.objectId);
       const next = kept ? this.objectId : this.atoms.length ? String(this.atoms[0].id) : null;
@@ -920,10 +1044,9 @@ export class LiveSession {
       else this.object = null;
     } catch (err) {
       if (this.signal.aborted) return;
+      this.noteMissing("objects", err);
       this.tileError = (err as Error).message || this.view.text("error");
-      this.atoms = [];
-      this.objectId = null;
-      this.object = null;
+      this.forgetTile();
     } finally {
       this.tileLoading = false;
       this.view.drawObjects();
@@ -976,6 +1099,7 @@ export class LiveSession {
   }
 
   async deleteObject(id: string | number): Promise<void> {
+    if (!(await this.view.ask({ do: "delete", id: String(id) }))) return;
     try {
       await api.request("atelier/live/vv/delete", { method: "POST", body: { id: numeric(id) }, signal: this.signal });
       if (this.signal.aborted) return;
