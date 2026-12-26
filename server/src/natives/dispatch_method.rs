@@ -314,8 +314,14 @@ impl Vm {
             // player's browser lays it out, "WxH".
             "MeasureText" if kind == Some(Kind::Client) => {
                 let client = src.as_ref().unwrap();
-                let text = self.flat(&arg(&args, 0)).to_string();
+                let mut text = self.flat(&arg(&args, 0)).to_string();
                 if text.is_empty() { return Ok(Value::Null); }
+                if let Some(connection) = self.clients.get(&client).filter(|c| c.native.is_some()) {
+                    let slot = |path: &str| crate::world::native_view::native_flick_icon_slot(
+                        self.ext.native_resources.as_deref(), &connection.out, &self.rsc_root, path,
+                    );
+                    text = crate::world::native_view::native_inline_icons(&text, slot).into_owned();
+                }
                 let style = self.flat(&arg(&args, 1)).to_string();
                 let width = num(&args, 2, 0.0);
                 let values = self.client_query(client, serde_json::json!({ "t": "measure", "text": text, "style": style, "width": width }));

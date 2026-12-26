@@ -943,6 +943,23 @@ pub(crate) fn native_flick_icon_slot(
     slot
 }
 
+/// DreamSeeker finds a picture inside text by its resource, not by a URL.
+pub(crate) fn native_inline_icons(text: &str, slot: impl Fn(&str) -> Option<u32>) -> std::borrow::Cow<'_, str> {
+    use crate::icons::{INLINE_ICON_HEAD, INLINE_ICON_TAIL};
+    let mut parts = text.split(INLINE_ICON_HEAD);
+    let start = parts.next().unwrap_or_default();
+    if start.len() == text.len() { return text.into(); }
+    let mut out = start.to_owned();
+    for part in parts {
+        let Some((path, rest)) = part.split_once(INLINE_ICON_TAIL) else { continue };
+        if let Some(slot) = crate::icons::generated_resource_name(path).and_then(|_| slot(path)) {
+            out.push_str(&format!("<IMG CLASS=icon SRC=[{:#x}]>", 0x0c00_0000 | slot));
+        }
+        out.push_str(rest);
+    }
+    out.into()
+}
+
 fn report_missing_icon(path: &str) {
     const REPORTED: usize = 64;
     const MAX_KEY_LEN: usize = 256;
@@ -1024,6 +1041,9 @@ impl LayerEncoder<'_> {
         let mut resolved = self.resolve_filters(app);
         if app.cursors.pointers.iter().any(|c| matches!(c, Cursor::Picture { .. })) {
             resolved.to_mut().cursors.pointers = app.cursors.pointers.clone().map(|c| self.cursor(c, app));
+        }
+        if let std::borrow::Cow::Owned(text) = native_inline_icons(&app.maptext, |path| self.slot(path)) {
+            resolved.to_mut().maptext = text;
         }
         self.palette.intern(encode_appearance(name, slot, flags, &resolved, verb_ids, &layers), self.frames)
     }

@@ -792,6 +792,35 @@ fn mouse_cursors_of_an_atom_reach_the_client() {
 }
 
 #[test]
+fn icons_inside_text_reach_dreamseeker_as_resources() {
+    // DD 516.1689 sends <IMG CLASS=icon SRC=[0xc000000] ICONSTATE='body'>, the low bits are the resource slot.
+    use crate::icons::{INLINE_ICON_HEAD, INLINE_ICON_TAIL};
+    let (root, mut vm) = room();
+    let path = "data/dmrun-rsc/icon-0123456789abcdef0123456789abcdef.png";
+    std::fs::create_dir_all(root.path().join("data/dmrun-rsc")).unwrap();
+    std::fs::write(root.path().join(path), lodepng::encode32(&[lodepng::RGBA::new(1, 2, 3, 255)], 1, 1).unwrap()).unwrap();
+    let tag = format!("{INLINE_ICON_HEAD}{path}{INLINE_ICON_TAIL}");
+    let (client, rx) = connect(&mut vm, "owner");
+    let mob = vm.get_var(&Value::Ref(client), "mob").unwrap();
+    vm.set_var(&mob, "maptext", Value::str(&format!("a {tag} b {tag} c"))).unwrap();
+    view(&mut vm, client, &rx);
+    vm.set_var(&mob, "maptext", Value::str(&format!("d {tag} e {tag} f"))).unwrap();
+    vm.send_native_view(client, &mut HashMap::default());
+    let text = Value::str(&format!("{tag} <b>g</b>"));
+    vm.run_task(move |vm| vm.call_proc(Value::Ref(client), "MeasureText", vec![(None, text)], Value::Null));
+    let sent: Vec<_> = rx.try_iter().collect();
+    let slot = native_flick_icon_slot(None, &vm.clients[&client].out, root.path(), path).unwrap();
+    let icon = format!("<IMG CLASS=icon SRC=[{:#x}]>", 0x0c00_0000 | slot);
+    let in_view = format!("d {icon} e {icon} f\0");
+    assert!(sent.iter().any(|m| matches!(m, WsPayload::Native(T_APPEARANCE, b) if b.windows(in_view.len()).any(|w| w == in_view.as_bytes()))));
+    assert!(sent.iter().any(|m| matches!(m, WsPayload::Json(text) if text.contains(&format!("{icon} <b>g</b>")))));
+
+    assert_eq!(native_inline_icons("<b>plain</b>", |_| None), "<b>plain</b>");
+    let foreign = format!("x{INLINE_ICON_HEAD}config/key.png{INLINE_ICON_TAIL}y");
+    assert_eq!(native_inline_icons(&foreign, |_| Some(1)), "xy");
+}
+
+#[test]
 fn nullspace_eye_still_receives_private_screen_edits_and_map_removals() {
     let (_root, mut vm) = room();
     let (client, rx) = connect(&mut vm, "owner");
