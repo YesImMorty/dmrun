@@ -382,6 +382,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
 
   const desk = api.desk;
   let deskView: DeskView | undefined;
+  let deskAttachedAction = false;
   if (desk?.keys === "strongdmm") smartReplace = false;
 
   let leftCollapsed = false;
@@ -1308,18 +1309,26 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
         treePanel.revealPath(path);
         setTool("brush");
       },
-      openMap: (path: string, at?: Crop) =>
+      openMap: (path: string, at?: Crop) => {
+        deskAttachedAction = true;
         run(async () => {
           if (!(await mayReplace())) return;
           await openWorkspaceMap(path, at?.z ?? 1, at && { centerX: at.x + at.width / 2, centerY: at.y + at.height / 2, zoom: 32 });
-        }),
+        });
+      },
       showMap: (id: string) => {
         const next = maps.list.find((item) => item.id === id);
-        if (next) void showSession(next);
+        if (next) {
+          deskAttachedAction = true;
+          void showSession(next);
+        }
       },
       closeMap: (id: string) => {
         const target = maps.list.find((item) => item.id === id);
-        if (target) run(() => closeSession(target));
+        if (target) {
+          deskAttachedAction = true;
+          run(() => closeSession(target));
+        }
       },
       openDialog: () => openMapDialog(),
       newDialog: () => openNewMapDialog(),
@@ -4496,10 +4505,12 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
         zoom: 32,
       })
     );
-  } else if (waiting) {
+  } else if (deskAttachedAction || wanted) {
+    // createDeskView() -> desk.attach() already initiated a map load, switch, close, or crop.
+  } else if (waiting && !maps.active) {
     run(async () => {
       await showSession(waiting);
-      if (signal.aborted || maps.active) return;
+      if (signal.aborted || maps.active || (wanted && wanted !== waiting)) return;
       enterSession(maps.add(MapDocument.createStarterStation(), true));
       fitCamera();
     });

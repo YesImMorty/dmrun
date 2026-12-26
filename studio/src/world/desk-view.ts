@@ -12,6 +12,7 @@ import { problemsList, searchList } from "./desk-lists";
 import { deskIcon, deskThumb, drawDeskThumb, prefabSprite } from "./desk-look";
 import { objectMenu, objectTitle, topIndex } from "./desk-menu";
 import type { MappingHotbar } from "./hotbar";
+import { isPrefabLocked } from "./layers";
 import type { MapDocument, TileBlock } from "./map-doc";
 import type { LayerCategory, LayerFilterState, LintIssue, MapCamera, PrefabDto, ProjectIndexV2 } from "./project-types";
 import type { GlobalSearchModal } from "./search";
@@ -517,7 +518,10 @@ export function createDeskView(ed: EditorHandle): DeskView {
     const at = ed.inspector.selected;
     if (!at || !ed.state().tileChosen) return false;
     e.preventDefault();
-    if (ed.state().doc.deleteStackItem(at.x, at.y, at.index)) {
+    const { doc, filter, index } = ed.state();
+    const prefab = doc.getStack(at.x, at.y)?.[at.index];
+    if (!prefab || isPrefabLocked(prefab, filter, index?.types[prefab.path])) return true;
+    if (doc.deleteStackItem(at.x, at.y, at.index)) {
       ed.inspector.select(Math.max(0, at.index - 1));
       act.mutated();
     }

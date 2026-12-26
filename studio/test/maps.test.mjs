@@ -197,6 +197,50 @@ test("edits made while a save is on its way stay unsaved", () => {
   assert.equal(calm.dirty, false);
 });
 
+test("markSaved preserves unsaved edits on a Z-level loaded mid-save", () => {
+  const doc = open("maps/a.dmm", undefined, 1, [1, 2]);
+  place(doc, 1, 1, chair, 1);
+  const sent = doc.tilesNow();
+  assert.equal(sent.has(2), false);
+  doc.loadZLevel(file("maps/a.dmm", undefined, 2, [1, 2]), { switchTo: false, targetZ: 2 });
+  place(doc, 2, 2, table, 2);
+  doc.markSaved("b".repeat(64), sent);
+  assert.equal(doc.sha256, "b".repeat(64));
+  assert.equal(doc.dirty, true);
+  assert.equal(doc.totalChangedTiles, 1);
+  assert.deepEqual(doc.buildDiffEdits(false).map(({ x, y, z }) => [x, y, z]), [[2, 2, 2]]);
+  doc.undo();
+  assert.equal(doc.dirty, false);
+  doc.redo();
+  assert.equal(doc.dirty, true);
+});
+
+test("OpenMaps.keep ignores a closed session whose ID was reused", () => {
+  const box = storage();
+  const maps = new OpenMaps(new DraftStore(box));
+  const first = maps.active = maps.add(open("maps/a.dmm"));
+  edit(first, 1, 1, chair);
+  const sent = first.doc.tilesNow();
+  maps.close(first);
+  const reused = maps.active = maps.add(open("maps/b.dmm"));
+  assert.equal(reused.id, first.id);
+  edit(reused, 2, 2, table);
+  maps.keep(reused);
+  assert.equal(maps.drafts.read(reused.id)?.path, "maps/b.dmm");
+
+  // An in-flight save finishing on the closed session must neither drop nor overwrite the new tab's draft
+  first.doc.markSaved("b".repeat(64), sent);
+  first.touched = true;
+  maps.keep(first);
+  assert.equal(maps.drafts.read(reused.id)?.path, "maps/b.dmm");
+  assert.equal(maps.drafts.read(reused.id)?.edits[0].stack[0].path, "/obj/structure/table");
+
+  edit(first, 1, 2, chair);
+  maps.keep(first);
+  assert.equal(maps.drafts.read(reused.id)?.path, "maps/b.dmm");
+  assert.equal(maps.drafts.read(reused.id)?.edits[0].stack[0].path, "/obj/structure/table");
+});
+
 function oldDraft() {
   return {
     format: "dmrun-world-doc-v2", path: "maps/a.dmm", sha256: "a".repeat(64), width: 4, height: 3, z: 1, z_levels: [1],
