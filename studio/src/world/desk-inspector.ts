@@ -3,8 +3,10 @@ import { icon } from "../desk/icons";
 import { type MenuItem, openMenu, toggles } from "../desk/menu";
 import type { AtlasManager } from "./atlas";
 import { deskIcon } from "../desk/buttons";
+import { foldSection } from "../desk/section";
+import { isLongText, longText, plainValue, valueControl, valueLine } from "../desk/values";
 import { deskThumb, drawDeskThumb, prefabSprite } from "./desk-look";
-import { type InspectorCallbacks, parseHexColor, synthesizeFallbackVars, TileInspectorPanel } from "./inspector";
+import { type InspectorCallbacks, synthesizeFallbackVars, TileInspectorPanel } from "./inspector";
 import { isPrefabLocked, isPrefabVisible } from "./layers";
 import { makePrefab, setPrefabVar } from "./map-doc";
 import type { PrefabDto, TypeVarMeta } from "./project-types";
@@ -12,8 +14,6 @@ import { dmText, readText } from "./dm-text";
 
 const PLACEMENT = ["dir", "pixel_x", "pixel_y", "layer", "plane", "density", "anchored", "piping_layer"];
 const APPEARANCE = ["icon", "icon_state", "color", "alpha", "opacity"];
-const DIRS: [number, string][] = [[1, "up"], [2, "arrowDown"], [4, "arrowRight"], [8, "arrowLeft"]];
-const DIAGONALS: [number, string][] = [[5, "NE"], [6, "SE"], [9, "NW"], [10, "SW"]];
 const FOUND_LIMIT = 150;
 
 export interface DeskInspectorCallbacks extends InspectorCallbacks {
@@ -302,134 +302,40 @@ export class DeskInspector extends TileInspectorPanel {
   }
 
   private section(key: string, title: string, note: string, body: () => HTMLElement[], actions: HTMLElement[] = [], open = true): HTMLElement {
-    const fold = el("button", "dk-sec-head", el("b", "dk-cut", title), note ? el("span", "dk-count", note) : null);
-    fold.type = "button";
-    fold.title = title;
-    const section = el("section", "dk-sec", el("header", "", fold, ...actions));
-    const draw = (shown: boolean) => {
-      fold.setAttribute("aria-expanded", String(shown));
-      fold.querySelector("svg")?.remove();
-      fold.prepend(icon(shown ? "down" : "right", 12));
-      while (section.children.length > 1) section.lastChild!.remove();
-      if (shown) section.append(...body());
-    };
-    fold.onclick = () => {
-      const next = fold.getAttribute("aria-expanded") !== "true";
-      this.desk.onSection(key, next);
-      draw(next);
-    };
-    draw(this.desk.sections()[key] ?? open);
-    return section;
+    return foldSection(this.desk, key, title, note, body, actions, open);
   }
 
   private placement(names: string[], subject: Subject): HTMLElement[] {
     const pair = names.includes("pixel_x") && names.includes("pixel_y");
+    const half = (name: string, chip: string, tone: string) => plainValue(name, this.value(name, subject), this.saves(subject, name), chip, tone);
     return names.flatMap((name) => {
       if (!pair || !name.startsWith("pixel_")) return [this.variable(name, subject)];
       if (name === "pixel_y") return [];
-      const both = el("div", "dk-two", this.plain("pixel_x", subject, "X", "x"), this.plain("pixel_y", subject, "Y", "y"));
-      const row = this.line("pixel_x, pixel_y", both, subject.changed.has("pixel_x") || subject.changed.has("pixel_y"));
-      return [row];
+      const both = el("div", "dk-two", half("pixel_x", "X", "x"), half("pixel_y", "Y", "y"));
+      return [valueLine("pixel_x, pixel_y", both, subject.changed.has("pixel_x") || subject.changed.has("pixel_y"))];
     });
   }
 
   private variable(name: string, subject: Subject): HTMLElement {
     const { schema, changed } = subject;
-    const meta = schema.get(name), isChanged = changed.has(name);
-    const reset = isChanged ? deskIcon("reset", t("dk_reset"), () => this.set(subject, name, null), 13) : undefined;
-    const value = this.value(name, subject);
-    const text = readText(value);
-    if (text !== undefined && text.length > 34 && name !== "icon_state") {
-      const area = el("textarea", "");
-      area.value = text;
-      area.rows = Math.min(6, Math.ceil(text.length / 36));
-      area.spellcheck = false;
-      area.dataset.var = name;
-      area.onchange = () => this.set(subject, name, dmText(area.value));
-      const label = el("span", "dk-var-name", name);
-      const row = el("div", "dk-long" + (isChanged ? " ch" : ""), label, reset ?? null, area);
-      if (meta) label.title = `${name}, ${meta.declared_on}`;
-      return row;
-    }
-    const row = this.line(name, this.control(name, value, subject), isChanged, meta?.declared_on);
+    const from = schema.get(name)?.declared_on, isChanged = changed.has(name), save = this.saves(subject, name);
+    const reset = isChanged ? deskIcon("reset", t("dk_reset"), () => save(null), 13) : undefined;
+    const value = this.value(name, subject), text = readText(value);
+    if (isLongText(text) && name !== "icon_state") return longText(name, text, isChanged, save, reset, from);
+    const row = valueLine(name, this.control(name, value, subject), isChanged, from);
     if (reset) row.append(reset);
     return row;
   }
 
-  private line(name: string, control: HTMLElement, changed: boolean, from?: string): HTMLElement {
-    const label = el("span", "dk-var-name dk-cut", name);
-    label.title = from ? `${name}, ${from}` : name;
-    return el("div", "dk-fl" + (changed ? " ch" : ""), label, control);
-  }
-
   private control(name: string, value: string, subject: Subject): HTMLElement {
-    const type = subject.schema.get(name)?.val_type;
-    if (name === "dir" || type === "dir") return this.direction(name, value, subject);
-    if (type === "bool" && /^(?:0|1|true|false)$/i.test(value.trim())) return this.checkbox(name, value, subject);
-    if (name === "color" || type === "color") return this.color(name, value, subject);
     if (name === "icon") return this.iconFile(name, value, subject);
-    if (name === "icon_state") return this.iconState(name, subject);
+    if (name === "icon_state") return this.iconState(name, value, subject);
     if (name === "piping_layer") return this.pipeLayer(name, value, subject);
-    const text = readText(value) !== undefined || (type === "text" && value.trim() === "null");
-    if (text) return this.plain(name, subject, "T", "text");
-    if (/^-?[\d.]+(?:e[+-]?\d+)?$/i.test(value.trim()) || type === "number") return this.plain(name, subject, "f", "num");
-    if (type === "path" || /^\/\w/.test(value)) return this.plain(name, subject, "/", "path");
-    if (type === "list" || /^list\(/.test(value)) return this.plain(name, subject, "[ ]", "list");
-    return this.plain(name, subject, "", "");
+    return valueControl(name, value, subject.schema.get(name)?.val_type, this.saves(subject, name));
   }
 
-  private plain(name: string, subject: Subject, chip: string, tone: string): HTMLElement {
-    const value = this.value(name, subject), text = readText(value);
-    const isText = text !== undefined || tone === "text";
-    const field = input(text ?? (tone === "text" ? "" : value), "text");
-    field.spellcheck = false;
-    field.dataset.var = name;
-    field.title = value;
-    if (tone === "text" && text === undefined) field.placeholder = "null";
-    field.onchange = () => {
-      const raw = field.value.trim();
-      if (isText) this.set(subject, name, raw || text !== undefined ? dmText(field.value) : null);
-      else this.set(subject, name, raw || null);
-    };
-    return el("label", "dk-in dk-val", chip ? el("span", `dk-chip t-${tone}`, chip) : null, field);
-  }
-
-  private direction(name: string, value: string, subject: Subject): HTMLElement {
-    const current = Number(value), tray = el("div", "dk-tray full");
-    for (const [dir, picture] of DIRS) {
-      const button = deskIcon(picture, `${name} ${dir}`, () => this.set(subject, name, String(dir)));
-      button.setAttribute("aria-pressed", String(current === dir));
-      tray.append(button);
-    }
-    const more = deskIcon("more", t("dk_otherDirs"));
-    const diagonal = DIAGONALS.find(([dir]) => dir === current);
-    if (diagonal) more.replaceChildren(diagonal[1]);
-    more.setAttribute("aria-pressed", String(Boolean(diagonal)));
-    toggles(more, () => openMenu(more, DIAGONALS.map(([dir, label]) => ({
-      label: `${label}, ${dir}`, on: dir === current, run: () => this.set(subject, name, String(dir)),
-    })), { end: true, width: 120 }));
-    tray.append(more);
-    return tray;
-  }
-
-  private checkbox(name: string, value: string, subject: Subject): HTMLElement {
-    const box = input("", "checkbox");
-    box.checked = /^(?:1|true)$/i.test(value.trim());
-    box.className = "dk-check";
-    box.dataset.var = name;
-    box.setAttribute("aria-label", name);
-    box.onchange = () => this.set(subject, name, box.checked ? "1" : "0");
-    return box;
-  }
-
-  private color(name: string, value: string, subject: Subject): HTMLElement {
-    const swatch = input(parseHexColor(value), "color");
-    swatch.className = "dk-swatch";
-    swatch.setAttribute("aria-label", name);
-    swatch.onchange = () => this.set(subject, name, `"${swatch.value}"`);
-    const field = this.plain(name, subject, "", "text");
-    field.prepend(swatch);
-    return field;
+  private saves(subject: Subject, name: string) {
+    return (value: string | null) => this.set(subject, name, value);
   }
 
   private pipeLayer(name: string, value: string, subject: Subject): HTMLElement {
@@ -459,9 +365,9 @@ export class DeskInspector extends TileInspectorPanel {
     return el("span", "dk-in dk-val", el("span", "dk-chip t-path", icon("image", 12)), field, open);
   }
 
-  private iconState(name: string, subject: Subject): HTMLElement {
+  private iconState(name: string, value: string, subject: Subject): HTMLElement {
     const file = /^'(.*)'$/.exec(this.value("icon", subject).trim())?.[1] ?? this.desk.getIndex()?.types[subject.prefab.path]?.icon;
-    const field = this.plain(name, subject, "", "text");
+    const field = plainValue(name, value, this.saves(subject, name), "", "text");
     field.prepend(this.thumb(subject.prefab, subject.index));
     const states = file ? this.atlas.getSheetStates(file) : undefined;
     const choose = deskIcon("down", t("dk_chooseState"), undefined, 12);
