@@ -978,16 +978,23 @@ fn raw_rgba(path: &Path) -> anyhow::Result<Vec<u8>> {
 /// sounds, fonts). The game directory also holds its config (database
 /// passwords, admin lists) and player saves, which must not be served.
 pub(crate) fn is_media(path: &Path) -> bool {
-    const MEDIA: &[&str] = &[
-        "dmi", "png", "jpg", "jpeg", "gif", "bmp",
+    const MEDIA: &[&str] = &["dmi", "png", "jpg", "jpeg", "gif", "bmp", "ttf", "otf", "woff", "woff2"];
+    has_extension(path, MEDIA) || is_audio(path)
+}
+
+pub(crate) fn is_audio(path: &Path) -> bool {
+    const AUDIO: &[&str] = &[
         "ogg", "wav", "mp3", "flac", "mid", "midi",
         // BYOND tracker music: ProTracker, FastTracker II, Scream Tracker 3,
         // Impulse Tracker, and OXM (XM with Ogg Vorbis samples).
         "mod", "xm", "s3m", "it", "oxm",
-        "ttf", "otf", "woff", "woff2",
     ];
+    has_extension(path, AUDIO)
+}
+
+fn has_extension(path: &Path, allowed: &[&str]) -> bool {
     path.extension().and_then(|ext| ext.to_str())
-        .is_some_and(|ext| MEDIA.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed)))
+        .is_some_and(|ext| allowed.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed)))
 }
 
 fn game_resource(root: &Path, rel: &str) -> Option<PathBuf> {
