@@ -282,6 +282,13 @@ pub fn encode_display(msg: &Value) -> Option<(u16, Vec<u8>)> {
             body.extend(id()?.to_le_bytes());
             WINGET
         }
+        "measure" => {
+            put(&mut body, text("text"));
+            put(&mut body, text("style"));
+            body.extend((msg["width"].as_f64().unwrap_or(0.0) as u16).to_le_bytes());
+            body.extend(id()?.to_le_bytes());
+            MEASURE_TEXT
+        }
         "prompt" if text("kind") == "alert" => {
             let buttons = msg["choices"].as_array()?;
             if !(1..=3).contains(&buttons.len()) {
@@ -341,6 +348,14 @@ pub fn decode_reply(kind: u16, mut bytes: &[u8]) -> Option<Value> {
             return bytes
                 .is_empty()
                 .then(|| json!({"t":"winget_reply", "id":id, "values":{"native_result":value}}));
+        }
+        MEASURE_TEXT => {
+            let size = word(&mut bytes)?;
+            let id = word(&mut bytes)?;
+            let size = format!("{}x{}", size & 0xffff, size >> 16);
+            return bytes
+                .is_empty()
+                .then(|| json!({"t":"winget_reply", "id":id, "values":{"size":size}}));
         }
         _ => return None,
     };
@@ -498,6 +513,16 @@ mod tests {
             decode_reply(WINGET, b"WireTest\0\x07\0\0\0").unwrap()["values"]["native_result"],
             "WireTest"
         );
+    }
+
+    #[test]
+    fn measure_text_matches_stock_516_1689_capture() {
+        let msg = json!({"t":"measure", "id":2, "text":"three", "style":"font: 7px Arial", "width":33.7});
+        assert_eq!(encode_display(&msg), Some((MEASURE_TEXT, b"three\0font: 7px Arial\0\x21\0\x02\0\0\0".to_vec())));
+        let reply = b"\x61\0\x21\0\x02\0\0\0";
+        assert_eq!(decode_reply(MEASURE_TEXT, reply), Some(json!({"t":"winget_reply", "id":2, "values":{"size":"97x33"}})));
+        assert_eq!(decode_reply(MEASURE_TEXT, &reply[..7]), None);
+        assert_eq!(decode_reply(MEASURE_TEXT, b"\x61\0\x21\0\x02\0\0\0\0"), None);
     }
 
     #[test]

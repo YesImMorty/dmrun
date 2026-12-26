@@ -206,13 +206,13 @@ impl Vm {
     }
 
     pub fn client_query(&mut self, client: ObjId, msg: Json) -> Map<String, Json> {
-        self.await_client_reply(client, msg, Some(51)).unwrap_or_default()
+        self.await_client_reply(client, msg, Some(51.0)).unwrap_or_default()
     }
 
     /// Wait for this connection's reply or cancel on departure. Queries with
-    /// a poll limit retain their fallback when the transport cannot answer.
+    /// a patience in deciseconds retain their fallback when the transport cannot answer.
     /// An empty reply is distinct from a cancelled request.
-    fn await_client_reply(&mut self, client: ObjId, mut msg: Json, mut polls_left: Option<u32>) -> Option<Map<String, Json>> {
+    fn await_client_reply(&mut self, client: ObjId, mut msg: Json, patience: Option<f32>) -> Option<Map<String, Json>> {
         if !self.in_task() {
             return None;
         }
@@ -222,11 +222,9 @@ impl Vm {
         msg["id"] = serde_json::json!(id);
         connection.out.send(msg.to_string()).ok()?;
         self.wingets.insert(id, (client, None));
-        // winget() checks on the next scheduler pass, even if less than a
-        // decisecond has elapsed, so a departing client releases its caller.
-        let poll_delay = if polls_left.is_some() { 1.0 } else { 0.0 };
+        let asked = self.time;
         let answer = loop {
-            if !self.clients.contains_key(&client) || polls_left == Some(0) {
+            if !self.clients.contains_key(&client) {
                 break None;
             }
             match self.wingets.get_mut(&id) {
@@ -234,10 +232,11 @@ impl Vm {
                 Some((_, None)) => {}
                 None => break None,
             }
-            if !self.sleep_task(poll_delay) {
+            // Checks on every scheduler pass, even if less than a decisecond has
+            // elapsed: the answer is used at once and a departing client releases its caller.
+            if patience.is_some_and(|limit| self.time - asked >= limit) || !self.sleep_task(0.0) {
                 break None;
             }
-            polls_left = polls_left.map(|left| left - 1);
         };
         self.wingets.remove(&id);
         answer
@@ -738,6 +737,48 @@ mod tests {
         vm.tick();
         assert!(matches!(&*result.borrow(), Some(Value::Text(text)) if text.as_str() == "delayed command"));
         assert!(vm.wingets.is_empty());
+    }
+
+    fn start_measure(vm: &mut Vm, client: ObjId, text: &'static str) -> Rc<RefCell<Option<Value>>> {
+        let result = Rc::new(RefCell::new(None));
+        let task_result = result.clone();
+        vm.run_task(move |vm| {
+            let args = vec![(None, Value::str(text)), (None, Value::Null), (None, Value::Num(112.0))];
+            *task_result.borrow_mut() = Some(vm.call_proc(Value::Ref(client), "MeasureText", args, Value::Null)?);
+            Ok(Value::Null)
+        });
+        result
+    }
+
+    #[test]
+    fn measure_text_resumes_on_the_tick_after_the_reply() {
+        let (_dir, mut vm) = test_world();
+        let world = vm.world;
+        vm.set_var(&Value::Ref(world), "tick_lag", Value::Num(0.5)).unwrap();
+        let (client, rx) = connect(&mut vm);
+        let result = start_measure(&mut vm, client, "Hello");
+        let request = rx.try_iter().filter_map(|msg| serde_json::from_str::<Json>(&msg).ok())
+            .find(|msg| msg["t"] == "measure").unwrap();
+        vm.tick();
+        assert!(result.borrow().is_none());
+        vm.handle_input(client, &json!({"t": "winget_reply", "id": request["id"], "values": {"size": "97x33"}}).to_string());
+        vm.tick();
+        assert!(matches!(&*result.borrow(), Some(Value::Text(size)) if size.as_str() == "97x33"));
+    }
+
+    #[test]
+    fn measure_text_gives_up_on_a_silent_client_and_skips_empty_text() {
+        let (_dir, mut vm) = test_world();
+        let (client, rx) = connect(&mut vm);
+        let silent = start_measure(&mut vm, client, "Hello");
+        let start = vm.time;
+        while silent.borrow().is_none() && vm.time - start < 100.0 { vm.tick(); }
+        assert!(matches!(&*silent.borrow(), Some(Value::Text(size)) if size.as_str() == "0x0"));
+        assert!((50.0..53.0).contains(&(vm.time - start)));
+        let _ = rx.try_iter().count();
+        let empty = start_measure(&mut vm, client, "");
+        assert!(matches!(*empty.borrow(), Some(Value::Null)));
+        assert!(rx.try_iter().all(|msg| !msg.contains("measure")));
     }
 
     #[test]

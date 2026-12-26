@@ -315,6 +315,7 @@ impl Vm {
             "MeasureText" if kind == Some(Kind::Client) => {
                 let client = src.as_ref().unwrap();
                 let text = self.flat(&arg(&args, 0)).to_string();
+                if text.is_empty() { return Ok(Value::Null); }
                 let style = self.flat(&arg(&args, 1)).to_string();
                 let width = num(&args, 2, 0.0);
                 let values = self.client_query(client, serde_json::json!({ "t": "measure", "text": text, "style": style, "width": width }));
