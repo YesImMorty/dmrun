@@ -92,6 +92,7 @@ import { tr } from "./copy";
 import { DraftStore, tabStorage } from "./drafts";
 import { clampShift, moveArea, moveObject, nudgeObject, type ObjectPlace, type Shift } from "./move";
 import { type MapSession, OpenMaps, type SelectionRect, sessionName } from "./sessions";
+import { takeLeftOpen } from "./desk-live";
 import { createDeskView, type DeskView, type EditorHandle } from "./desk-view";
 import { DeskInspector } from "./desk-inspector";
 import { drawDeskThumb } from "./desk-look";
@@ -664,7 +665,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
         scheduleRender(true);
       },
       onRequestVvFocus: () => {
-        if (deskView) deskView.showInspector("live");
+        deskView?.showInspector("live");
         if (rightCollapsed) {
           rightCollapsed = false;
           frame.classList.remove("wb2-right-collapsed");
@@ -691,7 +692,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     },
     signal,
   );
-  const liveMode = new LiveMappingController(live, signal);
+  const liveMode = desk ? undefined : new LiveMappingController(live, signal);
 
   // --- Layout Elements ---
   const frame = el("section", "wb wb2");
@@ -762,7 +763,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   const liveBtn = el("button", "wb2-cmd wb2-live-btn", svgIcon("play", 14), el("span", "", tr("liveMode")));
   liveBtn.type = "button";
   liveBtn.dataset.action = "live";
-  liveBtn.onclick = () => launchLiveMode();
+  if (!desk) liveBtn.onclick = () => launchLiveMode();
 
   const focusBtn = el("button", "wb2-icon-btn", svgIcon("expand", 16));
   focusBtn.type = "button";
@@ -1166,14 +1167,14 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   vvTabDot.hidden = true;
   const tabLiveVvBtn = el("button", "wb2-tab", tr("tabLiveVv"), vvTabDot);
   tabInspBtn.type = tabLiveVvBtn.type = "button";
-  liveMode.vvPanelEl.hidden = true;
+  if (liveMode) liveMode.vvPanelEl.hidden = true;
 
   function switchRightTab(next: RightTab): void {
     rightTab = next;
     tabInspBtn.classList.toggle("is-active", next === "inspector");
     tabLiveVvBtn.classList.toggle("is-active", next === "live_vv");
     inspectorPanel.root.hidden = next !== "inspector";
-    liveMode.vvPanelEl.hidden = next !== "live_vv";
+    if (liveMode) liveMode.vvPanelEl.hidden = next !== "live_vv";
     if (next === "live_vv" && selectedTile && live.ready) {
       void live.inspectTile(selectedTile.x, selectedTile.y, doc.z);
     }
@@ -1186,7 +1187,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     "wb2-right",
     el("div", "wb2-side-tabs", tabInspBtn, tabLiveVvBtn),
     inspectorPanel.root,
-    liveMode.vvPanelEl,
+    liveMode?.vvPanelEl ?? null,
   );
 
   const workspaceEl = el(
@@ -1195,8 +1196,8 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     leftSidebar,
     leftResizer,
     viewportEl,
-    liveMode.splitResizerEl,
-    liveMode.splitPaneEl,
+    liveMode?.splitResizerEl ?? null,
+    liveMode?.splitPaneEl ?? null,
     rightResizer,
     rightSidebar,
   );
@@ -1267,6 +1268,8 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     tree: treePanel,
     inspector: deskInspector,
     search: searchModal,
+    live,
+    isOpen: (item) => maps.list.some((session) => session.doc === item),
     state: () => ({
       doc, filter, camera, tool, clipboard, selection, lintDone, index: projectIndex, brush: activeBrush, stamp: activeStamp, tile: selectedTile,
       tileChosen: selectedTileExplicit, hover: hoverTile, readonly: workspaceReadonly, lint: lintIssues, lintBusy: lintLoading,
@@ -1276,10 +1279,11 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     maps: () => maps.list.map((item) => ({
       id: item.id, name: sessionName(item) || tr("untitled"), path: item.doc?.path ?? item.note.path ?? "", dirty: maps.dirty(item),
       active: item === (maps.active ?? wanted), fixed: maps.list.length === 1 && maps.replaceable(item),
+      live: deskView?.live.toneOf(item.doc ?? { path: item.note.path }),
     })),
     parts: {
-      frame, connectBar, zSelect, workspace: workspaceEl, viewport: viewportEl, liveBar: liveMode.barEl, banner: noDmeBanner, prefabs: prefabsPane,
-      live: liveMode.vvPanelEl, splitSash: liveMode.splitResizerEl, split: liveMode.splitPaneEl, undo: undoBtn, redo: redoBtn, save: saveBtn,
+      frame, connectBar, zSelect, workspace: workspaceEl, viewport: viewportEl, banner: noDmeBanner, prefabs: prefabsPane,
+      undo: undoBtn, redo: redoBtn, save: saveBtn,
       goLive: liveBtn, rotate: rotateBtn, mirrorH: mirrorHBtn, mirrorV: mirrorVBtn, pasteMode: pasteModeBtn, smart: smartBtn, grid: gridBtn,
       areaTint: areaTintBtn, layers: layersBtn, multiZ: multiZBtn, minimap: minimapCanvas, tools: toolButtons,
     },
@@ -1378,10 +1382,11 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
         void loadPrefabs();
       },
       redraw: () => scheduleRender(true),
+      goLive: () => launchLiveMode(),
     },
   };
 
-  if (!deskHandle) frame.append(topbar, toolbar, connectBar, liveMode.barEl, noDmeBanner, workspaceEl, statusbar);
+  if (liveMode) frame.append(topbar, toolbar, connectBar, liveMode.barEl, noDmeBanner, workspaceEl, statusbar);
   root.replaceChildren(frame);
 
   // --- Layer Filter Popover Renderer ---
@@ -3042,7 +3047,8 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       hook.open({ doc, camera });
       return;
     }
-    liveMode.toggleBar();
+    if (liveMode) liveMode.toggleBar();
+    else deskView?.live.openMenu();
   }
 
   // --- Camera & Tools Helpers ---
@@ -3206,7 +3212,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     ensureLowerZForPreview();
     updateUI();
     inspectorPanel.refresh();
-    liveMode.documentChanged();
+    (liveMode ?? deskView?.live)?.documentChanged();
     queueAutosave();
     scheduleRender(true);
   }
@@ -4209,7 +4215,9 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       selection: activeSel,
       hover,
       ghost,
+      marks: deskView?.live.marks(),
     });
+    deskView?.live.cameraMoved();
 
     if (viewport && !minimapCollapsed && !minimapCanvas.parentElement?.hidden) {
       renderer.renderMinimap(minimapCanvas, doc, camera, viewport.cssW, viewport.cssH, !!desk);
@@ -4346,9 +4354,11 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       : `${tr("saveMap")} (Ctrl+S)`;
     workspaceBtn.hidden = Boolean(api.demo) || workspaceReadonly;
     saveBtn.classList.toggle("is-dirty", dirty);
-    liveBtn.setAttribute("aria-pressed", String(liveMode.isOpen || live.active));
-    liveBtn.classList.toggle("is-live-ready", live.ready);
-    liveBtn.classList.toggle("is-live-booting", live.phase === "booting");
+    if (liveMode) {
+      liveBtn.setAttribute("aria-pressed", String(liveMode.isOpen || live.active));
+      liveBtn.classList.toggle("is-live-ready", live.ready);
+      liveBtn.classList.toggle("is-live-booting", live.phase === "booting");
+    }
     vvTabDot.hidden = !live.ready;
     updateModifierBadge();
     updateStatusBar();
@@ -4381,7 +4391,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     openBtn.title = `${tr("openMap")} (Ctrl+O)`;
     setBtnLabel(newBtn, tr("new"));
     setBtnLabel(exportBtn, tr("exportDmm"));
-    setBtnLabel(liveBtn, tr("liveMode"));
+    if (!desk) setBtnLabel(liveBtn, tr("liveMode"));
     focusBtn.title = tr("expand");
     toggleLeftBtn.title = tr("toggleLeft");
     toggleRightBtn.title = tr("toggleRight");
@@ -4415,7 +4425,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     }
     renderConnectBar();
     if (leftTab === "lint") renderLintPane();
-    liveMode.refreshLocale();
+    liveMode?.refreshLocale();
     updateUI();
     deskView?.relabel();
   };
@@ -4443,6 +4453,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   inspectorPanel.setTile(selectedTile);
   live.selectTile(selectedTile);
   updateUI();
+  if (liveMode && takeLeftOpen()) liveMode.toggleBar();
 
   // Check crash-safe autosave recovery on fresh boot
   const draftId = desk || crop || doc.dirty ? undefined : maps.drafts.ids().find((id) => !maps.list.some((item) => item.id === id && item.doc));

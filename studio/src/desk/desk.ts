@@ -14,6 +14,7 @@ import { icon } from "./icons";
 import { KEY_PRESETS, type KeyName, keyLabel, parseKeys } from "./keys";
 import { clampSize, defaultLayout, fitLayout, type Layout, LIMITS, type ListId, parseLayout } from "./layout";
 import { closeMenus, type MenuItem, openMenu, openPanel, toggles } from "./menu";
+import { liveMessages } from "./live-messages";
 import { deskMessages } from "./messages";
 import { sash } from "./sash";
 import { serverPage, type ServerDesk } from "./server";
@@ -27,6 +28,7 @@ declare const __DESK_CSS_VER__: string | undefined;
 addMessages(toolsMessages);
 addMessages(deskMessages);
 addMessages(serverMessages);
+addMessages(liveMessages);
 
 const KIND: Record<TabKind, { icon: string; label: string }> = {
   map: { icon: "map", label: "dk_map" },
@@ -92,6 +94,7 @@ function open(app: DeskApp): DeskShell {
     get keys() { return keys; },
     saveLayout,
     resetLayout,
+    fit: applyLayout,
     attach(next, mapSignal) {
       side = next;
       mapSignal.addEventListener("abort", () => {
@@ -116,6 +119,7 @@ function open(app: DeskApp): DeskShell {
     saveLayout,
     edits: serverEdits,
     changed: drawTabs,
+    editLive,
     sampled(items, note) {
       reachable = !!items;
       sampled.textContent = note;
@@ -139,6 +143,7 @@ function open(app: DeskApp): DeskShell {
         shownLanguage = document.documentElement.lang;
         if (side && !shell.onMap) window.dispatchEvent(new CustomEvent("dmrun-studio-lang-changed"));
       }
+      applyLayout();
       draw();
     },
     page() {
@@ -312,6 +317,13 @@ function open(app: DeskApp): DeskShell {
     bridge.showMap();
   }
 
+  // An editor that is not open yet reads the server when it starts
+  function editLive(id: string) {
+    document.documentElement.dataset.pendingLiveInstance = id;
+    bridge.showMap();
+    window.dispatchEvent(new CustomEvent("dmrun-studio-attach-instance", { detail: { instanceId: id } }));
+  }
+
   function dropMap() {
     mapLife?.abort();
     mapLife = undefined;
@@ -338,7 +350,7 @@ function open(app: DeskApp): DeskShell {
   }
 
   function fit() {
-    return fitLayout(layout, innerWidth, innerHeight);
+    return fitLayout(layout, innerWidth, innerHeight, shell.onMap ? side?.beside() : 0);
   }
 
   function applyLayout() {
@@ -404,6 +416,11 @@ function open(app: DeskApp): DeskShell {
           mark.title = t("dk_unsaved");
           item.append(mark);
         }
+      }
+      if (map?.live) {
+        const mark = el("span", "dk-tab-live " + map.live, icon("pulse", 14));
+        mark.title = t("lv_tab_ready");
+        item.append(mark);
       }
       if (map?.dirty) {
         const dot = el("span", "dk-dot");

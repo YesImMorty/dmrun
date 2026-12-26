@@ -1,0 +1,83 @@
+:root[data-style="flat"] {
+  .dk-live-top { gap: 6px; }
+  .dk-live-top .dk-tray { background: var(--panel); }
+  .dk-live-top .dk-tray > button { width: 28px; padding: 0; }
+  .dk-live-top .dk-tray > button:disabled { background: transparent; color: var(--off); }
+  .dk-live-go { min-width: 0; max-width: 260px; padding: 0 8px; gap: 6px; background: transparent; color: var(--fg); font-variant-numeric: tabular-nums; }
+  .dk-live-go .dk-lamp { margin: 0; }
+  .dk-live-go .dk-i { color: var(--faint); }
+  .dk-tray[hidden] { display: none; }
+  .confirm-modal-msg { white-space: pre-line; }
+
+  .dk-tab-live { flex: none; color: var(--faint); }
+  .dk-tab-live.ok { color: var(--ok); } .dk-tab-live.warn { color: var(--warn); }
+
+  .dk-stage { display: flex; flex: 1; min-width: 0; min-height: 0; }
+  .dk-stage.is-stacked { flex-direction: column; }
+  .dk-stage:not(.has-game) > .dk-sash, .dk-stage.is-stacked > .dk-sash-column, .dk-stage:not(.is-stacked) > .dk-sash-row { display: none; }
+  .dk-stage:has(> .dk-sash:active) .dk-game-frame { pointer-events: none; }
+  .dk-game { display: flex; flex-direction: column; flex: 0 0 50%; min-width: 0; min-height: 0; background: var(--void); container: game / inline-size; }
+  .dk-game[hidden] { display: none; }
+  .dk-game-bar { display: flex; align-items: center; gap: 4px; flex: none; height: 40px; min-width: 0; padding: 0 6px 0 10px; background: var(--panel); }
+  .dk-game-bar > b { margin: 0 4px; color: var(--fg); }
+  .dk-game-bar > .dk-i { color: var(--label); }
+  .dk-game-bar a.dk-ib.is-off { color: var(--off); pointer-events: none; }
+  .dk-push, .dk-btn.primary { font-variant-numeric: tabular-nums; }
+  :is(.dk-game, .dk-live) .dk-btn.primary:enabled { background: var(--accent); color: #fff; }
+  :is(.dk-game, .dk-live) .dk-btn.primary:hover:enabled { background: var(--accent-h); }
+  @container game (max-width: 430px) { .dk-game-bar > :is(b, .dk-i) { display: none; } .dk-game-bar { padding-left: 6px; } }
+  @container game (max-width: 330px) { .dk-game-bar .dk-btn { padding: 0 7px; } .dk-game-bar > .dk-btn > .dk-i:first-child { display: none; } }
+  .dk-game-note { flex: none; padding: 7px 12px; background: var(--gap); color: var(--warn); }
+  .dk-game-note[hidden] { display: none; }
+  .dk-game-frame { flex: 1; width: 100%; min-height: 0; border: 0; background: var(--void); }
+  .dk-game:not(.is-playing) > .dk-game-frame, .dk-game:not(.is-playing) > .dk-game-remote, .dk-game-frame[hidden] { display: none; }
+  .dk-game-state { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; flex: 1; min-height: 0; padding: 14px; background: var(--gap); color: var(--label); }
+  .dk-game-state[hidden] { display: none; }
+  .dk-game-state > .dk-row { align-self: stretch; }
+  .dk-game-state p { max-width: 62ch; margin: 0; line-height: 1.5; }
+  .dk-game-state :is(b, strong) { color: var(--fg); font-variant-numeric: tabular-nums; }
+  .dk-game-error { overflow-wrap: anywhere; max-height: 30%; overflow: auto; color: var(--bad); user-select: text; -webkit-user-select: text; }
+  .dk-game-log {
+    flex: 1; align-self: stretch; min-height: 60px; margin: 0; padding: 8px 10px; overflow: auto; border: 0; border-radius: 4px; background: var(--inset);
+    color: var(--label); font: 450 12px/17px var(--mn); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text;
+  }
+
+  .dk-live [hidden] { display: none; }
+  .dk-live-empty { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; flex: 1; padding: 12px; }
+  .dk-live-empty p { margin: 0; line-height: 1.5; color: var(--label); }
+  .dk-live-note { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 6px 8px 10px; border-bottom: 1px solid var(--gap); color: var(--warn); line-height: 1.4; }
+  .dk-live-note > span { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+  .dk-live-note > .dk-btn { max-width: 100%; }
+  .dk-live-note > .dk-btn > span { overflow: hidden; text-overflow: ellipsis; }
+  .dk-live-hint { margin: 0; padding: 4px 0; color: var(--faint); overflow-wrap: anywhere; }
+  .dk-live .is-waiting .dk-list { opacity: .55; }
+  .dk-live .dk-li > .dk-note { flex: none; padding: 0 4px; }
+  .dk-live .dk-insp-scroll > :first-child:empty + div > .dk-sec { border-top: 0; }
+  .dk-live-object { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 0 6px 8px 10px; }
+  .dk-live-add { display: grid; grid-template-columns: 1fr 1fr 26px; gap: 5px; margin-top: 6px; }
+  .dk-pick-player { width: 100%; justify-content: flex-start; color: var(--fg); }
+  .dk-pick-player:hover:enabled { background: var(--gap); }
+  .dk-pick-player:disabled { background: var(--inset); color: var(--off); }
+  .dk-pick-player > .dk-cut { flex: 1; text-align: left; }
+  .dk-live-acts { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin-top: 5px; }
+  .dk-live-acts > .dk-btn { min-width: 0; }
+  .dk-live-acts > .dk-btn > span { overflow: hidden; text-overflow: ellipsis; }
+  .dk-live-new { margin-bottom: 5px; }
+  .dk-live-new > .dk-in { flex: 1; }
+  .dk-live .dk-li > span.dk-li-name { display: flex; align-items: center; }
+  .dk-live .dk-li > span.dk-li-name > .dk-i { color: var(--faint); }
+  &:has(.dk-live:not([hidden]) > .dk-live-foot:not([hidden])) .toasts { right: calc(var(--dk-right) + 14px); }
+  .dk-live-foot { display: flex; flex-direction: column; gap: 6px; flex: none; padding: 6px 8px 6px 10px; border-top: 1px solid var(--gap); }
+  .dk-live-foot > .dk-row { gap: 8px; }
+  .dk-live-foot b { flex: 0 1 auto; color: var(--fg); }
+  .dk-live-foot .dk-note { flex: 0 1000 auto; }
+  .dk-live-address { width: 270px; }
+  .dk-panel form.dk-live-address { flex-direction: column; align-items: stretch; gap: 10px; }
+
+  .wb-pull-dialog :is(.wb-pull-banner, .wb-pull-preview-wrap) { background: var(--inset); }
+  .wb-pull-dialog .mono { font-family: var(--sans); font-size: 12.5px; }
+  .wb-pull-dialog .wb-pull-preview-caption { word-break: normal; overflow-wrap: anywhere; }
+  .wb-pull-dialog .wb-pull-section { background: none; padding: 0; }
+  .wb-pull-dialog .wb-pull-controls:not(:has(> :not([hidden]))) { display: none; }
+  .wb-pull-dialog .wb-pull-body:has(> .wb-pull-controls:not(:has(> :not([hidden])))) { grid-template-columns: auto; justify-content: start; }
+}

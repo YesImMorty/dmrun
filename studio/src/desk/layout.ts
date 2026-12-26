@@ -13,6 +13,9 @@ export interface Layout {
   list: ListId | null;
   leftTab: LeftTab;
   rightTab: RightTab;
+  gameView: boolean;
+  /** Part of the space of the map */
+  gameShare: number;
   sections: Record<string, boolean>;
 }
 
@@ -22,6 +25,10 @@ export const LIMITS = {
   bottom: [120, 560],
   overview: [90, 360],
 } as const;
+export const GAME_WIDTH = 300;
+const STACK_BELOW = 620;
+// The smallest map and game view in pixels
+const MIN_SPLIT = { columns: [300, 290], rows: [170, 130] } as const;
 const MIN_MAP = { width: 420, height: 200 };
 
 export const defaultLayout = (): Layout => ({
@@ -35,6 +42,8 @@ export const defaultLayout = (): Layout => ({
   list: null,
   leftTab: "types",
   rightTab: "inspector",
+  gameView: true,
+  gameShare: .5,
   sections: {},
 });
 
@@ -48,9 +57,10 @@ export function parseLayout(raw: string | null | undefined): Layout {
   }
   if (!saved || typeof saved !== "object") return layout;
   for (const side of Object.keys(LIMITS) as (keyof typeof LIMITS)[]) layout[side] = clampSize(side, saved[side]);
-  for (const flag of ["leftOpen", "rightOpen", "overviewOpen"] as const) {
+  for (const flag of ["leftOpen", "rightOpen", "overviewOpen", "gameView"] as const) {
     if (typeof saved[flag] === "boolean") layout[flag] = saved[flag] as boolean;
   }
+  layout.gameShare = clampShare(saved.gameShare);
   layout.list = oneOf<ListId>(["problems", "search", "console"], saved.list) ?? null;
   layout.leftTab = oneOf(["types", "prefabs", "files"], saved.leftTab) ?? layout.leftTab;
   layout.rightTab = oneOf(["inspector", "live"], saved.rightTab) ?? layout.rightTab;
@@ -61,10 +71,10 @@ export function parseLayout(raw: string | null | undefined): Layout {
 }
 
 // Saved sizes stay as they are, only what is drawn shrinks in a small window
-export function fitLayout(layout: Layout, width: number, height: number) {
+export function fitLayout(layout: Layout, width: number, height: number, beside = 0) {
   const left = layout.leftOpen ? layout.left : 0;
   const right = layout.rightOpen ? layout.right : 0;
-  const over = Math.max(0, left + right + MIN_MAP.width - width);
+  const over = Math.max(0, left + right + MIN_MAP.width + beside - width);
   const spareLeft = left && left - LIMITS.left[0], spareRight = right && right - LIMITS.right[0];
   const spare = Math.max(1, spareLeft + spareRight);
   const take = Math.min(over, spareLeft + spareRight);
@@ -79,6 +89,17 @@ export function fitLayout(layout: Layout, width: number, height: number) {
 export function clampSize(side: keyof typeof LIMITS, value: unknown): number {
   const [min, max] = LIMITS[side];
   return typeof value === "number" && Number.isFinite(value) ? Math.round(Math.max(min, Math.min(max, value))) : defaultLayout()[side];
+}
+
+export function clampShare(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? Math.max(.2, Math.min(.8, value)) : defaultLayout().gameShare;
+}
+
+/** The game view goes under the map where both would be too narrow. Neither gets so small that its bar does not fit */
+export function splitGame(width: number, height: number, share: number): { stacked: boolean; size: number } {
+  const stacked = width < STACK_BELOW;
+  const total = stacked ? height : width, [map, game] = stacked ? MIN_SPLIT.rows : MIN_SPLIT.columns;
+  return { stacked, size: Math.round(Math.max(Math.min(game, total / 2), Math.min(total * share, total - map))) };
 }
 
 function oneOf<T extends string>(values: readonly T[], value: unknown): T | undefined {

@@ -1,6 +1,6 @@
 :root[data-style="flat"] {
   .wb.wb2.dk-frame {
-    --wb-live-w: 440px; flex: 1; height: auto; min-height: 0; border: 0; border-radius: 0; box-shadow: none; background: var(--gap);
+    flex: 1; height: auto; min-height: 0; border: 0; border-radius: 0; box-shadow: none; background: var(--gap);
     font-size: 12.5px; color: var(--label);
   }
   .dk-frame .wb2-workspace { flex: 1; min-height: 0; flex-direction: row; }
@@ -54,6 +54,13 @@
   .dk-sep { flex: none; width: 1px; height: 18px; margin: 0 4px; background: var(--sel); }
   .dk-options { display: flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 0; overflow: hidden; }
   .dk-center { container: center / inline-size; }
+  @container center (max-width: 460px) {
+    .dk-brush { width: 50px; }
+    .dk-brush .dk-cut { display: none; }
+    .dk-mapbar { gap: 2px; padding: 0 3px; }
+    .dk-mapbar > .dk-row { gap: 0; }
+    .dk-mapbar .dk-sep { margin: 0 1px; }
+  }
   @container center (max-width: 900px) {
     .dk-mapbar:has(> .dk-options:not([hidden])) { flex-wrap: wrap; height: auto; min-height: 40px; padding-block: 3px; }
     .dk-options { order: 9; flex: 1 0 100%; padding-block: 4px; }
@@ -205,27 +212,6 @@
   .wb-srch-hit-path { flex: 0 1 auto; }
   .wb-srch-hit-vars { flex: 1; color: var(--faint); }
 
-  .wb-live-bar { background: var(--panel); border-color: var(--gap); font-size: 12.5px; }
-  .wb-live-bar[data-phase] { background: var(--panel); border-color: var(--gap); }
-  .wb-live-btn, .wb-live-btn.primary, .wb-live-btn[class*="wb-live-"] { min-height: 26px; padding: 0 10px; border: 0; border-radius: 4px; background: var(--btn); color: var(--fg); font-size: 12.5px; font-weight: 500; }
-  .wb-live-btn.primary, .wb-live-btn[aria-pressed="true"] { background: var(--accent); color: #fff; }
-  .wb-live-btn[class*="wb-live-"]:hover:not(:disabled) { background: var(--btn-h); }
-  .wb-live-btn.danger { background: var(--btn); color: var(--bad); }
-  .wb-live-ctrl-grp { padding: 0; border: 0; background: none; }
-  .wb-live-pill, .wb-live-pill[class] { padding: 0 4px; border: 0; background: none; font-size: 12.5px; font-weight: 600; }
-  .wb-live-pill.is-running::before { animation: none; }
-  .wb-live-lbl { font-size: 12.5px; }
-  .wb-live-dme-hint { border: 0; background: var(--inset); color: var(--label); font-size: 12px; }
-  .wb-live-logs { border: 0; border-radius: 4px; background: var(--inset); font-size: 12px; }
-  :is(.wb-live-url-inp, .wb-live-tok-inp, .wb-live-ck-inp, .wb-live-snap-sel) { min-height: 26px; font-size: 12.5px !important; background: var(--inset) !important; }
-  .wb-live-tok-inp { width: 170px !important; }
-  .wb-live-ck-inp { width: 130px !important; }
-  .wb-live-bar input::placeholder { font-family: var(--sans); }
-  .wb-live-split { border: 0; }
-  .wb-live-split-head { background: var(--panel); border-color: var(--gap); }
-  .wb-live-split-title { font-size: 12.5px; font-weight: 600; }
-  .wb-live-split-url { font-size: 12px; }
-  .wb-live-split-notice { background: var(--panel); border-color: var(--gap); }
   .wb-nodme-banner { background: var(--gap); border-color: var(--line); color: var(--fg); font-size: 12.5px; }
   .wb-nodme-pill { padding: 0; border: 0; background: none; font-size: 12.5px; }
 

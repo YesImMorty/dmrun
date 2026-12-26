@@ -58,14 +58,4 @@
   input[type=color].dk-swatch { flex: none; width: 22px; height: 20px; min-height: 0; padding: 0; border: 0; border-radius: 3px; background: none; overflow: hidden; cursor: pointer; }
   .dk-swatch::-webkit-color-swatch-wrapper { padding: 0; }
   .dk-swatch::-webkit-color-swatch { border: 0; border-radius: 3px; }
-
-  .wb-vv-panel { font-size: 12.5px; }
-  :is(.wb-vv-atoms-sec, .wb-vv-vars-sec) { padding: 8px 10px; border-color: var(--gap); }
-  :is(.wb-section-bar h3, .wb-var-group-title) { font-size: 12.5px; font-weight: 600; text-transform: none; letter-spacing: 0; color: var(--fg); }
-  :is(.wb-stack-item, .wb-var-row) { border: 0; border-radius: 4px; background: var(--inset); }
-  .wb-stack-item:hover { background: var(--gap); }
-  .wb-stack-item.is-selected { background: var(--sel); }
-  .wb-var-row.is-edited { background: var(--rowsel); }
-  .wb-kind-tag { border: 0; background: var(--btn); color: var(--fg); }
-  .wb-vv-id { padding: 0; border: 0; background: none; color: var(--faint); font-weight: 500; }
 }
