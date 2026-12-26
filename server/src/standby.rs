@@ -1764,7 +1764,7 @@ impl WorldBaton {
                 if let Some(initial) = INITIAL.get() {
                     let (rx, ry) = vm.world_view_extent();
                     let [x, y, w, h] = [vm.maxx, vm.maxy, rx, ry].map(|n| n.clamp(0, 65535) as u16);
-                    *initial.write().unwrap() = Arc::new(crate::world::native_view::encode_view_resize(x, y, w, h, 1));
+                    *initial.write().unwrap() = Arc::new(crate::world::native_view::encode_view_resize(x, y, w, h, [1; 4]));
                 }
                 vm.tick_start = Instant::now();
             }

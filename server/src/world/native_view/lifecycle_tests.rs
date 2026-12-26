@@ -2704,6 +2704,134 @@ fn step_offsets_and_animations_keep_raw_pixel_offsets_without_folding_or_snappin
     assert_eq!(sec(&frames, sid, 7), Some(streams::tests::bytes("0000000000000042")));
 }
 
+struct Eye {
+    _root: tempfile::TempDir,
+    vm: Vm,
+    client: ObjId,
+    rx: Receiver<WsPayload>,
+}
+
+impl Eye {
+    /// The room DreamDaemon 516.1689 was recorded in.
+    fn new() -> Self {
+        let (_root, mut vm) = room_from(r#"
+/client/authenticate = 0
+/world
+    maxx = 40
+    maxy = 40
+    view = 4
+/turf/icon = 'equipment.dmi'
+/mob/icon = 'equipment.dmi'
+/obj/car/icon = 'equipment.dmi'
+/mob/Login()
+    ..()
+    loc = locate(15, 11, 1)
+/client/proc/hide()
+    mob.invisibility = 61
+/client/proc/enter()
+    mob.loc = new /obj/car(mob.loc)
+/client/proc/trailer()
+    var/obj/car/C = mob.loc
+    C.loc = new /obj/car(C.loc)
+/client/proc/look(x)
+    pixel_x = x
+/client/proc/slide()
+    pixel_x = 12
+    pixel_y = 3
+    animate(src, pixel_x = 20, pixel_y = 5, time = 0.5, flags = ANIMATION_PARALLEL | ANIMATION_CONTINUE)
+/client/proc/blink()
+    animate(mob, pixel_x = 6, time = 0.5)
+"#);
+        let (client, rx) = connect(&mut vm, "driver");
+        let mut eye = Self { _root, vm, client, rx };
+        eye.see();
+        eye
+    }
+
+    fn see(&mut self) -> Vec<(u16, Vec<u8>)> {
+        view(&mut self.vm, self.client, &self.rx)
+    }
+
+    fn after(&mut self, name: &str, args: &[f32]) -> Vec<(u16, Vec<u8>)> {
+        let args = args.iter().map(|&n| (None, Value::Num(n))).collect();
+        self.vm.call_proc(Value::Ref(self.client), name, args, Value::Null).unwrap();
+        self.see()
+    }
+
+    fn mob(&self) -> ObjId {
+        self.vm.client_mob(self.client).unwrap()
+    }
+}
+
+fn body(frames: &[(u16, Vec<u8>)], kind: u16) -> String {
+    hex(&frames.iter().find(|f| f.0 == kind).unwrap_or_else(|| panic!("no {kind}")).1)
+}
+
+#[test]
+fn the_camera_follows_a_player_who_cannot_see_themselves() {
+    let mut eye = Eye::new();
+    let mob = eye.mob();
+    let me = wire(&eye.vm, eye.client, mob);
+    let hidden = eye.after("hide", &[]);
+    assert!(body(&hidden, 7).starts_with(&format!("010000000001{}", hex(&me.to_le_bytes()))));
+    assert!(hidden.iter().any(|(kind, look)| *kind == T_APPEARANCE && hex(look).ends_with("00043d")));
+    step(&mut eye.vm, mob, 1, 0);
+    let walked = eye.see();
+    assert!(body(&walked, 7).starts_with("0b0f000f00"));
+    assert_eq!(positioned_ids(&walked), [me]);
+}
+
+#[test]
+fn the_camera_sits_in_the_outermost_thing_a_player_is_inside() {
+    let mut eye = Eye::new();
+    let mob = eye.mob();
+    let frames = eye.after("enter", &[]);
+    let car = eye.vm.obj(mob).unwrap().loc.unwrap();
+    let seat = |eye: &Eye, id| format!("070e000e000a000a000002{}03", hex(&wire(&eye.vm, eye.client, id).to_le_bytes()));
+    assert!(body(&frames, 7).starts_with(&seat(&eye, car)));
+    let frames = eye.after("trailer", &[]);
+    let trailer = eye.vm.obj(car).unwrap().loc.unwrap();
+    assert!(body(&frames, 7).starts_with(&seat(&eye, trailer)));
+}
+
+#[test]
+fn a_client_pixel_offset_moves_the_camera_and_widens_the_view() {
+    let mut eye = Eye::new();
+    let frames = eye.after("look", &[10.]);
+    assert_eq!(body(&frames, 62), "28002800160015000e000d00090009000200020003000200");
+    let camera = body(&frames, 7);
+    assert!(camera.starts_with("870e000e000a000a00"), "{camera}");
+    assert!(camera.ends_with("300a0000000a000000000000000000000000000000000000"));
+    // One tile too wide stays, more than that goes back.
+    assert!(!eye.after("look", &[0.]).iter().any(|f| f.0 == 62));
+    eye.after("look", &[70.]);
+    let frames = eye.after("look", &[0.]);
+    assert_eq!(body(&frames, 62), "28002800150015000d000d00090009000200020002000200");
+}
+
+#[test]
+fn a_client_offset_animates_from_the_moment_it_is_set() {
+    let mut eye = Eye::new();
+    let frames = eye.after("slide", &[]);
+    assert_eq!(body(&frames, 62), "28002800160016000e000e00090009000200020003000300");
+    let camera = body(&frames, 7);
+    assert!(camera.contains("301400050014000500"), "{camera}");
+    let sent = body(&frames, 240);
+    assert!(sent.starts_with("05000000000000000000000101"));
+    assert!(sent.ends_with("0000003f010000000000010000000000"), "{sent}");
+    let mut offsets: Vec<_> = frames.iter().filter(|(kind, look)| *kind == T_APPEARANCE && look[4..].starts_with(b"client\0"))
+        .map(|(_, look)| hex(&look[look.len() - 9..])).collect();
+    offsets.sort();
+    assert_eq!(offsets, ["080c00030000000000", "081400050000000000"]);
+}
+
+#[test]
+fn a_one_tick_animation_reaches_the_client_before_it_is_over() {
+    let mut eye = Eye::new();
+    let packets = packets(&eye.after("blink", &[]));
+    assert_eq!((packets.len(), packets[0].elapsed_ds), (1, 0.));
+}
+
 #[test]
 fn camera_glides_with_eye_and_encodes_all_animate_movement_and_perspective_modes() {
     let (_root, mut vm) = open_room("");

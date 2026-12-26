@@ -20,6 +20,8 @@ use crate::fast::HashMap;
 use crate::interp::*;
 use crate::value::*;
 
+/// How an animation names the client itself.
+const CLIENT_TARGET: (u8, u32) = (5, 0);
 const T_MOB_POSITION: u16 = 7;
 const T_OBJ_POSITION: u16 = 8;
 const T_APPEARANCE: u16 = 38;
@@ -1007,14 +1009,14 @@ pub fn encode_single_id(id: u32) -> Vec<u8> {
     id.to_le_bytes().to_vec()
 }
 
-/// 516 inner and outer buffers surround the visible rectangle.
-pub(crate) fn encode_view_resize(max_x: u16, max_y: u16, rx: u16, ry: u16, margin: u16) -> Vec<u8> {
+/// 516 inner and outer buffers surround the visible rectangle. `margins` are left, bottom, right and top.
+pub(crate) fn encode_view_resize(max_x: u16, max_y: u16, rx: u16, ry: u16, margins: [u16; 4]) -> Vec<u8> {
     let w = rx.saturating_mul(2).saturating_add(1);
     let h = ry.saturating_mul(2).saturating_add(1);
     let mut b = Vec::new();
-    let pad = margin * 2;
-    for v in [max_x, max_y, grid_window::outer_size(rx, margin), grid_window::outer_size(ry, margin),
-              w.saturating_add(pad), h.saturating_add(pad), w, h, margin, margin, margin, margin] {
+    let [left, bottom, right, top] = margins;
+    for v in [max_x, max_y, grid_window::outer_size(rx, [left, right]), grid_window::outer_size(ry, [bottom, top]),
+              w.saturating_add(left + right), h.saturating_add(bottom + top), w, h, left, bottom, right, top] {
         push_u16(&mut b, v);
     }
     b
@@ -1024,8 +1026,12 @@ pub(crate) fn encode_view_resize(max_x: u16, max_y: u16, rx: u16, ry: u16, margi
 struct Camera {
     body: [u16; 2],
     center: [u16; 3],
-    // None follows the player. A remote eye has its own typed wire reference.
+    // None follows the player. A remote eye and whatever holds the player have their own typed wire reference.
     reference: Option<(u8, u32)>,
+    // The client's own pixel_x, pixel_y, pixel_w and pixel_z.
+    pixel: [i16; 4],
+    // Tiles sent past the view to the left, bottom, right and top.
+    margins: [u16; 4],
     // The view glides with the eye, so it needs the eye's glide_size (as bits).
     glide: u32,
     look: Look,
@@ -1091,11 +1097,19 @@ impl Senses {
     }
 }
 
+/// Two tiles all around and what a pixel offset uncovers. A margin one tile too wide stays, as with DreamDaemon.
+fn view_margins(previous: Option<[u16; 4]>, reach: [u16; 4]) -> [u16; 4] {
+    std::array::from_fn(|side| {
+        let needed = 2 + reach[side];
+        previous.map(|old| old[side]).filter(|&old| old == needed + 1).unwrap_or(needed)
+    })
+}
+
 // The object stream (type 8, bits 1/2) and the mob stream (type 7, bits
-// 3/4) have separate scroll origins. Both use the inner two-cell margin.
+// 3/4) have separate scroll origins. Both start at the inner margin.
 fn scroll_delta(camera: Camera, previous: Option<Camera>, radius: [u16; 2], rebind: bool) -> [Option<u16>; 2] {
     [0, 1].map(|axis| {
-        let origin = |c: Camera| c.center[axis].saturating_sub(1).saturating_sub(radius[axis].saturating_add(2));
+        let origin = |c: Camera| c.center[axis].saturating_sub(1).saturating_sub(radius[axis].saturating_add(c.margins[axis]));
         let value = origin(camera);
         (rebind || value != previous.map_or(0, origin)).then_some(value)
     })
@@ -1113,16 +1127,21 @@ fn encode_object_scroll(offsets: [Option<u16>; 2]) -> Option<Vec<u8>> {
     Some(b)
 }
 
+/// DreamDaemon sends pixel_x and pixel_y twice, the second time with pixel_w and pixel_z.
+fn encode_eye_pixel([x, y, w, z]: [i16; 4]) -> Vec<u8> {
+    [x, y, x, y, w, z].into_iter().flat_map(i16::to_le_bytes).collect()
+}
+
 // Type 7 carries the two X coordinates, then the two Y coordinates. Moving
 // the body can change the first member of each pair while the eye stays put.
 fn encode_camera(
     camera: Camera, previous: Option<Camera>, world: [u16; 2], offsets: [Option<u16>; 2],
     senses: Senses, previous_senses: Option<Senses>,
 ) -> Option<Vec<u8>> {
-    let (sense_flags, sight, extended) = senses.encode(previous_senses);
+    let (sense_flags, sight, mut extended) = senses.encode(previous_senses);
     let same_camera = previous.is_some_and(|old| {
-        (old.body, old.center, old.reference, old.glide, old.look.mode)
-            == (camera.body, camera.center, camera.reference, camera.glide, camera.look.mode)
+        (old.body, old.center, old.reference, old.pixel, old.margins, old.glide, old.look.mode)
+            == (camera.body, camera.center, camera.reference, camera.pixel, camera.margins, camera.glide, camera.look.mode)
     });
     if same_camera {
         return (sense_flags != 0).then(|| [vec![1 | sense_flags], sight, extended].concat());
@@ -1134,6 +1153,11 @@ fn encode_camera(
     let mut flags = 0xc7 | sense_flags;
     if let Some(old) = previous {
         flags = 1 | sense_flags;
+        if camera.pixel != old.pixel {
+            flags |= 0x86;
+            if extended.is_empty() { extended.push(0); }
+            extended[0] |= 0x30;
+        }
         let new_eye = camera.reference != old.reference || camera.center[2] != old.center[2];
         for axis in 0..2 {
             if new_eye || camera.body[axis] != old.body[axis] || camera.center[axis] != old.center[axis] {
@@ -1167,7 +1191,7 @@ fn encode_camera(
     for v in [0, camera.glide, 32f32.to_bits()] { push_u32(&mut b, v); }
     push_u16(&mut b, x);
     push_u16(&mut b, y);
-    // Scroll origins for the visible rectangle plus its two-cell margin.
+    // Scroll origins for the visible rectangle plus its margin.
     for value in offsets.into_iter().flatten() {
         push_u16(&mut b, value);
     }
@@ -1182,11 +1206,14 @@ fn encode_camera(
         } else {
             b.push(0x70);
         }
-        for word in [0, 0, 0, 0, 0, 0, 0, 0, world[0].saturating_sub(1), world[1].saturating_sub(1)] {
+        b.extend(encode_eye_pixel(camera.pixel));
+        for word in [0, 0, world[0].saturating_sub(1), world[1].saturating_sub(1)] {
             push_u16(&mut b, word);
         }
     } else {
+        let slid = extended.first().is_some_and(|mask| mask & 0x30 != 0);
         b.extend(extended);
+        if slid { b.extend(encode_eye_pixel(camera.pixel)); }
     }
     Some(b)
 }
@@ -1376,6 +1403,15 @@ impl Vm {
         })
     }
 
+    /// What stands on the map for `id`: itself, or the movable it is inside of.
+    fn outermost(&self, id: ObjId) -> ObjId {
+        let mut at = id;
+        while let Some(holder) = self.obj(at).and_then(|o| o.loc).filter(|&l| self.obj(l).is_some_and(|o| o.kind.is_movable())) {
+            at = holder;
+        }
+        at
+    }
+
     /// Native counterpart of `send_view`. Produces appearance, grid, camera and
     /// object-update bodies for the client’s current view.
     pub(super) fn send_native_view(&mut self, client: ObjId, appearances: &mut HashMap<ObjId, Option<Rc<str>>>) {
@@ -1404,11 +1440,12 @@ impl Vm {
         let geometry = (self.maxx.max(0).min(u16::MAX as i32) as u16, self.maxy.max(0).min(u16::MAX as i32) as u16, rx.max(0) as u16, ry.max(0) as u16);
         let center = [word(cx), word(cy), word(cz)];
         let kept = native.turfs.as_ref().filter(|_| native.geometry == Some(geometry)).map(|t| &t.window);
-        let window = grid_window::GridWindow::follow(kept, [geometry.0, geometry.1], [geometry.2, geometry.3], center, 2,
-                                                     self.client_view_shift(client));
+        let margins = view_margins(native.camera.map(|c| c.margins), self.client_pixel_reach(client));
+        let window = grid_window::GridWindow::follow(kept, [geometry.0, geometry.1], [geometry.2, geometry.3], center, margins);
         let in_view = atoms.len();
         if on_map {
-            self.client_map_margin(client, window.bounds(), (rx + 2, ry + 2), strict_los, &mut atoms);
+            let [left, bottom, right, top] = margins.map(i32::from);
+            self.client_map_margin(client, window.bounds(), (rx + left.max(right), ry + bottom.max(top)), strict_los, &mut atoms);
         }
 
         let mut rows: Vec<DrawRow> = Vec::with_capacity(atoms.len());
@@ -1441,7 +1478,8 @@ impl Vm {
             // Invisible areas still carry area lighting and turf references in
             // the type-32 area table; DreamSeeker hides their sprite client-side
             // via the type-38 invisibility field while view_ids blocks clicks.
-            if kind != Kind::Area && !self.visible_to(mob, id) {
+            // The camera hangs on the player's own mob, so the client gets it however hidden it is.
+            if kind != Kind::Area && id != mob && !self.visible_to(mob, id) {
                 continue;
             }
             let (x,y,z) = if kind == Kind::Area { (0,0,0) } else {
@@ -1479,15 +1517,16 @@ impl Vm {
         let body = if eye == mob { [center[0], center[1]] } else {
             self.coords(mob).map_or([0, 0], |(x, y, _)| [word(x), word(y)])
         };
-        let reference = if eye == mob { None } else {
-            match self.obj(eye).map(|o| o.kind) {
+        let seat = self.outermost(eye);
+        let reference = if seat == mob { None } else {
+            match self.obj(seat).map(|o| o.kind) {
                 Some(Kind::Turf) => {
                     let [x, y, z] = center.map(|v| u64::from(v.saturating_sub(1)));
                     let cell = (z * u64::from(geometry.1) + y) * u64::from(geometry.0) + x;
                     u32::try_from(cell).ok().map(|id| (1, id))
                 }
-                Some(Kind::Mob) => Some((3, eye.0)),
-                Some(kind) if kind.is_movable() => Some((2, eye.0)),
+                Some(Kind::Mob) => Some((3, seat.0)),
+                Some(kind) if kind.is_movable() => Some((2, seat.0)),
                 _ => None,
             }
         };
@@ -1500,8 +1539,12 @@ impl Vm {
             _ if perspective & 2 != 0 => 0x21,
             _ => 3,
         };
-        let look = Look { mode, flags: native_flags(self, eye), movement };
-        let camera = Camera { body, center, reference, glide: glide.to_bits(), look };
+        let drawn = if native_visibility(self, eye, sym::INVISIBILITY) == 0 { 0xff } else { !4 };
+        let look = Look { mode, flags: native_flags(self, eye) & drawn, movement };
+        let pixel = [sym::PIXEL_X, sym::PIXEL_Y, sym::PIXEL_W, sym::PIXEL_Z].map(|key| {
+            self.obj(client).and_then(|o| o.vars.get_sym(key)).and_then(Value::as_num).unwrap_or(0.0)
+        });
+        let camera = Camera { body, center, reference, pixel: pixel.map(|v| v as i16), margins, glide: glide.to_bits(), look };
         let mob_verbs = self.build_native_verbs(mob);
         let client_verbs = self.build_native_verbs(client);
         let client_mouse = self.obj(client)
@@ -1519,6 +1562,7 @@ impl Vm {
         (perspective, senses, popup_menus_hidden, strict_los).hash(&mut h);
         (&mob_verbs, &client_verbs, client_mouse, tick_ms).hash(&mut h);
         (geometry, camera, &window, mob.0, rows.len()).hash(&mut h);
+        if let Some(tracks) = self.ext.animations.get(&client) { animation_fingerprint(tracks).hash(&mut h); }
         let icon_size = self.world_icon_size();
         let default_step_size = f32::from(icon_size.0);
         icon_size.hash(&mut h);
@@ -1570,6 +1614,7 @@ impl Vm {
         };
         let prev = self.clients.get(&client).and_then(|c| c.native.as_ref());
         let prev_geometry = prev.and_then(|n| n.geometry);
+        let resized = prev_geometry != Some(geometry) || prev.and_then(|n| n.camera).map(|c| c.margins) != Some(margins);
         let prev_mob = prev.and_then(|n| n.mob);
         let prev_mob_bound = prev.is_some_and(|n| n.mob == Some(mob) && n.mob_bound);
         let prev_tick_ms = prev.and_then(|n| n.tick_ms);
@@ -1641,8 +1686,8 @@ impl Vm {
             body.extend([0; 8]);
             encoder.frames.push((56, body));
         }
-        if prev_geometry != Some(geometry) {
-            encoder.frames.push((T_VIEW_RESIZE, encode_view_resize(geometry.0, geometry.1, geometry.2, geometry.3, 2)));
+        if resized {
+            encoder.frames.push((T_VIEW_RESIZE, encode_view_resize(geometry.0, geometry.1, geometry.2, geometry.3, margins)));
         }
         // Zero is an appearance id on BYOND, so define the blank we use to
         // erase hidden turf cells. Allocated appearance IDs start at one.
@@ -1655,8 +1700,13 @@ impl Vm {
             previous: prev.map_or(&empty_anims, |v| &v.sent_anims),
             current: HashMap::default(),
             bodies: Vec::new(),
-            now: self.time,
+            // At the next tick's time a one-tick animation would already be over.
+            now: self.caches.view_time.unwrap_or(self.time),
         };
+        if let Some(tracks) = self.ext.animations.get(&client) {
+            [client_app.pixel_x, client_app.pixel_y, client_app.pixel_w, client_app.pixel_z] = pixel;
+            animations.track(&mut encoder, client, CLIENT_TARGET, 0, tracks, &client_app, "client", 0, &client_verb_ids);
+        }
         let mut attachments = particles::Attachments::default();
         for row in &mut rows {
             let key = (row.id, row.hud.is_some());
@@ -1829,7 +1879,7 @@ impl Vm {
         unsupported |= encoder.unsupported;
         let screen = hud::members(&rows, &mut wire);
         hud::update(prev.map_or(&[], |v| v.screen.as_slice()), &screen, &mut frames);
-        let sent_turfs = prev.filter(|v| v.geometry == Some(geometry)).and_then(|v| v.turfs.as_ref());
+        let sent_turfs = prev.filter(|_| !resized).and_then(|v| v.turfs.as_ref());
         let grid_start = frames.len();
         grid_window::update(sent_turfs, &cells, [geometry.0, geometry.1], &mut frames);
         if *VIEW_STATS && frames.len() > grid_start {
@@ -1848,9 +1898,9 @@ impl Vm {
         // bound to the blank appearance without adding a visible/clickable row.
         let default_step = ([0, 0], default_step_size.to_bits());
         let anchor = match camera.reference {
-            Some((kind @ (2 | 3), _)) if !rows.iter().any(|r| r.id == eye) => {
+            Some((kind @ (2 | 3), _)) if !rows.iter().any(|r| r.id == seat) => {
                 let kind = if kind == 3 { T_MOB_POSITION } else { T_OBJ_POSITION };
-                Some((eye, streams::Placed { kind, on_map: true, position: center, dir: 2, offset: [0; 4], step: default_step, appearance: 0 }))
+                Some((seat, streams::Placed { kind, on_map: true, position: center, dir: 2, offset: [0; 4], step: default_step, appearance: 0 }))
             }
             _ => None,
         };
@@ -1899,8 +1949,8 @@ impl Vm {
             visual::update(&previous.visual, &visual, placed_wire, &mut objects, &mut mobs, &mut turf_visuals);
             particles::update(&previous.particles, &attachments, placed, &wire, &mut objects, &mut mobs);
         }
-        // DD completes private image changes with both messages, empty or not.
-        objects.finish(images_changed, &mut frames);
+        // DD completes private image changes with both messages, empty or not, and a resize with an object one.
+        objects.finish(images_changed || resized, &mut frames);
         mobs.finish(images_changed, &mut frames);
         turf_visuals.finish(&mut frames);
         for body in animations.bodies {
@@ -2034,7 +2084,7 @@ mod tests {
     use super::*;
 
     const FOLLOW: Camera = Camera {
-        body: [1; 2], center: [1; 3], reference: None, glide: 0, look: Look { mode: 3, flags: 6, movement: 0 },
+        body: [1; 2], center: [1; 3], reference: None, pixel: [0; 4], margins: [2; 4], glide: 0, look: Look { mode: 3, flags: 6, movement: 0 },
     };
 
     // DreamDaemon 516.1689: stationary glide_size update, step, animate_movement bits, EDGE_PERSPECTIVE toggle, and turf eye.
@@ -2054,7 +2104,7 @@ mod tests {
         // Toggling look.mode (e.g., EDGE_PERSPECTIVE) while stationary DOES emit a camera record.
         let edge = Camera { look: Look { mode: 0x21, ..step.look }, ..step };
         assert_eq!(frame(edge, step, [None; 2]).unwrap(), hex("031400140001210600000000000000000000410000004214001300"));
-        let turf = Camera { body: [33, 21], center: [30, 20, 1], reference: Some((1, 0x491)), glide: 0, look: Look { mode: 4, flags: 4, movement: 0 } };
+        let turf = Camera { body: [33, 21], center: [30, 20, 1], reference: Some((1, 0x491)), look: Look { mode: 4, flags: 4, movement: 0 }, ..FOLLOW };
         assert_eq!(frame(turf, step, [Some(20), Some(10)]).unwrap(),
                    hex("1f20001d001400130000019104000004040000000000000000000000000000421d00130014000a00"));
     }
@@ -2269,7 +2319,7 @@ mod tests {
 
     #[test]
     fn stock_hello_resize() {
-        let b = encode_view_resize(15,11,6,6,2);
+        let b = encode_view_resize(15,11,6,6,[2; 4]);
         assert_eq!(b, [15,0,11,0,25,0,25,0,17,0,17,0,13,0,13,0,2,0,2,0,2,0,2,0]);
     }
 
