@@ -22,7 +22,7 @@ import type { Hot, LocalReplay, Profile, RecoveryReport, Verification } from "..
 import { blackbox, phaseChart, roundError } from "./blackbox";
 import { byteSize, replayBadge, replaySummary } from "../replays";
 
-function profileReport(p: Profile) {
+export function profileReport(p: Profile) {
   const { total, bar, labels } = phaseChart(p.phases_ms);
   const ticks = typeof p.ticks === "object" ? p.ticks.count : p.ticks;
   const report = stack(mono((ticks ?? 0) + " ticks · " + total.toFixed(2) + " ms"), bar, labels);
@@ -53,28 +53,57 @@ function profileReport(p: Profile) {
   return report;
 }
 
-async function toolchain(root: HTMLElement, signal: AbortSignal) {
+export async function loadToolchain(signal: AbortSignal) {
   const tools = await api.request<
     Record<string, { available?: boolean; path?: string; version?: string } | string[]>
   >("dev/toolchain", { signal, wrap: "toolchain" });
-  root.replaceChildren();
-  for (
-    const [label, key] of [
-      ["dmrun-lsp", "dmrun_lsp"],
-      ["dmrun-dap", "dmrun_dap"],
-      ["dmrun-pack", "dmrun_pack"],
-      ["./dm", "dm_cli"],
-    ]
-  ) {
-    const data = tools[key] ?? tools[label],
-      ok = Array.isArray(data) ? data.length > 0 : data?.available;
-    const b = badge(`${label} · ${t(ok ? "detected" : "missing")}`, ok ? "ok" : "");
-    b.title = Array.isArray(data) ? data.join("\n") : data?.path ?? data?.version ?? "";
-    root.append(b);
-  }
+  return [
+    ["dmrun-lsp", "dmrun_lsp"],
+    ["dmrun-dap", "dmrun_dap"],
+    ["dmrun-pack", "dmrun_pack"],
+    ["./dm", "dm_cli"],
+  ].map(([label, key]) => {
+    const data = tools[key] ?? tools[label];
+    return {
+      label,
+      ok: !!(Array.isArray(data) ? data.length > 0 : data?.available),
+      detail: Array.isArray(data) ? data.join("\n") : data?.path ?? data?.version ?? "",
+    };
+  });
 }
 
+async function toolchain(root: HTMLElement, signal: AbortSignal) {
+  const tools = await loadToolchain(signal);
+  root.replaceChildren(...tools.map(({ label, ok, detail }) => {
+    const b = badge(`${label} · ${t(ok ? "detected" : "missing")}`, ok ? "ok" : "");
+    b.title = detail;
+    return b;
+  }));
+}
+
+export const copyEditorSettings = () =>
+  copy(
+    JSON.stringify(
+      {
+        "dmrun.studioUrl": location.protocol === "file:"
+          ? "http://127.0.0.1:8400"
+          : location.origin,
+        "dmrun.lspPath": "dmrun-lsp",
+        "dmrun.defines": ["CBT"],
+      },
+      null,
+      2,
+    ),
+  );
+
 function replayPanel(signal: AbortSignal, path: string, target?: string) {
+  const { refresh, recovery, report, list } = replaysPart(signal, path, target);
+  const p = panel("", el("div", "row panel-head", el("h3", "", t("replays")), btn("refresh", refresh, "text-btn")), recovery, report, list);
+  p.classList.add("span-full");
+  return p;
+}
+
+export function replaysPart(signal: AbortSignal, path: string, target?: string) {
   const list = el("div", "replay-list"), report = stack();
   report.setAttribute("role", "status");
   const recover = btn("recoverPartial", async () => {
@@ -159,9 +188,87 @@ function replayPanel(signal: AbortSignal, path: string, target?: string) {
     }
   }
   run(refresh);
-  const p = panel("", el("div", "row panel-head", el("h3", "", t("replays")), btn("refresh", refresh, "text-btn")), recovery, report, list);
-  p.classList.add("span-full");
-  return p;
+  return { refresh, recovery, report, list };
+}
+
+interface RoundView {
+  hot: (status: Hot | string) => void;
+  sampling: (active?: boolean) => void;
+  /** A status that comes with numbers only fills an empty report */
+  profile: (report: Profile, fresh: boolean) => void;
+}
+
+/** Hot reload and profiler of one server, drawn by the page that uses them */
+export function roundTools(instance: string, signal: AbortSignal, view: RoundView) {
+  const query = { instance, instance_id: instance }, body = { instance_id: instance };
+  let updating = false;
+  run(update);
+  poll(signal, 5000, update);
+  return { reload, sample, analyze, trace };
+
+  async function reload() {
+    await api.request("dev/hot-reload", { method: "POST", body, signal });
+    await refreshHot();
+    toast(t("reload") + " · " + t("done"));
+  }
+
+  async function sample() {
+    await api.request("dev/profile/start", {
+      method: "POST",
+      body: { ...body, max_ticks: 600, max_seconds: 60 },
+      signal,
+    });
+    await statusPoll();
+  }
+
+  async function analyze() {
+    view.profile(await stop("json"), true);
+    await statusPoll();
+  }
+
+  async function trace() {
+    const data = await stop("chrome");
+    const url = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: "application/json" }));
+    const a = el("a");
+    a.href = url;
+    a.download = "dmrun-trace.json";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    await statusPoll();
+  }
+
+  async function update() {
+    if (updating) return;
+    updating = true;
+    try {
+      const [hot, status] = await Promise.allSettled([refreshHot(), statusPoll()]);
+      if (signal.aborted) return;
+      if (hot.status === "rejected") view.hot(String(hot.reason));
+      if (status.status === "rejected") view.sampling();
+    } finally {
+      updating = false;
+    }
+  }
+
+  async function refreshHot() {
+    view.hot(await api.request<Hot>("dev/hot-reload", { signal, query, wrap: "status" }));
+  }
+
+  async function statusPoll() {
+    const s = await api.request<Profile>("dev/profile/status", { signal, query, wrap: "status" });
+    view.sampling(!!s.active);
+    if (s.phases_ms) view.profile(s, false);
+  }
+
+  function stop(format: string) {
+    return api.request<Profile & { traceEvents?: unknown[] }>("dev/profile/stop", {
+      method: "POST",
+      query: { format },
+      body,
+      signal,
+      wrap: format === "json" ? "summary" : "trace",
+    });
+  }
 }
 
 export function developer(ctx: Context) {
@@ -186,13 +293,20 @@ export function developer(ctx: Context) {
   if (!ctx.selected) {
     columns.append(panel("newInstance", muted(t("emptyFleet")), imports(ctx)));
   } else {
-    const query = { instance: ctx.selected, instance_id: ctx.selected },
-      body = { instance_id: ctx.selected };
     const hot = stack(), prof = stack(), status = badge(t("waiting")), hotState = badge(t("waiting"));
-    let updating = false;
+    const { reload, sample, analyze, trace } = roundTools(ctx.selected, signal, {
+      hot: (h) => typeof h === "string" ? hot.replaceChildren(muted(h)) : drawHot(h),
+      sampling(active) {
+        if (active === undefined) return void (status.textContent = t("missing"));
+        status.className = "badge " + (active ? "amber" : "ok");
+        status.textContent = t(active ? "sampling" : "idle");
+      },
+      profile(report, fresh) {
+        if (fresh || !prof.childElementCount) prof.replaceChildren(profileReport(report));
+      },
+    });
 
-    async function refreshHot() {
-      const h = await api.request<Hot>("dev/hot-reload", { signal, query, wrap: "status" });
+    function drawHot(h: Hot) {
       hotState.className = "badge " + (h.enabled ? "ok" : "");
       hotState.textContent = t(h.enabled ? "enabled" : "disabled") + " · " + t("watch") + " " +
         t(h.watch ? "enabled" : "disabled");
@@ -234,22 +348,6 @@ export function developer(ctx: Context) {
       }
     }
 
-    async function statusPoll() {
-      const s = await api.request<Profile>("dev/profile/status", { signal, query, wrap: "status" });
-      status.className = "badge " + (s.active ? "amber" : "ok");
-      status.textContent = t(s.active ? "sampling" : "idle");
-      if (s.phases_ms && !prof.childElementCount) prof.append(profileReport(s));
-    }
-
-    const stop = (format: string) =>
-      api.request<Profile & { traceEvents?: unknown[] }>("dev/profile/stop", {
-        method: "POST",
-        query: { format },
-        body,
-        signal,
-        wrap: format === "json" ? "summary" : "trace",
-      });
-
     columns.append(
       panel(
         "",
@@ -257,11 +355,7 @@ export function developer(ctx: Context) {
           "div",
           "row panel-head",
           row(el("h3", "", t("hot")), hotState),
-          btn("reload", async () => {
-            await api.request("dev/hot-reload", { method: "POST", body, signal });
-            await refreshHot();
-            toast(t("reload") + " · " + t("done"));
-          }, "primary"),
+          btn("reload", reload, "primary"),
         ),
         hot,
       ),
@@ -273,51 +367,13 @@ export function developer(ctx: Context) {
           row(el("h3", "", t("profile")), status),
         ),
         row(
-          btn("sample", async () => {
-            await api.request("dev/profile/start", {
-              method: "POST",
-              body: { ...body, max_ticks: 600, max_seconds: 60 },
-              signal,
-            });
-            await statusPoll();
-          }, "primary"),
-          btn("analyze", async () => {
-            const p = await stop("json");
-            prof.replaceChildren(profileReport(p));
-            await statusPoll();
-          }),
-          btn("trace", async () => {
-            const trace = await stop("chrome");
-            const url = URL.createObjectURL(
-              new Blob([JSON.stringify(trace)], { type: "application/json" }),
-            );
-            const a = el("a");
-            a.href = url;
-            a.download = "dmrun-trace.json";
-            a.click();
-            setTimeout(() => URL.revokeObjectURL(url), 1000);
-            await statusPoll();
-          }),
+          btn("sample", sample, "primary"),
+          btn("analyze", analyze),
+          btn("trace", trace),
         ),
         prof,
       ),
     );
-
-    async function update() {
-      if (updating) return;
-      updating = true;
-      try {
-        const results = await Promise.allSettled([refreshHot(), statusPoll()]);
-        if (!signal.aborted && results[0].status === "rejected") {
-          hot.replaceChildren(muted(String(results[0].reason)));
-        }
-        if (!signal.aborted && results[1].status === "rejected") status.textContent = t("missing");
-      } finally {
-        updating = false;
-      }
-    }
-    run(update);
-    poll(signal, 5000, update);
   }
 
   const running = ctx.instances.find((i) => i.id === ctx.selected && i.runtime.state === "running");
@@ -334,20 +390,7 @@ export function developer(ctx: Context) {
       "div",
       "toolchain-bar",
       row(el("strong", "", t("tools")), pills),
-      btn("vscode", () =>
-        copy(
-          JSON.stringify(
-            {
-              "dmrun.studioUrl": location.protocol === "file:"
-                ? "http://127.0.0.1:8400"
-                : location.origin,
-              "dmrun.lspPath": "dmrun-lsp",
-              "dmrun.defines": ["CBT"],
-            },
-            null,
-            2,
-          ),
-        )),
+      btn("vscode", copyEditorSettings),
     ),
   );
   run(() => toolchain(pills, signal));

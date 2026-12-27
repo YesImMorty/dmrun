@@ -2,7 +2,7 @@ import { api, buildApiUrl, buildAtelierImageUrl, HttpError, withBridgeToken } fr
 import type { Context } from "./context";
 import { addMessages, t } from "./i18n";
 import * as ui from "./ui";
-import { imports } from "./views/overview";
+import { imports, platformUpdatePanel } from "./views/overview";
 import { consoleView } from "./views/console";
 import { withBrowse } from "./browse";
 import { createWithBrowse, gameLink, removeServer, saveInstance, serverCommands } from "./views/server-actions";
@@ -11,7 +11,7 @@ import { tags } from "./views/settings";
 // Use a classic script for the optional workbench so file:// previews and
 // embedded WebViews can load it without module CORS or a second API session.
 const services = {
-  ...ui, addMessages, t, api, buildApiUrl, HttpError, withBridgeToken, buildAtelierImageUrl, imports, withBrowse, consoleView,
+  ...ui, addMessages, t, api, buildApiUrl, HttpError, withBridgeToken, buildAtelierImageUrl, imports, platformUpdatePanel, withBrowse, consoleView,
   createWithBrowse, gameLink, removeServer, saveInstance, serverCommands, tags,
 };
 type ToolView = "developer" | "atelier" | "access";

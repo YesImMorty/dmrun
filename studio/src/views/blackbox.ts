@@ -11,7 +11,8 @@ export function phaseChart(phases: Profile["phases_ms"]) {
     const ms = typeof value === "number" ? value : value.total_ms;
     const part = el("i", "phase-" + i), label = key + " " + ms + " ms";
     total += ms;
-    part.style.flex = String(ms);
+    // Shares below 1 in total would leave a part of the bar empty
+    part.style.flex = String(ms * 1000);
     part.title = label;
     bar.append(part);
     labels.append(el("span", "phase-label phase-" + i, label));

@@ -12,12 +12,17 @@ import type { Crop } from "../world/model";
 import { shared } from "../sprites/shared";
 import type { DeskApp, DeskBridge, DeskShell, MapSide, MapTab, SpriteSide, ThemeMode } from "./app";
 import { askClose } from "./close-ask";
+import { accessPage } from "./access-page";
+import { assetPage } from "./asset-pages";
+import { developerPage } from "./developer-page";
 import { icon } from "./icons";
 import { KEY_PRESETS, type KeyName, keyLabel, parseKeys } from "./keys";
 import { clampSize, defaultLayout, fitLayout, type Layout, LIMITS, type ListId, parseLayout } from "./layout";
 import { closeMenus, type MenuItem, openMenu, openPanel, toggles } from "./menu";
 import { liveMessages } from "./live-messages";
 import { deskMessages } from "./messages";
+import { overviewPage } from "./overview-page";
+import { pageMessages } from "./page-messages";
 import { sash } from "./sash";
 import { serverPage, type ServerDesk } from "./server";
 import { serverTone } from "./server-choice";
@@ -32,6 +37,7 @@ addMessages(toolsMessages);
 addMessages(deskMessages);
 addMessages(serverMessages);
 addMessages(liveMessages);
+addMessages(pageMessages);
 
 const KIND: Record<TabKind, { icon: string; label: string }> = {
   map: { icon: "map", label: "dk_map" },
@@ -42,6 +48,13 @@ const KIND: Record<TabKind, { icon: string; label: string }> = {
   operator: { icon: "server", label: "dk_servers" },
   developer: { icon: "code", label: "dk_developer" },
   access: { icon: "access", label: "dk_access" },
+};
+const PAGES: Partial<Record<TabKind, (ctx: Context) => void>> = {
+  overview: overviewPage,
+  developer: developerPage,
+  access: accessPage,
+  gags: (ctx) => assetPage(ctx, "gags"),
+  dmm: (ctx) => assetPage(ctx, "dmm"),
 };
 const LISTS: { id: ListId; icon: string }[] = [
   { id: "problems", icon: "warning" },
@@ -175,7 +188,7 @@ function open(app: DeskApp): DeskShell {
         sampled.textContent = "";
         return { host: app.main, ctx: { desk: page }, view: (ctx) => serverPage({ ...ctx, instances: servers }, serverDesk) };
       }
-      if (tab.kind !== "map") return { host: app.main, ctx: { initialTool: tabView(tab.kind).tool, desk: page } };
+      if (tab.kind !== "map") return { host: app.main, ctx: { initialTool: tabView(tab.kind).tool, desk: page }, view: PAGES[tab.kind] };
       if (mapLife) return null;
       mapLife = new AbortController();
       mapSession = api.session;

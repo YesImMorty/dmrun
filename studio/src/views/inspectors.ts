@@ -23,18 +23,57 @@ import type { Gags, Hit, MapSummary, Render, Tile } from "../types";
 import { dirOrderForCount, dmmPixelToTile, dmmTileToPercent } from "../pixel-core";
 
 export async function gags(_ctx: Context, root: HTMLElement, path: string, signal: AbortSignal) {
+  const layers = stack();
+  const { state, dir, zoom, icon, frame, colors, names, stage, message, random, render } = await gagsParts(path, signal, (list) =>
+    layers.replaceChildren(
+      ...list.map((l) =>
+        row(
+          badge(t(l.found ? "detected" : "missing"), l.found ? "ok" : "bad"),
+          mono(l.layer_type),
+          mono(l.icon_state),
+          mono(l.blend_mode),
+          mono(l.applied_color),
+        )
+      ),
+    ));
+  root.append(
+    mono(path),
+    el(
+      "div",
+      "inspector-grid",
+      panel(
+        "palette",
+        field("path", icon),
+        grid(
+          field("states", state),
+          field("dirs", dir),
+          field("frames", frame),
+          field("zoom", zoom),
+        ),
+        row(...colors.map((c, i) => field(names[i], c))),
+        btn("random", random),
+      ),
+      panel("preview", stage, message),
+    ),
+    panel("layers", layers),
+  );
+  await render();
+}
+
+export async function gagsParts(
+  path: string, signal: AbortSignal, drawLayers: (layers: Render["layers"]) => void, dirName = (dir: number) => String(dir),
+) {
   const config = await api.request<Gags>("atelier/gags/config", {
     query: { path },
     wrap: "config",
     signal,
   });
   const state = select(config.states.map((s) => [s, s || t("blankState")])),
-    dir = select(dirOrderForCount(8).map((d) => String(d))),
+    dir = select(dirOrderForCount(8).map((d) => [String(d), dirName(d)] as const)),
     zoom = select(["4", "8", "12"].map((v) => [v, v + "×"]), "8");
   const icon = input(config.inferred_icon_path ?? ""),
     frame = numeric(0),
     img = el("img", "pixel-image"),
-    layers = stack(),
     message = muted("");
   img.alt = t("preview");
   const stage = el("div", "gags-stage", img);
@@ -66,50 +105,35 @@ export async function gags(_ctx: Context, root: HTMLElement, path: string, signa
     img.src = "data:image/png;base64," + r.png_base64;
     resize();
     message.textContent = r.missing_icon ?? "";
-    layers.replaceChildren(
-      ...r.layers.map((l) =>
-        row(
-          badge(t(l.found ? "detected" : "missing"), l.found ? "ok" : "bad"),
-          mono(l.layer_type),
-          mono(l.icon_state),
-          mono(l.blend_mode),
-          mono(l.applied_color),
-        )
-      ),
-    );
+    drawLayers(r.layers);
   }
   for (const c of [state, dir, icon, frame, ...colors]) c.onchange = () => run(render);
   zoom.onchange = resize;
-  root.append(
-    mono(path),
-    el(
-      "div",
-      "inspector-grid",
-      panel(
-        "palette",
-        field("path", icon),
-        grid(
-          field("states", state),
-          field("dirs", dir),
-          field("frames", frame),
-          field("zoom", zoom),
-        ),
-        row(...colors.map((c, i) => field(t("color") + " " + (config.color_ids[i] ?? i + 1), c))),
-        btn("random", async () => {
-          for (const c of colors) {
-            c.value = "#" + Math.floor(Math.random() * 0x1000000).toString(16).padStart(6, "0");
-          }
-          await render();
-        }),
-      ),
-      panel("preview", stage, message),
-    ),
-    panel("layers", layers),
-  );
-  await render();
+  async function random() {
+    for (const c of colors) {
+      c.value = "#" + Math.floor(Math.random() * 0x1000000).toString(16).padStart(6, "0");
+    }
+    await render();
+  }
+  const names = colors.map((_, i) => t("color") + " " + (config.color_ids[i] ?? i + 1));
+  return { state, dir, zoom, icon, frame, colors, names, stage, message, random, render };
 }
 import { near, type Crop } from "../world/model";
 export async function dmm(_ctx: Context, root: HTMLElement, path: string, signal: AbortSignal, build:(r:Crop)=>void) {
+  const { level, zoom, info, viewport, detail, legend, search, count, results, crop, load } = dmmParts(path, signal);
+  root.append(
+    mono(path),
+    panel("dmm", row(field("level", level), field("zoom", zoom), info, !api.demo && btn("editRegion",()=>{
+      const region = crop();
+      if (region) build(region);
+    },"primary")), viewport),
+    grid(panel("tile", detail), panel("legend", legend)),
+    panel("mapSearch", search, count, results),
+  );
+  await load(1);
+}
+
+export function dmmParts(path: string, signal: AbortSignal, loaded?: (summary: MapSummary) => void) {
   const level = select(["1"]),
     zoom = select(["1", "2", "4", "8"].map((v) => [v, v + "×"])),
     legend = stack(),
@@ -198,6 +222,7 @@ export async function dmm(_ctx: Context, root: HTMLElement, path: string, signal
       return row(swatch, mono(l.label), badge(String(l.count)));
     }));
     markers();
+    loaded?.(summary);
   }
   level.onchange = () => {
     tileVersion++;
@@ -284,14 +309,8 @@ export async function dmm(_ctx: Context, root: HTMLElement, path: string, signal
       ),
     );
   });
-  root.append(
-    mono(path),
-    panel("dmm", row(field("level", level), field("zoom", zoom), info, !api.demo && btn("editRegion",()=>{
-      if (summary) build(near(path,selected?.x ?? Math.ceil(summary.width/2),selected?.y ?? Math.ceil(summary.height/2),
-        summary.z_level,summary.width,summary.height));
-    },"primary")), viewport),
-    grid(panel("tile", detail), panel("legend", legend)),
-    panel("mapSearch", search, count, results),
-  );
-  await load(1);
+  const crop = () =>
+    summary && near(path,selected?.x ?? Math.ceil(summary.width/2),selected?.y ?? Math.ceil(summary.height/2),
+      summary.z_level,summary.width,summary.height);
+  return { level, zoom, info, viewport, map, detail, legend, search, query, count, results, crop, load };
 }

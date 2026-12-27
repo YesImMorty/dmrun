@@ -212,7 +212,7 @@ function fmtTs(ms?: number | null) {
   }
 }
 
-function platformUpdatePanel(ctx: Context) {
+export function platformUpdatePanel(ctx: Context) {
   const section = el("section", "overview-panel stack");
   const isOwner = ctx.can("manage_access");
   let current: PlatformUpdateInfo = ctx.info.platform_update!;

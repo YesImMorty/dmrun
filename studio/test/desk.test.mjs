@@ -538,6 +538,49 @@ test("config files: binary files stay closed, a forbidden link says so instead o
   });
 });
 
+test("Access page asks only for what the role may see and forgets a secret with the next choice", async () => {
+  await withDom(async ({ dom, services, api }) => {
+    const { el } = services, asked = [];
+    dom.window.document.documentElement.lang = "en";
+    const token = (id) => ({ id, label: id, role: "viewer", token_prefix: "dmst_", allowed_instances: [], created_at_ms: 1, created_by: "root", revoked: false, use_count: 0, status: "active" });
+    services.action = (text, fn, cls = "") => {
+      const b = el("button", cls, text);
+      b.type = "button";
+      b.onclick = () => fn();
+      return b;
+    };
+    services.numeric = (v) => services.input(String(v), "number");
+    api.desk = { layout: defaultLayout(), saveLayout() {} };
+    api.request = async (path, { method = "GET" } = {}) => {
+      asked.push(method + " " + path);
+      if (method === "POST") return { token: "dmst_secret", record: token("new") };
+      return path === "access/audit" ? { entries: [] } : { tokens: [token("old"), token("new")] };
+    };
+    const { accessPage } = await import(bundleModule('export * from "./access-page";', "../src/desk/") + "#access");
+    const open = async (...can) => {
+      const root = el("div"), life = new dom.window.AbortController();
+      dom.window.document.body.replaceChildren(root);
+      accessPage({ root, signal: life.signal, info: {}, instances: [], can: (p) => can.includes(p) });
+      await new Promise((r) => setTimeout(r, 0));
+      return root;
+    };
+    let page = await open("view_audit");
+    assert.deepEqual(asked, ["GET access/audit"]);
+    assert.equal(page.querySelector("form"), null);
+    asked.length = 0;
+    page = await open("manage_access");
+    assert.deepEqual(asked, ["GET access/tokens"]);
+    page.querySelector("form input").value = "new";
+    await page.querySelector("form .primary").onclick();
+    assert.equal(page.querySelector(".dk-acc-secret input").value, "dmst_secret");
+    page.querySelector("button.dk-acc-token").click();
+    assert.equal(page.querySelector(".dk-acc-secret"), null);
+    page.querySelectorAll("button.dk-acc-token")[1].click();
+    assert.equal(page.querySelector(".dk-acc-secret"), null);
+    api.desk = undefined;
+  });
+});
+
 test("configEditor locks all inputs read-only when edit_configs permission is missing", async () => {
   await withDom(async ({ dom, services }) => {
     withControls(services);

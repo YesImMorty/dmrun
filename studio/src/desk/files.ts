@@ -5,6 +5,8 @@ const LIMIT = 500;
 
 export interface FileKind {
   route: string;
+  /** The field of the answer that holds the files */
+  wrap?: string;
   icon: string;
   label: string;
   open: (path: string) => void;
@@ -60,7 +62,7 @@ export function filesPane({ kinds, signal, shown, demo, current, extra }: Option
     }
     try {
       const files = await api.request<{ path: string }[]>(kind.route, {
-        query: { q: field.value.trim(), limit: LIMIT }, wrap: "files", signal,
+        query: { q: field.value.trim(), limit: LIMIT }, wrap: kind.wrap ?? "files", signal,
       });
       if (turn === asked) list.replaceChildren(...rows(files.map((file) => file.path)));
       list.querySelector(".on")?.scrollIntoView({ block: "nearest" });
