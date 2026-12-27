@@ -220,8 +220,14 @@ impl ClientCapabilities {
     }
 }
 
-fn send_initial<W: Write>(writer: &mut W, key: u32, resources: &Resources, caps: ClientCapabilities) -> io::Result<()> {
-    write_frame(writer, T_CLIENT_SETTINGS, &client_settings(resources.len(), 0, caps, ""), key)?;
+fn send_initial<W: Write>(
+    writer: &mut W,
+    key: u32,
+    resources: &Resources,
+    caps: ClientCapabilities,
+    package_url: &str,
+) -> io::Result<()> {
+    write_frame(writer, T_CLIENT_SETTINGS, &client_settings(resources.len(), 0, caps, package_url), key)?;
     let mut name = Vec::new();
     name.extend_from_slice(&u32::MAX.to_le_bytes());
     push_string(&mut name, "");
@@ -680,6 +686,7 @@ fn begin_native_entry(
     expected: &mut u16,
     resources: &Resources,
     caps: ClientCapabilities,
+    package_url: &str,
     hub_addr: Option<&str>,
 ) -> io::Result<Option<NativeAdmission>> {
     let (reply, decision) = channel();
@@ -788,7 +795,7 @@ fn begin_native_entry(
                             }
                         }
                         stream.set_read_timeout(Some(PRE_READY_READ_TIMEOUT))?;
-                        send_initial(stream, *key, resources, caps)?;
+                        send_initial(stream, *key, resources, caps, package_url)?;
                         return Ok(Some(NativeAdmission { guest, hub_verified }));
                     }
                     Err(message) => {
@@ -876,7 +883,11 @@ fn wait_for_ready<S: Read + Write>(
     }
 }
 
-fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Handshake, conn: u64, events: Sender<NetEvent>, world_name: String, initial_view: Arc<std::sync::RwLock<Arc<Vec<u8>>>>, resources: Arc<Resources>, skin: Arc<EntrySkin>, allow_topic: bool, tick_ms: u32, layout: MapLayout, caps: ClientCapabilities) -> io::Result<()> {
+fn link_only_allows(kind: u16) -> bool {
+    matches!(kind, 58 | 11 | 25)
+}
+
+fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Handshake, conn: u64, events: Sender<NetEvent>, world_name: String, initial_view: Arc<std::sync::RwLock<Arc<Vec<u8>>>>, resources: Arc<Resources>, skin: Arc<EntrySkin>, allow_topic: bool, tick_ms: u32, layout: MapLayout, caps: ClientCapabilities, initial_package: Arc<str>) -> io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(15)))?;
     stream.set_write_timeout(Some(Duration::from_secs(15)))?;
@@ -934,7 +945,7 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
         }
     };
     let mut expected = next_sequence(sequence);
-    let Some(NativeAdmission { guest, hub_verified }) = begin_native_entry(&mut stream, conn, &events, &parsed_auth, version, &mut key, &mut expected, &resources, caps, None)
+    let Some(NativeAdmission { guest, hub_verified }) = begin_native_entry(&mut stream, conn, &events, &parsed_auth, version, &mut key, &mut expected, &resources, caps, &initial_package, None)
         .map_err(|e| if e.to_string().starts_with("cert_reply:") { e } else { phase_err("admission", e) })? else {
         return Ok(());
     };
@@ -998,7 +1009,7 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
         loop {
             match read_frame(&mut disconnect_reader, true, Some(key)) {
                 Ok(packet) if packet.kind == QUIT => break,
-                Ok(packet) if link_only && !matches!(packet.kind, 58 | 11 | 25 | 60 | 159) => continue,
+                Ok(packet) if link_only && !link_only_allows(packet.kind) => continue,
                 Ok(packet) if packet.kind == 11 => {
                     // Appearance bindings were already sent with the VM view.
                     if reply_tx.send(crate::net::WsPayload::Native(24, Vec::new())).is_err() { break; }
@@ -1086,8 +1097,9 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
     result
 }
 
-pub fn spawn(bind: std::net::SocketAddr, events: Sender<NetEvent>, next_conn: Arc<AtomicU64>, world_name: String, initial_view: Arc<std::sync::RwLock<Arc<Vec<u8>>>>, resources: Arc<Resources>, skin_source: Option<String>, world_hub: String, allow_topic: bool, tick_ms: u32, layout: MapLayout, caps: ClientCapabilities) -> anyhow::Result<()> {
+pub fn spawn(bind: std::net::SocketAddr, events: Sender<NetEvent>, next_conn: Arc<AtomicU64>, world_name: String, initial_view: Arc<std::sync::RwLock<Arc<Vec<u8>>>>, resources: Arc<Resources>, skin_source: Option<String>, world_hub: String, allow_topic: bool, tick_ms: u32, layout: MapLayout, caps: ClientCapabilities, initial_package: String) -> anyhow::Result<()> {
     let skin = Arc::new(EntrySkin::new(skin_source, world_hub)?);
+    let initial_package: Arc<str> = initial_package.into();
     let listener = TcpListener::bind(bind)?;
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -1098,10 +1110,11 @@ pub fn spawn(bind: std::net::SocketAddr, events: Sender<NetEvent>, next_conn: Ar
             let resources = resources.clone();
             let initial_view = initial_view.clone();
             let skin = skin.clone();
+            let initial_package = initial_package.clone();
             let _ = thread::Builder::new()
                 .name("dmrun-byond-session".into())
                 .spawn(move || {
-                    if let Err(e) = native_session(stream, handshake, conn, events, world_name, initial_view, resources, skin, allow_topic, tick_ms, layout, caps) {
+                    if let Err(e) = native_session(stream, handshake, conn, events, world_name, initial_view, resources, skin, allow_topic, tick_ms, layout, caps, initial_package) {
                         eprintln!("[byond] native session ended: {e}");
                     }
                 });
@@ -1265,7 +1278,7 @@ var/entered = 0
             let worker = thread::spawn(move || {
                 let mut seq = 1;
                 let mut key = 42;
-                begin_native_entry(&mut socket, conn, &events, &auth, version, &mut key, &mut seq, &Resources::default(), ClientCapabilities::default(), None)
+                begin_native_entry(&mut socket, conn, &events, &auth, version, &mut key, &mut seq, &Resources::default(), ClientCapabilities::default(), "", None)
             });
             let NetEvent::CheckNativeLogin { conn: requested, key: check_key, cid: check_cid, peer: ip, version, reply } =
                 requests.recv_timeout(Duration::from_secs(2)).unwrap() else { panic!("expected admission request") };
@@ -1654,7 +1667,7 @@ var/entered = 0
             let worker = thread::spawn(move || {
                 let mut seq = 10;
                 let mut key = 99;
-                let res = begin_native_entry(&mut socket, 1, &events, &auth_copy, version, &mut key, &mut seq, &Resources::default(), ClientCapabilities::default(), None);
+                let res = begin_native_entry(&mut socket, 1, &events, &auth_copy, version, &mut key, &mut seq, &Resources::default(), ClientCapabilities::default(), "", None);
                 (res, seq)
             });
             let NetEvent::CheckNativeLogin { conn, key, cid, peer: ip, version, reply } = requests.recv_timeout(Duration::from_secs(2)).unwrap() else { panic!() };
@@ -1735,7 +1748,7 @@ var/entered = 0
             let worker = thread::spawn(move || {
                 let mut seq = 10;
                 let mut key = 99;
-                let res = begin_native_entry(&mut socket, 1, &events, &auth_copy, version, &mut key, &mut seq, &Resources::default(), ClientCapabilities::default(), Some(&hub_addr));
+                let res = begin_native_entry(&mut socket, 1, &events, &auth_copy, version, &mut key, &mut seq, &Resources::default(), ClientCapabilities::default(), "", Some(&hub_addr));
                 (res, seq, key)
             });
             let NetEvent::CheckNativeLogin { conn, key, cid, peer: ip, version, reply } = requests.recv_timeout(Duration::from_secs(2)).unwrap() else { panic!() };
@@ -1892,6 +1905,7 @@ var/entered = 0
                     &mut seq,
                     &Resources::default(),
                     ClientCapabilities::default(),
+                    "",
                     None,
                 );
                 (res, socket.read_timeout().unwrap())
@@ -1973,6 +1987,7 @@ var/entered = 0
                     &mut seq,
                     &Resources::default(),
                     ClientCapabilities::default(),
+                    "",
                     Some(&hub_addr),
                 );
                 (res, socket.read_timeout().unwrap())
@@ -2112,5 +2127,44 @@ var/entered = 0
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
             assert!(err.to_string().contains("too many unexpected pre-READY frames"), "{err}");
         }
+    }
+
+    #[test]
+    fn link_only_rejects_resource_transfer_frames() {
+        assert!(!link_only_allows(60));
+        assert!(!link_only_allows(159));
+        assert!(link_only_allows(58));
+        assert!(link_only_allows(11));
+        assert!(link_only_allows(25));
+    }
+
+    #[test]
+    fn send_initial_advertises_compiled_preload_rsc_package_url() {
+        use crate::interp::Vm;
+
+        let root = tempfile::tempdir().unwrap();
+        let dme = root.path().join("pkg.dme");
+        std::fs::write(
+            &dme,
+            "/client/preload_rsc = \"https://cdn.example.com/pkg.zip\"\n/world/maxx = 1\n/world/maxy = 1\n",
+        )
+        .unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let vm = Vm::new(ctx, tree, root.path().into(), Default::default());
+        let caps = vm.native_client_caps();
+        let pkg = vm.native_compiled_resource_package();
+        assert_eq!(caps.resources, ResourceLoading::OnDemand);
+        assert_eq!(pkg, "https://cdn.example.com/pkg.zip");
+
+        let mut wire = Vec::new();
+        send_initial(&mut wire, 0x1234_5678, &Resources::default(), caps, &pkg).unwrap();
+        let mut cursor = io::Cursor::new(wire);
+        let first = read_frame(&mut cursor, false, Some(0x1234_5678)).unwrap();
+        assert_eq!(first.kind, T_CLIENT_SETTINGS);
+        let advertised = String::from_utf8(
+            first.data[22..].split(|&c| c == 0).next().unwrap().to_vec(),
+        )
+        .unwrap();
+        assert_eq!(advertised, "https://cdn.example.com/pkg.zip");
     }
 }

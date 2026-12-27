@@ -82,7 +82,8 @@ pub struct NativeView {
     /// None until a view resends the settings record, so the login record's value stands.
     popup_menus_hidden: Option<bool>,
     senses: Senses,
-    resource_package: String,
+    /// None until initialized or resent; holds the validated package URL last sent to the client.
+    resource_package: Option<String>,
     geometry: Option<(u16, u16, u16, u16)>,
     pub(super) mob: Option<ObjId>,
     mob_bound: bool,
@@ -114,6 +115,9 @@ pub struct NativeView {
 }
 
 impl NativeView {
+    pub(crate) fn for_compiled_package(package: String) -> Self {
+        Self { resource_package: Some(package), ..Self::default() }
+    }
     pub(crate) fn has_view(&self) -> bool {
         self.geometry.is_some()
     }
@@ -1212,6 +1216,15 @@ fn encode_runs(cells: &[u32]) -> Vec<u8> {
     out
 }
 
+pub(crate) fn validate_preload_rsc_url(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    crate::bridge::http_preload::parse_url(raw)
+        .map(String::from)
+        .unwrap_or_default()
+}
+
 /// Type 113: the client's mob id (a single dereferenced id, `[capture]` purpose).
 pub fn encode_single_id(id: u32) -> Vec<u8> {
     id.to_le_bytes().to_vec()
@@ -1564,6 +1577,7 @@ impl Vm {
         use crate::byond_native::ResourceLoading;
         caps.resources = match self.tree.find("/client").and_then(|t| t.get_value("preload_rsc")).and_then(|v| v.constant.as_ref()) {
             Some(dm::constants::Constant::Float(n)) if *n == 0.0 => ResourceLoading::OnDemand,
+            Some(dm::constants::Constant::Null(_)) => ResourceLoading::OnDemand,
             Some(dm::constants::Constant::Float(n)) if *n == 2.0 => ResourceLoading::PreloadAll,
             Some(dm::constants::Constant::String(_)) => ResourceLoading::OnDemand,
             _ => ResourceLoading::Preload,
@@ -1571,9 +1585,23 @@ impl Vm {
         caps
     }
 
+    pub(crate) fn native_compiled_resource_package(&self) -> String {
+        match self
+            .tree
+            .find("/client")
+            .and_then(|t| t.get_value("preload_rsc"))
+            .and_then(|v| v.constant.as_ref())
+        {
+            Some(dm::constants::Constant::String(url)) => {
+                validate_preload_rsc_url(&crate::text::parse_plain(url))
+            }
+            _ => String::new(),
+        }
+    }
+
     fn resource_package(&self, client: ObjId) -> String {
         match self.obj(client).and_then(|c| c.vars.get(&self.syms, "preload_rsc")) {
-            Some(Value::Text(url)) => url.flat().to_string(),
+            Some(Value::Text(url)) => validate_preload_rsc_url(&url.flat()),
             _ => String::new(),
         }
     }
@@ -1889,11 +1917,21 @@ impl Vm {
             if !ids.is_empty() { object_verb_ids.insert(row.id, ids); }
         }
         let sent_popup_menus_hidden = prev.and_then(|v| v.popup_menus_hidden);
-        let changed = perspective != prev.map_or(0, |v| v.perspective)
-            || resource_package != prev.map_or("", |v| v.resource_package.as_str());
-        if changed || sent_popup_menus_hidden != Some(popup_menus_hidden) {
+        let sent_resource_package = prev.and_then(|v| v.resource_package.as_deref());
+        let perspective_changed = perspective != prev.map_or(0, |v| v.perspective);
+        if perspective_changed
+            || sent_popup_menus_hidden != Some(popup_menus_hidden)
+            || sent_resource_package != Some(resource_package.as_str())
+        {
             let mut caps = self.native_client_caps();
-            if changed || sent_popup_menus_hidden.unwrap_or(caps.hide_popup_menus) != popup_menus_hidden {
+            let package_changed = match sent_resource_package {
+                Some(prev_pkg) => prev_pkg != resource_package,
+                None => self.native_compiled_resource_package() != resource_package,
+            };
+            if perspective_changed
+                || package_changed
+                || sent_popup_menus_hidden.unwrap_or(caps.hide_popup_menus) != popup_menus_hidden
+            {
                 caps.hide_popup_menus = popup_menus_hidden;
                 let resource_count = self.ext.native_resources.as_ref().map_or(0, |resources| resources.len());
                 frames.push((crate::byond_native::T_CLIENT_SETTINGS,
@@ -2206,7 +2244,7 @@ impl Vm {
             nv.perspective = perspective;
             nv.popup_menus_hidden = Some(popup_menus_hidden);
             nv.senses = senses;
-            nv.resource_package = resource_package;
+            nv.resource_package = Some(resource_package);
             nv.geometry = Some(geometry);
             nv.mob = Some(mob);
             nv.mob_bound = mob_bound;

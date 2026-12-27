@@ -21,7 +21,7 @@ mod click;
 mod ddmi;
 mod entry;
 mod browser_resources;
-mod http_preload;
+pub(crate) mod http_preload;
 mod view;
 mod profiles;
 mod resources;

@@ -2504,6 +2504,7 @@ fn client_settings_report_the_mouse_hooks_and_command_the_world_defines() {
         ),
         ("/client/show_popup_menus = 0", "00000101000100000100000000210010"),
         ("/client/preload_rsc = 0", "00000101000101000100000000290000"),
+        ("/client/preload_rsc = null", "00000101000101000100000000290000"),
         ("/client/preload_rsc = 1", "00000101000100000100000000210000"),
         ("/client/preload_rsc = 2", "00000101000100010100000000310000"),
         ("/client/preload_rsc = \"http://127.0.0.1:9/a.zip\"", "00000101000101000100000000290000"),
@@ -2558,6 +2559,76 @@ fn compiled_show_popup_menus_is_not_resent_after_login() {
     let (client, rx) = connect(&mut vm, "popup");
     let frames = view(&mut vm, client, &rx);
     assert!(!frames.iter().any(|(t, _)| *t == crate::byond_native::T_CLIENT_SETTINGS));
+}
+
+#[test]
+fn preload_rsc_url_validation_sanitizes_invalid_urls_and_keeps_https() {
+    assert_eq!(validate_preload_rsc_url("file:///etc/passwd"), "");
+    assert_eq!(validate_preload_rsc_url(r"\\host\share\pkg.zip"), "");
+    assert_eq!(validate_preload_rsc_url("https://cdn.example.com/a.zip\r\nX-Injected: 1"), "");
+    assert_eq!(validate_preload_rsc_url(&format!("https://cdn.example.com/{}", "a".repeat(4096))), "");
+    assert_eq!(
+        validate_preload_rsc_url("https://cdn.example.com/pkg.zip"),
+        "https://cdn.example.com/pkg.zip"
+    );
+
+    let (_root, mut vm) = hook_room("");
+    let (client, rx) = connect(&mut vm, "validate");
+    let packages = |frames: Vec<(u16, Vec<u8>)>| -> Vec<String> {
+        frames
+            .into_iter()
+            .filter(|(t, _)| *t == crate::byond_native::T_CLIENT_SETTINGS)
+            .map(|(_, b)| String::from_utf8(b[22..].split(|&c| c == 0).next().unwrap().to_vec()).unwrap())
+            .collect()
+    };
+    assert!(packages(view(&mut vm, client, &rx)).is_empty());
+
+    for invalid in [
+        "file:///etc/passwd",
+        r"\\host\share\pkg.zip",
+        "https://cdn.example.com/a.zip\r\nX-Bad: 1",
+    ] {
+        vm.set_var(&Value::Ref(client), "preload_rsc", Value::str(invalid)).unwrap();
+        assert!(packages(view(&mut vm, client, &rx)).is_empty(), "invalid URL should stay empty: {invalid:?}");
+    }
+
+    vm.set_var(&Value::Ref(client), "preload_rsc", Value::str("https://cdn.example.com/pkg.zip")).unwrap();
+    assert_eq!(packages(view(&mut vm, client, &rx)), ["https://cdn.example.com/pkg.zip"]);
+
+    // Replacing a valid URL with an invalid URL clears it to "".
+    vm.set_var(&Value::Ref(client), "preload_rsc", Value::str("file:///etc/passwd")).unwrap();
+    assert_eq!(packages(view(&mut vm, client, &rx)), [""]);
+}
+
+#[test]
+fn compiled_preload_rsc_url_is_not_resent_redundantly_post_ready() {
+    let (_root, mut vm) = hook_room("/client/preload_rsc = \"https://cdn.example.com/pkg.zip\"");
+    assert_eq!(vm.native_client_caps().resources, crate::byond_native::ResourceLoading::OnDemand);
+    assert_eq!(vm.native_compiled_resource_package(), "https://cdn.example.com/pkg.zip");
+
+    let (client, rx) = connect(&mut vm, "compiled");
+    let packages = |frames: Vec<(u16, Vec<u8>)>| -> Vec<String> {
+        frames
+            .into_iter()
+            .filter(|(t, _)| *t == crate::byond_native::T_CLIENT_SETTINGS)
+            .map(|(_, b)| String::from_utf8(b[22..].split(|&c| c == 0).next().unwrap().to_vec()).unwrap())
+            .collect()
+    };
+    // Already advertised in initial pre-READY Msg 59; must not be resent post-READY.
+    assert!(packages(view(&mut vm, client, &rx)).is_empty());
+
+    // Changing at runtime resends only when the validated URL actually changes.
+    vm.set_var(&Value::Ref(client), "preload_rsc", Value::str("https://cdn.example.com/v2.zip")).unwrap();
+    assert_eq!(packages(view(&mut vm, client, &rx)), ["https://cdn.example.com/v2.zip"]);
+    vm.set_var(&Value::Ref(client), "preload_rsc", Value::Num(0.)).unwrap();
+    assert_eq!(packages(view(&mut vm, client, &rx)), [""]);
+
+    // If /client/New() clears a compiled preload_rsc URL, the first post-READY view clears it.
+    let (_root, mut vm) = hook_room(
+        "/client/preload_rsc = \"https://cdn.example.com/pkg.zip\"\n/client/New()\n    preload_rsc = 0\n    return ..()",
+    );
+    let (client, rx) = connect(&mut vm, "cleared");
+    assert_eq!(packages(view(&mut vm, client, &rx)), [""]);
 }
 
 fn hook_room(hooks: &str) -> (tempfile::TempDir, Vm) {

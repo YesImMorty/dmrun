@@ -64,6 +64,7 @@ pub(super) fn start(
         };
         let tick_ms = (vm.tick_lag() * 100.0).round().clamp(1.0, u32::MAX as f32) as u32;
         let caps = vm.native_client_caps();
+        let initial_package = vm.native_compiled_resource_package();
         byond_native::spawn(
             (bind_ip, port).into(),
             tx.clone(),
@@ -77,6 +78,7 @@ pub(super) fn start(
             tick_ms,
             vm.native_map_layout(),
             caps,
+            initial_package,
         )?;
         if byond_topic_port == Some(port) {
             eprintln!("[net] BYOND world.Topic shares native port {port}");

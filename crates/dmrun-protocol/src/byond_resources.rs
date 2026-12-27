@@ -356,6 +356,10 @@ impl Resources {
         self.slots.get(name).copied()
     }
 
+    pub fn slot_len(&self, slot: u32) -> Option<u32> {
+        self.icons.get(slot as usize)?.as_ref().map(|icon| icon.len)
+    }
+
     pub fn announcement(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.icons.len() * 5);
         for icon in &self.icons {
@@ -370,6 +374,10 @@ impl Resources {
     }
 
     pub fn transfer(&self, request: &[u8]) -> io::Result<Transfer> {
+        self.transfer_with_cache(request, true)
+    }
+
+    pub fn transfer_with_cache(&self, request: &[u8], cache_as_latest: bool) -> io::Result<Transfer> {
         // A repeated single slot is the stock bulk form for one resource.
         let request = match request.split_at_checked(4) {
             Some((slot, repeated)) if slot == repeated => slot,
@@ -392,6 +400,26 @@ impl Resources {
                 ));
             }
             slots.push(slot);
+        }
+        if !cache_as_latest {
+            let cached = {
+                let latest = self.latest.lock().unwrap();
+                latest.as_ref().filter(|last| last.slots == slots).cloned()
+            };
+            if let Some(slot_set) = cached {
+                let mut packed = slot_set.packed.lock().unwrap();
+                let bundle = match packed.as_ref() {
+                    Some(bundle) => Arc::clone(bundle),
+                    None => {
+                        let bundle = self.pack(&slot_set.slots)?;
+                        *packed = Some(Arc::clone(&bundle));
+                        bundle
+                    }
+                };
+                return Ok(Transfer { bundle, next: 1 });
+            }
+            let bundle = self.pack(&slots)?;
+            return Ok(Transfer { bundle, next: 1 });
         }
         let slot_set = {
             let mut latest = self.latest.lock().unwrap();
@@ -544,6 +572,10 @@ impl Transfer {
 
     pub fn is_finished(&self) -> bool {
         (self.next as usize - 1).saturating_mul(CHUNK) >= self.bundle.packed_len as usize
+    }
+
+    pub fn same_bundle(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.bundle, &other.bundle)
     }
 }
 
@@ -973,5 +1005,27 @@ mod tests {
         assert_eq!(ann[9], RESOURCE_ICON);
         assert_eq!(u32::from_le_bytes(ann[0..4].try_into().unwrap()), 0xe8cbe4e0);
         assert_eq!(u32::from_le_bytes(ann[5..9].try_into().unwrap()), 0xbac88c1c);
+    }
+
+    #[test]
+    fn uncached_transfer_does_not_evict_latest_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::copy(stock_icon("floors.dmi"), dir.path().join("a.dmi")).unwrap();
+        std::fs::copy(stock_icon("walls.dmi"), dir.path().join("b.dmi")).unwrap();
+        let resources = Resources::from_sources(
+            dir.path(),
+            vec!["a.dmi".into(), "b.dmi".into()],
+        )
+        .unwrap();
+        let both: Vec<u8> = [0u32, 1].into_iter().flat_map(u32::to_le_bytes).collect();
+        let initial = resources.transfer(&both).unwrap();
+        let partial = resources.transfer_with_cache(&0u32.to_le_bytes(), false).unwrap();
+        assert!(!initial.same_bundle(&partial));
+        // The cached full bundle must remain intact after an uncached partial transfer.
+        let cached_again = resources.transfer(&both).unwrap();
+        assert!(initial.same_bundle(&cached_again));
+        // An uncached request that matches `latest` still reuses the cached bundle.
+        let uncached_hit = resources.transfer_with_cache(&both, false).unwrap();
+        assert!(initial.same_bundle(&uncached_hit));
     }
 }

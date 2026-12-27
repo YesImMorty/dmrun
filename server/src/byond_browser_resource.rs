@@ -10,6 +10,8 @@ use flate2::{write::GzEncoder, Compression};
 const MAX_FILE: usize = 32 << 20;
 const MAX_SESSION: usize = 256 << 20;
 const MAX_SLOTS: usize = 65_535;
+const MAX_LOGIN_REQUESTS: usize = 4096;
+const MAX_LOGIN_BYTES: usize = MAX_SESSION;
 const CHUNK: usize = 523_776;
 
 fn content_id(bytes: &[u8]) -> u32 {
@@ -333,6 +335,9 @@ pub(super) struct Session {
     queue: Vec<Arc<Asset>>,
     queued: HashSet<usize>,
     wanted_icons: BTreeSet<u32>,
+    delivered_login_slots: HashSet<u32>,
+    login_requests: usize,
+    login_bytes: usize,
     active: Option<Active>,
 }
 
@@ -351,14 +356,35 @@ impl Session {
             Event::Request(body) => {
                 if body.is_empty()
                     || body.len() % 4 != 0
-                    || body.len() / 4 + self.queue.len() > MAX_SLOTS
+                    || body.len() / 4 + self.queue.len() + self.wanted_icons.len() > MAX_SLOTS
                 {
                     return Err(io::Error::other("invalid native browser resource request"));
                 }
                 let catalog = self.catalog.lock().unwrap();
+                let mut counted_login_request = false;
                 for word in body.chunks_exact(4) {
                     let slot = u32::from_le_bytes(word.try_into().unwrap());
                     if slot < catalog.first_slot {
+                        let Some(slot_len) = self.icons.slot_len(slot) else {
+                            return Err(io::Error::other("unannounced native login resource"));
+                        };
+                        if self.delivered_login_slots.contains(&slot)
+                            || self.wanted_icons.contains(&slot)
+                        {
+                            continue;
+                        }
+                        if !counted_login_request {
+                            self.login_requests = self.login_requests.saturating_add(1);
+                            if self.login_requests > MAX_LOGIN_REQUESTS {
+                                return Err(io::Error::other("native login resource request limit exceeded"));
+                            }
+                            counted_login_request = true;
+                        }
+                        let next_bytes = self.login_bytes.saturating_add(slot_len as usize);
+                        if next_bytes > MAX_LOGIN_BYTES {
+                            return Err(io::Error::other("native login resource byte limit exceeded"));
+                        }
+                        self.login_bytes = next_bytes;
                         self.wanted_icons.insert(slot);
                         continue;
                     }
@@ -391,8 +417,10 @@ impl Session {
         }
         if self.active.is_none() {
             if !self.wanted_icons.is_empty() {
-                let slots: Vec<u8> = std::mem::take(&mut self.wanted_icons).into_iter().flat_map(u32::to_le_bytes).collect();
-                let transfer = self.icons.transfer(&slots)?;
+                let wanted = std::mem::take(&mut self.wanted_icons);
+                let slots: Vec<u8> = wanted.iter().copied().flat_map(u32::to_le_bytes).collect();
+                let transfer = self.icons.transfer_with_cache(&slots, false)?;
+                self.delivered_login_slots.extend(wanted);
                 out.push((159, transfer.offer()));
                 self.active = Some(Active::Icons(transfer));
             } else if !self.queue.is_empty() {
@@ -521,7 +549,64 @@ mod tests {
         let replies = s.handle(ack(&replies[1].1)).unwrap();
         assert_eq!(&replies[0].1[20..], b"js");
         assert_eq!(replies.len(), 1);
-        assert_eq!(s.handle(ask(&[0])).unwrap().len(), 1);
+        // Re-requesting an already-delivered login slot is ignored.
+        assert!(s.handle(ask(&[0])).unwrap().is_empty());
+    }
+
+    #[test]
+    fn duplicate_post_ready_login_slot_is_ignored_and_preserves_latest_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let a_pixels = include_bytes!("../../tests/native/garments.dmi").as_slice();
+        let b_pixels = include_bytes!("../../examples/hello/icons/toy.dmi").as_slice();
+        std::fs::write(root.path().join("a.dmi"), a_pixels).unwrap();
+        std::fs::write(root.path().join("b.dmi"), b_pixels).unwrap();
+        let resources = Arc::new(
+            crate::byond_resources::Resources::load(
+                root.path(),
+                vec!["a.dmi".into(), "b.dmi".into()],
+                &root.path().join("room.rsc"),
+                false,
+            )
+            .unwrap(),
+        );
+        let both: Vec<u8> = [0u32, 1].into_iter().flat_map(u32::to_le_bytes).collect();
+        let initial_cached = resources.transfer(&both).unwrap();
+
+        let mut s = Session::new(Arc::new(Mutex::new(Catalog::new(2))), resources.clone());
+        let ask = |slots: &[u32]| Event::Request(slots.iter().flat_map(|s| s.to_le_bytes()).collect());
+        let ack = |offer: &[u8]| Event::Ack([&offer[..8], &[0, 1, 0, 0, 0]].concat());
+
+        // First post-READY request for slot 0 succeeds without evicting Resources::latest.
+        let offers = s.handle(ask(&[0])).unwrap();
+        assert_eq!(offers.len(), 1);
+        // Duplicate request while slot 0 is in flight is skipped.
+        assert!(s.handle(ask(&[0])).unwrap().is_empty());
+        let replies = s.handle(ack(&offers[0].1)).unwrap();
+        assert_eq!(replies.len(), 1);
+        assert!(initial_cached.same_bundle(&resources.transfer(&both).unwrap()));
+
+        // Duplicate request after delivery is ignored.
+        assert!(s.handle(ask(&[0])).unwrap().is_empty());
+
+        // Requesting [0, 1] delivers only undelivered slot 1 and keeps Resources::latest intact.
+        let offers = s.handle(ask(&[0, 1])).unwrap();
+        assert_eq!(offers.len(), 1);
+        let replies = s.handle(ack(&offers[0].1)).unwrap();
+        let mut raw = Vec::new();
+        flate2::read::GzDecoder::new(&replies[0].1[20..]).read_to_end(&mut raw).unwrap();
+        assert!(!raw.windows(a_pixels.len()).any(|part| part == a_pixels));
+        assert!(raw.windows(b_pixels.len()).any(|part| part == b_pixels));
+        assert!(initial_cached.same_bundle(&resources.transfer(&both).unwrap()));
+        assert!(s.handle(ask(&[1])).unwrap().is_empty());
+
+        // Per-session request and byte caps reject abusive login-slot floods.
+        let mut capped_reqs = Session::new(Arc::new(Mutex::new(Catalog::new(2))), resources.clone());
+        capped_reqs.login_requests = MAX_LOGIN_REQUESTS;
+        assert!(capped_reqs.handle(ask(&[0])).is_err());
+
+        let mut capped_bytes = Session::new(Arc::new(Mutex::new(Catalog::new(2))), resources);
+        capped_bytes.login_bytes = MAX_LOGIN_BYTES;
+        assert!(capped_bytes.handle(ask(&[0])).is_err());
     }
 
     #[test]
