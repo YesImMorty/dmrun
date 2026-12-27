@@ -1148,7 +1148,7 @@ pub(crate) fn encode_view_resize(max_x: u16, max_y: u16, rx: u16, ry: u16, margi
     let mut b = Vec::new();
     let [left, bottom, right, top] = margins;
     for v in [max_x, max_y, grid_window::outer_size(rx, [left, right]), grid_window::outer_size(ry, [bottom, top]),
-              w.saturating_add(left + right), h.saturating_add(bottom + top), w, h, left, bottom, right, top] {
+              w.saturating_add(left.saturating_add(right)), h.saturating_add(bottom.saturating_add(top)), w, h, left, bottom, right, top] {
         push_u16(&mut b, v);
     }
     b
@@ -1546,7 +1546,10 @@ impl Vm {
     /// What stands on the map for `id`: itself, or the movable it is inside of.
     fn outermost(&self, id: ObjId) -> ObjId {
         let mut at = id;
-        while let Some(holder) = self.obj(at).and_then(|o| o.loc).filter(|&l| self.obj(l).is_some_and(|o| o.kind.is_movable())) {
+        for _ in 0..64 {
+            let Some(holder) = self.obj(at).and_then(|o| o.loc).filter(|&l| self.obj(l).is_some_and(|o| o.kind.is_movable())) else {
+                break;
+            };
             at = holder;
         }
         at
