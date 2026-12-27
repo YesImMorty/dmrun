@@ -238,10 +238,21 @@ impl Catalog {
         // A plain PNG used as an appearance or flick is a type 6 resource.
         // DreamMaker keeps its original kind even in an icon slot.
         if is_png(path) {
+            let content_addressed = crate::icons::generated_resource_name(path)
+                .is_some_and(dmrun_core::media_path::generated_icon);
+            if content_addressed {
+                if let Some(&slot) = self.generated.get(path) {
+                    return Some((slot, Vec::new()));
+                }
+            }
             let name = Path::new(path).file_name()?.to_str()?;
             let source = crate::net::safe_join(root, path, true)?;
             let asset = Asset::read(&crate::net::CachedFile::Path(source), name).ok()?;
-            return self.publish(Arc::new(asset), None).ok();
+            let (slot, frames) = self.publish(Arc::new(asset), None).ok()?;
+            if content_addressed {
+                self.generated.insert(path.to_owned(), slot);
+            }
+            return Some((slot, frames));
         }
         if is_sound(path) {
             let name = Path::new(path).file_name()?.to_str()?;
@@ -723,5 +734,33 @@ mod tests {
         std::fs::write(&bad, b"notajpeg").unwrap();
         let file = crate::net::CachedFile::snapshot(&bad).unwrap();
         assert!(Asset::read(&file, "bad.jpg").is_err());
+    }
+
+    #[test]
+    fn generated_png_hits_catalog_cache_without_rereading_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = lodepng::encode32(&[lodepng::RGBA::new(10, 20, 30, 255)], 1, 1).unwrap();
+        let generated_path = "data/dmrun-rsc/icon-0123456789abcdef0123456789abcdef.png";
+        let non_generated_path = "data/dmrun-rsc/render-0123456789abcdef0123456789abcdef.png";
+        std::fs::create_dir_all(dir.path().join("data/dmrun-rsc")).unwrap();
+        std::fs::write(dir.path().join(generated_path), &png).unwrap();
+        std::fs::write(dir.path().join(non_generated_path), &png).unwrap();
+
+        let mut catalog = Catalog::new(5);
+        let (slot, frames) = catalog.generated_icon(dir.path(), generated_path).unwrap();
+        assert_eq!(slot, 5);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].0, 14);
+
+        // Removing the file proves subsequent lookups hit `self.generated` without touching disk.
+        std::fs::remove_file(dir.path().join(generated_path)).unwrap();
+        let (cached_slot, cached_frames) = catalog.generated_icon(dir.path(), generated_path).unwrap();
+        assert_eq!(cached_slot, slot);
+        assert!(cached_frames.is_empty());
+
+        // Non-generated PNGs are not cached in `self.generated` and still read from disk.
+        assert!(catalog.generated_icon(dir.path(), non_generated_path).is_some());
+        std::fs::remove_file(dir.path().join(non_generated_path)).unwrap();
+        assert!(catalog.generated_icon(dir.path(), non_generated_path).is_none());
     }
 }

@@ -977,6 +977,78 @@ fn icons_inside_text_reach_dreamseeker_as_resources() {
 }
 
 #[test]
+fn native_inline_icons_validates_paths_preserves_unclosed_dedups_and_caps() {
+    use crate::icons::{INLINE_ICON_HEAD, INLINE_ICON_TAIL};
+
+    // (1) Non-generated PNG paths under data/dmrun-rsc/ are rejected without calling slot().
+    let mut lookups = 0usize;
+    for bad in [
+        "data/dmrun-rsc/render-0123456789abcdef0123456789abcdef.png",
+        "data/dmrun-rsc/sub/icon-0123456789abcdef0123456789abcdef.png",
+        "data/dmrun-rsc/arbitrary.png",
+        "data/dmrun-rsc/../config/key.png",
+        "config/key.png",
+    ] {
+        let input = format!("a{INLINE_ICON_HEAD}{bad}{INLINE_ICON_TAIL}b");
+        let out = native_inline_icons(&input, |_| {
+            lookups += 1;
+            Some(9)
+        });
+        assert_eq!(out, "ab", "must reject {bad}");
+    }
+    assert_eq!(lookups, 0);
+
+    // (2) Repeated inline icon path deduplicates slot lookups within a string.
+    let valid = "data/dmrun-rsc/icon-0123456789abcdef0123456789abcdef.png";
+    let tag = format!("{INLINE_ICON_HEAD}{valid}{INLINE_ICON_TAIL}");
+    let mut calls = 0usize;
+    let repeated = format!("1 {tag} 2 {tag} 3 {tag}");
+    let out = native_inline_icons(&repeated, |p| {
+        assert_eq!(p, valid);
+        calls += 1;
+        Some(7)
+    });
+    assert_eq!(calls, 1);
+    assert_eq!(
+        out,
+        "1 <IMG CLASS=icon SRC=[0xc000007]> 2 <IMG CLASS=icon SRC=[0xc000007]> 3 <IMG CLASS=icon SRC=[0xc000007]>"
+    );
+
+    // (3) Unclosed INLINE_ICON_HEAD preserves trailing literal text.
+    let unclosed = format!("before {INLINE_ICON_HEAD}{valid} trailing");
+    assert_eq!(native_inline_icons(&unclosed, |_| Some(7)), unclosed);
+    let mixed = format!("a {INLINE_ICON_HEAD}unclosed {tag} z");
+    assert_eq!(
+        native_inline_icons(&mixed, |_| Some(7)),
+        format!("a {INLINE_ICON_HEAD}unclosed <IMG CLASS=icon SRC=[0xc000007]> z")
+    );
+
+    // (4) Replacement cap prevents tag spam (both repeated and distinct paths).
+    let mut spam_calls = 0usize;
+    let repeated_spam = vec![tag.as_str(); 80].join(".");
+    let capped_repeated = native_inline_icons(&repeated_spam, |_| {
+        spam_calls += 1;
+        Some(5)
+    });
+    assert_eq!(spam_calls, 1);
+    assert_eq!(capped_repeated.matches("<IMG CLASS=icon SRC=[0xc000005]>").count(), 64);
+    assert_eq!(capped_repeated.matches('.').count(), 79);
+
+    let mut distinct_calls = 0usize;
+    let distinct_spam = (0..80usize)
+        .map(|i| format!("{INLINE_ICON_HEAD}data/dmrun-rsc/icon-{i:032x}.png{INLINE_ICON_TAIL}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let capped_distinct = native_inline_icons(&distinct_spam, |_| {
+        distinct_calls += 1;
+        Some(distinct_calls as u32)
+    });
+    assert_eq!(distinct_calls, 64);
+    assert_eq!(capped_distinct.matches("<IMG CLASS=icon SRC=").count(), 64);
+    assert_eq!(capped_distinct.matches(',').count(), 79);
+}
+
+#[test]
 fn nullspace_eye_still_receives_private_screen_edits_and_map_removals() {
     let (_root, mut vm) = room();
     let (client, rx) = connect(&mut vm, "owner");

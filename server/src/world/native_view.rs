@@ -986,16 +986,30 @@ pub(crate) fn native_flick_icon_slot(
 }
 
 /// DreamSeeker finds a picture inside text by its resource, not by a URL.
-pub(crate) fn native_inline_icons(text: &str, slot: impl Fn(&str) -> Option<u32>) -> std::borrow::Cow<'_, str> {
+pub(crate) fn native_inline_icons(text: &str, mut slot: impl FnMut(&str) -> Option<u32>) -> std::borrow::Cow<'_, str> {
+    const MAX_INLINE_ICONS: usize = 64;
     use crate::icons::{INLINE_ICON_HEAD, INLINE_ICON_TAIL};
     let mut parts = text.split(INLINE_ICON_HEAD);
     let start = parts.next().unwrap_or_default();
     if start.len() == text.len() { return text.into(); }
     let mut out = start.to_owned();
+    let mut seen: HashMap<&str, Option<u32>> = HashMap::default();
+    let mut icons = 0usize;
     for part in parts {
-        let Some((path, rest)) = part.split_once(INLINE_ICON_TAIL) else { continue };
-        if let Some(slot) = crate::icons::generated_resource_name(path).and_then(|_| slot(path)) {
-            out.push_str(&format!("<IMG CLASS=icon SRC=[{:#x}]>", 0x0c00_0000 | slot));
+        let Some((path, rest)) = part.split_once(INLINE_ICON_TAIL) else {
+            out.push_str(INLINE_ICON_HEAD);
+            out.push_str(part);
+            continue;
+        };
+        if icons < MAX_INLINE_ICONS
+            && crate::icons::generated_resource_name(path)
+                .filter(|name| dmrun_core::media_path::generated_icon(name))
+                .is_some()
+        {
+            icons += 1;
+            if let Some(slot) = *seen.entry(path).or_insert_with(|| slot(path)) {
+                out.push_str(&format!("<IMG CLASS=icon SRC=[{:#x}]>", 0x0c00_0000 | slot));
+            }
         }
         out.push_str(rest);
     }
