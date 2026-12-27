@@ -1981,7 +1981,7 @@ fn native_view_cooldown_prevents_immediate_aba_and_stays_compact_across_churn() 
 }
 
 #[test]
-fn ring_beyond_the_view_carries_real_turfs_and_near_movables_but_no_input() {
+fn ring_beyond_the_view_carries_real_turfs_and_near_movables() {
     let (_root, mut vm) = open_room("");
     let place = |vm: &mut Vm, x| {
         let token = create(vm, "/obj/token");
@@ -2007,7 +2007,7 @@ fn ring_beyond_the_view_carries_real_turfs_and_near_movables_but_no_input() {
     for token in [near, ring[0], ring[1]] { assert!(sent.contains(&on_wire(&vm, client, token))); }
     assert!(!sent.contains(&on_wire(&vm, client, beyond)));
 
-    // The view still decides what input can reach.
+    // The view still decides what a verb can be used on.
     let mob = vm.client_mob(client).unwrap();
     let map = vm.client_map(client).unwrap();
     let mut expected: crate::fast::HashSet<ObjId> = map.atoms.iter().copied().filter(|&id| vm.visible_to(mob, id)).collect();
@@ -2016,8 +2016,8 @@ fn ring_beyond_the_view_carries_real_turfs_and_near_movables_but_no_input() {
     let ring_turf = *vm.grid.get(&(24, 20, 1)).unwrap();
     assert!(!vm.view_contains(client, ring_turf));
     assert_eq!(native_click(&mut vm, client, near, (22, 20)), 1.);
-    assert_eq!(native_click(&mut vm, client, ring[0], (24, 20)), 1.);
-    assert_eq!(native_click(&mut vm, client, ring_turf, (24, 20)), 1.);
+    assert_eq!(native_click(&mut vm, client, ring[0], (24, 20)), 2.);
+    assert_eq!(native_click(&mut vm, client, ring_turf, (24, 20)), 3.);
 }
 
 #[test]
@@ -2055,7 +2055,7 @@ fn steps_inside_the_buffer_send_no_grid_and_leaving_it_scrolls() {
 }
 
 #[test]
-fn hidden_tiles_reach_the_client_but_no_input_does() {
+fn hidden_tiles_reach_the_client_and_can_be_clicked_there() {
     let (_root, mut vm) = open_room(r#"
     for(var/yy in 18 to 22)
         new /turf/wall(locate(22, yy, 1))
@@ -2078,7 +2078,13 @@ fn hidden_tiles_reach_the_client_but_no_input_does() {
     assert!(ids.contains(&on_wire(&vm, client, hidden)) && !ids.contains(&on_wire(&vm, client, unseen)));
     assert!(!vm.view_contains(client, hidden));
     assert!(!vm.view_contains(client, *vm.grid.get(&(23, 20, 1)).unwrap()));
-    assert_eq!(native_click(&mut vm, client, hidden, (23, 20)), 0.);
+    // DreamDaemon runs Click() for whatever the client names. Here it has to be something the client was sent.
+    let wall = *vm.grid.get(&(22, 20, 1)).unwrap();
+    let behind = *vm.grid.get(&(23, 20, 1)).unwrap();
+    let far = *vm.grid.get(&(38, 20, 1)).unwrap();
+    for (clicks, target, place) in [(1., hidden, (23, 20)), (2., behind, (23, 20)), (3., wall, (22, 20)), (3., far, (38, 20))] {
+        assert_eq!(native_click(&mut vm, client, target, place), clicks);
+    }
 
     // What the mob sees changes, the grid does not.
     step(&mut vm, mob, 0, 1);
@@ -2465,6 +2471,29 @@ fn native_click(vm: &mut Vm, client: ObjId, target: ObjId, (x, y): (i32, i32)) -
         "target": target, "loc": {"kind": "turf", "x": x, "y": y},
     }).to_string());
     vm.get_var(&Value::Ref(client), "clicks").unwrap().as_num().unwrap()
+}
+
+#[test]
+fn the_mouse_leaving_the_map_ends_the_hover() {
+    let (_root, mut vm) = open_room(r#"
+/client/var/log = ""
+/client/MouseEntered(object, location, control, params)
+    log += "in [object] [params];"
+/client/MouseExited(object, location, control, params)
+    log += "out [object] [location] [control] [params];"
+"#);
+    let (client, rx) = connect(&mut vm, "pointer");
+    view(&mut vm, client, &rx);
+    let over = [&[8, 0, 255, 255, 3, 20, 0, 19, 0, 3, 0, 3, 20, 0, 19, 0, 2][..], b"mapwindow.map\0\x02icon-x=5;icon-y=6\0"].concat();
+    // Recorded from DreamSeeker 516.1694.
+    let left = [8, 0, 255, 255, 0, 255, 255, 0, 0, 3, 0, 0, 255, 255, 0, 0, 0, 0, 255, 255, 0, 0, 2, 0];
+    for body in [&over[..], &left, &left] {
+        let msg = crate::byond_native::client_input(2, body).unwrap();
+        vm.handle_input(client, &msg.to_string());
+    }
+    let log = vm.get_var(&Value::Ref(client), "log").unwrap();
+    let Value::Text(log) = log else { panic!("no log") };
+    assert_eq!(&*log.flat(), "in T21_20 icon-x=5;icon-y=6;out T21_20 T21_20 mapwindow.map icon-x=5;icon-y=6;");
 }
 
 #[test]

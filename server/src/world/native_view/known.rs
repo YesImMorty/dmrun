@@ -109,6 +109,10 @@ impl Known {
         self.atoms.get(&id).is_some_and(|atom| atom.on_map)
     }
 
+    pub(super) fn has_turf(&self, x: i32, y: i32) -> bool {
+        self.window.as_ref().and_then(|window| window.index(x, y)).is_some_and(|at| self.cells[at as usize].turf != 0)
+    }
+
     /// Drawn in some way, `placed` alone may just hold the camera.
     pub(super) fn is_drawn(&self, id: ObjId) -> bool {
         self.atoms.get(&id).is_some_and(|atom| atom.look.is_some())

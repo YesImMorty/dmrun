@@ -846,6 +846,7 @@ fn map_mouse_event(data: &[u8]) -> Option<serde_json::Value> {
             let ctrl_arg = read_wire_arg(&mut rest, 256)?;
             let params_arg = read_wire_arg(&mut rest, 512)?;
             if !rest.is_empty() { return None; }
+            if sub == 8 && ctrl_arg["kind"] == "null" { return Some(serde_json::json!({"t": "native_mouse_left"})); }
             let control = ctrl_arg.get("v").and_then(|v| v.as_str())?;
             if control.is_empty() { return None; }
             let tail = params_arg.get("v").and_then(|v| v.as_str())?;

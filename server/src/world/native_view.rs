@@ -78,6 +78,7 @@ pub(super) struct NativeHover {
     pub loc: Option<ObjId>,
     pub loc_text: Option<String>,
     pub control: String,
+    pub params: String,
 }
 
 /// Each native client caches only its own visible cells and appearances.
@@ -199,6 +200,16 @@ impl NativeView {
 
     pub(crate) fn wire_object(&self, wire: u32) -> Option<ObjId> {
         self.wire.obj(wire)
+    }
+
+    pub(super) fn has_movable(&self, id: ObjId) -> bool {
+        self.known.on_map(id)
+    }
+
+    /// The coordinates of a turf the client has.
+    pub(super) fn turf_place(&self, x: i64, y: i64) -> Option<(i32, i32, i32)> {
+        let (x, y) = (i32::try_from(x).ok()?, i32::try_from(y).ok()?);
+        self.known.has_turf(x, y).then_some((x, y, i32::from(self.known.window()?.origin[2]) + 1))
     }
 
     pub(super) fn pin_wire_id(&mut self, id: ObjId) -> u32 {

@@ -64,7 +64,21 @@ impl Vm {
         if is_hud && spec["kind"].as_str() != Some("text") {
             return Some((None, Value::Null, None));
         }
-        self.resolve_native_ref(client, mob, spec)
+        self.resolve_native_pointed(client, mob, spec)
+    }
+
+    /// What a mouse event points at. DreamDaemon takes whatever the client names, here it has to be on the client's map.
+    fn resolve_native_pointed(&self, client: ObjId, mob: ObjId, spec: &serde_json::Value) -> Option<(Option<ObjId>, Value, Option<String>)> {
+        let on_map = || {
+            let native = self.clients.get(&client)?.native.as_ref().filter(|_| !super::native_view::native_strict_los())?;
+            let id = match spec["kind"].as_str()? {
+                "ref" => native.wire_object(u32::try_from(spec["id"].as_u64()?).ok()?).filter(|&id| native.has_movable(id))?,
+                "turf" => *self.grid.get(&native.turf_place(spec["x"].as_i64()?, spec["y"].as_i64()?)?)?,
+                _ => return None,
+            };
+            self.obj(id).map(|_| (Some(id), Value::Ref(id), None))
+        };
+        on_map().or_else(|| self.resolve_native_ref(client, mob, spec))
     }
 
     pub(super) fn describe_native_click(&self, client: ObjId, mob: ObjId, msg: &serde_json::Value, refused: Option<&str>) -> String {
@@ -911,7 +925,7 @@ impl Vm {
             }
             Some(kind @ ("native_click" | "native_dblclick" | "native_mouse_down" | "native_mouse_up")) => {
                 if self.clients.get(&client).is_none_or(|c| c.native.is_none()) { return; }
-                let target = self.resolve_native_ref(client, mob, &msg["target"]);
+                let target = self.resolve_native_pointed(client, mob, &msg["target"]);
                 let location = target.as_ref().and_then(|(id, ..)| self.resolve_native_mouse_loc(client, mob, *id, &msg["loc"]));
                 if crate::byond_native::click_stats() {
                     let refused = if target.is_none() { Some("target") } else if location.is_none() { Some("loc") } else { None };
@@ -957,7 +971,7 @@ impl Vm {
             }
             Some("native_mouse_hover") => {
                 if self.clients.get(&client).is_none_or(|c| c.native.is_none()) { return; }
-                let Some((obj_opt, object, _)) = self.resolve_native_ref(client, mob, &msg["target"]) else { return };
+                let Some((obj_opt, object, _)) = self.resolve_native_pointed(client, mob, &msg["target"]) else { return };
                 let Some((loc_opt, location, loc_text)) = self.resolve_native_mouse_loc(client, mob, obj_opt, &msg["loc"]) else { return };
                 let Some(control) = msg["control"].as_str() else { return };
                 let params = Self::resolve_native_params(&msg);
@@ -975,6 +989,7 @@ impl Vm {
                             loc: loc_opt,
                             loc_text,
                             control: control.to_string(),
+                            params: params.clone(),
                         });
                     }
                     if let Some(prev) = prev_hover {
@@ -1006,9 +1021,21 @@ impl Vm {
                     vec![(None, object), (None, location), (None, Value::str(control)), (None, Value::str(&params))],
                 )
             }
+            Some("native_mouse_left") => {
+                let Some(prev) = self.clients.get_mut(&client).and_then(|c| c.native.as_mut()).and_then(|n| n.hover.take()) else { return };
+                if prev.obj.is_some_and(|id| self.obj(id).is_none()) { return; }
+                let object = prev.obj.map_or(Value::Null, Value::Ref);
+                let location = match (prev.loc.filter(|&id| self.obj(id).is_some()), prev.loc_text) {
+                    (Some(id), _) => Value::Ref(id),
+                    (None, Some(text)) => Value::str(&text),
+                    _ => Value::Null,
+                };
+                let args = [object, location, Value::str(&prev.control), Value::str(&prev.params)];
+                (Value::Ref(client), None, "MouseExited".into(), args.map(|arg| (None, arg)).to_vec())
+            }
             Some("native_mouse_wheel") => {
                 if self.clients.get(&client).is_none_or(|c| c.native.is_none()) { return; }
-                let Some((obj_opt, object, _)) = self.resolve_native_ref(client, mob, &msg["target"]) else { return };
+                let Some((obj_opt, object, _)) = self.resolve_native_pointed(client, mob, &msg["target"]) else { return };
                 let Some((_, location, _)) = self.resolve_native_mouse_loc(client, mob, obj_opt, &msg["loc"]) else { return };
                 let Some(dx) = msg["dx"].as_f64() else { return };
                 let Some(dy) = msg["dy"].as_f64() else { return };
@@ -1030,8 +1057,8 @@ impl Vm {
             }
             Some(kind @ ("native_mouse_drag" | "native_mouse_drop")) => {
                 if self.clients.get(&client).is_none_or(|c| c.native.is_none()) { return; }
-                let Some((src_opt, src, _)) = self.resolve_native_ref(client, mob, &msg["src"]) else { return };
-                let Some((over_opt, over, _)) = self.resolve_native_ref(client, mob, &msg["over"]) else { return };
+                let Some((src_opt, src, _)) = self.resolve_native_pointed(client, mob, &msg["src"]) else { return };
+                let Some((over_opt, over, _)) = self.resolve_native_pointed(client, mob, &msg["over"]) else { return };
                 let Some((_, src_loc, _)) = self.resolve_native_mouse_loc(client, mob, src_opt, &msg["src_loc"]) else { return };
                 let Some((_, over_loc, _)) = self.resolve_native_mouse_loc(client, mob, over_opt, &msg["over_loc"]) else { return };
                 let src_ctrl = msg["src_control"].as_str().map(Value::str).unwrap_or(Value::Null);
