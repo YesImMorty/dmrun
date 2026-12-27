@@ -240,11 +240,12 @@ impl Known {
         for &id in &self.changed {
             let atom = self.atoms.get_mut(&id).unwrap();
             let record = mirror.record(vm, id).filter(|_| atom.tiles != 0);
+            let seen = record.is_some_and(|r| r.invisibility <= 0. || r.invisibility <= sight);
             // The camera hangs on the player's own mob, so the client gets it however hidden it is.
             atom.on_map = record.is_some_and(|r| {
-                id == mob || ((r.invisibility <= 0. || r.invisibility <= sight) && (r.matters() || hosts.contains(&id)))
+                id == mob || r.shades() || (seen && (r.matters() || hosts.contains(&id)))
             });
-            let owns = atom.on_map && record.is_some_and(|r| r.has_visuals);
+            let owns = atom.on_map && (seen || id == mob) && record.is_some_and(|r| r.has_visuals);
             if owns { self.owners.insert(id); } else { self.owners.remove(&id); }
         }
     }

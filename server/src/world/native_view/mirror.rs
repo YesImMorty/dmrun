@@ -356,9 +356,14 @@ impl Record {
             json, parsed: Default::default(), watch, fresh: true, checked: 0, used: vm.tick_count }
     }
 
-    /// Whether the client needs it although it draws nothing: opaque and luminous objects decide what is hidden or dark.
+    /// Whether the client needs it once the player may see it.
     pub(super) fn matters(&self) -> bool {
-        self.drawable || self.animated || self.flags & !6 != 0 || matches!(self.kind, Kind::Turf | Kind::Area)
+        self.drawable || self.animated || self.shades() || matches!(self.kind, Kind::Turf | Kind::Area)
+    }
+
+    /// Opaque and luminous objects decide what is hidden or dark, even while invisible themselves.
+    pub(super) fn shades(&self) -> bool {
+        self.flags & !6 != 0
     }
 
     pub(super) fn parsed(&self, vm: &Vm, id: ObjId) -> &Rc<Parsed> {

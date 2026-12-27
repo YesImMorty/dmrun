@@ -2108,6 +2108,28 @@ fn hidden_tiles_reach_the_client_and_can_be_clicked_there() {
 }
 
 #[test]
+fn an_invisible_door_still_blocks_the_view() {
+    let (_root, mut vm) = open_room("");
+    let place = |vm: &mut Vm, x, opacity| {
+        let token = create(vm, "/obj/token");
+        vm.set_var(&Value::Ref(token), "invisibility", Value::Num(100.)).unwrap();
+        vm.set_var(&Value::Ref(token), "opacity", Value::Num(opacity)).unwrap();
+        vm.relocate(token, Some(*vm.grid.get(&(x, 20, 1)).unwrap()));
+        token
+    };
+    let (door, ghost) = (place(&mut vm, 22, 1.), place(&mut vm, 23, 0.));
+    let (client, rx) = connect(&mut vm, "door");
+    let frames = view(&mut vm, client, &rx);
+    // The client works out what is behind it, so it has to know. DreamDaemon 516.1689 sends both.
+    let ids = positioned_ids(&frames);
+    assert!(ids.contains(&on_wire(&vm, client, door)) && !ids.contains(&on_wire(&vm, client, ghost)));
+
+    vm.set_var(&Value::Ref(door), "opacity", Value::Num(0.)).unwrap();
+    view(&mut vm, client, &rx);
+    assert!(!vm.clients[&client].native.as_ref().unwrap().has_movable(door));
+}
+
+#[test]
 fn blind_mob_streams_zero_hidden_turfs_or_movables_even_in_default_mode() {
     let (_root, mut vm) = open_room(r#"
     for(var/yy in 18 to 22)
