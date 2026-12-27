@@ -28,16 +28,27 @@ use crate::self_update::SelfUpdater;
 use crate::{detect_dmrun_bin, resolve_web_dir, AtelierHandler, StudioConfig, StudioResponse};
 
 const MAX_JSON_BODY: usize = 2 * 1024 * 1024;
-const MAX_CONFIG_UPLOAD: usize = 32 * 1024 * 1024;
+const MAX_CONFIG_UPLOAD: usize = 16 * 1024 * 1024;
 const MAX_ATELIER_BODY: usize = 16 * 1024 * 1024;
 
-// The vendored transport checks lengths before routing. Only the two
-// bounded, potentially large editor payloads need more than its default.
+// The vendored transport checks lengths before routing and clamps overrides at 16 MiB.
+// Only bounded, potentially large editor and config-upload payloads need more than its default.
 fn editor_body_limit(method: &Method, url: &str) -> Option<usize> {
+    let path = url.split_once('?').map_or(url, |(path, _)| path);
+    if *method == Method::Put {
+        if let Some(rest) = path.strip_prefix("/api/v1/instances/") {
+            if let Some(id) = rest.strip_suffix("/configs/upload") {
+                if !id.is_empty() && !id.contains('/') {
+                    return Some(MAX_CONFIG_UPLOAD);
+                }
+            }
+        }
+        return None;
+    }
     if *method != Method::Post {
         return None;
     }
-    match url.split_once('?').map_or(url, |(path, _)| path) {
+    match path {
         "/api/v1/atelier/dmm/export" => Some(4 << 20),
         "/api/v1/atelier/dmi/save"
         | "/api/v1/atelier/dmm/save"
@@ -1299,8 +1310,12 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
                 .ok()
                 .and_then(|v| v["error"].as_str().map(str::to_owned))
                 .unwrap_or_default()
-        } else if path.contains("/configs/") {
-            query_param(&query, "path").unwrap_or_default()
+        } else if path.contains("/configs/") || path.ends_with("/config") {
+            serde_json::from_slice::<serde_json::Value>(&resp.body)
+                .ok()
+                .and_then(|v| v["path"].as_str().map(str::to_owned))
+                .or_else(|| query_param(&query, "path"))
+                .unwrap_or_default()
         } else {
             String::new()
         };
@@ -1629,8 +1644,18 @@ fn dispatch_instance_api(
             }
         }
         (Method::Get, ["configs"]) | (Method::Get, ["configs", "backups"]) | (Method::Get, ["configs", "backups", "read"]) | (Method::Get, ["configs", "file" | "download"] | ["config"]) => Some(Permission::ReadConfigs),
+        (Method::Delete, ["configs", "file"]) => {
+            if query_param(query, "path")
+                .as_deref()
+                .is_some_and(config_files::is_dbconfig_path)
+            {
+                Some(Permission::ManageAccess)
+            } else {
+                Some(Permission::EditConfigs)
+            }
+        }
         (Method::Put | Method::Post, ["configs", "file"] | ["config"])
-        | (Method::Delete, ["configs", "file" | "folder"])
+        | (Method::Delete, ["configs", "folder"])
         | (Method::Post, ["configs", "folder"])
         | (Method::Put, ["configs", "upload"])
         | (Method::Post, ["configs", "backups", "restore"]) => Some(Permission::EditConfigs),
@@ -2231,9 +2256,23 @@ fn dispatch_instance_api(
                 return StudioResponse::error(400, "missing ?path= query parameter");
             };
             if !principal.has(Permission::EditConfigs) && config_files::needs_edit_permission(&rel) {
-                return StudioResponse::error(403, "forbidden: requires edit_configs for this file");
+                return need(Permission::EditConfigs).unwrap_err();
             }
             let root = state.operator.store.resolve_worktree_dir(&existing_rec.config);
+            let resolved_rel = match config_files::resolve_sandboxed_config_path_with_external(
+                &root,
+                &existing_rec.config.external_storage,
+                &rel,
+                false,
+            ) {
+                Ok((canon_rel, _)) => canon_rel,
+                Err(e) => return config_error(e),
+            };
+            if !principal.has(Permission::EditConfigs)
+                && config_files::needs_edit_permission(&resolved_rel)
+            {
+                return need(Permission::EditConfigs).unwrap_err();
+            }
             match config_files::read_config_file_with_external(
                 &root,
                 &existing_rec.config.external_storage,
@@ -2251,11 +2290,7 @@ fn dispatch_instance_api(
                         "modified_ms": payload.modified_ms,
                     }),
                 ),
-                Err(e) => {
-                    let msg = format!("{e:#}");
-                    let status = if msg.contains("not found") { 404 } else { 400 };
-                    StudioResponse::error(status, msg)
-                }
+                Err(e) => config_error(e),
             }
         }
         (Method::Put | Method::Post, ["configs", "file"] | ["config"]) => {
@@ -2281,8 +2316,12 @@ fn dispatch_instance_api(
                 Ok(lock) => lock,
                 Err(error) => return StudioResponse::error(409, format!("{error:#}")),
             };
-            if body.create && config_files::download_config_file(&root, &rec.config.external_storage, &rel).is_ok() {
-                return StudioResponse::error(409, format!("'{rel}' already exists"));
+            if body.create {
+                match config_files::config_file_exists(&root, &rec.config.external_storage, &rel) {
+                    Ok(true) => return StudioResponse::error(409, format!("'{rel}' already exists")),
+                    Ok(false) => {}
+                    Err(e) => return config_error(e),
+                }
             }
             match config_files::save_config_file_with_external(
                 &root,
@@ -2303,13 +2342,65 @@ fn dispatch_instance_api(
                 return StudioResponse::error(400, "missing ?path= query parameter");
             };
             if !principal.has(Permission::EditConfigs) && config_files::needs_edit_permission(&rel) {
-                return StudioResponse::error(403, "forbidden: requires edit_configs for this file");
+                return need(Permission::EditConfigs).unwrap_err();
             }
             let root = state.operator.store.resolve_worktree_dir(&existing_rec.config);
+            let resolved_rel = match config_files::resolve_sandboxed_config_path_with_external(
+                &root,
+                &existing_rec.config.external_storage,
+                &rel,
+                false,
+            ) {
+                Ok((canon_rel, _)) => canon_rel,
+                Err(e) => {
+                    let resp = config_error(e);
+                    state.access.record_audit(
+                        Some(principal),
+                        client_ip,
+                        method_str(method),
+                        &full_path,
+                        Some(id),
+                        "instance.configs.download",
+                        resp.status,
+                        &rel,
+                    );
+                    return resp;
+                }
+            };
+            if !principal.has(Permission::EditConfigs)
+                && config_files::needs_edit_permission(&resolved_rel)
+            {
+                return need(Permission::EditConfigs).unwrap_err();
+            }
             match config_files::download_config_file(&root, &existing_rec.config.external_storage, &rel) {
-                Ok((_, bytes)) => StudioResponse::bytes(200, "application/octet-stream", bytes)
-                    .with_header("Content-Disposition", "attachment"),
-                Err(e) => config_error(e),
+                Ok((clean_rel, bytes)) => {
+                    state.access.record_audit(
+                        Some(principal),
+                        client_ip,
+                        method_str(method),
+                        &full_path,
+                        Some(id),
+                        "instance.configs.download",
+                        200,
+                        &clean_rel,
+                    );
+                    StudioResponse::bytes(200, "application/octet-stream", bytes)
+                        .with_header("Content-Disposition", "attachment")
+                }
+                Err(e) => {
+                    let resp = config_error(e);
+                    state.access.record_audit(
+                        Some(principal),
+                        client_ip,
+                        method_str(method),
+                        &full_path,
+                        Some(id),
+                        "instance.configs.download",
+                        resp.status,
+                        &resolved_rel,
+                    );
+                    resp
+                }
             }
         }
         (Method::Put, ["configs", "upload"])
@@ -2329,8 +2420,12 @@ fn dispatch_instance_api(
             let result = match (method, sub[1]) {
                 (Method::Put, _) => {
                     let replace = query_param(query, "replace").as_deref() == Some("1");
-                    if !replace && config_files::download_config_file(&root, external, &rel).is_ok() {
-                        return StudioResponse::error(409, format!("'{rel}' already exists"));
+                    if !replace {
+                        match config_files::config_file_exists(&root, external, &rel) {
+                            Ok(true) => return StudioResponse::error(409, format!("'{rel}' already exists")),
+                            Ok(false) => {}
+                            Err(e) => return config_error(e),
+                        }
                     }
                     let bytes = upload.take().unwrap_or_default();
                     config_files::upload_config_file(&root, external, data_dir, id, &rel, bytes)
@@ -2340,8 +2435,21 @@ fn dispatch_instance_api(
                     .map(|path| json!({ "ok": true, "path": path })),
                 (_, "folder") => config_files::delete_config_folder(&root, external, &rel)
                     .map(|path| json!({ "ok": true, "path": path })),
-                _ => config_files::delete_config_file(&root, external, data_dir, id, &rel)
-                    .map(|backup| json!({ "ok": true, "backup_path": backup })),
+                _ => {
+                    let canon_rel = match config_files::resolve_sandboxed_config_path_with_external(
+                        &root, external, &rel, false,
+                    ) {
+                        Ok((canon_rel, _)) => canon_rel,
+                        Err(e) => return config_error(e),
+                    };
+                    if config_files::is_dbconfig_path(&canon_rel) {
+                        if let Err(resp) = need(Permission::ManageAccess) {
+                            return resp;
+                        }
+                    }
+                    config_files::delete_config_file(&root, external, data_dir, id, &rel)
+                        .map(|backup| json!({ "ok": true, "path": canon_rel, "backup_path": backup }))
+                }
             };
             match result {
                 Ok(body) => StudioResponse::json(200, body),

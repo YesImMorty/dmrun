@@ -524,7 +524,11 @@ test("config files: binary files stay closed, a forbidden link says so instead o
     tree = { files: [{ path: "config/a/song.ogg", exists: true, writable: true }], folders: ["config/a", "config/b"] };
     assert.equal(mod.isEmpty(tree, "config/a"), false);
     assert.equal(mod.isEmpty(tree, "config/b"), true);
+    assert.equal(mod.MAX_CONFIG_UPLOAD_BYTES, 16 * 1024 * 1024);
     assert.equal(mod.removable({ path: "config/x.bak-old", exists: true, writable: false }), false);
+    assert.equal(mod.removable({ path: "config/dbconfig.txt", exists: true, writable: true }, false), false);
+    assert.equal(mod.removable({ path: "config/dbconfig.txt", exists: true, writable: true }, true), true);
+    assert.equal(mod.removable({ path: "config/config.txt", exists: true, writable: true }, false), true);
     const editor = mod.configEditor(may("edit_configs"), "instances/a", tree.files, life.signal);
     await editor.load("config/a/song.ogg");
     assert.equal(editor.body.textContent, "cfg_binary");

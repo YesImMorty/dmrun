@@ -23,7 +23,10 @@ cfg_folderEmpty|文件夹为空|The folder is empty|資料夾是空的|フォル
 cfg_folderFull|只能删除空文件夹|Only an empty folder can be deleted|只能刪除空資料夾|空のフォルダーだけ削除できます|빈 폴더만 삭제할 수 있습니다|Удалить можно только пустую папку|Solo se puede eliminar una carpeta vacía
 cfg_linkOwner|config 是指向 {path} 的链接。允许后 Studio 才会打开它。|config is a link to {path}. Studio opens it only after you allow it.|config 是指向 {path} 的連結。允許後 Studio 才會開啟它。|config は {path} へのリンクです。許可すると Studio で開けます。|config는 {path}(으)로 연결된 링크입니다. 허용해야 Studio에서 열립니다.|config - это ссылка на {path}. Studio откроет её, только если вы разрешите.|config es un enlace a {path}. Studio lo abre solo si lo permites.
 cfg_linkOther|config 是指向服务器目录之外的链接。需要所有者在此处允许。|config is a link to a folder outside the server. An owner has to allow it here.|config 是指向伺服器目錄之外的連結。需要擁有者在此處允許。|config はサーバー外のフォルダーへのリンクです。所有者がここで許可する必要があります。|config는 서버 밖의 폴더로 연결된 링크입니다. 소유자가 여기에서 허용해야 합니다.|config - это ссылка на папку вне сервера. Её должен разрешить здесь владелец.|config es un enlace a una carpeta fuera del servidor. Un propietario debe permitirlo aquí.
+cfg_tooLarge|{name} 超过 16 MiB 上传限制|{name} exceeds the 16 MiB upload limit|{name} 超過 16 MiB 上傳限制|{name} は 16 MiB のアップロード上限を超えています|{name}이(가) 16 MiB 업로드 제한을 초과합니다|{name} превышает лимит загрузки 16 МиБ|{name} supera el límite de subida de 16 MiB
 cfg_allow|允许此文件夹|Allow this folder|允許此資料夾|このフォルダーを許可|이 폴더 허용|Разрешить эту папку|Permitir esta carpeta`);
+
+export const MAX_CONFIG_UPLOAD_BYTES = 16 * 1024 * 1024;
 
 export interface ConfigName {
   path: string;
@@ -57,7 +60,7 @@ export function configPanel(ctx: Context, path: string, signal: AbortSignal) {
         edit && btn("cfg_newFolder", () => act.newFolder(folder)),
         edit && btn("cfg_upload", () => act.upload(folder)),
         file?.exists && btn("cfg_download", () => act.download(open)),
-        edit && (open.endsWith("/") ? isEmpty(tree, folder) : removable(file)) &&
+        edit && (open.endsWith("/") ? isEmpty(tree, folder) : removable(file, ctx.can("manage_access"))) &&
           btn("cfg_delete", () => open.endsWith("/") ? act.removeFolder(folder) : act.remove(open), "danger"),
       ].filter((item) => item instanceof HTMLElement));
       if (open.endsWith("/")) view.replaceChildren(muted(t(isEmpty(tree, folder) ? "cfg_folderEmpty" : "cfg_folderFull")));
@@ -89,8 +92,9 @@ export function configNames({ files, undeclared_link }: ConfigTree) {
 export const isEmpty = ({ files, folders }: ConfigTree, folder: string) =>
   !files.some((file) => file.exists !== false && file.path.startsWith(folder + "/")) && !folders.some((item) => item.startsWith(folder + "/"));
 
-export const removable = (file?: ConfigName) =>
-  !!file && file.exists !== false && file.writable !== false && file.path !== "dmrun.json";
+export const removable = (file?: ConfigName, canDeleteSensitive = true) =>
+  !!file && file.exists !== false && file.writable !== false && file.path !== "dmrun.json" &&
+  (canDeleteSensitive || !file.path.toLowerCase().includes("dbconfig"));
 
 export function linkNotice(ctx: Context, path: string, tree: ConfigTree, signal: AbortSignal, changed: () => unknown) {
   const target = tree.undeclared_link;
@@ -130,7 +134,10 @@ export function configActions(
     const picker = input("", "file");
     picker.multiple = true;
     picker.onchange = () => run(async () => {
-      const files = [...picker.files ?? []], taken = files.filter((file) => exists(folder + "/" + file.name));
+      const files = [...picker.files ?? []];
+      const oversize = files.find((file) => file.size > MAX_CONFIG_UPLOAD_BYTES);
+      if (oversize) throw Error(t("cfg_tooLarge", { name: oversize.name }));
+      const taken = files.filter((file) => exists(folder + "/" + file.name));
       const names = taken.map((file) => file.name).join(", ");
       if (taken.length && !await confirmModal(t("cfg_replaceAsk", { names }), { confirmLabel: t("cfg_replace"), danger: true, signal })) return;
       let last: string | undefined;

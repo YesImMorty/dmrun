@@ -122,7 +122,7 @@ export function filesPane({ ctx, path, edits, onCount }: FilesOptions) {
     heading.replaceChildren(el("b", "dk-cut", open), ...[
       size && el("span", "dk-note", size),
       file?.exists && iconAction("download", "cfg_download", () => act.download(open)),
-      edit && removable(file) && iconAction("trash", "cfg_delete", () => act.remove(open)),
+      edit && removable(file, can("manage_access")) && iconAction("trash", "cfg_delete", () => act.remove(open)),
       edit && empty && open !== "config" && iconAction("trash", "cfg_delete", () => act.removeFolder(open)),
     ].filter((item) => item instanceof HTMLElement));
     const notice = linkNotice(ctx, path, tree, signal, () => refresh("config/config.txt"));
