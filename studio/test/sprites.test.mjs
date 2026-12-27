@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
+import { buildApiUrl, HttpError } from "../src/api.ts";
 import { layOut, readCell, sheetCols } from "../src/sheet.ts";
 import { colorsOf } from "../src/sprites/colors.ts";
 import { SpriteDoc } from "../src/sprites/doc.ts";
@@ -11,6 +14,10 @@ import { readPng, writePng } from "../src/sprites/png.ts";
 import {
   bestFrame, copyName, duration, frameAt, insertFrame, isEmpty, moveFrame, nameTaken, removeFrame, withDirs, withFrames,
 } from "../src/sprites/states.ts";
+
+const require = createRequire(new URL("../../client/package.json", import.meta.url));
+const esbuild = require("esbuild");
+const { JSDOM } = require("jsdom");
 
 const SIZE = 2;
 const state = (name, dirs, frames, more = {}) => ({
@@ -221,4 +228,126 @@ test("every text of the sprite page exists in seven languages", async () => {
   const dir = new URL("../src/sprites/", import.meta.url);
   const code = (await Promise.all(["look", "page", "state-list", "state-dock", "strip"].map((name) => readFile(new URL(name + ".ts", dir), "utf8")))).join("");
   for (const [, key] of code.matchAll(/"(spr_\w+)"/g)) if (key !== "spr_") assert.ok(texts.has(key), key);
+});
+
+test("malformed PNG IHDR, unknown color type, invalid depth or truncated chunks throw Damaged PNG", async () => {
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const chunk = (type, data) => {
+    const head = Buffer.alloc(8);
+    head.writeUInt32BE(data.length);
+    head.write(type, 4, "latin1");
+    return Buffer.concat([head, data, Buffer.alloc(4)]);
+  };
+  const idat = chunk("IDAT", deflateSync(Buffer.from([0, 0, 0, 0, 0])));
+  const iend = chunk("IEND", Buffer.alloc(0));
+
+  // Truncated IHDR (< 13 bytes)
+  const shortIhdr = Buffer.concat([sig, chunk("IHDR", Buffer.from([0, 0, 0, 1, 0, 0, 0, 1])), idat, iend]);
+  await assert.rejects(readPng(new Uint8Array(shortIhdr)), /Damaged PNG/);
+
+  // Unknown color type (kind = 5)
+  const badColor = Buffer.concat([sig, chunk("IHDR", Buffer.from([0, 0, 0, 1, 0, 0, 0, 1, 8, 5, 0, 0, 0])), idat, iend]);
+  await assert.rejects(readPng(new Uint8Array(badColor)), /Damaged PNG/);
+
+  // Invalid bit depth for RGBA (kind = 6, depth = 4)
+  const badDepth = Buffer.concat([sig, chunk("IHDR", Buffer.from([0, 0, 0, 1, 0, 0, 0, 1, 4, 6, 0, 0, 0])), idat, iend]);
+  await assert.rejects(readPng(new Uint8Array(badDepth)), /Damaged PNG/);
+
+  // Zero width
+  const zeroWidth = Buffer.concat([sig, chunk("IHDR", Buffer.from([0, 0, 0, 0, 0, 0, 0, 1, 8, 6, 0, 0, 0])), idat, iend]);
+  await assert.rejects(readPng(new Uint8Array(zeroWidth)), /Damaged PNG/);
+
+  // Truncated chunk declaring more bytes than remain
+  const bogusLen = Buffer.alloc(16);
+  bogusLen.writeUInt32BE(999, 0);
+  bogusLen.write("IHDR", 4, "latin1");
+  await assert.rejects(readPng(new Uint8Array(Buffer.concat([sig, bogusLen]))), /Damaged PNG/);
+});
+
+test("SpriteFiles isolates demo/live modes & sessions and readBytes guards stale-session 401 and uses header auth", async () => {
+  const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "https://studio.test/" });
+  const prevDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const prevFetch = Object.getOwnPropertyDescriptor(globalThis, "fetch");
+  const api = {
+    session: 1,
+    token: "secret-token-A",
+    bridgeToken: "bridge-tok-1",
+    demo: undefined,
+    onUnauthorized: () => {},
+    request: async () => ({
+      path: "icons/test.dmi", width: 2, height: 2, sheet_width: 2, sheet_height: 2, cols: 1, rows: 1,
+      states: [state("idle", 1, 1)],
+    }),
+  };
+  const script = dom.window.document.createElement("script");
+  script.services = { api, buildApiUrl, HttpError, t: (k) => k, toast: () => {}, el: (tag) => dom.window.document.createElement(tag) };
+  Object.defineProperty(dom.window.document, "currentScript", { value: script, configurable: true });
+  Object.defineProperty(globalThis, "document", { value: dom.window.document, configurable: true, writable: true });
+
+  const { outputFiles } = esbuild.buildSync({
+    stdin: { contents: 'export { SpriteFiles, loadSprite } from "./files";', resolveDir: fileURLToPath(new URL("../src/sprites/", import.meta.url)), loader: "ts" },
+    bundle: true, write: false, format: "esm", target: "es2022",
+  });
+  const mod = await import("data:text/javascript;base64," + Buffer.from(outputFiles[0].text).toString("base64") + "#sprite-files-auth");
+
+  try {
+    // 1. Demo edits must not flag anyUnsaved / unsaved / get in live mode (even if token === "demo")
+    const files = new mod.SpriteFiles();
+    const doc = docOf(state("one", 1, 1));
+    doc.begin();
+    doc.draw(filled(doc, 9));
+    api.demo = () => ({});
+    files.keep({ path: "icons/demo.dmi", doc, stamp: "s1", view: { zoom: 0, x: 0, y: 0, query: "" } });
+    assert.equal(files.anyUnsaved, true);
+    assert.deepEqual(files.unsaved, ["icons/demo.dmi"]);
+    assert.equal(files.isUnsaved("icons/demo.dmi"), true);
+
+    api.demo = undefined;
+    assert.equal(files.anyUnsaved, false);
+    assert.deepEqual(files.unsaved, []);
+    assert.equal(files.isUnsaved("icons/demo.dmi"), false);
+    assert.equal(files.get("icons/demo.dmi"), undefined);
+
+    api.token = "demo";
+    assert.equal(files.anyUnsaved, false);
+    assert.equal(files.get("icons/demo.dmi"), undefined);
+
+    // 2. readBytes passes Bearer + X-DMRun-Token headers (never URL query token) and ignores late 401 from stale session
+    api.token = "secret-token-A";
+    api.bridgeToken = "bridge-tok-1";
+    const validPng = await writePng({ width: 2, height: 2, data: new Uint8ClampedArray(16) });
+    const seen = [];
+    globalThis.fetch = async (url, init) => {
+      seen.push({ url: String(url), headers: init?.headers });
+      return { ok: true, status: 200, arrayBuffer: async () => validPng.buffer.slice(validPng.byteOffset, validPng.byteOffset + validPng.byteLength) };
+    };
+    await mod.loadSprite("icons/test.dmi", new AbortController().signal);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].url, "/api/v1/atelier/dmi/image?path=icons%2Ftest.dmi");
+    assert.doesNotMatch(seen[0].url, /token=|dmrun_tok=|secret-token-A|bridge-tok-1/);
+    assert.equal(seen[0].headers.Authorization, "Bearer secret-token-A");
+    assert.equal(seen[0].headers["X-DMRun-Token"], "bridge-tok-1");
+
+    let unauthorizedCalls = 0;
+    api.onUnauthorized = () => { unauthorizedCalls++; };
+    let resolveFetch;
+    globalThis.fetch = () => new Promise((resolve) => { resolveFetch = resolve; });
+    api.session = 5;
+    const staleLoad = mod.loadSprite("icons/test.dmi", new AbortController().signal);
+    api.session = 6;
+    resolveFetch({ ok: false, status: 401, json: async () => ({ error: "unauthorized" }) });
+    await assert.rejects(staleLoad, (err) => err?.name === "AbortError");
+    assert.equal(unauthorizedCalls, 0, "stale session 401 must not lock the new session");
+
+    // Current-session 401 still triggers onUnauthorized
+    globalThis.fetch = async () => ({ ok: false, status: 401, json: async () => ({ error: "unauthorized" }) });
+    await assert.rejects(mod.loadSprite("icons/test.dmi", new AbortController().signal), (err) => err?.status === 401);
+    assert.equal(unauthorizedCalls, 1);
+  } finally {
+    dom.window.close();
+    if (prevDoc) Object.defineProperty(globalThis, "document", prevDoc);
+    else delete globalThis.document;
+    if (prevFetch) Object.defineProperty(globalThis, "fetch", prevFetch);
+    else delete globalThis.fetch;
+  }
 });

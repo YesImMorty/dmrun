@@ -34,7 +34,10 @@ function spritePage(ctx: Context, files: SpriteFiles) {
   const desk = api.desk!, readonly = !!ctx.info.workspace_readonly;
   let page = scoped(ctx.signal);
   ctx.root.classList.add("dk-spr");
-  const newFile = () => createDmi(open, ctx.signal);
+  const newFile = () => createDmi(async (target) => {
+    if (ctx.desk) desk.openSprite(target);
+    else await open(target);
+  }, ctx.signal);
   if (ctx.desk?.path) run(() => open(ctx.desk!.path!));
   else {
     show(note(t("spr_choose")));

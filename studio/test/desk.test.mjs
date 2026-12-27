@@ -231,6 +231,7 @@ function bundleModule(contents, resolveDir) {
   const { outputFiles } = esbuild.buildSync({
     stdin: { contents, resolveDir: fileURLToPath(new URL(resolveDir, import.meta.url)), loader: "ts" },
     bundle: true, write: false, format: "esm", target: "es2022",
+    loader: { ".css": "empty" },
     define: { __DESK_CSS_VER__: '"test"' },
   });
   return "data:text/javascript;base64," + Buffer.from(outputFiles[0].text).toString("base64");
@@ -714,5 +715,297 @@ test("locked layer objects cannot be mutated via context menu or DeskInspector r
     assert.equal(doc.getStack(1, 1).length, 5);
     inspectorLife.abort();
     await new Promise((r) => setTimeout(r, 0));
+  });
+});
+
+test("sign-out, token switch, and demo/live mode switch clear SpriteFiles, beforeunload, and dirty tab retention", async () => {
+  await withDom(async ({ dom, services, api }) => {
+    dom.window.document.documentElement.lang = "en";
+    services.buildApiUrl = (p) => "/api/v1/" + p;
+    services.HttpError = class HttpError extends Error {};
+    const mod = await import(
+      bundleModule(
+        'export { desk } from "./desk"; export { SpriteFiles } from "../sprites/files"; export { SpriteDoc } from "../sprites/doc"; export { layOut } from "../sheet";',
+        "../src/desk/",
+      ) + "#sprite-session-isolation",
+    );
+    const makeDirtyFile = (path) => {
+      const sheet = mod.layOut(
+        { path, width: 2, height: 2, sheet_width: 2, sheet_height: 2, cols: 1, rows: 1, states: [] },
+        [{ name: "idle", dirs: 1, frames: 1, delays: [1], rewind: false, loop_count: 0, movement: false, hotspot: null, first_slot: 0 }],
+      );
+      const doc = new mod.SpriteDoc(sheet, { width: 2, height: 2, data: new Uint8ClampedArray(16) });
+      doc.begin();
+      doc.draw(new Uint8ClampedArray(16).fill(200));
+      return { path, doc, stamp: "st1", view: { zoom: 0, x: 0, y: 0, query: "" } };
+    };
+    const fireBeforeUnload = () => {
+      const ev = new dom.window.Event("beforeunload", { cancelable: true });
+      dom.window.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    };
+
+    const sprites = api.sprites = new mod.SpriteFiles();
+    api.token = "tokA";
+    api.session = 1;
+    let prefs = new Map();
+    let state = { view: "atelier", tool: "dmi", status: "online", info: {}, instances: [], selected: "", themeMode: "dark" };
+    const openShell = () => mod.desk.open({
+      banner: dom.window.document.querySelector(".demo-banner"),
+      main: dom.window.document.querySelector(".main"),
+      state: () => state,
+      canView: () => true,
+      open: (view, tool, id) => { state = { ...state, view, tool: tool ?? state.tool, selected: id ?? state.selected }; },
+      unlock: () => {},
+      preference: (k, v) => (v === undefined ? prefs.get(k) ?? null : (prefs.set(k, v), v)),
+      chooseLanguage: () => {},
+      chooseTheme: () => {},
+      styleField: () => services.el("div"),
+      create: () => {},
+    });
+
+    let shell = openShell();
+    api.desk.openSprite("icons/secret.dmi");
+    sprites.keep(makeDirtyFile("icons/secret.dmi"));
+    shell.sync();
+    assert.equal(sprites.anyUnsaved, true);
+    assert.equal(fireBeforeUnload(), true);
+    assert.ok(dom.window.document.querySelector(".dk-tabs .dk-dot"), "dirty dot shown for active session");
+
+    // 1. Token switch immediately disables beforeunload and syncSession() clears SpriteFiles
+    api.token = "tokB";
+    assert.equal(fireBeforeUnload(), false);
+    assert.equal(sprites.anyUnsaved, false);
+    api.session = 2;
+    shell.sync();
+    assert.equal(dom.window.document.querySelector(".dk-tabs .dk-dot"), null);
+    api.token = "tokA";
+    api.session = 1;
+    assert.equal(sprites.get("icons/secret.dmi"), undefined, "syncSession cleared cached SpriteFiles");
+
+    // 2. Sign-out via forget() clears SpriteFiles, beforeunload, and dirty tab retention on reopen
+    api.token = "tokA";
+    api.session = 3;
+    shell.sync();
+    sprites.keep(makeDirtyFile("icons/secret2.dmi"));
+    api.desk.openSprite("icons/secret2.dmi");
+    shell.sync();
+    assert.equal(fireBeforeUnload(), true);
+
+    shell.forget();
+    api.token = "";
+    api.session = 4;
+    shell.sync();
+    assert.equal(sprites.anyUnsaved, false);
+    assert.deepEqual(sprites.unsaved, []);
+    assert.equal(sprites.get("icons/secret2.dmi"), undefined);
+    assert.equal(fireBeforeUnload(), false);
+    assert.equal(dom.window.document.querySelector(".dk-tabs .dk-dot"), null);
+
+    // Reopening desk with clean prefs must not retain dirty tabs from previous session
+    shell.close();
+    prefs = new Map();
+    shell = openShell();
+    shell.sync();
+    assert.doesNotMatch(dom.window.document.querySelector(".dk-tabs").textContent, /secret2\.dmi/);
+
+    // 3. Editing a sprite in demo mode must not trigger live beforeunload or resurface dirty tabs
+    api.demo = () => ({});
+    api.session = 5;
+    state = { ...state, status: "demo" };
+    shell.sync();
+    sprites.keep(makeDirtyFile("icons/demo.dmi"));
+    assert.equal(fireBeforeUnload(), true);
+
+    api.demo = undefined;
+    state = { ...state, status: "online" };
+    assert.equal(sprites.anyUnsaved, false);
+    assert.equal(fireBeforeUnload(), false);
+
+    shell.close();
+    prefs = new Map();
+    shell = openShell();
+    shell.sync();
+    assert.doesNotMatch(dom.window.document.querySelector(".dk-tabs").textContent, /demo\.dmi/);
+    shell.close();
+  });
+});
+
+test("creating a new sprite file from an open sprite tab keeps the active tab and reuses an empty dmi tab", async () => {
+  await withDom(async ({ dom, services, api }) => {
+    dom.window.document.documentElement.lang = "en";
+    const ctx2d = {
+      imageSmoothingEnabled: false,
+      clearRect() {}, putImageData() {}, drawImage() {}, fillRect() {},
+      save() {}, restore() {}, scale() {}, translate() {}, setTransform() {},
+      getImageData: (_x, _y, w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+    };
+    dom.window.HTMLCanvasElement.prototype.getContext = () => ctx2d;
+    const prevRaf = Object.getOwnPropertyDescriptor(globalThis, "requestAnimationFrame");
+    const prevImgData = Object.getOwnPropertyDescriptor(globalThis, "ImageData");
+    const prevElement = Object.getOwnPropertyDescriptor(globalThis, "Element");
+    const prevMatchMedia = Object.getOwnPropertyDescriptor(globalThis, "matchMedia");
+    const prevRO = Object.getOwnPropertyDescriptor(globalThis, "ResizeObserver");
+    const prevIO = Object.getOwnPropertyDescriptor(globalThis, "IntersectionObserver");
+    const prevInputEl = Object.getOwnPropertyDescriptor(globalThis, "HTMLInputElement");
+    Object.defineProperty(globalThis, "requestAnimationFrame", { value: () => 0, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "ImageData", { value: class ImageData { constructor(d, w, h) { this.data = d; this.width = w; this.height = h; } }, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "Element", { value: dom.window.Element, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "matchMedia", { value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }), configurable: true, writable: true });
+    Object.defineProperty(globalThis, "ResizeObserver", { value: class ResizeObserver { observe() {} disconnect() {} }, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "IntersectionObserver", { value: class IntersectionObserver { observe() {} unobserve() {} disconnect() {} }, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "HTMLInputElement", { value: dom.window.HTMLInputElement, configurable: true, writable: true });
+
+    const created = [];
+    api.request = async (route, opts) => {
+      if (route === "atelier/dmi/tree") return [];
+      if (route === "atelier/dmi/create") { created.push(opts.body.path); return {}; }
+      return {};
+    };
+    services.buildApiUrl = (p) => "/api/v1/" + p;
+    services.HttpError = class HttpError extends Error {};
+    services.scoped = (parent) => {
+      const ac = new dom.window.AbortController();
+      parent?.addEventListener("abort", () => ac.abort(), { once: true });
+      return ac;
+    };
+    services.numeric = (v = "", min, max) => {
+      const i = services.input(String(v), "number");
+      if (min !== undefined) i.min = String(min);
+      if (max !== undefined) i.max = String(max);
+      Object.defineProperty(i, "valueAsNumber", { get: () => Number(i.value), configurable: true });
+      return i;
+    };
+    services.grid = (...c) => services.el("div", "grid", ...c);
+    let lastDialog;
+    services.modal = (_k, ...children) => {
+      const d = services.el("dialog", "dialog", ...children);
+      d.open = true;
+      d.close = () => { d.open = false; d.remove(); };
+      dom.window.document.body.append(d);
+      lastDialog = d;
+      return d;
+    };
+    services.form = (_k, controls, submit) => {
+      const f = services.el("form", "", ...controls);
+      const b = services.el("button", "primary", "create");
+      b.type = "submit";
+      f.append(b);
+      f._submit = submit;
+      return f;
+    };
+
+    try {
+      const mod = await import(
+        bundleModule(
+          'export { desk } from "./desk"; export { SpriteFiles } from "../sprites/files"; export { SpriteDoc } from "../sprites/doc"; export { layOut } from "../sheet"; import "../sprites/page";',
+          "../src/desk/",
+        ) + "#new-sprite-tab-preserve",
+      );
+      const mountSprite = dom.window.document.currentScript.mount;
+      const sprites = api.sprites = new mod.SpriteFiles();
+      const sheet = mod.layOut(
+        { path: "icons/existing.dmi", width: 2, height: 2, sheet_width: 2, sheet_height: 2, cols: 1, rows: 1, states: [] },
+        [{ name: "idle", dirs: 1, frames: 1, delays: [1], rewind: false, loop_count: 0, movement: false, hotspot: null, first_slot: 0 }],
+      );
+      const doc = new mod.SpriteDoc(sheet, { width: 2, height: 2, data: new Uint8ClampedArray(16) });
+      doc.begin();
+      doc.draw(new Uint8ClampedArray(16).fill(150));
+      sprites.keep({ path: "icons/existing.dmi", doc, stamp: "s1", view: { zoom: 0, x: 0, y: 0, query: "" } });
+
+      const prefs = new Map();
+      let state = { view: "atelier", tool: "dmi", status: "online", info: {}, instances: [], selected: "", themeMode: "dark" };
+      let pageLife = new dom.window.AbortController();
+      let shell;
+      const mountCurrent = () => {
+        pageLife.abort();
+        pageLife = new dom.window.AbortController();
+        const page = shell.page();
+        const root = services.el("div");
+        dom.window.document.querySelector(".main").replaceChildren(root);
+        mountSprite({
+          root, signal: pageLife.signal, instances: [], info: {}, selected: "", can: () => true,
+          navigate: () => {}, refresh: async () => {}, sampleFleet: async () => [], create: () => {}, ...page.ctx,
+        }, sprites);
+      };
+      shell = mod.desk.open({
+        banner: dom.window.document.querySelector(".demo-banner"),
+        main: dom.window.document.querySelector(".main"),
+        state: () => state,
+        canView: () => true,
+        open: (view, tool, id) => {
+          state = { ...state, view, tool: tool ?? state.tool, selected: id ?? state.selected };
+          shell.sync();
+          if (view === "atelier" && state.tool === "dmi") mountCurrent();
+        },
+        unlock: () => {},
+        preference: (k, v) => (v === undefined ? prefs.get(k) ?? null : (prefs.set(k, v), v)),
+        chooseLanguage: () => {},
+        chooseTheme: () => {},
+        styleField: () => services.el("div"),
+        create: () => {},
+      });
+
+      // Open existing unsaved sprite tab and wait for editor mount
+      api.desk.openSprite("icons/existing.dmi");
+      await new Promise((r) => setTimeout(r, 0));
+      shell.sync();
+      const tabNames = () => [...dom.window.document.querySelectorAll(".dk-tab .dk-tab-name")].map((b) => ({
+        title: b.title, selected: b.getAttribute("aria-selected"), dot: !!b.parentElement.querySelector(".dk-dot"),
+      }));
+      assert.deepEqual(tabNames().filter((t) => t.title.endsWith(".dmi")), [
+        { title: "icons/existing.dmi", selected: "true", dot: true },
+      ]);
+
+      // Create a new sprite from the open sprite tab's files dock "+" button
+      const newBtn = dom.window.document.querySelector('button[aria-label="dk_newSprite"]');
+      assert.ok(newBtn);
+      newBtn.click();
+      assert.ok(lastDialog);
+      lastDialog.querySelector("input").value = "icons/created.dmi";
+      await lastDialog.querySelector("form")._submit();
+      await new Promise((r) => setTimeout(r, 0));
+
+      assert.deepEqual(created, ["icons/created.dmi"]);
+      assert.deepEqual(tabNames().filter((t) => t.title.endsWith(".dmi")), [
+        { title: "icons/existing.dmi", selected: "false", dot: true },
+        { title: "icons/created.dmi", selected: "true", dot: false },
+      ], "creating from an open sprite tab must preserve existing tab and its unsaved dot");
+
+      // Creating from an empty dmi tab (via + menu -> dk_newSprite) must reuse that empty tab
+      dom.window.document.querySelector('button[aria-label="dk_newTab"]').click();
+      const menuNewSprite = [...dom.window.document.querySelectorAll(".dk-menu button")].find((b) => b.textContent.includes("dk_newSprite"));
+      assert.ok(menuNewSprite);
+      menuNewSprite.click();
+      assert.ok(lastDialog);
+      lastDialog.querySelector("input").value = "icons/from-empty.dmi";
+      await lastDialog.querySelector("form")._submit();
+      await new Promise((r) => setTimeout(r, 0));
+
+      const allDmiTabs = tabNames().filter((t) => t.title.endsWith(".dmi") || t.title === "dk_sprites");
+      assert.deepEqual(allDmiTabs, [
+        { title: "icons/existing.dmi", selected: "false", dot: true },
+        { title: "icons/created.dmi", selected: "false", dot: false },
+        { title: "icons/from-empty.dmi", selected: "true", dot: false },
+      ], "creating from an empty dmi tab must reuse the empty tab without leaving an orphan");
+
+      pageLife.abort();
+      shell.close();
+    } finally {
+      if (prevRaf) Object.defineProperty(globalThis, "requestAnimationFrame", prevRaf);
+      else delete globalThis.requestAnimationFrame;
+      if (prevImgData) Object.defineProperty(globalThis, "ImageData", prevImgData);
+      else delete globalThis.ImageData;
+      if (prevElement) Object.defineProperty(globalThis, "Element", prevElement);
+      else delete globalThis.Element;
+      if (prevMatchMedia) Object.defineProperty(globalThis, "matchMedia", prevMatchMedia);
+      else delete globalThis.matchMedia;
+      if (prevRO) Object.defineProperty(globalThis, "ResizeObserver", prevRO);
+      else delete globalThis.ResizeObserver;
+      if (prevIO) Object.defineProperty(globalThis, "IntersectionObserver", prevIO);
+      else delete globalThis.IntersectionObserver;
+      if (prevInputEl) Object.defineProperty(globalThis, "HTMLInputElement", prevInputEl);
+      else delete globalThis.HTMLInputElement;
+    }
   });
 });

@@ -1,5 +1,6 @@
 import { demoImage } from "../demo-atelier";
-import { api, buildAtelierImageUrl, confirmModal, HttpError, t, toast } from "../tools-host";
+import { studioPath } from "../paths.ts";
+import { api, buildApiUrl, confirmModal, HttpError, t, toast } from "../tools-host";
 import type { Sheet } from "../types";
 import type { Cell } from "../sheet";
 import { SpriteDoc } from "./doc";
@@ -19,16 +20,26 @@ export interface Target {
   name: string;
 }
 
+interface SpriteEntry {
+  scope: string;
+  session: number;
+  file: SpriteFile;
+}
+
 /** Open files with their edits. Lives in one bundle and is handed to the others, a style switch must find the same edits */
 export class SpriteFiles {
-  private files = new Map<string, SpriteFile>();
+  private files = new Map<string, SpriteEntry>();
+
+  clear() {
+    this.files.clear();
+  }
 
   get(path: string) {
-    return this.files.get(fileKey(path));
+    return this.files.get(fileKey(path))?.file;
   }
 
   keep(file: SpriteFile) {
-    this.files.set(fileKey(file.path), file);
+    this.files.set(fileKey(file.path), { scope: authScope(), session: api.session, file });
   }
 
   drop(path: string) {
@@ -40,25 +51,42 @@ export class SpriteFiles {
   }
 
   get unsaved(): string[] {
-    return [...this.files.values()].filter(({ path, doc }) => doc.dirty && this.isUnsaved(path)).map(({ path }) => path);
+    return this.current().filter(({ doc }) => doc.dirty).map(({ path }) => path);
   }
 
   get anyUnsaved(): boolean {
-    return [...this.files.values()].some(({ doc, saving }) => doc.dirty || !!saving);
+    return this.current().some(({ doc, saving }) => doc.dirty || !!saving);
   }
 
   async open(path: string, signal: AbortSignal): Promise<SpriteFile> {
+    const scope = authScope(), session = api.session;
     const known = this.get(path);
     // Without edits a file follows the disk, but its history and place stay as long as nothing changed there
-    if (known && (known.doc.dirty || known.saving || await readStamp(path, signal) === known.stamp)) return known;
-    const file = await loadSprite(path, signal);
     if (known) {
       if (known.doc.dirty || known.saving) return known;
-      file.view = known.view;
-      file.doc.select(known.doc.at);
+      const stamp = await readStamp(path, signal);
+      if (authScope() !== scope || api.session !== session) throw new DOMException("Stale session", "AbortError");
+      if (stamp === known.stamp) return known;
+    }
+    const file = await loadSprite(path, signal);
+    if (authScope() !== scope || api.session !== session) throw new DOMException("Stale session", "AbortError");
+    const latest = this.get(path);
+    if (latest) {
+      if (latest.doc.dirty || latest.saving) return latest;
+      file.view = latest.view;
+      file.doc.select(latest.doc.at);
     }
     this.keep(file);
     return file;
+  }
+
+  private current(): SpriteFile[] {
+    const scope = authScope(), session = api.session;
+    const list: SpriteFile[] = [];
+    for (const entry of this.files.values()) {
+      if (entry.scope === scope && entry.session === session) list.push(entry.file);
+    }
+    return list;
   }
 
   /** False when the file was not written, the edits stay either way */
@@ -87,10 +115,12 @@ export class SpriteFiles {
 
   private async write(file: SpriteFile, target?: Target) {
     const { path, doc } = file, name = path.split("/").at(-1)!;
+    const scope = authScope(), session = api.session;
     // The save request replaces the file whatever is in it by now
     if (await readStamp(path) !== file.stamp) {
       if (!await confirmModal(t("dk_diskChanged", { name }), { danger: true, confirmLabel: t("dk_overwrite") })) return false;
     }
+    if (authScope() !== scope || api.session !== session) throw new DOMException("Stale session", "AbortError");
     const result = await saveSprite(path, doc, target?.id).catch((error) => {
       throw error instanceof HttpError && error.status === 413 ? Error(t("dk_tooLarge", { name })) : error;
     });
@@ -135,14 +165,34 @@ export async function pushSprite(path: string, { live_push }: { live_push?: unkn
   }
 }
 
-const fileKey = (path: string) => (api.demo ? "demo:" : "live:") + path;
+const authScope = () => api.demo ? "demo" : "live:" + (api.token ?? "");
+const fileKey = (path: string) => JSON.stringify([authScope(), api.session, path]);
 
 async function readBytes(path: string, signal?: AbortSignal): Promise<Uint8Array> {
   if (api.demo) return Uint8Array.from(atob(demoImage(path).split(",")[1]), (letter) => letter.charCodeAt(0));
-  const response = await fetch(buildAtelierImageUrl(path, api.token), { signal, cache: "no-store", credentials: "same-origin" });
+  const session = api.session;
+  signal?.throwIfAborted();
+  const response = await fetch(buildApiUrl("atelier/dmi/image", { path: studioPath(path) }), {
+    signal,
+    cache: "no-store",
+    credentials: "same-origin",
+    headers: {
+      ...(api.token && { Authorization: "Bearer " + api.token }),
+      ...(api.bridgeToken && { "X-DMRun-Token": api.bridgeToken }),
+    },
+  });
+  signal?.throwIfAborted();
+  if (session !== api.session) throw new DOMException("Stale session", "AbortError");
   if (response.status === 401) api.onUnauthorized();
-  if (!response.ok) throw new HttpError(response.status, (await response.json().catch(() => ({}))).error ?? "HTTP " + response.status);
-  return new Uint8Array(await response.arrayBuffer());
+  if (!response.ok) {
+    const err = (await response.json().catch(() => ({}))).error;
+    if (session !== api.session) throw new DOMException("Stale session", "AbortError");
+    throw new HttpError(response.status, err ?? "HTTP " + response.status);
+  }
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  signal?.throwIfAborted();
+  if (session !== api.session) throw new DOMException("Stale session", "AbortError");
+  return bytes;
 }
 
 /** Empty when the file is gone */

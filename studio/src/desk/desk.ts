@@ -52,7 +52,7 @@ const LISTS: { id: ListId; icon: string }[] = [
 // Outlives a switch of the style under the same session, cleared on sign-out or token change
 const edits = new Map<string, { scope: string; session: number; edits: ServerEdits }>();
 let editsScope = "", editsSession = -1;
-const authScope = () => api.demo ? "demo" : (api.token ?? "");
+const authScope = () => api.demo ? "demo" : "live:" + (api.token ?? "");
 
 (host as WorkbenchScript).desk = { open };
 
@@ -187,6 +187,7 @@ function open(app: DeskApp): DeskShell {
     forget() {
       edits.clear();
       clearLastSync();
+      shared.sprites?.clear();
       servers = [];
       listed = undefined;
       sampled.textContent = "";
@@ -282,8 +283,11 @@ function open(app: DeskApp): DeskShell {
   }
 
   async function closeSprite(tab: Tab, path: string) {
-    const files = shared.sprites!, file = files.get(path)!, readonly = app.state().info.workspace_readonly;
+    const files = shared.sprites!, file = files.get(path);
+    if (!file) return dropTab(tab);
+    const readonly = app.state().info.workspace_readonly;
     const answer = await askClose(path.split("/").at(-1)!, t("dk_unsaved"), t(readonly ? "dk_download" : "dk_saveAndClose"));
+    if (files.get(path) !== file) return;
     if (answer === "save") {
       if (readonly) await files.download(file);
       else if (!await files.save(file) || file.doc.dirty) return;
@@ -305,6 +309,7 @@ function open(app: DeskApp): DeskShell {
     if (editsSession !== -1 && (editsScope !== scope || editsSession !== session)) {
       edits.clear();
       clearLastSync();
+      shared.sprites?.clear();
     }
     editsScope = scope;
     editsSession = session;

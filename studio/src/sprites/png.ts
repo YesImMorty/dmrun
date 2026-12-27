@@ -2,6 +2,7 @@ import type { Cell } from "../sheet.ts";
 
 const HEAD = [137, 80, 78, 71, 13, 10, 26, 10];
 const CHANNELS: Record<number, number> = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
+const DEPTHS: Record<number, readonly number[]> = { 0: [1, 2, 4, 8, 16], 2: [8, 16], 3: [1, 2, 4, 8], 4: [8, 16], 6: [8, 16] };
 // Each pass of an interlaced picture: first column and row, then the steps
 const PASSES = [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]];
 
@@ -14,7 +15,9 @@ export async function readPng(bytes: Uint8Array): Promise<Cell> {
   const packed: Uint8Array[] = [];
   let head: Uint8Array | undefined, colors: Uint8Array | undefined, clear: Uint8Array | undefined;
   for (let at = 8; at + 12 <= bytes.length;) {
-    const size = view.getUint32(at), name = String.fromCharCode(...bytes.subarray(at + 4, at + 8)), body = bytes.subarray(at + 8, at + 8 + size);
+    const size = view.getUint32(at);
+    if (at + 12 + size > bytes.length) throw Error("Damaged PNG");
+    const name = String.fromCharCode(...bytes.subarray(at + 4, at + 8)), body = bytes.subarray(at + 8, at + 8 + size);
     if (name === "IHDR") head = body;
     else if (name === "PLTE") colors = body;
     else if (name === "tRNS") clear = body;
@@ -22,8 +25,14 @@ export async function readPng(bytes: Uint8Array): Promise<Cell> {
     else if (name === "IEND") break;
     at += size + 12;
   }
-  if (!head || !packed.length) throw Error("Damaged PNG");
-  const width = view.getUint32(16), height = view.getUint32(20), [depth, kind, , , interlaced] = head.subarray(8);
+  if (!head || head.length < 13 || !packed.length) throw Error("Damaged PNG");
+  const headView = new DataView(head.buffer, head.byteOffset, head.byteLength);
+  const width = headView.getUint32(0), height = headView.getUint32(4);
+  const [depth, kind, compression, filterMethod, interlaced] = head.subarray(8);
+  if (
+    !width || !height || !(kind in CHANNELS) || !DEPTHS[kind].includes(depth) ||
+    compression !== 0 || filterMethod !== 0 || interlaced > 1
+  ) throw Error("Damaged PNG");
   const raw = await pipe(packed, new DecompressionStream("deflate"));
   const data = new Uint8ClampedArray(width * height * 4), bits = depth * CHANNELS[kind];
   const write = pixelWriter(data, depth, kind, colors, clear);
@@ -32,6 +41,7 @@ export async function readPng(bytes: Uint8Array): Promise<Cell> {
     const w = Math.ceil((width - x0) / dx), h = Math.ceil((height - y0) / dy);
     if (w <= 0 || h <= 0) continue;
     const row = Math.ceil(w * bits / 8);
+    if (from + h * (row + 1) > raw.length) throw Error("Damaged PNG");
     unfilter(raw, from, row, h, Math.max(1, bits >> 3));
     for (let y = 0; y < h; y++) {
       const line = raw.subarray(from + 1, from + 1 + row), to = (y0 + y * dy) * width;
