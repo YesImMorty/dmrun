@@ -1782,7 +1782,8 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     const mouse = (target, type, x, y = 48) => event(target, type, { clientX: x, clientY: y, button: 0 });
     const ghost = () => document.body.querySelector('.drag-ghost');
     const outline = () => document.body.querySelector('.drag-target');
-    let now = performance.now() + 1000;
+    // A whole number, adding 80 to a fraction can come out just under 80 ms later
+    let now = Math.ceil(performance.now()) + 1000;
     st.mock.method(performance, 'now', () => now);
 
     for (const [x, id, expectGhost] of [[29, 10, false], [90, 12, false], [155, 13, true]]) {
