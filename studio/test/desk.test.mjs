@@ -581,6 +581,145 @@ test("Access page asks only for what the role may see and forgets a secret with 
   });
 });
 
+test("Access page refuses invalid custom expiry and whitespace-only names, and wraps copy() errors via run()", async () => {
+  await withDom(async ({ dom, services, api }) => {
+    const { el } = services;
+    const posts = [], runErrors = [];
+    dom.window.document.documentElement.lang = "en";
+    const token = (id, label = id) => ({
+      id, label, role: "operator", token_prefix: "dmst_", allowed_instances: [],
+      created_at_ms: 1, created_by: "root", revoked: false, use_count: 0, status: "active",
+    });
+    services.action = (text, fn, cls = "") => {
+      const b = el("button", cls, text);
+      b.type = "button";
+      b.onclick = () => fn();
+      return b;
+    };
+    services.numeric = (v = "", min, max) => {
+      const i = services.input(String(v), "number");
+      if (min !== undefined) i.min = String(min);
+      if (max !== undefined) i.max = String(max);
+      return i;
+    };
+    services.run = (work) => {
+      void Promise.resolve().then(work).catch((err) => runErrors.push(err instanceof Error ? err.message : String(err)));
+    };
+    services.copy = async () => { throw new Error("clipboard denied"); };
+    services.badge = (text, cls = "") => el("span", "badge " + cls, text);
+    services.scoped = (parent) => {
+      const ac = new dom.window.AbortController();
+      parent?.addEventListener("abort", () => ac.abort(), { once: true });
+      return ac;
+    };
+    services.btn = (k, fn, cls = "") => services.action(k, fn, cls);
+    services.row = (...c) => el("div", "row", ...c);
+    services.stack = (...c) => el("div", "stack", ...c);
+    services.mono = (v) => el("span", "mono", String(v));
+    services.muted = (v) => el("small", "muted", v);
+    services.panel = (k, ...c) => el("section", "panel", k, ...c);
+    services.imports = () => el("div");
+    services.buildApiUrl = (p) => "/api/v1/" + p;
+    services.HttpError = class HttpError extends Error {};
+
+    api.desk = { layout: defaultLayout(), saveLayout() {} };
+    api.request = async (path, { method = "GET", body } = {}) => {
+      if (method === "POST" && path === "access/tokens") {
+        posts.push(body);
+        return { token: "dmst_secret", record: token("tok" + posts.length, body.label) };
+      }
+      if (path === "dev/toolchain") return {};
+      if (path.endsWith("/replays")) return { replays: [] };
+      return { tokens: posts.map((p, i) => token("tok" + (i + 1), p.label)) };
+    };
+
+    const { accessPage } = await import(bundleModule('export * from "./access-page";', "../src/desk/") + "#access-validation");
+    const { developerPage } = await import(bundleModule('export * from "./developer-page";', "../src/desk/") + "#dev-copy-wrap");
+
+    const root = el("div"), life = new dom.window.AbortController();
+    dom.window.document.body.replaceChildren(root);
+    accessPage({ root, signal: life.signal, info: {}, instances: [], can: (p) => p === "manage_access" });
+    await new Promise((r) => setTimeout(r, 0));
+
+    const form = root.querySelector("form");
+    const [nameInput, ownInput] = form.querySelectorAll("input");
+    const [, hoursSelect] = form.querySelectorAll("select");
+    const submitBtn = form.querySelector(".primary");
+
+    // Initial state: custom hours hidden and not required
+    assert.equal(ownInput.required, false);
+    assert.equal(ownInput.closest("label").hidden, true);
+
+    // 1. Whitespace-only token label must be rejected (never POST)
+    nameInput.value = "   ";
+    await submitBtn.onclick();
+    assert.equal(posts.length, 0, "whitespace-only label must not POST");
+
+    // 2. Selecting "own" toggles required=true; empty, 0, negative, or NaN values refuse to POST (never send expires_in_hours: null)
+    nameInput.value = "  CI Bot  ";
+    nameInput.oninput();
+    hoursSelect.value = "own";
+    hoursSelect.onchange();
+    assert.equal(ownInput.required, true);
+    assert.equal(ownInput.closest("label").hidden, false);
+
+    for (const bad of ["", "   ", "0", "-10", "abc"]) {
+      ownInput.value = bad;
+      ownInput.oninput();
+      await submitBtn.onclick();
+      assert.equal(posts.length, 0, `custom expiry ${JSON.stringify(bad)} must refuse to POST`);
+    }
+
+    // 3. Valid custom expiry + padded label trims label and sends positive integer expires_in_hours
+    ownInput.value = "48";
+    ownInput.oninput();
+    await submitBtn.onclick();
+    assert.equal(posts.length, 1);
+    assert.deepEqual(posts[0], { label: "CI Bot", role: "operator", allowed_instances: [], expires_in_hours: 48 });
+
+    // 4. Secret copy button routes rejections through run() (no unhandled rejection)
+    const secretCopy = root.querySelector('.dk-acc-secret button[aria-label="copy"]');
+    assert.ok(secretCopy);
+    secretCopy.click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(runErrors, ["clipboard denied"]);
+
+    // 5. Explicit "0" ("Never") clears own.required and legitimately sends expires_in_hours: null
+    root.querySelector("button.dk-btn.primary").click();
+    const form2 = root.querySelector("form");
+    const [name2, own2] = form2.querySelectorAll("input");
+    const [, hours2] = form2.querySelectorAll("select");
+    hours2.value = "own";
+    hours2.onchange();
+    own2.value = "";
+    assert.equal(own2.required, true);
+    hours2.value = "0";
+    hours2.onchange();
+    assert.equal(own2.required, false);
+    name2.value = "Permanent Bot";
+    await form2.querySelector(".primary").onclick();
+    assert.equal(posts.length, 2);
+    assert.equal(posts[1].expires_in_hours, null);
+
+    // 6. Developer page copyEditorSettings button also wraps rejections via run()
+    const devRoot = el("div"), devLife = new dom.window.AbortController();
+    dom.window.document.body.replaceChildren(devRoot);
+    developerPage({
+      root: devRoot, signal: devLife.signal, info: {}, instances: [], selected: "",
+      can: () => true, navigate: () => {}, sampleFleet: async () => [],
+    });
+    const vscodeBtn = [...devRoot.querySelectorAll("button")].find((b) => b.textContent.includes("pg_vscode"));
+    assert.ok(vscodeBtn);
+    vscodeBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(runErrors, ["clipboard denied", "clipboard denied"]);
+
+    life.abort();
+    devLife.abort();
+    api.desk = undefined;
+  });
+});
+
 test("configEditor locks all inputs read-only when edit_configs permission is missing", async () => {
   await withDom(async ({ dom, services }) => {
     withControls(services);

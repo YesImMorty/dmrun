@@ -83,9 +83,17 @@ export function accessPage(ctx: Context) {
     name.maxLength = 80;
     name.required = true;
     own.step = "1";
-    ownLine.hidden = true;
+    const syncOwn = () => {
+      const custom = hours.value === "own";
+      ownLine.hidden = !custom;
+      own.required = custom;
+      if (!custom) own.setCustomValidity?.("");
+    };
+    syncOwn();
+    name.oninput = () => name.setCustomValidity?.("");
+    own.oninput = () => own.setCustomValidity?.("");
     kind.onchange = () => about.textContent = t("pg_can_" + kind.value);
-    hours.onchange = () => ownLine.hidden = hours.value !== "own";
+    hours.onchange = syncOwn;
     const boxes = ctx.instances.map(({ id, name }) => {
       const box = input("", "checkbox");
       box.className = "dk-check";
@@ -93,11 +101,39 @@ export function accessPage(ctx: Context) {
       return el("label", "dk-acc-check", box, el("span", "dk-cut", name));
     });
     const submit = action(t("pg_createToken"), async () => {
+      name.setCustomValidity?.("");
+      own.setCustomValidity?.("");
       if (!node.reportValidity()) return;
-      const wanted = hours.value === "own" ? Math.round(own.valueAsNumber) : Number(hours.value);
+      const label = name.value.trim();
+      if (!label) {
+        name.setCustomValidity?.(t("invalid"));
+        node.reportValidity();
+        name.focus();
+        return;
+      }
+      let expires_in_hours: number | null;
+      if (hours.value === "own") {
+        const raw = own.value.trim();
+        const parsed = raw ? Number(raw) : Number.NaN;
+        const wanted = Math.round(parsed);
+        if (!Number.isFinite(parsed) || parsed < 1 || !Number.isFinite(wanted) || wanted <= 0) {
+          own.setCustomValidity?.(t("invalid"));
+          node.reportValidity();
+          own.focus();
+          return;
+        }
+        expires_in_hours = wanted;
+      } else {
+        const wanted = Number(hours.value);
+        if (!Number.isFinite(wanted) || wanted < 0) {
+          hours.focus();
+          return;
+        }
+        expires_in_hours = wanted > 0 ? wanted : null;
+      }
       const { token, record } = await api.request<{ token: string; record: TokenSummary }>("access/tokens", {
         method: "POST", signal,
-        body: { label: name.value.trim(), role: kind.value, allowed_instances: [...picked], expires_in_hours: wanted > 0 ? wanted : null },
+        body: { label, role: kind.value, allowed_instances: [...picked], expires_in_hours },
       });
       await reveal(token, record.id);
     }, "dk-btn primary");
@@ -154,7 +190,7 @@ export function accessPage(ctx: Context) {
     field.readOnly = true;
     field.setAttribute("aria-label", t(key));
     field.onfocus = () => field.select();
-    return line(key, el("span", "dk-in dk-val", field, deskIcon("copy", t("copy"), () => copy(value), 13)));
+    return line(key, el("span", "dk-in dk-val", field, deskIcon("copy", t("copy"), () => run(() => copy(value)), 13)));
   }
 
   function auditLog() {

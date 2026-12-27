@@ -15,7 +15,7 @@ export function developerPage(ctx: Context) {
   root.classList.add("dk-srv");
   root.append(el("div", "dk-srv-main",
     el("header", "dk-srv-head", lamp, el("h1", "dk-cut", t("dk_developer")), servers(), line),
-    el("div", "dk-srv-bar dk-dev-bar", el("b", "", t("pg_tools")), tools, deskButton("copy", t("pg_vscode"), copyEditorSettings)),
+    el("div", "dk-srv-bar dk-dev-bar", el("b", "", t("pg_tools")), tools, deskButton("copy", t("pg_vscode"), () => run(copyEditorSettings))),
     parts));
   draw(ctx.instances.find((item) => item.id === ctx.selected));
   run(listTools);
