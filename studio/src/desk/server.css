@@ -124,11 +124,21 @@
   .dk-srv .bookmark input { flex: 1; min-width: 0; }
 
   .dk-srv-files { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 2px; background: var(--gap); }
-  .dk-srv-files > .dk-srv-col { overflow: hidden auto; }
-  .dk-srv-files .dk-list { flex: none; border-radius: 0; }
+  .dk-srv-files > .dk-srv-col { overflow: hidden; }
+  .dk-srv-files .dk-list { flex: 0 1 auto; min-height: 104px; overflow: hidden auto; border-radius: 0; }
+  .dk-srv-files .dk-srv-col > .stack { flex: 0 1000 auto; min-height: 130px; overflow: hidden auto; }
   .dk-srv-files .dk-li { gap: 8px; padding: 0 10px 0 12px; justify-content: flex-start; text-align: left; }
   .dk-srv-files .dk-li > .dk-cut { flex: 1; }
-  .dk-srv-files .dk-li > .dk-i:last-child { color: var(--warn); }
+  .dk-srv-files .dk-file > .dk-i { flex: none; color: var(--faint); }
+  .dk-srv-files .dk-file { gap: 6px; }
+  .dk-srv-nofold { flex: none; width: 12px; }
+  .dk-srv-files .dk-srv-find { flex: none; margin: 8px; background: var(--panel); }
+  .dk-srv-file { display: flex; align-items: center; gap: 8px; min-height: 26px; margin-bottom: 8px; }
+  .dk-srv-file:empty { display: none; }
+  .dk-srv-file-body > .stack:not(:last-child) { margin-bottom: 12px; }
+  .dk-srv-file > b { flex: 0 1 auto; }
+  .dk-srv-file > .dk-note { flex: 1; }
+  .dk-srv-files .dk-file > .dk-i:last-child { color: var(--warn); }
   .dk-srv-files .record { display: grid; gap: 3px; padding: 6px 10px 8px 12px; border: 0; border-top: 1px solid var(--gap); border-radius: 0; background: none; overflow-wrap: anywhere; }
   .dk-srv-files .record > .row { gap: 4px 8px; }
   .dk-srv-files .dk-srv-col > .stack { gap: 0; }
@@ -137,7 +147,7 @@
   .dk-srv-files .record .primary:hover { background: var(--btn-h); }
   .dk-srv-editor { min-width: 0; padding: 10px 12px; overflow: auto; background: var(--panel); }
   .dk-srv-editor .stack { gap: 8px; }
-  .dk-srv-editor > .stack > .stack > .field { display: grid; grid-template-columns: minmax(120px, 240px) minmax(0, 1fr); align-items: center; gap: 0 10px; margin: 0; overflow-wrap: anywhere; }
+  .dk-srv-file-body > .stack > .stack > .field { display: grid; grid-template-columns: minmax(120px, 240px) minmax(0, 1fr); align-items: center; gap: 0 10px; margin: 0; overflow-wrap: anywhere; }
   .dk-srv-editor .segments { width: max-content; }
 
   &:has(.dk-srv-dock:not([hidden])) .toasts { right: calc(var(--dk-right) + 14px); }

@@ -28,6 +28,7 @@ use crate::self_update::SelfUpdater;
 use crate::{detect_dmrun_bin, resolve_web_dir, AtelierHandler, StudioConfig, StudioResponse};
 
 const MAX_JSON_BODY: usize = 2 * 1024 * 1024;
+const MAX_CONFIG_UPLOAD: usize = 32 * 1024 * 1024;
 const MAX_ATELIER_BODY: usize = 16 * 1024 * 1024;
 
 // The vendored transport checks lengths before routing. Only the two
@@ -1298,6 +1299,8 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
                 .ok()
                 .and_then(|v| v["error"].as_str().map(str::to_owned))
                 .unwrap_or_default()
+        } else if path.contains("/configs/") {
+            query_param(&query, "path").unwrap_or_default()
         } else {
             String::new()
         };
@@ -1625,8 +1628,11 @@ fn dispatch_instance_api(
                 Some(Permission::ManageInstances)
             }
         }
-        (Method::Get, ["configs"]) | (Method::Get, ["configs", "backups"]) | (Method::Get, ["configs", "backups", "read"]) | (Method::Get, ["configs", "file"] | ["config"]) => Some(Permission::ReadConfigs),
+        (Method::Get, ["configs"]) | (Method::Get, ["configs", "backups"]) | (Method::Get, ["configs", "backups", "read"]) | (Method::Get, ["configs", "file" | "download"] | ["config"]) => Some(Permission::ReadConfigs),
         (Method::Put | Method::Post, ["configs", "file"] | ["config"])
+        | (Method::Delete, ["configs", "file" | "folder"])
+        | (Method::Post, ["configs", "folder"])
+        | (Method::Put, ["configs", "upload"])
         | (Method::Post, ["configs", "backups", "restore"]) => Some(Permission::EditConfigs),
         (Method::Get, ["replay", ..]) | (Method::Get, ["replays"]) => Some(Permission::ViewReplays),
         (Method::Post, ["replay", "start" | "stop" | "bookmark"]) => Some(Permission::OperateReplays),
@@ -1646,11 +1652,22 @@ fn dispatch_instance_api(
         }
     }
 
+    // A slow upload must not hold the deployment lock.
+    let mut upload = if matches!((method, sub), (Method::Put, ["configs", "upload"])) {
+        match read_body_limited(req, MAX_CONFIG_UPLOAD) {
+            Ok(bytes) => Some(bytes),
+            Err(resp) => return resp,
+        }
+    } else { None };
+
     // Config and test-merge mutations must not race a drain, source switch
     // or held boot. A changed launch definition needs a new preflight.
     let edits_plan = matches!((method, sub),
         (Method::Put | Method::Patch, [])
         | (Method::Put | Method::Post, ["configs", "file"] | ["config"])
+        | (Method::Delete, ["configs", "file" | "folder"])
+        | (Method::Post, ["configs", "folder"])
+        | (Method::Put, ["configs", "upload"])
         | (Method::Post, ["configs", "backups", "restore"])
         | (Method::Post | Method::Put | Method::Patch | Method::Delete, ["test-merges", ..]));
     let lock = state.operator.supervisor.deployment_lock(id);
@@ -2137,15 +2154,18 @@ fn dispatch_instance_api(
         // Sandboxed Config File Editor
         (Method::Get, ["configs"]) => {
             let root = state.operator.store.resolve_worktree_dir(&existing_rec.config);
-            match config_files::discover_config_files_with_external(
-                &root,
-                &existing_rec.config.external_storage,
-            ) {
-                Ok(mut files) => {
+            match config_files::config_tree(&root, &existing_rec.config.external_storage) {
+                Ok(mut tree) => {
                     if !principal.has(Permission::EditConfigs) {
-                        files.retain(|f| !f.path.to_ascii_lowercase().contains("dbconfig"));
+                        tree.files.retain(|f| !config_files::needs_edit_permission(&f.path));
                     }
-                    StudioResponse::json(200, json!({ "ok": true, "files": files }))
+                    // Host paths are for owners only
+                    if !principal.has(Permission::ManageInstances) {
+                        tree.undeclared_link = tree.undeclared_link.map(|_| String::new());
+                    }
+                    let mut body = serde_json::to_value(tree).unwrap_or(json!({}));
+                    body["ok"] = json!(true);
+                    StudioResponse::json(200, body)
                 }
                 Err(e) => StudioResponse::error(400, format!("{e:#}")),
             }
@@ -2153,7 +2173,9 @@ fn dispatch_instance_api(
         (Method::Get, ["configs", "backups"]) => {
             let mut backups = config_files::list_backups(state.operator.store.data_dir(), id);
             if !principal.has(Permission::EditConfigs) {
-                backups.retain(|b| !b.name.to_ascii_lowercase().contains("dbconfig"));
+                backups.retain(|b| {
+                    !config_files::needs_edit_permission(b.target_path.as_deref().unwrap_or(&b.name))
+                });
             }
             StudioResponse::json(200, json!({ "ok": true, "backups": backups }))
         }
@@ -2162,9 +2184,11 @@ fn dispatch_instance_api(
                 return StudioResponse::error(400, "missing ?name= query parameter");
             };
             if !principal.has(Permission::EditConfigs)
-                && name.to_ascii_lowercase().contains("dbconfig")
+                && config_files::needs_edit_permission(
+                    config_files::infer_backup_target_path(&name).as_deref().unwrap_or(&name),
+                )
             {
-                return StudioResponse::error(403, "forbidden: requires edit_configs for dbconfig");
+                return StudioResponse::error(403, "forbidden: requires edit_configs for this file");
             }
             match config_files::read_backup(state.operator.store.data_dir(), id, &name) {
                 Ok((target_path, raw)) => StudioResponse::json(
@@ -2206,10 +2230,8 @@ fn dispatch_instance_api(
             let Some(rel) = query_param(query, "path") else {
                 return StudioResponse::error(400, "missing ?path= query parameter");
             };
-            if !principal.has(Permission::EditConfigs)
-                && rel.to_ascii_lowercase().contains("dbconfig")
-            {
-                return StudioResponse::error(403, "forbidden: requires edit_configs for dbconfig");
+            if !principal.has(Permission::EditConfigs) && config_files::needs_edit_permission(&rel) {
+                return StudioResponse::error(403, "forbidden: requires edit_configs for this file");
             }
             let root = state.operator.store.resolve_worktree_dir(&existing_rec.config);
             match config_files::read_config_file_with_external(
@@ -2242,6 +2264,9 @@ fn dispatch_instance_api(
                 path: Option<String>,
                 raw: Option<String>,
                 entries: Option<Vec<ConfigEntry>>,
+                /// Refuse to touch a file that is already there.
+                #[serde(default)]
+                create: bool,
             }
             let body: SaveConfigReq = match parse_json_body(req, MAX_JSON_BODY) {
                 Ok(v) => v,
@@ -2256,6 +2281,9 @@ fn dispatch_instance_api(
                 Ok(lock) => lock,
                 Err(error) => return StudioResponse::error(409, format!("{error:#}")),
             };
+            if body.create && config_files::download_config_file(&root, &rec.config.external_storage, &rel).is_ok() {
+                return StudioResponse::error(409, format!("'{rel}' already exists"));
+            }
             match config_files::save_config_file_with_external(
                 &root,
                 &rec.config.external_storage,
@@ -2267,6 +2295,57 @@ fn dispatch_instance_api(
             ) {
                 Ok(res) => StudioResponse::json(200, serde_json::to_value(res).unwrap_or(json!({}))),
                 Err(e) => StudioResponse::error(400, format!("{e:#}")),
+            }
+        }
+
+        (Method::Get, ["configs", "download"]) => {
+            let Some(rel) = query_param(query, "path") else {
+                return StudioResponse::error(400, "missing ?path= query parameter");
+            };
+            if !principal.has(Permission::EditConfigs) && config_files::needs_edit_permission(&rel) {
+                return StudioResponse::error(403, "forbidden: requires edit_configs for this file");
+            }
+            let root = state.operator.store.resolve_worktree_dir(&existing_rec.config);
+            match config_files::download_config_file(&root, &existing_rec.config.external_storage, &rel) {
+                Ok((_, bytes)) => StudioResponse::bytes(200, "application/octet-stream", bytes)
+                    .with_header("Content-Disposition", "attachment"),
+                Err(e) => config_error(e),
+            }
+        }
+        (Method::Put, ["configs", "upload"])
+        | (Method::Delete, ["configs", "file" | "folder"])
+        | (Method::Post, ["configs", "folder"]) => {
+            let Some(rel) = query_param(query, "path") else {
+                return StudioResponse::error(400, "missing ?path= query parameter");
+            };
+            let rec = state.operator.store.get(id).unwrap();
+            let root = state.operator.store.resolve_worktree_dir(&rec.config);
+            let external = &rec.config.external_storage;
+            let data_dir = state.operator.store.data_dir();
+            let _workspace = match state.operator.supervisor.live_workspace(&rec.config) {
+                Ok(lock) => lock,
+                Err(error) => return StudioResponse::error(409, format!("{error:#}")),
+            };
+            let result = match (method, sub[1]) {
+                (Method::Put, _) => {
+                    let replace = query_param(query, "replace").as_deref() == Some("1");
+                    if !replace && config_files::download_config_file(&root, external, &rel).is_ok() {
+                        return StudioResponse::error(409, format!("'{rel}' already exists"));
+                    }
+                    let bytes = upload.take().unwrap_or_default();
+                    config_files::upload_config_file(&root, external, data_dir, id, &rel, bytes)
+                        .map(|saved| json!({ "ok": true, "path": saved.path, "backup_path": saved.backup_path }))
+                }
+                (Method::Post, _) => config_files::create_config_folder(&root, external, &rel)
+                    .map(|path| json!({ "ok": true, "path": path })),
+                (_, "folder") => config_files::delete_config_folder(&root, external, &rel)
+                    .map(|path| json!({ "ok": true, "path": path })),
+                _ => config_files::delete_config_file(&root, external, data_dir, id, &rel)
+                    .map(|backup| json!({ "ok": true, "backup_path": backup })),
+            };
+            match result {
+                Ok(body) => StudioResponse::json(200, body),
+                Err(e) => config_error(e),
             }
         }
 
@@ -2298,6 +2377,12 @@ fn dispatch_instance_api(
 
         _ => StudioResponse::error(404, "unknown instance operation"),
     }
+}
+
+fn config_error(error: anyhow::Error) -> StudioResponse {
+    let msg = format!("{error:#}");
+    let status = if msg.contains("not found") { 404 } else { 400 };
+    StudioResponse::error(status, msg)
 }
 
 fn dir_has_dme(dir: &Path) -> bool {

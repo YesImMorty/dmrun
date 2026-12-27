@@ -485,9 +485,58 @@ test("locked screen clears stale server list and tabs, and sign-out/token-switch
   });
 });
 
+function withControls(services) {
+  services.btn = services.action = (label, fn, cls = "") => {
+    const b = services.el("button", cls, label);
+    b.type = "button";
+    b.onclick = () => fn();
+    return b;
+  };
+  services.area = (v = "") => { const n = services.el("textarea"); n.value = v; return n; };
+  services.muted = (text) => services.el("small", "muted", text);
+  services.row = (...c) => services.el("div", "row", ...c);
+  services.stack = (...c) => services.el("div", "stack", ...c);
+  services.panel = (k, ...c) => services.el("section", "panel", services.el("h3", "", k), ...c);
+  services.segment = (items, current, change) => services.el("div", "segments", ...items.map((key) =>
+    services.btn(key, () => change(key), key === current ? "selected" : "")));
+}
+
+test("config files: binary files stay closed, a forbidden link says so instead of showing empty files", async () => {
+  await withDom(async ({ dom, services, api }) => {
+    withControls(services);
+    const mod = await import(bundleModule('export * from "./config-files";', "../src/views/") + "#config-files");
+    const life = new dom.window.AbortController(), sent = [];
+    let tree = { files: [{ path: "config/config.txt", exists: false }, { path: "dmrun.json", exists: true }], folders: [], undeclared_link: "/srv/shared/config" };
+    api.request = async (path, options = {}) => {
+      sent.push([options.method ?? "GET", path, options.body]);
+      if (path.endsWith("/configs")) return tree;
+      if (path.endsWith("/configs/file")) return { raw: "", entries: [], format: options.query.path.endsWith(".ogg") ? "binary" : "json" };
+      return options.wrap ? { external_storage: { data: "/srv/data" } } : {};
+    };
+    assert.deepEqual(mod.configNames(tree), ["dmrun.json"]);
+    const may = (...list) => ({ can: (p) => list.includes(p) });
+    assert.equal(mod.linkNotice(may("edit_configs"), "instances/a", tree, life.signal).textContent, "cfg_linkOther");
+    assert.equal(mod.linkNotice(may("manage_instances"), "instances/a", { ...tree, undeclared_link: undefined }, life.signal), undefined);
+    const notice = mod.linkNotice(may("manage_instances"), "instances/a", tree, life.signal, () => {});
+    await notice.querySelector("button").onclick();
+    assert.deepEqual(sent.at(-1), ["PATCH", "instances/a", { external_storage: { data: "/srv/data", config: "/srv/shared/config" } }]);
+
+    tree = { files: [{ path: "config/a/song.ogg", exists: true, writable: true }], folders: ["config/a", "config/b"] };
+    assert.equal(mod.isEmpty(tree, "config/a"), false);
+    assert.equal(mod.isEmpty(tree, "config/b"), true);
+    assert.equal(mod.removable({ path: "config/x.bak-old", exists: true, writable: false }), false);
+    const editor = mod.configEditor(may("edit_configs"), "instances/a", tree.files, life.signal);
+    await editor.load("config/a/song.ogg");
+    assert.equal(editor.body.textContent, "cfg_binary");
+    assert.equal(editor.body.querySelector("button"), null);
+    life.abort();
+  });
+});
+
 test("configEditor locks all inputs read-only when edit_configs permission is missing", async () => {
-  await withDom(async ({ dom }) => {
-    const mod = await import(bundleModule('export { configEditor } from "./settings"; export { api } from "../api";', "../src/views/") + "#readonly-config");
+  await withDom(async ({ dom, services }) => {
+    withControls(services);
+    const mod = await import(bundleModule('export { configEditor } from "./config-files"; export { api } from "../tools-host";', "../src/views/") + "#readonly-config");
     const files = [{ path: "config/config.txt", exists: true }, { path: "config/game.json", exists: true }];
     const origReq = mod.api.request;
     mod.api.request = async (_path, opts) => {

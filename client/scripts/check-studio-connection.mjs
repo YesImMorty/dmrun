@@ -232,7 +232,10 @@ try {
   assert.deepEqual(savingPort, [{ http_port: 8081 }]);
   savingPort = undefined;
   recovered = undefined;
-  assert.equal(loads, 0);
+  // The configuration files panel brings the workbench in once it is scrolled into view.
+  await page.evaluate(() => scrollTo(0, document.body.scrollHeight));
+  await page.locator('option[value="config/config.txt"]').waitFor({ state: 'attached' });
+  assert.equal(loads, 1);
   await page.goto(origin + '/?lang=zh-Hans#developer');
   await page.locator('.view.developer .panel').first().waitFor();
   assert.equal(loads, 1);

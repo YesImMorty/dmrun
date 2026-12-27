@@ -29,6 +29,17 @@ pub struct ConfigFileSummary {
     pub exists: bool,
     pub size_bytes: u64,
     pub modified_ms: u64,
+    pub writable: bool,
+}
+
+/// Everything under `config/`, or why it cannot be shown.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ConfigTree {
+    pub files: Vec<ConfigFileSummary>,
+    pub folders: Vec<String>,
+    /// `config` links to this folder, which `external_storage` does not declare.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undeclared_link: Option<String>,
 }
 
 /// Full read payload for a single config file.
@@ -74,6 +85,38 @@ const WELL_KNOWN_CONFIGS: &[&str] = &[
     "config/motd.txt",
     "config/dbconfig.txt",
 ];
+
+/// What Studio may write under `config/`. Everything else there can only be viewed.
+const WRITABLE_EXTENSIONS: &[&str] = &[
+    "txt", "json", "toml", "md", "csv", "ini", "cfg", "conf", "yml", "yaml", "xml", "html", "css", "example",
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "dmi", "dmm",
+    "ogg", "mp3", "wav", "mid", "midi", "mod", "xm", "it", "s3m",
+    "ttf", "otf", "woff", "woff2",
+];
+const BINARY_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "dmi",
+    "ogg", "mp3", "wav", "mid", "midi", "mod", "xm", "it", "s3m",
+    "ttf", "otf", "woff", "woff2",
+];
+const MAX_TEXT_BYTES: u64 = 1024 * 1024;
+const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_TREE_DEPTH: usize = 8;
+const MAX_TREE_ITEMS: usize = 5000;
+
+fn extension(path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default()
+}
+
+fn is_writable_config(rel: &str) -> bool {
+    WRITABLE_EXTENSIONS.contains(&extension(rel).as_str())
+}
+
+/// Read-only roles keep seeing the plain settings files and never the database login.
+pub fn needs_edit_permission(rel: &str) -> bool {
+    rel.to_ascii_lowercase().contains("dbconfig")
+        || !matches!(extension(rel).as_str(), "txt" | "json" | "toml")
+}
 
 fn find_external_config_entry<'a>(
     external_storage: &'a BTreeMap<String, String>,
@@ -162,6 +205,22 @@ pub fn resolve_sandboxed_config_path_with_external(
     rel_path: &str,
     allow_create: bool,
 ) -> anyhow::Result<(String, PathBuf)> {
+    let clean_parts = clean_config_parts(rel_path)?;
+    let clean_rel = clean_parts.join("/");
+    let in_config = clean_parts[0] == "config" && clean_parts.len() >= 2;
+    if clean_rel != "dmrun.json" && !in_config {
+        bail!("config path '{clean_rel}' is outside allowed scope (dmrun.json or config/)");
+    }
+    if needs_edit_permission(&clean_rel) && clean_parts.iter().any(|part| part.starts_with('.')) {
+        bail!("hidden files are not available: '{clean_rel}'");
+    }
+    if allow_create && !is_writable_config(&clean_rel) {
+        bail!("this file type cannot be written from Studio: '{clean_rel}'");
+    }
+    resolve_config_entry(game_root, external_storage, &clean_parts, allow_create, false)
+}
+
+fn clean_config_parts(rel_path: &str) -> anyhow::Result<Vec<String>> {
     let normalized_input = rel_path.trim().replace('\\', "/");
     if normalized_input.is_empty() || normalized_input.contains('\0') {
         bail!("config path must not be empty or contain NUL");
@@ -189,23 +248,17 @@ pub fn resolve_sandboxed_config_path_with_external(
     if clean_parts.is_empty() {
         bail!("config path must not be empty");
     }
+    Ok(clean_parts)
+}
+
+fn resolve_config_entry(
+    game_root: &Path,
+    external_storage: &BTreeMap<String, String>,
+    clean_parts: &[String],
+    allow_create: bool,
+    folder: bool,
+) -> anyhow::Result<(String, PathBuf)> {
     let clean_rel = clean_parts.join("/");
-
-    // Only allow root `dmrun.json` or `.txt`/`.json`/`.toml` under `config/`.
-    let allowed = if clean_rel == "dmrun.json" {
-        true
-    } else if clean_parts[0] == "config" && clean_parts.len() >= 2 {
-        let lower = clean_rel.to_ascii_lowercase();
-        lower.ends_with(".txt") || lower.ends_with(".json") || lower.ends_with(".toml")
-    } else {
-        false
-    };
-    if !allowed {
-        bail!(
-            "config path '{clean_rel}' is outside allowed scope (dmrun.json or config/*.txt|*.json|*.toml)"
-        );
-    }
-
     let canonical_root = crate::strip_windows_verbatim_prefix(
         fs::canonicalize(game_root)
             .with_context(|| format!("game directory not accessible: {}", game_root.display()))?,
@@ -249,7 +302,9 @@ pub fn resolve_sandboxed_config_path_with_external(
         if !canonical_target.starts_with(&allowed_root) {
             bail!("path escapes game directory: '{clean_rel}'");
         }
-        if !canonical_target.is_file() {
+        if folder {
+            anyhow::ensure!(canonical_target.is_dir(), "config path is not a folder: '{clean_rel}'");
+        } else if !canonical_target.is_file() {
             bail!("config path is not a regular file: '{clean_rel}'");
         }
         Ok((clean_rel, canonical_target))
@@ -280,8 +335,7 @@ pub fn resolve_sandboxed_config_path_with_external(
     }
 }
 
-/// Discover editable config files inside `game_root` (always includes well-known SS13/DMRun files
-/// plus any additional `.txt`/`.json`/`.toml` files under `config/`).
+/// Discover config files inside `game_root` (always includes well-known SS13/DMRun files).
 pub fn discover_config_files(game_root: &Path) -> anyhow::Result<Vec<ConfigFileSummary>> {
     discover_config_files_with_external(game_root, &BTreeMap::new())
 }
@@ -291,10 +345,18 @@ pub fn discover_config_files_with_external(
     game_root: &Path,
     external_storage: &BTreeMap<String, String>,
 ) -> anyhow::Result<Vec<ConfigFileSummary>> {
+    Ok(config_tree(game_root, external_storage)?.files)
+}
+
+pub fn config_tree(
+    game_root: &Path,
+    external_storage: &BTreeMap<String, String>,
+) -> anyhow::Result<ConfigTree> {
     let mut found: BTreeMap<String, ConfigFileSummary> = BTreeMap::new();
+    let mut folders = Vec::new();
 
     if !game_root.exists() {
-        return Ok(Vec::new());
+        return Ok(ConfigTree::default());
     }
     let canonical_root = crate::strip_windows_verbatim_prefix(
         fs::canonicalize(game_root)
@@ -315,11 +377,19 @@ pub fn discover_config_files_with_external(
                 exists,
                 size_bytes,
                 modified_ms,
+                writable: true,
             },
         );
     }
 
     let config_dir = canonical_root.join("config");
+    let undeclared_link = find_external_config_entry(external_storage, "config")
+        .is_none()
+        .then(|| fs::canonicalize(&config_dir).ok())
+        .flatten()
+        .map(crate::strip_windows_verbatim_prefix)
+        .filter(|target| target.is_dir() && !target.starts_with(&canonical_root))
+        .map(|target| target.to_string_lossy().into_owned());
     let config_allowed_root = if let Some((ext_key, ext_target)) =
         find_external_config_entry(external_storage, "config")
     {
@@ -343,12 +413,14 @@ pub fn discover_config_files_with_external(
                     "config",
                     0,
                     &mut found,
+                    &mut folders,
                 );
             }
         }
     }
 
-    Ok(found.into_values().collect())
+    folders.sort();
+    Ok(ConfigTree { files: found.into_values().collect(), folders, undeclared_link })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -361,14 +433,18 @@ fn walk_config_dir(
     rel_prefix: &str,
     depth: usize,
     out: &mut BTreeMap<String, ConfigFileSummary>,
+    folders: &mut Vec<String>,
 ) {
-    if depth > 3 {
+    if depth > MAX_TREE_DEPTH {
         return;
     }
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
     for entry in rd.flatten() {
+        if out.len() + folders.len() >= MAX_TREE_ITEMS {
+            return;
+        }
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
@@ -399,6 +475,7 @@ fn walk_config_dir(
             if !canon.starts_with(&next_allowed) {
                 continue;
             }
+            folders.push(rel.clone());
             walk_config_dir(
                 game_root,
                 canonical_root,
@@ -408,28 +485,24 @@ fn walk_config_dir(
                 &rel,
                 depth + 1,
                 out,
+                folders,
             );
         } else if canon.is_file() {
-            let lower = name_str.to_ascii_lowercase();
-            if lower.ends_with(".txt") || lower.ends_with(".json") || lower.ends_with(".toml") {
-                if let Ok((clean_rel, verified)) = resolve_sandboxed_config_path_with_external(
-                    game_root,
-                    external_storage,
-                    &rel,
-                    false,
-                ) {
-                    let (exists, size_bytes, modified_ms) = file_stats(&verified);
-                    out.insert(
-                        clean_rel.clone(),
-                        ConfigFileSummary {
-                            format: detect_format(&clean_rel).to_string(),
-                            path: clean_rel,
-                            exists,
-                            size_bytes,
-                            modified_ms,
-                        },
-                    );
-                }
+            if let Ok((clean_rel, verified)) =
+                resolve_sandboxed_config_path_with_external(game_root, external_storage, &rel, false)
+            {
+                let (exists, size_bytes, modified_ms) = file_stats(&verified);
+                out.insert(
+                    clean_rel.clone(),
+                    ConfigFileSummary {
+                        format: detect_format(&clean_rel).to_string(),
+                        writable: is_writable_config(&clean_rel),
+                        path: clean_rel,
+                        exists,
+                        size_bytes,
+                        modified_ms,
+                    },
+                );
             }
         }
     }
@@ -451,13 +524,12 @@ fn file_stats(path: &Path) -> (bool, u64, u64) {
 }
 
 fn detect_format(rel_path: &str) -> &'static str {
-    let lower = rel_path.to_ascii_lowercase();
-    if lower.ends_with(".json") {
-        "json"
-    } else if lower.ends_with(".toml") {
-        "toml"
-    } else {
-        "ss13_txt"
+    match extension(rel_path).as_str() {
+        "json" => "json",
+        "toml" => "toml",
+        "txt" => "ss13_txt",
+        ext if BINARY_EXTENSIONS.contains(&ext) => "binary",
+        _ => "text",
     }
 }
 
@@ -600,14 +672,19 @@ pub fn read_config_file_with_external(
 ) -> anyhow::Result<ConfigFilePayload> {
     let (clean_rel, full_path) =
         resolve_sandboxed_config_path_with_external(game_root, external_storage, rel_path, false)?;
-    let raw = fs::read_to_string(&full_path)
-        .with_context(|| format!("read config file '{clean_rel}'"))?;
-    let format = detect_format(&clean_rel);
-    let entries = match format {
-        "json" => parse_json_entries(&raw),
-        _ => parse_ss13_config(&raw),
-    };
     let (_, size_bytes, modified_ms) = file_stats(&full_path);
+    let mut format = detect_format(&clean_rel);
+    let mut raw = String::new();
+    if format != "binary" {
+        let bytes = if size_bytes > MAX_TEXT_BYTES { None } else {
+            Some(fs::read(&full_path).with_context(|| format!("read config file '{clean_rel}'"))?)
+        };
+        match bytes.map(String::from_utf8) {
+            Some(Ok(text)) => raw = text,
+            _ => format = "binary",
+        }
+    }
+    let entries = config_entries(format, &raw);
     Ok(ConfigFilePayload {
         path: clean_rel,
         format: format.to_string(),
@@ -616,6 +693,28 @@ pub fn read_config_file_with_external(
         size_bytes,
         modified_ms,
     })
+}
+
+fn config_entries(format: &str, raw: &str) -> Vec<ConfigEntry> {
+    match format {
+        "json" => parse_json_entries(raw),
+        "binary" | "text" => Vec::new(),
+        _ => parse_ss13_config(raw),
+    }
+}
+
+/// Read a config file exactly as it is on disk.
+pub fn download_config_file(
+    game_root: &Path,
+    external_storage: &BTreeMap<String, String>,
+    rel_path: &str,
+) -> anyhow::Result<(String, Vec<u8>)> {
+    let (clean_rel, full_path) =
+        resolve_sandboxed_config_path_with_external(game_root, external_storage, rel_path, false)?;
+    let (_, size_bytes, _) = file_stats(&full_path);
+    anyhow::ensure!(size_bytes <= MAX_DOWNLOAD_BYTES, "'{clean_rel}' is too large to download");
+    let bytes = fs::read(&full_path).with_context(|| format!("read config file '{clean_rel}'"))?;
+    Ok((clean_rel, bytes))
 }
 
 /// Atomically save a config file with a timestamped backup under `<data_dir>/backups/<instance_id>/`
@@ -652,6 +751,13 @@ pub fn save_config_file_with_external(
     let (clean_rel, full_path) =
         resolve_sandboxed_config_path_with_external(game_root, external_storage, rel_path, true)?;
     let format = detect_format(&clean_rel);
+    anyhow::ensure!(format != "binary", "'{clean_rel}' is not a text file, upload it instead");
+    // A file the editor refused to open as text must not be replaced by an empty one.
+    anyhow::ensure!(
+        !full_path.exists()
+            || read_config_file_with_external(game_root, external_storage, &clean_rel)?.format != "binary",
+        "'{clean_rel}' is not a text file, upload it instead"
+    );
 
     let new_raw = match (raw_override, entries_override) {
         (Some(raw), _) => raw.to_string(),
@@ -695,54 +801,166 @@ pub fn save_config_file_with_external(
         (None, None) => bail!("save_config_file requires either 'raw' or 'entries'"),
     };
 
+    write_config_bytes(&clean_rel, &full_path, data_dir, instance_id, new_raw.into_bytes())
+}
+
+/// Atomically store an uploaded file, keeping a backup of the one it replaces.
+pub fn upload_config_file(
+    game_root: &Path,
+    external_storage: &BTreeMap<String, String>,
+    data_dir: &Path,
+    instance_id: &str,
+    rel_path: &str,
+    bytes: Vec<u8>,
+) -> anyhow::Result<ConfigSaveResult> {
+    let (clean_rel, full_path) =
+        resolve_sandboxed_config_path_with_external(game_root, external_storage, rel_path, true)?;
+    write_config_bytes(&clean_rel, &full_path, data_dir, instance_id, bytes)
+}
+
+fn write_config_bytes(
+    clean_rel: &str,
+    full_path: &Path,
+    data_dir: &Path,
+    instance_id: &str,
+    bytes: Vec<u8>,
+) -> anyhow::Result<ConfigSaveResult> {
+    let format = detect_format(clean_rel);
     if format == "json" {
-        serde_json::from_str::<serde_json::Value>(&new_raw)
+        serde_json::from_slice::<serde_json::Value>(&bytes)
             .with_context(|| format!("invalid JSON for '{clean_rel}'"))?;
     }
-
-    let previous_raw = if full_path.exists() {
-        fs::read_to_string(&full_path).unwrap_or_default()
-    } else {
-        String::new()
-    };
-
-    // Write timestamped backup before replacing existing file.
-    let backup_path = if full_path.exists() {
-        let backup_dir = data_dir.join("backups").join(instance_id);
-        fs::create_dir_all(&backup_dir)
-            .with_context(|| format!("create backup dir {}", backup_dir.display()))?;
-        let ts = Utc::now().format("%Y%m%d-%H%M%S-%3f");
-        let safe_name = clean_rel.replace('/', "__");
-        let dest = backup_dir.join(format!("{safe_name}.{ts}.bak"));
-        dmrun_core::persistence::replace(&dest, previous_raw.as_bytes())
-            .with_context(|| format!("write backup {}", dest.display()))?;
-        Some(dest.to_string_lossy().into_owned())
+    let previous = if full_path.exists() {
+        Some(fs::read(full_path).with_context(|| format!("read config file '{clean_rel}'"))?)
     } else {
         None
     };
+    let backup_path = previous
+        .as_deref()
+        .map(|old| write_backup(clean_rel, data_dir, instance_id, old))
+        .transpose()?;
 
-    // Atomic write via dmrun_core::persistence::replace.
-    dmrun_core::persistence::replace(&full_path, new_raw.as_bytes())
+    dmrun_core::persistence::replace(full_path, &bytes)
         .with_context(|| format!("write config file '{clean_rel}'"))?;
 
-    let (diff, added_lines, removed_lines) =
-        unified_diff_summary(&format!("a/{clean_rel}"), &format!("b/{clean_rel}"), &previous_raw, &new_raw);
-    let entries = match format {
-        "json" => parse_json_entries(&new_raw),
-        _ => parse_ss13_config(&new_raw),
+    let is_text = format != "binary" && bytes.len() as u64 <= MAX_TEXT_BYTES;
+    let raw = is_text.then(|| String::from_utf8(bytes).ok()).flatten();
+    let old_raw = previous.map(String::from_utf8).transpose().ok();
+    let (diff, added_lines, removed_lines) = match (&old_raw, &raw) {
+        (Some(old), Some(new)) => unified_diff_summary(
+            &format!("a/{clean_rel}"),
+            &format!("b/{clean_rel}"),
+            old.as_deref().unwrap_or_default(),
+            new,
+        ),
+        _ => (String::new(), 0, 0),
     };
-
+    let raw = raw.unwrap_or_default();
     Ok(ConfigSaveResult {
         ok: true,
-        path: clean_rel,
+        path: clean_rel.to_string(),
         format: format.to_string(),
         backup_path,
         diff,
         added_lines,
         removed_lines,
-        raw: new_raw,
-        entries,
+        entries: config_entries(format, &raw),
+        raw,
     })
+}
+
+fn write_backup(clean_rel: &str, data_dir: &Path, instance_id: &str, bytes: &[u8]) -> anyhow::Result<String> {
+    let backup_dir = data_dir.join("backups").join(instance_id);
+    fs::create_dir_all(&backup_dir)
+        .with_context(|| format!("create backup dir {}", backup_dir.display()))?;
+    let ts = Utc::now().format("%Y%m%d-%H%M%S-%3f");
+    let dest = backup_dir.join(format!("{}.{ts}.bak", backup_stem(clean_rel)));
+    dmrun_core::persistence::replace(&dest, bytes)
+        .with_context(|| format!("write backup {}", dest.display()))?;
+    Ok(dest.to_string_lossy().into_owned())
+}
+
+/// `/` becomes `__`, so a path with its own `_` next to a separator is escaped first.
+fn backup_stem(clean_rel: &str) -> String {
+    let ambiguous = ["__", "_/", "/_", "%"].iter().any(|part| clean_rel.contains(part));
+    let escaped = if ambiguous {
+        clean_rel.replace('%', "%25").replace('_', "%5F")
+    } else {
+        clean_rel.to_string()
+    };
+    escaped.replace('/', "__")
+}
+
+/// Delete one file under `config/`. Its last contents stay in the backups.
+pub fn delete_config_file(
+    game_root: &Path,
+    external_storage: &BTreeMap<String, String>,
+    data_dir: &Path,
+    instance_id: &str,
+    rel_path: &str,
+) -> anyhow::Result<String> {
+    let (clean_rel, full_path) =
+        resolve_sandboxed_config_path_with_external(game_root, external_storage, rel_path, false)?;
+    anyhow::ensure!(clean_rel != "dmrun.json", "dmrun.json cannot be deleted from Studio");
+    // Such a backup could not be restored
+    anyhow::ensure!(is_writable_config(&clean_rel), "this file type cannot be deleted from Studio: '{clean_rel}'");
+    ensure_not_link(game_root, &clean_rel)?;
+    let bytes = fs::read(&full_path).with_context(|| format!("read config file '{clean_rel}'"))?;
+    let backup = write_backup(&clean_rel, data_dir, instance_id, &bytes)?;
+    fs::remove_file(&full_path).with_context(|| format!("delete config file '{clean_rel}'"))?;
+    Ok(backup)
+}
+
+pub fn create_config_folder(
+    game_root: &Path,
+    external_storage: &BTreeMap<String, String>,
+    rel_path: &str,
+) -> anyhow::Result<String> {
+    let (clean_rel, full_path) = resolve_config_folder(game_root, external_storage, rel_path, true)?;
+    fs::create_dir_all(&full_path).with_context(|| format!("create folder '{clean_rel}'"))?;
+    Ok(clean_rel)
+}
+
+/// Delete an empty folder under `config/`.
+pub fn delete_config_folder(
+    game_root: &Path,
+    external_storage: &BTreeMap<String, String>,
+    rel_path: &str,
+) -> anyhow::Result<String> {
+    let (clean_rel, full_path) = resolve_config_folder(game_root, external_storage, rel_path, false)?;
+    ensure_not_link(game_root, &clean_rel)?;
+    let empty = fs::read_dir(&full_path)
+        .with_context(|| format!("read folder '{clean_rel}'"))?
+        .next()
+        .is_none();
+    anyhow::ensure!(empty, "folder is not empty: '{clean_rel}'");
+    fs::remove_dir(&full_path).with_context(|| format!("delete folder '{clean_rel}'"))?;
+    Ok(clean_rel)
+}
+
+fn resolve_config_folder(
+    game_root: &Path,
+    external_storage: &BTreeMap<String, String>,
+    rel_path: &str,
+    allow_create: bool,
+) -> anyhow::Result<(String, PathBuf)> {
+    let parts = clean_config_parts(rel_path)?;
+    anyhow::ensure!(
+        parts[0] == "config" && parts.len() >= 2 && parts.len() <= MAX_TREE_DEPTH + 1,
+        "folder is outside config/: '{rel_path}'"
+    );
+    anyhow::ensure!(
+        parts.iter().all(|part| !part.starts_with('.')),
+        "hidden folders are not available: '{rel_path}'"
+    );
+    resolve_config_entry(game_root, external_storage, &parts, allow_create, true)
+}
+
+fn ensure_not_link(game_root: &Path, clean_rel: &str) -> anyhow::Result<()> {
+    let meta = fs::symlink_metadata(game_root.join(clean_rel))
+        .with_context(|| format!("config path not found: '{clean_rel}'"))?;
+    anyhow::ensure!(!super::git::is_any_link(&meta), "'{clean_rel}' is a link, it cannot be deleted from Studio");
+    Ok(())
 }
 
 /// Infer the relative config path (e.g. `config/config.txt`) from a backup filename.
@@ -752,7 +970,7 @@ pub fn infer_backup_target_path(backup_name: &str) -> Option<String> {
     if safe_name.is_empty() {
         return None;
     }
-    Some(safe_name.replace("__", "/"))
+    Some(safe_name.replace("__", "/").replace("%5F", "_").replace("%25", "%"))
 }
 
 fn resolve_backup_file(data_dir: &Path, instance_id: &str, backup_name: &str) -> anyhow::Result<PathBuf> {
@@ -819,20 +1037,15 @@ pub fn restore_backup_with_external(
     backup_name: &str,
     target_override: Option<&str>,
 ) -> anyhow::Result<ConfigSaveResult> {
-    let (inferred, raw) = read_backup(data_dir, instance_id, backup_name)?;
+    let full = resolve_backup_file(data_dir, instance_id, backup_name)?;
+    let inferred = infer_backup_target_path(backup_name)
+        .with_context(|| format!("cannot infer config path for backup '{backup_name}'"))?;
+    let bytes = fs::read(&full).with_context(|| format!("read backup {}", full.display()))?;
     let target = target_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(&inferred);
-    save_config_file_with_external(
-        game_root,
-        external_storage,
-        data_dir,
-        instance_id,
-        target,
-        Some(&raw),
-        None,
-    )
+    upload_config_file(game_root, external_storage, data_dir, instance_id, target, bytes)
 }
 
 /// List backups created for `instance_id`, newest first.
@@ -1053,6 +1266,82 @@ mod tests {
 
         let backups = list_backups(data.path(), "inst1");
         assert_eq!(backups.len(), 1);
+    }
+
+    #[test]
+    fn tree_lists_every_file_and_binary_files_survive_delete_and_restore() {
+        let game = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let none = BTreeMap::new();
+        let (root, store) = (game.path(), data.path());
+        let track = "config/title_music/sounds/my__song_.ogg";
+        create_config_folder(root, &none, "config/title_music/sounds").unwrap();
+        create_config_folder(root, &none, "config/empty").unwrap();
+        fs::write(root.join("config/config.txt.bak-old"), "SERVERNAME Old\n").unwrap();
+        fs::write(root.join("config/.hidden"), "x").unwrap();
+        upload_config_file(root, &none, store, "i", track, vec![0xff, 0, 1]).unwrap();
+
+        let tree = config_tree(root, &none).unwrap();
+        assert_eq!(tree.folders, ["config/empty", "config/title_music", "config/title_music/sounds"]);
+        assert!(tree.undeclared_link.is_none());
+        let found = |path: &str| tree.files.iter().find(|f| f.path == path);
+        assert_eq!(found(track).unwrap().format, "binary");
+        assert!(!found("config/config.txt.bak-old").unwrap().writable);
+        assert!(found("config/.hidden").is_none());
+        assert!(download_config_file(root, &none, "config/.hidden").is_err());
+
+        let old = read_config_file(root, "config/config.txt.bak-old").unwrap();
+        assert_eq!((old.format.as_str(), old.raw.as_str()), ("text", "SERVERNAME Old\n"));
+        assert!(delete_config_file(root, &none, store, "i", "config/config.txt.bak-old").is_err());
+
+        assert!(delete_config_folder(root, &none, "config/title_music").is_err());
+        assert!(delete_config_folder(root, &none, "config").is_err());
+        delete_config_folder(root, &none, "config/empty").unwrap();
+
+        delete_config_file(root, &none, store, "i", track).unwrap();
+        assert!(!root.join(track).exists());
+        let backup = &list_backups(store, "i")[0];
+        assert_eq!(backup.target_path.as_deref(), Some(track));
+        restore_backup(root, store, "i", &backup.name, None).unwrap();
+        assert_eq!(fs::read(root.join(track)).unwrap(), [0xff, 0, 1]);
+    }
+
+    #[test]
+    fn text_editor_never_replaces_a_file_it_could_not_show() {
+        let game = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        fs::create_dir_all(game.path().join("config")).unwrap();
+        let motd = game.path().join("config/motd.txt");
+        fs::write(&motd, [0xcf, 0xf0, 0xe8]).unwrap();
+        assert_eq!(read_config_file(game.path(), "config/motd.txt").unwrap().format, "binary");
+        assert!(save_config_file(game.path(), data.path(), "i", "config/motd.txt", Some(""), None).is_err());
+        assert_eq!(fs::read(&motd).unwrap(), [0xcf, 0xf0, 0xe8]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undeclared_config_link_is_reported_and_links_are_never_deleted() {
+        let game = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        let target = fs::canonicalize(shared.path()).unwrap().to_string_lossy().into_owned();
+        fs::write(shared.path().join("config.txt"), "SERVERNAME Shared\n").unwrap();
+        std::os::unix::fs::symlink(shared.path(), game.path().join("config")).unwrap();
+        std::os::unix::fs::symlink("config.txt", shared.path().join("link.txt")).unwrap();
+
+        let blocked = config_tree(game.path(), &BTreeMap::new()).unwrap();
+        assert_eq!(blocked.undeclared_link.as_deref(), Some(target.as_str()));
+        assert!(blocked.files.iter().all(|f| !f.exists));
+        assert!(create_config_folder(game.path(), &BTreeMap::new(), "config/new").is_err());
+
+        let declared = BTreeMap::from([("config".to_string(), target)]);
+        let tree = config_tree(game.path(), &declared).unwrap();
+        assert!(tree.undeclared_link.is_none());
+        assert!(tree.files.iter().any(|f| f.path == "config/config.txt" && f.exists));
+        create_config_folder(game.path(), &declared, "config/new").unwrap();
+        assert!(shared.path().join("new").is_dir());
+        assert!(delete_config_file(game.path(), &declared, data.path(), "i", "config/link.txt").is_err());
+        assert!(shared.path().join("config.txt").exists());
     }
 
     #[cfg(unix)]

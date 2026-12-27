@@ -279,6 +279,7 @@ export interface Instance {
   server_desc: string;
   server_region: string;
   server_tags: string[];
+  external_storage?: Record<string, string>;
   public_url: string;
   hub_url: string;
   hub_public_key: string;

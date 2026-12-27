@@ -44,6 +44,9 @@ export interface Options {
   method?: string;
   query?: Query;
   body?: object;
+  upload?: Blob;
+  /** Resolve with the file itself instead of JSON */
+  download?: boolean;
   signal?: AbortSignal;
   wrap?: string;
   allowFailure?: boolean;
@@ -65,7 +68,7 @@ export const api = {
   } | undefined,
   desk: undefined as import("./desk/app").DeskBridge | undefined,
   async request<T>(path: string, options: Options = {}): Promise<T> {
-    const { method = "GET", query, body, signal, wrap } = options;
+    const { method = "GET", query, body, upload, signal, wrap } = options;
     const session = this.session;
     signal?.throwIfAborted();
     let payload;
@@ -82,11 +85,12 @@ export const api = {
           ...(this.token && { Authorization: "Bearer " + this.token }),
           ...(this.bridgeToken && { "X-DMRun-Token": this.bridgeToken }),
         },
-        body: body ? JSON.stringify(body) : undefined,
+        body: upload ?? (body ? JSON.stringify(body) : undefined),
       });
       signal?.throwIfAborted();
       if (session !== api.session) throw new DOMException("Stale session", "AbortError");
       if (response.status === 401) this.onUnauthorized();
+      if (options.download && response.ok) return await response.blob() as T;
       const raw = await response.text();
       signal?.throwIfAborted();
       if (session !== api.session) throw new DOMException("Stale session", "AbortError");

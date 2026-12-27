@@ -4,11 +4,13 @@ import type { Hot, Instance } from "../types";
 import { action, btn, el, host, muted, row, run, scoped, t } from "../tools-host";
 import type { ConsoleParts } from "../views/console";
 import { incidentsPart } from "../views/blackbox";
-import { backupsPart, playersPart, profilerPart, snapshotRow, variablesPart } from "../views/live-ops";
+import { playersPart, profilerPart, snapshotRow, variablesPart } from "../views/live-ops";
 import { roundParts } from "../views/rounds";
-import type { ConfigName } from "../views/settings";
+import { configTree, type ConfigTree } from "../views/config-files";
 import { icon } from "./icons";
+import { again, bar, iconAction } from "./server-bar";
 import { locked } from "./server-choice";
+import { filesPane } from "./server-files";
 import type { ServerEdits } from "./server-settings";
 
 interface PanesOptions {
@@ -31,7 +33,7 @@ interface Pane {
 const chosen = new Map<string, string>();
 
 export function serverPanes({ ctx, instance, path, edits, game, onHot }: PanesOptions) {
-  const { can, signal } = ctx, { consoleView, configEditor, configNames, listConfigs } = host.services;
+  const { can, signal } = ctx, { consoleView } = host.services;
   const row1 = el("div", "dk-srv-tablist"), tools = el("div", "dk-srv-tools");
   row1.setAttribute("role", "tablist");
   const tabs = el("div", "dk-srv-tabs", row1, tools), body = el("div", "dk-srv-body");
@@ -49,12 +51,11 @@ export function serverPanes({ ctx, instance, path, edits, game, onHot }: PanesOp
   const made = new Map<string, HTMLElement>(), off = el("p", "dk-empty", t("srv_off"));
   let active = panes.find(({ id }) => id === chosen.get(instance.id)) ?? panes[0];
   let gameLife: AbortController | undefined, rounds: ReturnType<typeof roundParts> | undefined, link = "", drawn = "";
-  let fresh: ServerStatus["fresh"], open = "", drawFiles = drawTabs;
-  const configs = can("read_configs") ? listConfigs(path, signal) : undefined;
+  let fresh: ServerStatus["fresh"], drawFiles = drawTabs;
   body.append(output, off);
 
   run(() => consoleView(instance, path, output, signal, placeConsole));
-  configs?.then(countFiles, () => {});
+  if (can("read_configs")) configTree(path, signal).then(countFiles, () => {});
   return { tabs, body, update, filesChanged: () => drawFiles() };
 
   function update(shown: Instance | undefined, status: ServerStatus) {
@@ -233,59 +234,20 @@ export function serverPanes({ ctx, instance, path, edits, game, onHot }: PanesOp
   }
 
   function files() {
-    const names = el("div", "dk-list"), editor = el("div", "dk-srv-editor"), root = el("div", "dk-srv-pane dk-srv-files");
-    const backups = backupsPart(path, signal, can("edit_configs"), () => {});
-    root.append(el("section", "dk-srv-col", bar("srv_tab_files"), names, bar("srv_backups", again(backups.refresh)), backups.list), editor);
-    run(async () => {
-      const list = await configs!.catch(() => listConfigs(path, signal)), { body: form, load } = configEditor(ctx, path, list, signal, edits.files);
-      open ||= configNames(list).find((name) => edits.files.has(name)) ?? configNames(list)[0];
-      const redraw = () => names.replaceChildren(...configNames(list).map((name) => {
-        const known = list.some((file) => file.path === name && file.exists !== false);
-        const item = el("button", "dk-li dk-file" + (name === open ? " on" : ""), icon("file", 14), el("span", "dk-cut", name),
-          edits.files.has(name) ? icon("pick", 12) : !known && el("span", "dk-note", t("srv_notThere")));
-        item.type = "button";
-        item.title = name;
-        item.setAttribute("aria-current", String(name === open));
-        item.onclick = () => {
-          open = name;
-          redraw();
-          run(() => load(name));
-        };
-        return item;
-      }));
-      editor.append(form);
+    const { root, redraw } = filesPane({ ctx, path, edits, onCount: countFiles });
+    drawFiles = () => {
       redraw();
-      drawFiles = () => {
-        redraw();
-        countFiles(list);
-      };
-      await load(open);
-    });
+      drawTabs();
+    };
     return root;
   }
 
-  function countFiles(list: ConfigName[]) {
-    count("files", list.filter((file) => file.exists !== false).length);
+  function countFiles({ files }: ConfigTree) {
+    count("files", files.filter((file) => file.exists !== false).length);
     drawTabs();
   }
 }
 
-function bar(title: string, ...items: (HTMLElement | false)[]) {
-  return el("header", "dk-srv-sub", el("h2", "", t(title)), ...items);
-}
-
-function again(refresh: () => unknown) {
-  return iconAction("refresh", "refresh", refresh);
-}
-
 function proxy(name: string, title: string, target: HTMLButtonElement) {
   return iconAction(name, title, () => target.click());
-}
-
-function iconAction(name: string, title: string, act: () => unknown) {
-  const button = action("", act, "dk-ib");
-  button.append(icon(name, 14));
-  button.title = t(title);
-  button.setAttribute("aria-label", button.title);
-  return button;
 }

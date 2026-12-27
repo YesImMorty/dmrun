@@ -115,6 +115,13 @@ const defaults = [
   "preview_admin = Host\n",
   "Welcome aboard NovaSector.\n",
 ];
+const folders = new Map<string, { files: Set<string>; folders: Set<string> }>();
+function demoFolder(id: string) {
+  if (!folders.has(id)) folders.set(id, { files: new Set(standardConfigs), folders: new Set(["config/title_music"]) });
+  return folders.get(id)!;
+}
+const demoText = (id: string, file: string) =>
+  configs.get(id + "/" + file) ?? defaults[standardConfigs.indexOf(file)] ?? "";
 function entries(raw: string, json: boolean): ConfigEntry[] {
   if (json) {
     return Object.entries(JSON.parse(raw)).map(([key, v], i) => ({
@@ -335,10 +342,25 @@ export const demoTransport: DemoTransport = (path, { method = "GET", query = {},
         last_status: "pending",
         last_message: "",
       });}
-  } else if (op === "configs") return standardConfigs.map((path) => ({ path, exists: true }));
-  else if (op === "configs/file") {
+  } else if (op === "configs") {
+    const { files, folders } = demoFolder(id);
+    return {
+      files: [...files].map((path) => ({ path, exists: true, writable: true, size_bytes: new Blob([demoText(id, path)]).size })),
+      folders: [...folders],
+    };
+  } else if (op === "configs/folder") {
+    demoFolder(id).folders[method === "DELETE" ? "delete" : "add"](String(query.path));
+    return { ok: true };
+  } else if (op === "configs/upload") {
+    demoFolder(id).files.add(String(query.path));
+    return { ok: true };
+  } else if (op === "configs/download") return new Blob([demoText(id, String(query.path))]);
+  else if (op === "configs/file" && method === "DELETE") {
+    demoFolder(id).files.delete(String(query.path));
+    return { ok: true };
+  } else if (op === "configs/file") {
     const file = String(query.path ?? b.path), key = id + "/" + file, json = file.endsWith(".json");
-    const raw = String(b.raw ?? configs.get(key) ?? defaults[standardConfigs.indexOf(file)] ?? "");
+    const raw = String(b.raw ?? demoText(id, file));
     const payload = {
       path: file,
       raw,
@@ -349,6 +371,7 @@ export const demoTransport: DemoTransport = (path, { method = "GET", query = {},
     };
     if (method === "PUT") {
       configs.set(key, raw);
+      demoFolder(id).files.add(file);
       return { ...payload, backup_path: "backups/" + key + ".bak" };
     }
     return payload;

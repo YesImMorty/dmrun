@@ -2660,6 +2660,74 @@ fn only_owners_declare_external_storage_and_runtime_generated_files() {
     assert_eq!(saved["instance"]["runtime_generated"], json!(["icons/map_icons"]));
 }
 
+#[test]
+fn config_files_can_be_uploaded_downloaded_and_deleted_by_operators_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let game = tmp.path().join("game");
+    fs::create_dir_all(game.join("config")).unwrap();
+    fs::write(game.join("config/config.txt"), "SERVERNAME Alpha\n").unwrap();
+    fs::write(game.join("config/config.txt.old"), "SERVERNAME Old\n").unwrap();
+    fs::write(game.join("config/dbconfig.txt"), "FEEDBACK_PASSWORD x\n").unwrap();
+    let handle = spawn_for_test(StudioConfig {
+        http_port: 0,
+        data_dir: tmp.path().join("studio-files"),
+        workspace_root: workspace_root_dir(),
+        token: Some("files-owner".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let api = format!("{}/api/v1", handle.base_url());
+    let owner = Some("files-owner");
+    let (st, created) = http_json("POST", &format!("{api}/instances"), owner, &[],
+        Some(&json!({"id": "files", "name": "Files", "http_port": 18397, "worktree_dir": game.to_string_lossy()})));
+    assert_eq!(st, 201, "{created}");
+    let issue = |role: &str| {
+        let (st, issued) = http_json("POST", &format!("{api}/access/tokens"), owner, &[],
+            Some(&json!({"label": role, "role": role, "allowed_instances": ["files"]})));
+        assert_eq!(st, 201, "{issued}");
+        issued["token"].as_str().unwrap().to_string()
+    };
+    let (operator, developer) = (issue("operator"), issue("developer"));
+    let configs = format!("{api}/instances/files/configs");
+    let upload = |token: &str, path: &str, bytes: &[u8]| {
+        let auth = format!("Bearer {token}");
+        http_raw("PUT", &format!("{configs}/upload?path={path}"), &[("Authorization", &auth)], Some(bytes)).0
+    };
+
+    assert_eq!(upload(&developer, "config/a.png", b"\x89PNG"), 403);
+    assert_eq!(upload(&operator, "config/a.png", b"\x89PNG"), 200);
+    assert_eq!(upload(&operator, "config/a.png", b"other"), 409);
+    assert_eq!(upload(&operator, "config/a.png&replace=1", b"other"), 200);
+    assert_eq!(upload(&operator, "config/run.sh", b"#!/bin/sh"), 400);
+    assert_eq!(upload(&operator, "../a.png", b"x"), 400);
+    assert_eq!(fs::read(game.join("config/a.png")).unwrap(), b"other");
+
+    let (st, _) = http_json("PUT", &format!("{configs}/file"), Some(&operator), &[],
+        Some(&json!({"path": "config/config.txt", "raw": "", "create": true})));
+    assert_eq!(st, 409);
+
+    let listed = |token: &str| {
+        let (st, body) = http_json("GET", &configs, Some(token), &[], None);
+        assert_eq!(st, 200, "{body}");
+        body["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    for hidden in ["config/a.png", "config/config.txt.old", "config/dbconfig.txt"] {
+        assert!(listed(&operator).iter().any(|p| p == hidden));
+        assert!(!listed(&developer).iter().any(|p| p == hidden));
+        assert_eq!(http_json("GET", &format!("{configs}/download?path={hidden}"), Some(&developer), &[], None).0, 403);
+    }
+    let auth = format!("Bearer {developer}");
+    let (st, _, text) = http_raw("GET", &format!("{configs}/download?path=config/config.txt"), &[("Authorization", &auth)], None);
+    assert_eq!((st, text.as_str()), (200, "SERVERNAME Alpha\n"));
+
+    assert_eq!(http_json("POST", &format!("{configs}/folder?path=config/maps"), Some(&operator), &[], None).0, 200);
+    assert_eq!(http_json("DELETE", &format!("{configs}/folder?path=config/maps"), Some(&developer), &[], None).0, 403);
+    assert_eq!(http_json("DELETE", &format!("{configs}/folder?path=config/maps"), Some(&operator), &[], None).0, 200);
+    assert_eq!(http_json("DELETE", &format!("{configs}/file?path=config/a.png"), Some(&developer), &[], None).0, 403);
+    assert_eq!(http_json("DELETE", &format!("{configs}/file?path=config/a.png"), Some(&operator), &[], None).0, 200);
+    assert!(!game.join("config/a.png").exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn build_command_integrates_with_external_storage_runtime_generated_and_config_editor() {

@@ -489,7 +489,7 @@ export function variablesPart(path: string, signal: AbortSignal, canEditVv: bool
   return { controls, result, load };
 }
 
-export function backupsPart(path: string, signal: AbortSignal, canEditCfg: boolean, counted: (n: number) => void) {
+export function backupsPart(path: string, signal: AbortSignal, canEditCfg: boolean, counted: (n: number) => void, restored = () => {}) {
   const list = stack(muted(t("loading")));
 
   async function refresh() {
@@ -531,6 +531,7 @@ export function backupsPart(path: string, signal: AbortSignal, canEditCfg: boole
                   signal,
                 });
                 toast(lo("restored", { path: saved.path || target }));
+                restored();
                 await refresh();
               }, "primary")
               : "",

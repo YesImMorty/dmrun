@@ -1,7 +1,7 @@
 import { studioPath } from "../paths.ts";
 import { api } from "../api";
 import type { Context } from "../context";
-import type { ConfigFile, Instance } from "../types";
+import type { Instance } from "../types";
 import { addMessages, t } from "../i18n";
 import {
   action,
@@ -26,8 +26,7 @@ import {
   toggle,
 } from "../ui";
 import { withBrowse } from "../browse";
-import { computeLineDiff } from "../pixel-core";
-import { standardConfigs } from "../samples";
+import { loadTools } from "../load-tools";
 import { hotInterval, joinDiskMib, splitDiskMib, whole } from "../setting-values.ts";
 
 addMessages(`build_command|构建命令（每行一个参数）|Build command (one argument per line)|構建命令（每行一個參數）|ビルドコマンド（1行に1引数）|빌드 명령 (한 줄에 인수 하나)|Команда сборки (по аргументу на строку)|Comando de compilación (un argumento por línea)
@@ -363,180 +362,22 @@ export function configuration(
   );
 
   root.append(settings);
-  if (ctx.can("read_configs")) run(() => configFiles(ctx, path, root, signal));
+  if (ctx.can("read_configs")) {
+    const place = panel("files", muted(t("loading")));
+    const seen = new IntersectionObserver((entries) => {
+      if (!entries.some((entry) => entry.isIntersecting)) return;
+      seen.disconnect();
+      run(async () => {
+        const { configPanel } = await loadTools();
+        if (!signal.aborted) place.replaceWith(configPanel(ctx, path, signal));
+      });
+    });
+    root.append(place);
+    seen.observe(place);
+    signal.addEventListener("abort", () => seen.disconnect(), { once: true });
+  }
 
   return {
     hasUnsaved: () => !settings.hidden && Object.keys(diffBody()).length > 0,
   };
-}
-
-async function configFiles(ctx: Context, path: string, root: HTMLElement, signal: AbortSignal) {
-  const files = await listConfigs(path, signal);
-  const picker = select(configNames(files).map((p) => [p, p])), { body, load } = configEditor(ctx, path, files, signal);
-  root.append(panel("files", field("file", picker), body));
-  picker.onchange = () => run(() => load(picker.value));
-  await load(picker.value);
-}
-
-export interface ConfigName {
-  path: string;
-  exists?: boolean;
-}
-
-export const listConfigs = (path: string, signal: AbortSignal) =>
-  api.request<ConfigName[]>(path + "/configs", { signal, wrap: "files" });
-
-export const configNames = (files: ConfigName[]) => [...new Set([...standardConfigs, ...files.map((f) => f.path)])];
-
-export function configEditor(ctx: Context, path: string, files: ConfigName[], signal: AbortSignal, drafts = new Map<string, string>()) {
-  const body = stack();
-  const canEdit = ctx.can("edit_configs");
-  let seq = 0;
-  async function load(file: string) {
-    const n = ++seq;
-    body.replaceChildren(muted(t("loading")));
-    const known = files.find((f) => f.path === file);
-    const source = (!known || known.exists === false)
-      ? { raw: "", entries: [], format: file.endsWith(".json") ? "json" : "ss13_txt" }
-      : await api.request<ConfigFile>(path + "/configs/file", {
-        query: { path: file },
-        wrap: "file",
-        signal,
-      });
-    if (n !== seq || signal.aborted) return;
-    const draft = () => canEdit ? (drafts.get(file) ?? source.raw) : source.raw;
-    const edit = (next: string) => {
-      if (!canEdit) return;
-      next === source.raw ? drafts.delete(file) : drafts.set(file, next);
-    };
-    let mode = "visual";
-    const editor = stack(), tabs = el("div"), filterIn = input("", "search");
-    filterIn.placeholder = t("search") + "…";
-    filterIn.style.maxWidth = "260px";
-
-    function applyFilter() {
-      const q = filterIn.value.trim().toLowerCase();
-      for (const child of editor.children) {
-        if (!(child instanceof HTMLElement)) continue;
-        const txt = (child.dataset.cfgKey || child.textContent || "").toLowerCase();
-        child.hidden = Boolean(q) && !txt.includes(q);
-      }
-    }
-    filterIn.oninput = applyFilter;
-
-    function draw(key: string) {
-      mode = key;
-      tabs.replaceChildren(segment(["visual", "raw"], mode, draw));
-      filterIn.hidden = mode === "raw";
-      editor.replaceChildren();
-      if (mode === "raw") {
-        const raw = area(draft());
-        raw.setAttribute("aria-label", t("raw"));
-        raw.style.minHeight = "260px";
-        raw.readOnly = !canEdit;
-        if (canEdit) {
-          raw.oninput = () => {
-            edit(raw.value);
-          };
-        }
-        editor.append(raw);
-        return;
-      }
-      if (source.format === "json") {
-        let record: Record<string, unknown>;
-        try {
-          record = JSON.parse(draft() || "{}");
-          if (!record || typeof record !== "object" || Array.isArray(record)) throw Error();
-        } catch {
-          draw("raw");
-          return;
-        }
-        for (const [k, v] of Object.entries(record)) {
-          const control = input(typeof v === "string" ? v : JSON.stringify(v));
-          control.readOnly = !canEdit;
-          if (canEdit) {
-            control.oninput = () => {
-              try {
-                record[k] = typeof v === "string" ? control.value : JSON.parse(control.value);
-                control.setCustomValidity("");
-                edit(JSON.stringify(record, null, 2) + "\n");
-              } catch {
-                control.setCustomValidity(t("invalid"));
-              }
-            };
-          }
-          const rowField = field(k, control);
-          rowField.dataset.cfgKey = k;
-          editor.append(rowField);
-        }
-        if (!Object.keys(record).length) draw("raw");
-        else applyFilter();
-      } else {
-        const lines = draft().split("\n");
-        for (let idx = 0; idx < lines.length; idx++) {
-          const match = /^(\s*)([^#\s]\S*)(\s*)(.*)$/.exec(lines[idx]);
-          if (!match) continue;
-          const control = input(match[4]);
-          control.readOnly = !canEdit;
-          if (canEdit) {
-            control.oninput = () => {
-              lines[idx] = match[1] + match[2] +
-                (control.value ? (match[3] || " ") + control.value : "");
-              edit(lines.join("\n"));
-            };
-          }
-          const rowField = field(match[2], control);
-          rowField.dataset.cfgKey = match[2] + " " + match[4];
-          editor.append(rowField);
-        }
-        if (!editor.children.length) draw("raw");
-        else applyFilter();
-      }
-    }
-
-    body.replaceChildren(
-      row(tabs, filterIn),
-      editor,
-      ...(canEdit
-        ? [btn("previewDiff", () => {
-          for (const control of editor.querySelectorAll("input")) {
-            if (!control.reportValidity()) return;
-          }
-          const diff = computeLineDiff(source.raw, draft());
-          const pre = el(
-            "pre",
-            "diff",
-            ...diff.map((l) =>
-              el(
-                "div",
-                l.kind,
-                (l.kind === "add" ? "+" : l.kind === "remove" ? "-" : " ") + " " + l.text,
-              )
-            ),
-          );
-          const d = modal(
-            "previewDiff",
-            pre,
-            muted(t("backupHint")),
-            btn("save", async () => {
-              const result = await api.request<{ backup_path?: string }>(path + "/configs/file", {
-                method: "PUT",
-                body: { path: file, raw: draft() },
-                wrap: "result",
-                signal,
-              });
-              d.close();
-              toast(result.backup_path ? t("backup", { path: result.backup_path }) : t("saved"));
-              if (!known) files.push({ path: file, exists: true });
-              else known.exists = true;
-              drafts.delete(file);
-              await load(file);
-            }, "primary"),
-          );
-        }, "primary")]
-        : []),
-    );
-    draw(mode);
-  }
-  return { body, load };
 }
