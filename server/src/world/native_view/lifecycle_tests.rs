@@ -798,6 +798,7 @@ fn crowded_tiles_and_large_layer_lists_survive_a_single_view() {
 struct Drawn {
     name: String,
     icon_state: String,
+    flags: u8,
     drop_zone: bool,
     pointers: [(u8, u32); 3],
     layers: [Vec<u32>; 2],
@@ -826,7 +827,7 @@ fn drawn(frames: &[(u16, Vec<u8>)]) -> std::collections::BTreeMap<u32, Drawn> {
         let icon_state = text(b);
         take(b, 1 + usize::from(!name.is_empty()));
         text(b);
-        take(b, 10);
+        let flags = take(b, 10)[9];
         let drop_zone = take(b, 3)[0] & 1 != 0;
         let pointers = std::array::from_fn(|_| match take(b, 1)[0] {
             2 => (2, long(b)),
@@ -837,7 +838,7 @@ fn drawn(frames: &[(u16, Vec<u8>)]) -> std::collections::BTreeMap<u32, Drawn> {
         take(b, 2 * verbs);
         let layers = std::array::from_fn(|_| (0..word(b)).map(|_| long(b)).collect());
         let layer = f32::from_le_bytes(take(b, 4).try_into().unwrap());
-        (id, Drawn { name, icon_state, drop_zone, pointers, layers, layer })
+        (id, Drawn { name, icon_state, flags, drop_zone, pointers, layers, layer })
     }).collect()
 }
 
@@ -937,14 +938,52 @@ fn mouse_cursors_of_an_atom_reach_the_client() {
         assert_eq!(named(name).pointers.map(|p| p.0), shapes, "{name}");
         assert_eq!(named(name).drop_zone, name == "zone", "{name}");
     }
-    for (name, state) in [("file", ""), ("state", "body")] {
+    for (name, state, flags) in [("file", "", 4), ("state", "body", 0)] {
         let picture = &seen[&named(name).pointers[1].1];
-        assert_eq!((picture.icon_state.as_str(), picture.layer, picture.pointers), (state, -1., [(0, 0); 3]), "{name}");
+        assert_eq!((picture.icon_state.as_str(), picture.flags, picture.layer, picture.pointers), (state, flags, -1., [(0, 0); 3]), "{name}");
     }
 
     vm.set_var(&Value::Ref(none), "mouse_drag_pointer", Value::Num(1.)).unwrap();
     let changed = drawn(&view(&mut vm, client, &rx));
     assert_eq!(changed.values().map(|a| a.pointers.map(|p| p.0)).collect::<Vec<_>>(), [[0, 1, 1]]);
+}
+
+#[test]
+fn the_pointer_of_a_client_reaches_dreamseeker() {
+    // DD 516.1689 room ptr: the client's own appearance (38) carries the pointer, 56 binds it.
+    let (_root, mut vm) = room();
+    let (client, rx) = connect(&mut vm, "owner");
+    let mob = vm.client_mob(client).unwrap();
+    let bound = |frames: &[(u16, Vec<u8>)]| frames.iter().filter(|f| f.0 == 56)
+        .map(|f| u32::from_le_bytes(f.1[..4].try_into().unwrap())).collect::<Vec<_>>();
+    let set = |vm: &mut Vm, value| {
+        vm.set_var(&Value::Ref(client), "mouse_pointer_icon", value).unwrap();
+        view(vm, client, &rx)
+    };
+    let shape = |frames: &[(u16, Vec<u8>)]| {
+        let [id] = bound(frames)[..] else { panic!("one binding") };
+        drawn(frames)[&id].pointers[0].0
+    };
+    assert_eq!(shape(&set(&mut vm, Value::Null)), 0);
+
+    let picture = Value::Resource("equipment.dmi".into());
+    let datum = vm.native_icon(&[picture.clone()]).unwrap();
+    for value in [picture, datum] {
+        let frames = set(&mut vm, value.clone());
+        let seen = drawn(&frames);
+        let aimed = bound(&frames)[0];
+        assert_eq!((seen[&aimed].name.as_str(), seen[&aimed].pointers.map(|p| p.0)), ("client", [2, 0, 1]));
+        let shown = &seen[&seen[&aimed].pointers[0].1];
+        assert_eq!((shown.icon_state.as_str(), shown.flags, shown.layer, shown.pointers), ("", 4, -1., [(0, 0); 3]));
+
+        assert!(set(&mut vm, value).is_empty());
+        let dir = vm.get_var(&Value::Ref(mob), "dir").unwrap().as_num().unwrap();
+        vm.set_var(&Value::Ref(mob), "dir", Value::Num(if dir == 4. { 8. } else { 4. })).unwrap();
+        let turned = view(&mut vm, client, &rx);
+        assert!(!turned.is_empty() && bound(&turned).is_empty());
+        assert_eq!(shape(&set(&mut vm, Value::Null)), 0);
+    }
+    assert_eq!(shape(&set(&mut vm, Value::Num(5.))), 5);
 }
 
 #[test]

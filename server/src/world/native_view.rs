@@ -1188,6 +1188,8 @@ impl LayerEncoder<'_> {
 
     fn cursor(&mut self, cursor: Cursor, owner: &NativeAppearance) -> Cursor {
         let Cursor::Picture { icon, state } = cursor else { return cursor };
+        // DreamDaemon marks a picture from a file as drawn, a bare state it does not.
+        let flags = if icon.is_some() { 4 } else { 0 };
         let icon = icon.unwrap_or_else(|| owner.icon.clone());
         let Some(slot) = self.slot(&icon) else {
             self.unsupported |= OMIT_RESOURCES;
@@ -1196,7 +1198,7 @@ impl LayerEncoder<'_> {
         let mut picture = parse_appearance_with_defaults("{}", true, (owner.maptext_width, owner.maptext_height));
         picture.icon_state = state;
         picture.cursors.pointers = [0; 3].map(Cursor::Shape);
-        Cursor::Known(self.encode(&picture, "", 0, &[], Some(slot)))
+        Cursor::Known(self.encode(&picture, "", flags, &[], Some(slot)))
     }
 }
 
@@ -1765,6 +1767,8 @@ impl Vm {
         unsupported |= hud::collect(self, client, appearances, &mut rows);
         let scene = visual::collect(self, &images, appearances, &mut rows);
         if scene.truncated { unsupported |= TRUNCATED_LAYERS; }
+        let client_cursor = self.obj(client).and_then(|o| o.vars.get_sym(sym::MOUSE_POINTER_ICON)).cloned()
+            .map_or(Cursor::Shape(0), |v| native_cursor(&self.icon_var_value(v)));
         let cat = self.catalog_for(client);
         for row in &mut rows {
             row.invisibility = native_visibility(self, row.id, sym::INVISIBILITY);
@@ -1823,7 +1827,7 @@ impl Vm {
         let senses = Senses::of(self, mob);
         let resource_package = self.resource_package(client);
         (perspective, senses, popup_menus_hidden, strict_los, &resource_package).hash(&mut h);
-        (&mob_verbs, &client_verbs, client_mouse, tick_ms).hash(&mut h);
+        (&mob_verbs, &client_verbs, client_mouse, &client_cursor, tick_ms).hash(&mut h);
         (geometry, camera, &window, mob.0, rows.len()).hash(&mut h);
         if let Some(chains) = animation::chains(self, client) { animation::fingerprint(chains).hash(&mut h); }
         let icon_size = self.world_icon_size();
@@ -1954,6 +1958,7 @@ impl Vm {
         client_app.layer = 0.0;
         client_app.mouse_track = client_mouse.0;
         client_app.mouse_flags = client_mouse.1;
+        client_app.cursors.pointers[0] = client_cursor;
         let client_app_id = encoder.appearance(&client_app, "client", 0, &client_verb_ids);
         if prev_client_app_id != Some(client_app_id) {
             let mut body = Vec::with_capacity(12);
@@ -2305,16 +2310,21 @@ fn native_cursors(vm: &Vm, id: ObjId) -> Cursors {
     let Some(obj) = vm.obj(id) else { return cursors };
     let keys = [sym::MOUSE_OVER_POINTER, sym::MOUSE_DRAG_POINTER, sym::MOUSE_DROP_POINTER];
     for (cursor, key) in cursors.pointers.iter_mut().zip(keys) {
-        *cursor = match obj.vars.get_sym(key) {
-            Some(Value::Num(n)) => Cursor::Shape(Some(*n as u8).filter(|&n| n != CURSOR_PICTURE).unwrap_or(0)),
-            Some(Value::Resource(path)) => Cursor::Picture { icon: Some(path.normalized().as_ref().to_owned()), state: String::new() },
-            Some(Value::Text(state)) => Cursor::Picture { icon: None, state: state.flat().to_string() },
-            Some(_) => Cursor::Shape(0),
-            None => continue,
-        };
+        if let Some(value) = obj.vars.get_sym(key) {
+            *cursor = native_cursor(value);
+        }
     }
     cursors.drop_zone = obj.vars.get_sym(sym::MOUSE_DROP_ZONE).is_some_and(Value::truthy);
     cursors
+}
+
+fn native_cursor(value: &Value) -> Cursor {
+    match value {
+        Value::Num(n) => Cursor::Shape(Some(*n as u8).filter(|&n| n != CURSOR_PICTURE).unwrap_or(0)),
+        Value::Resource(path) => Cursor::Picture { icon: Some(path.normalized().as_ref().to_owned()), state: String::new() },
+        Value::Text(state) => Cursor::Picture { icon: None, state: state.flat().to_string() },
+        _ => Cursor::Shape(0),
+    }
 }
 
 fn word(v: i32) -> u16 {

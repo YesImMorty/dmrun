@@ -195,6 +195,7 @@ define_syms! {
     MOUSE_DRAG_POINTER => "mouse_drag_pointer",
     MOUSE_DROP_POINTER => "mouse_drop_pointer",
     MOUSE_OVER_POINTER => "mouse_over_pointer",
+    MOUSE_POINTER_ICON => "mouse_pointer_icon",
     ADD => "Add",
     FIND => "Find",
     COPY => "Copy",
