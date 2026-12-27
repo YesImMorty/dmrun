@@ -1385,7 +1385,11 @@ struct DrawRow {
 
 impl Vm {
     pub(crate) fn native_map_layout(&self) -> crate::byond_native::MapLayout {
-        crate::byond_native::MapLayout { icon_size: self.world_icon_size(), format: self.world_map_format() as u16 }
+        let format = u16::try_from(self.world_map_format())
+            .ok()
+            .filter(|&f| (f & !0x8003) == 0 && (f & 3) <= 2)
+            .unwrap_or(0);
+        crate::byond_native::MapLayout { icon_size: self.world_icon_size(), format }
     }
 
     pub(crate) fn native_client_caps(&self) -> crate::byond_native::ClientCapabilities {

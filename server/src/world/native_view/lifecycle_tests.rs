@@ -3927,3 +3927,38 @@ fn strict_los_restricts_atom_questions_to_view_unless_world_verb_covers_kind() {
     assert_eq!(ask2(&mut vm2, 45, 1, "far-mob")[0], 2);
     assert_eq!(ask2(&mut vm2, 45, 2, "far-box"), NOTHING);
 }
+
+#[test]
+fn native_map_layout_reads_world_format_and_icon_size_and_validates_format() {
+    let (_root, mut vm) = room_from(
+        r#"
+/world
+    maxx = 1
+    maxy = 1
+    map_format = SIDE_MAP
+    icon_size = "48x32"
+"#,
+    );
+    let layout = vm.native_map_layout();
+    assert_eq!(layout.icon_size, (48, 32));
+    assert_eq!(layout.format, 2);
+
+    for (raw, expected) in [
+        (0.0, 0u16),
+        (1.0, 1u16),
+        (2.0, 2u16),
+        (0x8000 as f32, 0x8000u16),
+        (0x8002 as f32, 0x8002u16),
+        (-1.0, 0u16),
+        (-32768.0, 0u16),
+        (3.0, 0u16),
+        (4.0, 0u16),
+        (0x8003 as f32, 0u16),
+        (0x10000 as f32, 0u16),
+    ] {
+        vm.gc_assign_own_sym(vm.world, sym::MAP_FORMAT, Value::Num(raw));
+        let layout = vm.native_map_layout();
+        assert_eq!(layout.icon_size, (48, 32), "raw={raw}");
+        assert_eq!(layout.format, expected, "raw={raw}");
+    }
+}
