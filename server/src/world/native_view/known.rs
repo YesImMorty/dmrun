@@ -245,24 +245,32 @@ impl Known {
     }
 
     /// DreamSeeker draws a pile in the order of these links, without them upside down.
-    pub(super) fn relink(&mut self, moves: &[Move], mob: ObjId) -> Vec<(ObjId, Option<ObjId>)> {
-        let mut piles = std::mem::take(&mut self.piles);
+    pub(super) fn relink(&mut self, vm: &Vm, moves: &[Move], mob: ObjId) -> Vec<(ObjId, Option<ObjId>)> {
         let Some(window) = &self.window else { return Vec::new() };
+        let z = window.origin[2] + 1;
+        let mut piles: Vec<[u16; 3]> = self.piles.drain(..).map(|at| {
+            let (x, y) = window.world_index(at as usize);
+            [x as u16, y as u16, z]
+        }).collect();
         let spot = |placed: &streams::Placed| (placed.kind, placed.position);
         let mut links: HashMap<ObjId, Option<ObjId>> = HashMap::default();
         for (id, old, new) in moves {
             let (old, new) = (old.as_ref().filter(|p| p.on_map), new.as_ref().filter(|p| p.on_map));
             if old.map(spot) == new.map(spot) { continue; }
-            piles.extend([old, new].into_iter().flatten().filter_map(|p| window.index(p.position[0].into(), p.position[1].into())));
+            piles.extend([old, new].into_iter().flatten().map(|p| p.position));
             if new.is_some() { links.insert(*id, None); } else if let Some(atom) = self.atoms.get_mut(id) { atom.next = None; }
         }
         piles.sort_unstable();
         piles.dedup();
-        for at in piles {
-            let (x, y) = window.world_index(at as usize);
-            let here = [x as u16, y as u16, window.origin[2] + 1];
+        for here in piles {
+            let at = (here[0].into(), here[1].into(), here[2].into());
+            let cell = window.index(at.0, at.1).filter(|_| here[2] == z).map(|index| &self.cells[index as usize]);
+            let ids: smallvec::SmallVec<[ObjId; 16]> = match cell {
+                Some(cell) => cell.shown(mob).map(|row| row.id).collect(),
+                None => vm.grid.get(&at).and_then(|&turf| vm.obj(turf)).into_iter().flat_map(|turf| turf.contents.iter()).collect(),
+            };
             for kind in [T_OBJ_POSITION, T_MOB_POSITION] {
-                let pile: smallvec::SmallVec<[ObjId; 16]> = self.cells[at as usize].shown(mob).map(|row| row.id).filter(|id| {
+                let pile: smallvec::SmallVec<[ObjId; 16]> = ids.iter().copied().filter(|id| {
                     self.atoms.get(id).and_then(|atom| atom.placed).is_some_and(|p| p.on_map && spot(&p) == (kind, here))
                 }).collect();
                 for (n, id) in pile.iter().enumerate() {

@@ -2105,7 +2105,7 @@ impl Vm {
             let stream = if old.kind == T_MOB_POSITION { &mut mobs } else { &mut objects };
             stream.remove(wire, view.wire.serial(wire));
         }
-        for (id, next) in view.known.relink(&moves, mob) {
+        for (id, next) in view.known.relink(self, &moves, mob) {
             let Some(placed) = view.known.get(id).and_then(|atom| atom.placed) else { continue };
             let (wire, next) = (view.wire.wire(id), next.map(|next| view.wire.wire(next)));
             let stream = if placed.kind == T_MOB_POSITION { &mut mobs } else { &mut objects };

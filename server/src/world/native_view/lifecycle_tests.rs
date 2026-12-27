@@ -2143,6 +2143,27 @@ fn objects_on_one_tile_are_chained_in_the_order_they_came() {
 }
 
 #[test]
+fn a_pile_seen_through_another_tile_is_chained_too() {
+    let (_root, mut vm) = open_room("");
+    let far = *vm.grid.get(&(35, 35, 1)).unwrap();
+    let pile: Vec<ObjId> = (0..3).map(|_| {
+        let token = create(&mut vm, "/obj/token");
+        vm.relocate(token, Some(far));
+        token
+    }).collect();
+    let hole = *vm.grid.get(&(21, 20, 1)).unwrap();
+    vm.set_var(&Value::Ref(hole), "vis_contents", Value::list(vec![Value::Ref(far)])).unwrap();
+    let (client, rx) = connect(&mut vm, "hole");
+    let links = section(&view(&mut vm, client, &rx), T_OBJ_POSITION, 2);
+    let next = pile.iter().map(|&id| {
+        let own = on_wire(&vm, client, id);
+        let next = links.iter().find(|(id, _, _)| *id == own).unwrap().2[..].try_into().map(u32::from_le_bytes).unwrap();
+        pile.iter().position(|&other| on_wire(&vm, client, other) == next)
+    }).collect::<Vec<_>>();
+    assert_eq!(next, [Some(1), Some(2), None]);
+}
+
+#[test]
 fn an_invisible_door_still_blocks_the_view() {
     let (_root, mut vm) = open_room("");
     let place = |vm: &mut Vm, x, opacity| {
