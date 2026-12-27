@@ -3186,6 +3186,11 @@ pub(crate) struct ListRefs {
 impl ListRefs {
     const SIX_DIGITS: u32 = 0x00ff_ffff;
 
+    fn lookup(&self, list: &ListRef) -> Option<u32> {
+        let address = Rc::as_ptr(list) as usize;
+        self.numbers.get(&address).copied()
+    }
+
     fn number(&mut self, list: &ListRef) -> u32 {
         // A weak entry keeps the allocation, so an address is never reused under it.
         let address = Rc::as_ptr(list) as usize;
@@ -3220,6 +3225,10 @@ impl ListRefs {
 
     pub(crate) fn lists(&self) -> &HashMap<u32, std::rc::Weak<ListCell>> {
         &self.lists
+    }
+
+    pub(crate) fn numbers(&self) -> &HashMap<usize, u32> {
+        &self.numbers
     }
 }
 
@@ -3338,6 +3347,9 @@ impl Vm {
     /// reference; tg keys element instances on it). Keeps a weak entry for `locate()`.
     pub fn list_ref_string(&self, l: &ListRef) -> String {
         let mut refs = self.list_refs.borrow_mut();
+        if let Some(number) = refs.lookup(l) {
+            return format!("[0xf{number:06x}]");
+        }
         if refs.len() >= self.list_refs_gc_at.get() {
             refs.forget_dead();
             self.list_refs_gc_at.set(refs.len().saturating_mul(2).max(4096));
@@ -3384,6 +3396,9 @@ impl Vm {
             return self.list_refs.borrow().get(number).map(Value::List);
         }
         if let Some(hex) = inner.strip_prefix(REF_FILTER_PREFIX).filter(|hex| hex.len() >= 6) {
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
             let id = ObjId(u32::from_str_radix(hex, 16).ok()?);
             return self.is_filter(id).then_some(Value::Ref(id));
         }
@@ -4046,6 +4061,88 @@ mod ref_encoding_tests {
         assert!(init_ref.starts_with("[0x3e00000"));
         assert_eq!(parse_ref(&init_ref), None);
         assert!(vm.locate_ref(&init_ref).is_none());
+    }
+
+    #[test]
+    fn filter_ref_round_trip_and_validation() {
+        let mut vm = test_vm();
+        let datum_ty = vm.find_type("/datum").unwrap();
+        let filter_ty = vm.find_type("/dm_filter").unwrap();
+
+        let datum_id = vm.instantiate(datum_ty).unwrap();
+        let filter_id = vm.instantiate(filter_ty).unwrap();
+
+        let filter_ref = vm.value_ref_string(&Value::Ref(filter_id));
+        assert_eq!(filter_ref, format!("[0x53{:06x}]", filter_id.0));
+        assert_eq!(vm.obj_ref_string(filter_id), filter_ref);
+        assert_eq!(parse_ref(&filter_ref), None);
+        assert!(matches!(
+            vm.locate_ref(&filter_ref),
+            Some(Value::Ref(found)) if found == filter_id
+        ));
+
+        // Non-filter ObjId must be rejected by `[0x53...]`.
+        let fake_filter_ref = format!("[0x53{:06x}]", datum_id.0);
+        assert!(vm.locate_ref(&fake_filter_ref).is_none());
+
+        // Signed hex payload must be rejected even when a real filter lives at that ObjId.
+        let signed_filter_ref = format!("[0x53+{:05x}]", filter_id.0);
+        assert!(vm.locate_ref(&signed_filter_ref).is_none());
+        assert!(vm.locate_ref("[0x53+00001]").is_none());
+
+        // Verify `ref(filter)`, `"\ref[filter]"`, `locate(ref(filter))`, and
+        // `locate("[0x53+00001]") == null` end-to-end in DM.
+        let src = r#"
+/world/New()
+    var/F = filter(type="blur", size=1)
+    var/r = ref(F)
+    var/interp = "\ref[F]"
+    var/signed = "\[0x53+[copytext(r, 7)]"
+    world.log << "[r == interp] [locate(r) == F] [isnull(locate("\[0x53+00001]"))] [isnull(locate(signed))] [copytext(r, 1, 6)]"
+"#;
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("filter_ref.dme");
+            std::fs::write(&dme, src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut dm_vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            dm_vm.vm_enabled = vm_enabled;
+            dm_vm.log_sink = Some(Default::default());
+            dm_vm.boot(&[]).unwrap();
+            let log = dm_vm.log_sink.take().unwrap().into_inner();
+            assert_eq!(log, ["1 1 1 1 [0x53"], "vm={vm_enabled}");
+        }
+    }
+
+    #[test]
+    fn list_ref_skips_gc_sweep_for_already_interned_list() {
+        let vm = test_vm();
+        let live = Value::list(vec![Value::Num(1.0)]);
+        let Value::List(live_rc) = &live else { unreachable!() };
+        let live_ref = vm.list_ref_string(live_rc);
+        let dead_ref = vm.value_ref_string(&Value::list(vec![Value::Num(2.0)]));
+        assert_eq!(vm.list_refs.borrow().len(), 2);
+
+        // Repeated ref() on an already-interned list returns immediately without sweeping.
+        vm.list_refs_gc_at.set(1);
+        assert_eq!(vm.list_ref_string(live_rc), live_ref);
+        assert_eq!(vm.list_refs.borrow().len(), 2);
+
+        // Interning a brand-new list triggers the sweep and reclaims the dead entry.
+        let fresh = Value::list(vec![Value::Num(3.0)]);
+        let Value::List(fresh_rc) = &fresh else { unreachable!() };
+        let fresh_ref = vm.list_ref_string(fresh_rc);
+        assert_eq!(vm.list_refs.borrow().len(), 2);
+        assert_eq!(vm.list_refs.borrow().numbers().len(), 2);
+        assert!(vm.locate_ref(&dead_ref).is_none());
+        assert!(matches!(
+            vm.locate_ref(&live_ref),
+            Some(Value::List(found)) if Rc::ptr_eq(&found, live_rc)
+        ));
+        assert!(matches!(
+            vm.locate_ref(&fresh_ref),
+            Some(Value::List(found)) if Rc::ptr_eq(&found, fresh_rc)
+        ));
     }
 
     #[test]

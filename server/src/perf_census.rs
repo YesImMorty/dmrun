@@ -481,6 +481,7 @@ pub(crate) fn dump(vm: &Vm) {
         + map_bytes(&vm.areas)
         + map_bytes(&vm.tags)
         + map_bytes(vm.list_refs.borrow().lists())
+        + map_bytes(vm.list_refs.borrow().numbers())
         + map_bytes(&vm.str_cache)
         + map_bytes(&vm.tpl_cache)
         + vm.world_by_kind.iter().map(|c| c.approx_bytes()).sum::<usize>();
