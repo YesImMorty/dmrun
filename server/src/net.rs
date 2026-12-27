@@ -136,8 +136,9 @@ impl WsPayload {
     }
 }
 
-pub(crate) const MAX_NATIVE_QUEUED_ITEMS: usize = 512;
+/// Entering a mob alone can queue hundreds of small messages, so only their size counts.
 pub(crate) const MAX_NATIVE_QUEUED_BYTES: usize = 16 * 1024 * 1024;
+const NATIVE_ITEM_BYTES: usize = 64;
 
 struct NativeSocketState {
     queued_bytes: AtomicUsize,
@@ -164,7 +165,7 @@ pub(crate) struct NativeQueueItem {
 
 #[derive(Clone)]
 pub(crate) struct NativeSocketSender {
-    tx: std::sync::mpsc::SyncSender<NativeQueueItem>,
+    tx: Sender<NativeQueueItem>,
     socket: Arc<TcpStream>,
     state: Arc<NativeSocketState>,
 }
@@ -201,7 +202,7 @@ impl NativeSocketSender {
         if self.state.closed.load(Ordering::Acquire) {
             return Err(std::sync::mpsc::SendError(p));
         }
-        let bytes = p.queued_bytes();
+        let bytes = p.queued_bytes().saturating_add(NATIVE_ITEM_BYTES);
         if !self.try_reserve(bytes) {
             self.close();
             return Err(std::sync::mpsc::SendError(p));
@@ -213,12 +214,9 @@ impl NativeSocketSender {
                 state: Arc::clone(&self.state),
             },
         };
-        self.tx.try_send(item).map_err(|e| {
+        self.tx.send(item).map_err(|e| {
             self.close();
-            let item = match e {
-                TrySendError::Full(item) | TrySendError::Disconnected(item) => item,
-            };
-            std::sync::mpsc::SendError(item.payload)
+            std::sync::mpsc::SendError(e.0.payload)
         })
     }
 }
@@ -266,15 +264,11 @@ impl From<Sender<WsPayload>> for NativeSender {
 }
 impl NativeSender {
     pub(crate) fn socket_channel(socket: Arc<TcpStream>) -> (Self, NativeSocketReceiver) {
-        Self::socket_channel_with_limits(socket, MAX_NATIVE_QUEUED_ITEMS, MAX_NATIVE_QUEUED_BYTES)
+        Self::socket_channel_with_limit(socket, MAX_NATIVE_QUEUED_BYTES)
     }
 
-    pub(crate) fn socket_channel_with_limits(
-        socket: Arc<TcpStream>,
-        max_items: usize,
-        max_bytes: usize,
-    ) -> (Self, NativeSocketReceiver) {
-        let (tx, rx) = std::sync::mpsc::sync_channel(max_items);
+    fn socket_channel_with_limit(socket: Arc<TcpStream>, max_bytes: usize) -> (Self, NativeSocketReceiver) {
+        let (tx, rx) = channel();
         let state = Arc::new(NativeSocketState {
             queued_bytes: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
@@ -2276,16 +2270,22 @@ mod native_queue_tests {
     }
 
     #[test]
+    fn a_burst_of_small_messages_keeps_the_session_open() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (tx, rx) = NativeSender::socket_channel(Arc::new(listener.accept().unwrap().0));
+        let out = WsOut::with_native_catalog(tx, Default::default());
+        for _ in 0..5000 { assert!(out.send_native(39, b"hello".to_vec())); }
+        for _ in 0..5000 { drop(rx.try_recv().unwrap()); }
+    }
+
+    #[test]
     fn oversized_queued_bytes_disconnect_stalled_socket_and_release_accounting() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let (socket, _) = listener.accept().unwrap();
-        let (tx, rx) = NativeSender::socket_channel_with_limits(
-            Arc::new(socket),
-            MAX_NATIVE_QUEUED_ITEMS,
-            256 * 1024,
-        );
+        let (tx, rx) = NativeSender::socket_channel_with_limit(Arc::new(socket), 256 * 1024);
         let tx_probe = tx.clone();
         let out = WsOut::with_native_catalog(tx, Default::default());
 
