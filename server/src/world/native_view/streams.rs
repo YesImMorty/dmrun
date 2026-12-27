@@ -2,7 +2,7 @@
 // may hold only one of each unless a section outgrows its count byte.
 use super::*;
 
-const SECTIONS: usize = 11;
+const SECTIONS: usize = 10;
 /// DreamDaemon starts another message after this many records.
 const MAX_RECORDS: u8 = 250;
 const MAX_BYTES: usize = 32 * 1024;
@@ -119,22 +119,24 @@ impl Stream {
     }
 
     pub(super) fn finish(mut self, always: bool, frames: &mut Vec<(u16, Vec<u8>)>) {
-        if always || self.header.is_some() || self.counts.iter().any(|&n| n != 0) { self.flush(); }
+        if always || self.header.is_some() || self.counts.iter().any(|&n| n != 0) { self.flush(false); }
         frames.extend(self.done.into_iter().map(|body| (self.kind, body)));
     }
 
     fn reserve(&mut self, extra: usize) {
         let size: usize = self.bodies.iter().map(Vec::len).sum();
         let filled = size != 0 && size + extra > MAX_BYTES;
-        if filled || self.counts.contains(&MAX_RECORDS) { self.flush(); }
+        if filled || self.counts.contains(&MAX_RECORDS) { self.flush(true); }
     }
 
-    fn flush(&mut self) {
+    /// `more` keeps the client from drawing a view it has only a part of.
+    fn flush(&mut self, more: bool) {
         let mut body = self.header.take().unwrap_or_else(|| vec![1]);
         for (count, records) in self.counts.iter_mut().zip(&mut self.bodies) {
             body.push(std::mem::take(count));
             body.append(records);
         }
+        body.push(u8::from(more));
         self.done.push(body);
     }
 
@@ -201,7 +203,8 @@ pub(super) mod tests {
                 (id, serial, body[at - len..at].to_vec())
             }).collect()
         });
-        assert_eq!(at, body.len(), "type {kind} body {body:02x?}");
+        assert_eq!(at + 1, body.len(), "type {kind} body {body:02x?}");
+        assert!(body[at] < 2);
         (header, records)
     }
 
@@ -253,6 +256,7 @@ pub(super) mod tests {
         let sent = sent(objects);
         assert_eq!(sent.iter().map(Vec::len).collect::<Vec<_>>(), [13262, 2662]);
         assert_eq!((sent[0][2], sent[1][2]), (250, 50));
+        assert_eq!((sent[0].last(), sent[1].last()), (Some(&1), Some(&0)));
     }
 
     #[test]
