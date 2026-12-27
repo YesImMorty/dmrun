@@ -107,6 +107,35 @@ const DM: &str = r##"
     animate(filters[2], offset = 0.25, time = 0, loop = -1, flags = ANIMATION_PARALLEL)
     animate(offset = -0.75, time = 12)
     filters -= filters[1]
+/obj/thing/proc/interleaved_filter()
+    animate(filters["w1"], offset = 1.5, time = 10, flags = ANIMATION_PARALLEL)
+/obj/thing/proc/interleaved()
+    filters += filter(type = "wave", name = "w1", x = 5, size = 1, offset = 0.5)
+    animate(src, alpha = 200, time = 5)
+    interleaved_filter()
+    animate(alpha = 120, time = 7)
+    animate(src, alpha = 80, time = 9, flags = ANIMATION_CONTINUE)
+/obj/thing/proc/continue_no_match()
+    filters += filter(type = "wave", name = "w1", x = 5, size = 1, offset = 0.5)
+    filters += filter(type = "wave", name = "w2", x = 6, size = 1, offset = 0.25)
+    animate(filters["w1"], offset = 1.5, time = 10)
+    animate(filters["w2"], offset = 1.25, time = 6, flags = ANIMATION_CONTINUE)
+/obj/thing/proc/replace_named_continue()
+    filters += filter(type = "wave", name = "w1", x = 1, size = 1, offset = 0.5)
+    animate(filters["w1"], offset = 1.0, time = 10)
+    filters["w1"] = filter(type = "wave", name = "w1", x = 1, size = 1, offset = 1.0)
+    animate(filters["w1"], offset = 2.0, time = 5, flags = ANIMATION_CONTINUE)
+/obj/thing/proc/replace_named_parallel_continue()
+    filters += filter(type = "wave", name = "w1", x = 1, size = 1, offset = 0.5)
+    animate(filters["w1"], offset = 1.0, time = 10)
+    filters["w1"] = filter(type = "wave", name = "w1", x = 1, size = 1, offset = 1.0)
+    animate(filters["w1"], offset = 2.0, time = 5, flags = ANIMATION_PARALLEL | ANIMATION_CONTINUE)
+/obj/thing/proc/stop_parallel()
+    filters += filter(type = "wave", name = "w1", x = 1, size = 1, offset = 0.5)
+    animate(src, alpha = 200, time = 10)
+    animate(filters["w1"], offset = 1.5, time = 10, flags = ANIMATION_PARALLEL)
+    animate(src, flags = ANIMATION_PARALLEL)
+    animate(src, flags = ANIMATION_CONTINUE)
 "##;
 
 /// A chain without the ids each server picks for itself.
@@ -438,4 +467,101 @@ fn an_unnamed_filter_keeps_its_animation_when_another_one_leaves() {
         f32::from_le_bytes(body[at + 19..at + 23].try_into().unwrap())
     };
     assert_eq!((offset(packet.steps[1].from_app), offset(packet.steps[1].to_app)), (0.25, -0.75));
+}
+
+#[test]
+fn interleaved_atom_and_filter_chains_do_not_cross_contaminate() {
+    let mut room = Room::new();
+    room.call("interleaved", &[]);
+    let chains = &room.vm.ext.chains[&room.thing];
+    assert_eq!(chains.len(), 2);
+    assert!(chains[0].filter.is_none());
+    let atom_times: Vec<f32> = chains[0].track.steps.iter().map(|s| s.time).collect();
+    assert_eq!(atom_times, [5., 7., 9.]);
+    assert_eq!(chains[1].filter.as_ref().map(|f| f.name.as_str()), Some("w1"));
+    let filter_times: Vec<f32> = chains[1].track.steps.iter().map(|s| s.time).collect();
+    assert_eq!(filter_times, [10.]);
+
+    // ANIMATION_CONTINUE without a matching chain creates a separate chain instead of hijacking another filter's chain.
+    let mut room = Room::new();
+    room.call("continue_no_match", &[]);
+    let chains = &room.vm.ext.chains[&room.thing];
+    assert_eq!(chains.len(), 2);
+    assert_eq!(chains[0].filter.as_ref().map(|f| f.name.as_str()), Some("w1"));
+    assert_eq!(chains[0].track.steps.len(), 1);
+    assert_eq!(chains[1].filter.as_ref().map(|f| f.name.as_str()), Some("w2"));
+    assert_eq!(chains[1].track.steps.len(), 1);
+}
+
+#[test]
+fn named_filter_replace_matches_animation_continue() {
+    let mut room = Room::new();
+    room.call("replace_named_continue", &[]);
+    assert_eq!(room.vm.filter_numbers(room.thing).as_slice(), &[2]);
+    let chains = &room.vm.ext.chains[&room.thing];
+    assert_eq!(chains.len(), 1);
+    let times: Vec<f32> = chains[0].track.steps.iter().map(|s| s.time).collect();
+    assert_eq!(times, [10., 5.]);
+    let packet = room.packet().unwrap();
+    assert_eq!(packet.steps.len(), 2);
+    assert_eq!((packet.steps[0].duration_ds, packet.steps[1].duration_ds), (10., 5.));
+
+    let mut room = Room::new();
+    room.call("replace_named_parallel_continue", &[]);
+    let chains = &room.vm.ext.chains[&room.thing];
+    assert_eq!(chains.len(), 2);
+    assert_eq!(chains[0].track.start, 0.);
+    assert_eq!(chains[1].track.start, 10.);
+}
+
+#[test]
+fn untagged_stop_with_parallel_or_continue_preserves_running_chains() {
+    let mut room = Room::new();
+    room.call("stop_parallel", &[]);
+    assert_eq!(room.vm.ext.chains[&room.thing].len(), 2);
+    assert_eq!(room.chains(&["w1"]).len(), 2);
+    room.call("halt", &[]);
+    assert_eq!(room.packet().unwrap().steps, []);
+}
+
+#[test]
+fn six_digit_hex_color_animation_preserves_explicit_filter_alpha() {
+    let mut outline = parse_appearance(
+        r##"{"filters":[{"type":"outline","name":"o","size":1,"color":"#ff000064","alpha":100}]}"##,
+    )
+    .filters
+    .pop()
+    .unwrap();
+    assert_eq!(outline.alpha, 100);
+    assert_eq!(outline.color_rgba, [255, 0, 0, 100]);
+    patch_filter_var(&mut outline, "c", &serde_json::json!("#00ff00"));
+    assert_eq!(outline.alpha, 100);
+    assert_eq!(outline.color_rgba, [0, 255, 0, 100]);
+    patch_filter_var(&mut outline, "c", &serde_json::json!("#0000ff40"));
+    assert_eq!(outline.alpha, 0x40);
+    assert_eq!(outline.color_rgba, [0, 0, 255, 0x40]);
+
+    let mut bloom = parse_appearance(
+        r##"{"filters":[{"type":"bloom","name":"b","threshold":"#ffffff","alpha":100}]}"##,
+    )
+    .filters
+    .pop()
+    .unwrap();
+    assert_eq!(bloom.alpha, 100);
+    patch_filter_var(&mut bloom, "threshold", &serde_json::json!("#102030"));
+    assert_eq!(bloom.threshold_rgb, [0x10, 0x20, 0x30]);
+    assert_eq!(bloom.alpha, 100);
+    patch_filter_var(&mut bloom, "threshold", &serde_json::json!("#40506040"));
+    assert_eq!(bloom.threshold_rgb, [0x40, 0x50, 0x60]);
+    assert_eq!(bloom.alpha, 0x40);
+
+    let mut color = parse_appearance(
+        r#"{"filters":[{"type":"color","name":"c","color":[1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,0.5, 0,0,0,0]}]}"#,
+    )
+    .filters
+    .pop()
+    .unwrap();
+    patch_filter_var(&mut color, "c", &serde_json::json!("#00ff00"));
+    assert_eq!(color.color_matrix[5], 1.0);
+    assert_eq!(color.color_matrix[15], 0.5);
 }

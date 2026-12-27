@@ -31,17 +31,25 @@ impl Vm {
                 .collect()
         });
         let Some(Sequence { loops, flags, delay, tag }) = sequence else {
-            if let Some(last) = chains.last_mut() { last.track.steps.push(step); }
+            if let Some(last) = chains.iter_mut().rev().find(|c| filter_matches(&c.filter, &filter)) {
+                last.track.steps.push(step);
+            }
             return;
         };
         if step.vars.is_empty() && step.time <= 0.0 {
-            chains.retain(|c| tag.is_some() && c.tag != tag);
+            if tag.is_some() {
+                chains.retain(|c| c.tag != tag);
+            } else if flags & (PARALLEL | CONTINUE) == 0 {
+                chains.clear();
+            } else {
+                chains.retain(|c| c.track.running(now));
+            }
             return;
         }
         end_superseded(chains, now);
         let parallel = flags & PARALLEL != 0 || tag.is_some();
         if flags & CONTINUE != 0 && !parallel {
-            if let Some(last) = chains.last_mut() {
+            if let Some(last) = chains.iter_mut().rev().find(|c| filter_matches(&c.filter, &filter)) {
                 last.track.steps.push(step);
                 return;
             }
@@ -51,13 +59,21 @@ impl Vm {
             chain.superseded |= !parallel || tag.is_some() && chain.tag == tag;
         }
         let start = if flags & CONTINUE != 0 {
-            let same = chains.iter().filter(|c| c.filter == filter).map(|c| &c.track);
+            let same = chains.iter().filter(|c| filter_matches(&c.filter, &filter)).map(|c| &c.track);
             continued_start(same, &step.vars, now)
         } else {
             now
         };
         let track = AnimTrack { parallel, start: start + delay, loops: if loops == 0 { 1 } else { loops }, steps: vec![step] };
         chains.push(AnimChain { id: next_id(), filter, tag, superseded: false, track });
+    }
+}
+
+fn filter_matches(a: &Option<FilterKey>, b: &Option<FilterKey>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.matches(b),
+        _ => false,
     }
 }
 

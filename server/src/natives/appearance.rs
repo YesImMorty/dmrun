@@ -28,6 +28,10 @@ pub(crate) enum FilterKind {
     Wave,
 }
 
+impl FilterKind {
+    const COUNT: usize = Self::Wave as usize + 1;
+}
+
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FilterField {
@@ -478,36 +482,72 @@ impl Vm {
         let Some(Value::List(list)) = self.obj(atom).and_then(|o| o.vars.get_sym(sym::FILTERS)) else {
             return Default::default();
         };
+        let num_sym = self.syms.get(FILTER_NUMBER_SYM_NAME);
         let list = list.borrow();
         list.items.iter().filter_map(Value::as_ref).filter(|&id| self.filter_kind_of(id).is_some())
-            .map(|id| self.filter_number(id).unwrap_or(1)).collect()
+            .map(|id| self.filter_number_with(id, num_sym).unwrap_or(1)).collect()
+    }
+
+    #[inline]
+    fn filter_number_with(&self, id: ObjId, num_sym: Option<Sym>) -> Option<u8> {
+        let sym = num_sym?;
+        self.obj(id)?.vars.get_sym(sym)?.as_num().map(|n| n as u8)
     }
 
     fn filter_number(&self, id: ObjId) -> Option<u8> {
-        self.obj(id)?.vars.get(&self.syms, FILTER_NUMBER_SYM_NAME)?.as_num().map(|n| n as u8)
+        self.filter_number_with(id, self.syms.get(FILTER_NUMBER_SYM_NAME))
     }
 
-    /// The client tells filters of one type apart by number: one more than the highest before it.
-    fn number_filter(&mut self, id: ObjId, before: &[Value]) {
-        let kind = self.filter_kind_of(id);
-        let highest = before.iter().filter_map(Value::as_ref)
+    #[inline]
+    fn max_filter_number_in(&self, target: &ListRef, kind: Option<FilterKind>, num_sym: Sym) -> u8 {
+        target
+            .borrow()
+            .items
+            .iter()
+            .filter_map(Value::as_ref)
             .filter(|&other| self.filter_kind_of(other) == kind)
-            .filter_map(|other| self.filter_number(other)).max().unwrap_or(0);
-        let sym = self.intern(FILTER_NUMBER_SYM_NAME);
+            .filter_map(|other| self.filter_number_with(other, Some(num_sym)))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The client tells filters of one type apart by number: one more than the highest in `target`.
+    fn number_filter_from_list(&mut self, id: ObjId, target: &ListRef) {
+        let num_sym = self.intern(FILTER_NUMBER_SYM_NAME);
+        let kind = self.filter_kind_of(id);
+        let highest = self.max_filter_number_in(target, kind, num_sym);
         if let Some(o) = self.obj_mut(id) {
-            o.vars.insert_sym(sym, Value::Num(f32::from(highest.saturating_add(1))));
+            o.vars.insert_sym(num_sym, Value::Num(f32::from(highest.saturating_add(1))));
         }
     }
 
     /// A filter keeps its number however often the list it sits in is assigned.
     fn number_new_filters(&mut self, value: &Value) {
-        let items = match value {
-            Value::List(list) => self.list_items_vec(list),
-            item => vec![item.clone()],
+        let num_sym = self.intern(FILTER_NUMBER_SYM_NAME);
+        let mut highest = [0u8; FilterKind::COUNT];
+        let mut assign_item = |vm: &mut Self, item: &Value| {
+            let Some(id) = item.as_ref() else { return };
+            let Some(kind) = vm.filter_kind_of(id) else { return };
+            let slot = &mut highest[kind as usize];
+            if let Some(n) = vm.filter_number_with(id, Some(num_sym)) {
+                *slot = (*slot).max(n);
+            } else {
+                let next = slot.saturating_add(1);
+                *slot = next;
+                if let Some(o) = vm.obj_mut(id) {
+                    o.vars.insert_sym(num_sym, Value::Num(f32::from(next)));
+                }
+            }
         };
-        for (at, item) in items.iter().enumerate() {
-            let Some(id) = item.as_ref().filter(|&id| self.filter_kind_of(id).is_some()) else { continue };
-            if self.filter_number(id).is_none() { self.number_filter(id, &items[..at]); }
+        match value {
+            Value::List(list) => {
+                let backing = self.resolve_args_list(list);
+                let src = backing.as_ref().unwrap_or(list);
+                for item in &src.borrow().items {
+                    assign_item(self, item);
+                }
+            }
+            item => assign_item(self, item),
         }
     }
 
@@ -616,7 +656,7 @@ impl Vm {
         if let (Some(old_id), Some(on), Some(nn)) = (old_val.as_ref(), old_name.as_deref(), new_name.as_deref()) {
             if on == nn {
                 self.copy_filter_fields_into(copied_id, old_id)?;
-                self.number_filter(old_id, &self.list_items_vec(target));
+                self.number_filter_from_list(old_id, target);
                 let mut released = Vec::new();
                 let mut idx = 0;
                 loop {
@@ -636,7 +676,7 @@ impl Vm {
                 return Ok(());
             }
         }
-        self.number_filter(copied_id, &self.list_items_vec(target));
+        self.number_filter_from_list(copied_id, target);
         self.attach_filter_handle(copied_id, target, smallvec::SmallVec::new());
         let mut released = Vec::new();
         self.gc_list_retain_item(target, &copied);
@@ -670,22 +710,68 @@ impl Vm {
             Value::List(l) => l.borrow().items.to_vec(),
             item => vec![item],
         };
+        let num_sym = self.intern(FILTER_NUMBER_SYM_NAME);
+        let mut highest = [0u8; FilterKind::COUNT];
+        let mut dirty: u16 = u16::MAX;
         for item in items {
             if let Some(name) = self.filter_name(&item) {
                 let old_index = target.borrow().items.iter().position(|v| self.filter_name(v).as_ref() == Some(&name));
                 if let Some(i) = old_index {
                     let old = target.borrow_mut().items.remove(i);
+                    if let Some(old_id) = old.as_ref() {
+                        if let Some(old_kind) = self.filter_kind_of(old_id) {
+                            let mask = 1u16 << (old_kind as u8);
+                            if dirty & mask == 0
+                                && self.filter_number_with(old_id, Some(num_sym)) == Some(highest[old_kind as usize])
+                            {
+                                dirty |= mask;
+                            }
+                        }
+                    }
                     self.gc_list_release_item(target, &old);
                 }
             }
             if let Some(fid) = item.as_ref() {
                 if self.obj(fid).is_some_and(|o| self.ty_dm_filter == Some(o.ty)) {
-                    let present = self.list_items_vec(target);
-                    let (kind, number) = (self.filter_kind_of(fid), self.filter_number(fid));
-                    if number.is_none() || present.iter().filter_map(Value::as_ref)
-                        .any(|other| self.filter_kind_of(other) == kind && self.filter_number(other) == number)
-                    {
-                        self.number_filter(fid, &present);
+                    if let Some(kind) = self.filter_kind_of(fid) {
+                        let mask = 1u16 << (kind as u8);
+                        if dirty & mask != 0 {
+                            highest[kind as usize] = self.max_filter_number_in(target, Some(kind), num_sym);
+                            dirty &= !mask;
+                        }
+                        let cur = self.filter_number_with(fid, Some(num_sym));
+                        let needs_number = match cur {
+                            None => true,
+                            Some(n) if n > highest[kind as usize] => false,
+                            Some(n) => target
+                                .borrow()
+                                .items
+                                .iter()
+                                .filter_map(Value::as_ref)
+                                .any(|other| {
+                                    self.filter_kind_of(other) == Some(kind)
+                                        && self.filter_number_with(other, Some(num_sym)) == Some(n)
+                                }),
+                        };
+                        if needs_number {
+                            let next = highest[kind as usize].saturating_add(1);
+                            highest[kind as usize] = next;
+                            if let Some(o) = self.obj_mut(fid) {
+                                o.vars.insert_sym(num_sym, Value::Num(f32::from(next)));
+                            }
+                        } else if let Some(n) = cur {
+                            highest[kind as usize] = highest[kind as usize].max(n);
+                        }
+                    } else {
+                        let cur = self.filter_number_with(fid, Some(num_sym));
+                        let collides = cur.is_none()
+                            || target.borrow().items.iter().filter_map(Value::as_ref).any(|other| {
+                                self.filter_kind_of(other).is_none()
+                                    && self.filter_number_with(other, Some(num_sym)) == cur
+                            });
+                        if collides {
+                            self.number_filter_from_list(fid, target);
+                        }
                     }
                     self.attach_filter_handle(fid, target, smallvec::SmallVec::new());
                 }

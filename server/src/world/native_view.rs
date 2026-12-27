@@ -749,6 +749,12 @@ fn patch_native_app_var(app: &mut NativeAppearance, key: &str, v: &serde_json::V
     }
 }
 
+fn color_has_explicit_alpha(s: &str) -> bool {
+    s.trim()
+        .strip_prefix('#')
+        .is_some_and(|h| h.is_ascii() && matches!(h.len(), 4 | 8))
+}
+
 fn patch_filter_var(filter: &mut NativeFilter, key: &str, v: &serde_json::Value) {
     let number = v.as_f64().map(|n| n as f32);
     let field = match key {
@@ -773,7 +779,18 @@ fn patch_filter_var(filter: &mut NativeFilter, key: &str, v: &serde_json::Value)
             return;
         }
         "c" => {
-            if let Some((rgba, matrix)) = filter_color(v) {
+            if let Some((mut rgba, mut matrix)) = filter_color(v) {
+                if let Some(s) = v.as_str() {
+                    if color_has_explicit_alpha(s) {
+                        if !matches!(filter.kind.as_str(), "color" | "layer" | "rays") {
+                            filter.alpha = rgba[3];
+                        }
+                    } else if matches!(filter.kind.as_str(), "color" | "layer" | "rays") {
+                        matrix[15] = filter.color_matrix[15];
+                    } else if filter.alpha != 255 {
+                        rgba[3] = filter.alpha;
+                    }
+                }
                 (filter.color_rgba, filter.color_matrix) = (rgba, matrix);
             }
             return;
@@ -781,7 +798,11 @@ fn patch_filter_var(filter: &mut NativeFilter, key: &str, v: &serde_json::Value)
         "threshold" => {
             if let Some((rgb, number)) = filter_threshold(&filter.kind, v) {
                 (filter.threshold_rgb, filter.threshold_num) = (rgb, number);
-                if let Some(color) = v.as_str().and_then(crate::icons::parse_color) { filter.alpha = color.a; }
+                if let Some(s) = v.as_str().filter(|s| color_has_explicit_alpha(s)) {
+                    if let Some(color) = crate::icons::parse_color(s) {
+                        filter.alpha = color.a;
+                    }
+                }
             }
             return;
         }
@@ -1752,7 +1773,7 @@ impl Vm {
         images.hash(&mut h);
         scene.hash(&mut h);
         for image in &images {
-            if let Some(chains) = animation::chains(self, image.id) { animation::fingerprint(&chains).hash(&mut h); }
+            if let Some(chains) = animation::chains(self, image.id) { animation::fingerprint(chains).hash(&mut h); }
             self.filter_numbers(image.id).hash(&mut h);
         }
         omitted.hash(&mut h);
@@ -1760,7 +1781,7 @@ impl Vm {
         (perspective, senses, popup_menus_hidden, strict_los).hash(&mut h);
         (&mob_verbs, &client_verbs, client_mouse, tick_ms).hash(&mut h);
         (geometry, camera, &window, mob.0, rows.len()).hash(&mut h);
-        if let Some(chains) = animation::chains(self, client) { animation::fingerprint(&chains).hash(&mut h); }
+        if let Some(chains) = animation::chains(self, client) { animation::fingerprint(chains).hash(&mut h); }
         let icon_size = self.world_icon_size();
         let default_step_size = f32::from(icon_size.0);
         icon_size.hash(&mut h);
@@ -1784,7 +1805,7 @@ impl Vm {
                 self.object_verbs(row.id).hash(&mut h);
             }
             if let Some(chains) = animation::chains(self, row.id) {
-                animation::fingerprint(&chains).hash(&mut h);
+                animation::fingerprint(chains).hash(&mut h);
             }
         }
         let hash = h.finish();
@@ -1904,7 +1925,7 @@ impl Vm {
         };
         if let Some(chains) = animation::chains(self, client) {
             [client_app.pixel_x, client_app.pixel_y, client_app.pixel_w, client_app.pixel_z] = pixel;
-            animations.track(&mut encoder, client, CLIENT_TARGET, 0, &chains, &client_app, "client", 0, &client_verb_ids);
+            animations.track(&mut encoder, client, CLIENT_TARGET, 0, chains, &client_app, "client", 0, &client_verb_ids);
         }
         let mut attachments = particles::Attachments::default();
         for row in &mut rows {
@@ -1977,7 +1998,7 @@ impl Vm {
                     k if k.is_movable() => Some((2, wire.wire(row.id))),
                     _ => None,
                 };
-                if let (Some(target), Some(chains)) = (target, &chains) {
+                if let (Some(target), Some(chains)) = (target, chains) {
                     let serial = if row.kind.is_movable() { wire.serial(target.1) } else { 0 };
                     animations.track(
                         &mut encoder,
@@ -2066,7 +2087,7 @@ impl Vm {
                 id,
                 (13, handle),
                 0,
-                &chains,
+                chains,
                 &app,
                 "",
                 4,

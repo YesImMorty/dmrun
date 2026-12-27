@@ -1,11 +1,12 @@
 use super::*;
 use crate::byond_media::{encode_animate, AnimatePacket, AnimateStep};
-use crate::natives::{AnimTrack, FilterKey};
+use crate::natives::{AnimChain, AnimTrack, FilterKey};
 
 type Target = (u8, u32);
 pub(super) type Sent = HashMap<Target, (ObjId, u64, u16)>;
 
 /// One animation of an atom or of one of its filters.
+#[derive(Clone, Copy)]
 pub(super) struct Chain<'a> {
     id: u16,
     track: &'a AnimTrack,
@@ -14,22 +15,55 @@ pub(super) struct Chain<'a> {
     replaces: bool,
 }
 
-pub(super) fn chains(vm: &Vm, id: ObjId) -> Option<Vec<Chain<'_>>> {
-    if let Some(list) = vm.ext.chains.get(&id) {
-        return Some(list.iter().map(|c| Chain {
-            id: c.id, track: &c.track, filter: c.filter.as_ref(), tag: c.tag.as_deref(), replaces: !c.track.parallel,
-        }).collect());
-    }
-    let tracks = vm.ext.animations.get(&id)?;
-    Some(tracks.iter().enumerate().map(|(at, track)| Chain {
-        id: at as u16 + 1, track, filter: None, tag: None, replaces: false,
-    }).collect())
+#[derive(Clone, Copy)]
+pub(super) enum Chains<'a> {
+    Combined(&'a [AnimChain]),
+    Plain(&'a [AnimTrack]),
 }
 
-pub(super) fn fingerprint(chains: &[Chain]) -> u64 {
+impl<'a> Chains<'a> {
+    pub(super) fn len(self) -> usize {
+        match self {
+            Self::Combined(list) => list.len(),
+            Self::Plain(tracks) => tracks.len(),
+        }
+    }
+
+    pub(super) fn iter(self) -> impl Iterator<Item = Chain<'a>> {
+        let (combined, plain) = match self {
+            Self::Combined(list) => (list, &[][..]),
+            Self::Plain(tracks) => (&[][..], tracks),
+        };
+        combined
+            .iter()
+            .map(|c| Chain {
+                id: c.id,
+                track: &c.track,
+                filter: c.filter.as_ref(),
+                tag: c.tag.as_deref(),
+                replaces: !c.track.parallel,
+            })
+            .chain(plain.iter().enumerate().map(|(at, track)| Chain {
+                id: (at as u16).wrapping_add(1).max(1),
+                track,
+                filter: None,
+                tag: None,
+                replaces: false,
+            }))
+    }
+}
+
+pub(super) fn chains(vm: &Vm, id: ObjId) -> Option<Chains<'_>> {
+    if let Some(list) = vm.ext.chains.get(&id) {
+        return Some(Chains::Combined(list));
+    }
+    vm.ext.animations.get(&id).map(|tracks| Chains::Plain(tracks))
+}
+
+pub(super) fn fingerprint(chains: Chains<'_>) -> u64 {
     let mut h = foldhash::fast::FixedState::default().build_hasher();
     chains.len().hash(&mut h);
-    for chain in chains {
+    for chain in chains.iter() {
         let t = chain.track;
         (chain.id, t.start.to_bits(), t.loops, t.steps.len()).hash(&mut h);
         for s in &t.steps {
@@ -58,13 +92,13 @@ impl Updates<'_> {
         id: ObjId,
         target: Target,
         serial: u16,
-        chains: &[Chain],
+        chains: Chains<'_>,
         app: &NativeAppearance,
         name: &str,
         flags: u8,
         verbs: &[u16],
     ) {
-        let active: Vec<_> = chains
+        let active: smallvec::SmallVec<[Chain<'_>; 4]> = chains
             .iter()
             .filter(|c| !c.track.steps.is_empty() && c.track.running(self.now))
             .filter(|c| c.filter.is_none_or(|key| app.filters.iter().any(|f| f.is(key))))

@@ -269,6 +269,14 @@ pub struct FilterKey {
     pub number: u8,
 }
 
+impl FilterKey {
+    pub fn matches(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.name == other.name
+            && (!self.name.is_empty() || self.number == other.number)
+    }
+}
+
 impl AnimTrack {
     pub fn running(&self, now: f32) -> bool {
         self.loops <= 0 || self.start + self.duration() * self.loops as f32 > now
