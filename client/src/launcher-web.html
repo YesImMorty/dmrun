@@ -10,7 +10,8 @@
 <link rel="alternate icon" type="image/png" sizes="64x64" href="./brand/dmrun-icon.png">
 <script>
 try {
-  if (localStorage.getItem('dmrun-web-launcher:themeStyle') === '"flat"') document.documentElement.dataset.style = 'flat';
+  var look = /[?&]style=(flat|default)(?:&|$)/.exec(location.search);
+  if ((look ? look[1] : JSON.parse(localStorage.getItem('dmrun-web-launcher:themeStyle'))) === 'flat') document.documentElement.dataset.style = 'flat';
 } catch (_) {}
 </script>
 <link rel="stylesheet" href="./style.css">

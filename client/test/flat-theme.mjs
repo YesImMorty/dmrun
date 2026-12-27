@@ -75,6 +75,10 @@ test('the pages put on the stored style before their first paint', () => {
     ['../src/launcher-web.html', launcher('"flat"'), '', 'flat'],
     ['../src/launcher-web.html', launcher('"neon"'), '', undefined],
     ['../src/launcher-web.html', {}, '', undefined],
+    ['../src/launcher-web.html', {}, '?style=flat', 'flat'],
+    ['../src/launcher-web.html', {}, '?theme=flat', undefined],
+    ['../src/launcher-web.html', launcher('"flat"'), '?style=default', undefined],
+    ['../src/launcher-web.html', launcher('"flat"'), '?theme=light', 'flat'],
   ]) {
     const { window } = new JSDOM(read(page), {
       url: 'https://game.example/' + search,

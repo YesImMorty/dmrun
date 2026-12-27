@@ -168,7 +168,7 @@ function styleField() {
     let current = true;
     try {
       current = await setFlat(next);
-      if (current) preference("style", desk ? "flat" : "default");
+      if (current) choose("style", desk ? "flat" : "default");
     } finally {
       if (current) look.value = desk ? "flat" : "default";
     }
@@ -190,14 +190,23 @@ async function setFlat(on: boolean): Promise<boolean> {
   }
   return true;
 }
+// A choice made here wins over the one of a shared link, also after a reload
+function choose(key: "style" | "lang" | "theme", value: string) {
+  preference(key, value);
+  q.delete(key);
+  url.hash = location.hash;
+  try {
+    history.replaceState(history.state, "", url);
+  } catch { /* file pages keep their address */ }
+}
 function chooseLanguage(next: Locale) {
   setLanguage(next);
-  preference("lang", language);
+  choose("lang", language);
   handleLanguageChanged();
 }
 function chooseTheme(next: ThemeMode) {
   themeMode = next;
-  preference("theme", themeMode);
+  choose("theme", themeMode);
   applyTheme();
   shell();
 }

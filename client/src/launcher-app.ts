@@ -80,7 +80,7 @@ import {
   defaultLauncherState,
   defaultReleasesState,
 } from './launcher-core.js';
-import { WebLauncherAdapter } from './launcher-adapters.js';
+import { linkLook, WebLauncherAdapter } from './launcher-adapters.js';
 import { type UnifiedStation, admissionClosed, admissionLabel, buildStations, filterStations } from './launcher-stations.js';
 
 // Keep the public entry point stable for both host integrations.
@@ -7241,7 +7241,8 @@ export class LauncherApp {
 
 /** Standalone entry point for `client/dist/launcher-web/` (Cloudflare deployment). */
 export function bootWebLauncher(doc: Document = document): { app: LauncherApp; settings: SettingsOverlay; adapter: WebLauncherAdapter } {
-  const initialLocale: Locale = normalizeLocale(typeof navigator !== 'undefined' ? navigator.language : 'zh-Hans');
+  const link = linkLook();
+  const initialLocale: Locale = link.locale ?? normalizeLocale(typeof navigator !== 'undefined' ? navigator.language : 'zh-Hans');
   const mount = doc.getElementById('launcher-root') ?? doc.body;
   const settingsMount = doc.getElementById('settings-overlay-root') ?? doc.body;
 
@@ -7275,6 +7276,7 @@ export function bootWebLauncher(doc: Document = document): { app: LauncherApp; s
     adapter,
     settingsOverlay: settings,
     locale: initialLocale,
+    themeMode: link.themeMode,
     onOpenSettings: (section) => settings.toggle(section),
     onThemeChange: (mode) => settings.applySettingsState({ themeMode: mode }),
   });

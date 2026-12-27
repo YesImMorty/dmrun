@@ -9,6 +9,7 @@ import {
   LauncherApp,
   NativeLauncherAdapter,
   WebLauncherAdapter,
+  bootWebLauncher,
   buildDmrunProtocolUrl,
   buildDmrunStudioProtocolUrl,
   buildReleaseManifestUrls,
@@ -21,6 +22,7 @@ import {
   detectUserOs,
   isLegacyDefaultLocalFavorite,
   isLocalHostAddress,
+  linkLook,
   matchSsoProviders,
   normalizeHttpBase,
   orderReleaseArtifacts,
@@ -865,6 +867,32 @@ test('WebLauncherAdapter: sharpened 3-tab portal, dual server buttons, OS-aware 
   assert.equal(settings2.getState().developerMode, true);
   assert.equal(settings2.getState().themeStyle, 'flat');
   assert.equal(document.documentElement.dataset.style, 'flat');
+});
+
+test('a shared link sets the look for the visit and a choice on the page replaces it', async (t) => {
+  assert.deepEqual(linkLook('?style=flat'), { themeStyle: 'flat' });
+  assert.deepEqual(linkLook('?style=flat&theme=light&lang=ru-RU'), { themeMode: 'light', themeStyle: 'flat', locale: 'ru' });
+  assert.deepEqual(linkLook('?theme=flat&style=1&lang=xx'), {});
+
+  const { document } = setupDom(t);
+  t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 404 }));
+  const { location, localStorage } = document.defaultView;
+  localStorage.setItem('dmrun-web-launcher:themeMode', '"dark"');
+  document.defaultView.history.replaceState(null, '', '/?style=flat&theme=dark&lang=ru&keep=1');
+  const { app, settings, adapter } = bootWebLauncher(document);
+  t.after(() => { app.dispose(); settings.dispose(); });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(document.documentElement.dataset.style, 'flat');
+  assert.equal(document.documentElement.dataset.theme, 'dark');
+  assert.equal(app.getLocale(), 'ru');
+  assert.equal(localStorage.getItem('dmrun-web-launcher:themeStyle'), null);
+  assert.equal(localStorage.getItem('dmrun-web-launcher:locale'), null);
+
+  adapter.updateSettings({ themeMode: 'light' });
+  assert.equal(location.search, '?style=flat&lang=ru&keep=1');
+  adapter.updateSettings({ themeStyle: 'default' });
+  adapter.updateSettings({ locale: 'en' });
+  assert.equal(location.search, '?keep=1');
 });
 
 test('SettingsOverlay updates render/audio/SSO/mirrors and draws 120-frame sparkline', (t) => {

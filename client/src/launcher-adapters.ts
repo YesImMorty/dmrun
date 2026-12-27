@@ -6,9 +6,10 @@ import {
   type ShellToHostMsg,
   type SsoProviderConfig,
   type ThemeMode,
+  type ThemeStyle,
 } from './native-bridge.js';
 import { defaultSettingsState, normalizeThemeStyle } from './settings-overlay.js';
-import { normalizeLocale, resolveLocaleDict } from './i18n-locales.js';
+import { type Locale, normalizeLocale, resolveLocaleDict } from './i18n-locales.js';
 import { admissionPhase } from './launcher-stations.js';
 import { type LauncherApp } from './launcher-app.js';
 import { LAUNCHER_COPY, type CopyKey } from './launcher-copy.js';
@@ -737,9 +738,10 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
       /* graceful fallback when /launcher-presets.json is absent */
     }
 
-    const savedTheme = this.loadJson<ThemeMode>('themeMode', 'dark');
-    const savedStyle = normalizeThemeStyle(this.loadJson<string>('themeStyle', 'default'));
-    const savedLocale = normalizeLocale(this.loadJson<string>('locale', app.getLocale()), app.getLocale());
+    const link = linkLook();
+    const savedTheme = link.themeMode ?? this.loadJson<ThemeMode>('themeMode', 'dark');
+    const savedStyle = link.themeStyle ?? normalizeThemeStyle(this.loadJson<string>('themeStyle', 'default'));
+    const savedLocale = link.locale ?? normalizeLocale(this.loadJson<string>('locale', app.getLocale()), app.getLocale());
     const savedDevMode = this.loadJson<boolean>('developerMode', false);
     app.applySettingsState({
       ...defaultSettingsState(savedLocale),
@@ -1538,6 +1540,7 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
   }
 
   updateSettings(patch: Record<string, unknown>): void {
+    dropLinkLook(patch);
     if (patch.themeMode === 'dark' || patch.themeMode === 'light' || patch.themeMode === 'system') {
       this.saveJson('themeMode', patch.themeMode);
     }
@@ -1559,5 +1562,40 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
     this.mirrors = restoreDefaults ? [...this.defaultMirrors] : [...mirrors];
     this.saveJson('mirrors', this.mirrors);
     this.refreshDirectory(this.mirrors[0]);
+  }
+}
+
+export interface LinkLook {
+  themeMode?: ThemeMode;
+  themeStyle?: ThemeStyle;
+  locale?: Locale;
+}
+
+/** The look a shared link asks for: `?style=flat`, `?theme=light`, `?lang=en`. It is shown but not saved. */
+export function linkLook(search = typeof window === 'undefined' ? '' : window.location?.search ?? ''): LinkLook {
+  const params = new URLSearchParams(search);
+  const theme = params.get('theme');
+  const style = params.get('style');
+  const lang = params.get('lang');
+  const locale = normalizeLocale(lang, 'en');
+  // A language nobody knows comes back as the fallback, whichever that is
+  const known = locale === normalizeLocale(lang, 'ja');
+  return {
+    ...(theme === 'dark' || theme === 'light' || theme === 'system' ? { themeMode: theme } : {}),
+    ...(style === 'flat' || style === 'default' ? { themeStyle: style } : {}),
+    ...(known ? { locale } : {}),
+  };
+}
+
+/** A choice made on the page wins over the link, also after a reload. */
+function dropLinkLook(patch: Record<string, unknown>): void {
+  try {
+    const url = new URL(window.location.href);
+    if (patch.themeMode !== undefined) url.searchParams.delete('theme');
+    if (patch.themeStyle !== undefined) url.searchParams.delete('style');
+    if (patch.locale !== undefined) url.searchParams.delete('lang');
+    if (url.href !== window.location.href) window.history.replaceState(window.history.state, '', url);
+  } catch {
+    /* opaque location */
   }
 }
