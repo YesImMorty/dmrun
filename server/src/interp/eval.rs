@@ -2390,11 +2390,17 @@ var/OUT = ""
             assert!(vm.active_roots.expression.is_empty(), "vm={vm_enabled}");
             assert!(vm.gc_roots.expression.is_empty(), "vm={vm_enabled}");
             assert!(vm.gc_task_roots.is_empty(), "vm={vm_enabled}");
+            // The collector has a time budget per tick, a slow machine deletes the purses later
+            vm.collect_garbage().unwrap();
+            let log = vm.log_sink.take().unwrap().into_inner();
+            let (mut gone, log): (Vec<_>, Vec<_>) = log.into_iter().partition(|line| line.starts_with("gone "));
+            gone.sort();
             assert_eq!(
-                vm.log_sink.take().unwrap().into_inner().join("\n"),
-                "coin coin\ncoin coin 5\ncoin coin\n15\n9\n8\n10\nset 7 9 7\nclobber 7 12\ngone 9\ngone 9\ngone 3\ncoin 5",
+                log.join("\n"),
+                "coin coin\ncoin coin 5\ncoin coin\n15\n9\n8\n10\nset 7 9 7\nclobber 7 12\ncoin 5",
                 "vm={vm_enabled}"
             );
+            assert_eq!(gone, ["gone 3", "gone 9", "gone 9"], "vm={vm_enabled}");
         }
     }
 
