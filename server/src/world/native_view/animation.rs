@@ -3,7 +3,17 @@ use crate::byond_media::{encode_animate, AnimatePacket, AnimateStep};
 use crate::natives::{AnimChain, AnimTrack, FilterKey};
 
 type Target = (u8, u32);
-pub(super) type Sent = HashMap<Target, (ObjId, u64, u16)>;
+pub(super) type Sent = HashMap<Target, Entry>;
+
+pub(super) struct Entry {
+    pub id: ObjId,
+    serial: u16,
+    fingerprint: u64,
+    /// What `fingerprint` was made from.
+    pub source: u64,
+    pub pins: smallvec::SmallVec<[u32; 2]>,
+}
+
 
 /// One animation of an atom or of one of its filters.
 #[derive(Clone, Copy)]
@@ -78,26 +88,40 @@ pub(super) fn fingerprint(chains: Chains<'_>) -> u64 {
     h.finish()
 }
 
-pub(super) struct Updates<'a> {
-    pub previous: &'a Sent,
+/// The atom a set of tracks belongs to, as the client knows it.
+pub(super) struct Subject {
+    pub id: ObjId,
+    pub target: Target,
+    pub serial: u16,
+    /// Stands for the tracks and the appearance.
+    pub source: u64,
+}
+
+pub(super) struct Updates {
+    pub previous: Sent,
     pub current: Sent,
     pub bodies: Vec<Vec<u8>>,
     pub now: f32,
 }
 
-impl Updates<'_> {
+impl Updates {
     pub(super) fn track(
         &mut self,
         encoder: &mut LayerEncoder<'_>,
-        id: ObjId,
-        target: Target,
-        serial: u16,
+        Subject { id, target, serial, source }: Subject,
         chains: Chains<'_>,
         app: &NativeAppearance,
         name: &str,
         flags: u8,
         verbs: &[u16],
     ) {
+        let running: smallvec::SmallVec<[bool; 8]> = chains.iter()
+            .map(|c| !c.track.steps.is_empty() && c.track.running(self.now)).collect();
+        let source = mirror::hash_of((source, &running[..]));
+        if self.previous.get(&target).is_some_and(|e| (e.id, e.serial, e.source) == (id, serial, source)) {
+            self.current.extend(self.previous.remove_entry(&target));
+            return;
+        }
         let active: smallvec::SmallVec<[Chain<'_>; 4]> = chains
             .iter()
             .filter(|c| !c.track.steps.is_empty() && c.track.running(self.now))
@@ -108,8 +132,8 @@ impl Updates<'_> {
             encoder.unsupported |= OMIT_ANIMATIONS;
             return;
         }
-        // Intern even for unchanged tracks. Step appearances must stay pinned
-        // until DreamSeeker finishes using them, including on unrelated updates.
+        // Step appearances must stay pinned until DreamSeeker finishes using them.
+        encoder.palette.recording = Some(Default::default());
         let mut steps = Vec::new();
         let mut fingerprint = foldhash::fast::FixedState::default().build_hasher();
         for (ti, chain) in active.iter().enumerate() {
@@ -160,9 +184,10 @@ impl Updates<'_> {
                 });
             }
         }
-        let state = (id, fingerprint.finish(), serial);
-        self.current.insert(target, state);
-        if self.previous.get(&target) != Some(&state) {
+        let fingerprint = fingerprint.finish();
+        let pins = encoder.palette.recording.take().unwrap();
+        self.current.insert(target, Entry { id, serial, fingerprint, source, pins });
+        if self.previous.remove(&target).is_none_or(|e| (e.id, e.serial, e.fingerprint) != (id, serial, fingerprint)) {
             self.bodies.push(encode_animate(&AnimatePacket {
                 atom_kind: target.0,
                 atom_id: target.1,
@@ -177,9 +202,8 @@ impl Updates<'_> {
 
     /// DreamSeeker creates an empty object for an unknown id, so only targets it still has are cleared.
     pub(super) fn finish(&mut self, known: impl Fn(ObjId, Target) -> bool) {
-        for (&(atom_kind, atom_id), &(id, _, serial)) in self.previous {
-            let target = (atom_kind, atom_id);
-            if !self.current.contains_key(&target) && known(id, target) {
+        for ((atom_kind, atom_id), Entry { id, serial, .. }) in std::mem::take(&mut self.previous) {
+            if known(id, (atom_kind, atom_id)) {
                 self.bodies.push(encode_animate(&AnimatePacket {
                     atom_kind,
                     atom_id,

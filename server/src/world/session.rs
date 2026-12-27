@@ -291,7 +291,7 @@ impl Vm {
                 self.native_compiled_resource_package(),
             )
         });
-        self.clients.insert(client, ClientConn { extent_cache:Default::default(),last_input_seq:None,force_full:false, cache_scope, out, locale: locale.to_string(), last_view: String::new(), last_map_format, view_ids: Default::default(), last_stat: String::new(), sent_verbs: Default::default(), stat_ids: Default::default(), stat_tabs: Vec::new(), delta_enabled: login.view_delta, binary_seq: 0, last_snapshot: None, spare_snapshot: None, early_observer_view_tick: None, early_observer_sent_tick: None, early_observer_view_order: None, input_observer_view_cost: None, move_trace_seq: 0, move_trace: None, client_new_pending: true, client_new_deadline: self.time + CLIENT_NEW_FIRST_VIEW_DEFER_DS, native: initial_native });
+        self.clients.insert(client, ClientConn { extent_cache:Default::default(),last_input_seq:None,force_full:false, cache_scope, out, locale: locale.to_string(), last_view: String::new(), last_map_format, last_stat: String::new(), sent_verbs: Default::default(), stat_ids: Default::default(), stat_tabs: Vec::new(), delta_enabled: login.view_delta, binary_seq: 0, last_snapshot: None, spare_snapshot: None, early_observer_view_tick: None, early_observer_sent_tick: None, early_observer_view_order: None, input_observer_view_cost: None, move_trace_seq: 0, move_trace: None, client_new_pending: true, client_new_deadline: self.time + CLIENT_NEW_FIRST_VIEW_DEFER_DS, native: initial_native });
         // New sees the returning mob as usr before its parent attaches client.mob.
         self.top_level(move |vm| {
             let usr = vm.returning_mob(client).map(Value::Ref).unwrap_or(Value::Null);
@@ -426,7 +426,8 @@ impl Vm {
         let mob = self.client_mob(client).filter(|&m| self.mob_client(m) == Some(client));
         let Some(connection) = self.clients.remove(&client) else { return };
         if connection.native.is_some() && !self.clients.values().any(|c| c.native.is_some()) {
-            self.caches.native_appearances.clear();
+            self.caches.native_mirror.clear();
+            Changed::stop();
         }
         self.cancel_client_prompts(client);
         self.ext.rsc_cache.lock().unwrap().remove(&connection.cache_scope);
@@ -554,7 +555,7 @@ impl Vm {
         self.call_proc(Value::Ref(new_mob), "Login", Vec::new(), Value::Ref(new_mob))?;
         if let Some(c) = self.clients.get_mut(&client) {
             c.last_view.clear();
-            c.view_ids.clear();
+            if let Some(native) = &mut c.native { native.forget_reach(); }
             c.last_snapshot = None;
             c.spare_snapshot = None;
         }

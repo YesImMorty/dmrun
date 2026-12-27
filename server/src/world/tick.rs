@@ -445,7 +445,7 @@ impl Vm {
             let is_movable = obj.is_some_and(|o| o.kind.is_movable());
             let atom_kind = if obj.is_some_and(|o| o.kind == Kind::Mob) { 0 } else { 2 };
             for client in self.clients.values() {
-                if !client.view_contains(id) {
+                if !client.native.as_ref().map_or_else(|| client.snapshot_contains(id), |native| native.shows(id)) {
                     continue;
                 }
                 if let Some(native) = &client.native {
@@ -606,7 +606,7 @@ mod tests {
         let mut announcement = crate::byond_resources::update_content_id(u32::MAX, &bytes).to_le_bytes().to_vec();
         announcement.push(crate::byond_resources::RESOURCE_ICON);
         for (client, slot, rx) in clients {
-            assert!(vm.clients[&client].view_contains(atom));
+            assert!(vm.view_contains(client, atom));
             let wire = vm.clients[&client].native.as_ref().unwrap().wire_id(atom).unwrap();
             let mut messages = rx.try_iter().filter(|msg| matches!(msg, WsPayload::BrowserResource(_) | WsPayload::Native(FLICK, _)));
             let Some(WsPayload::BrowserResource(Event::Announced(frames))) = messages.next() else {

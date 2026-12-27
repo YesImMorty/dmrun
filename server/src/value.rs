@@ -978,13 +978,14 @@ impl Default for ListProperties {
 /// the whole proof, including native edits to the item vector. A dead list
 /// invalidates its proofs as well. Ordinary lists allocate no watcher state.
 #[derive(Debug, Default)]
-struct ListWatchers(Vec<std::rc::Weak<std::cell::Cell<bool>>>);
+struct ListWatchers(Vec<std::rc::Weak<std::cell::Cell<bool>>>, smallvec::SmallVec<[ObjId; 2]>);
 
 impl Drop for ListWatchers {
     fn drop(&mut self) {
         for watcher in self.0.drain(..).filter_map(|w| w.upgrade()) {
             watcher.set(false);
         }
+        self.1.drain(..).for_each(crate::interp::note_changed);
     }
 }
 
@@ -1026,6 +1027,18 @@ impl DmList {
             watchers.retain(|w| w.upgrade().is_some_and(|v| v.get()));
         }
         watchers.push(Rc::downgrade(valid));
+    }
+
+    /// The next change to the list counts as a change to `owner`.
+    /// False when too many share the list to be told one by one.
+    pub(crate) fn watch_owner(&mut self, owner: ObjId) -> bool {
+        const MAX_OWNERS: usize = 16;
+        let props = self.storage.properties.get_or_insert_with(Default::default);
+        let owners = &mut props.view_watchers.get_or_insert_with(Default::default).1;
+        if owners.contains(&owner) { return true; }
+        if owners.len() == MAX_OWNERS { return false; }
+        owners.push(owner);
+        true
     }
 
     pub(crate) fn entries_mut(&mut self) -> (&mut smallvec::SmallVec<[Value; 1]>, &mut Associations) {

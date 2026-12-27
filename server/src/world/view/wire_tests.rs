@@ -281,7 +281,7 @@ fn pixel_eye_edge_only_publishes_visible_terrain_for_rendering() {
     for id in [hidden, hidden_light, light, foreign, foreign_light, secret] {
         assert!(!guard.iter().any(|i| *i == id.0));
         assert!(!rows.iter().any(|row| row[0] == id.0));
-        assert!(!vm.clients[&client].view_contains(id));
+        assert!(!vm.view_contains(client, id));
     }
     let private_image = vm.instantiate(vm.find_type("/image").unwrap()).unwrap();
     vm.set_var(&Value::Ref(private_image), "icon", Value::cached_resource("private.dmi")).unwrap();
@@ -301,8 +301,8 @@ fn pixel_eye_edge_only_publishes_visible_terrain_for_rendering() {
         assert!(!guarded_ids(&through, secret));
         assert!(!through.to_string().contains("secret.dmi"));
         assert!(!through.to_string().contains("private.dmi"));
-        assert!(!vm.clients[&client].view_contains(hidden));
-        assert!(!vm.clients[&client].view_contains(secret));
+        assert!(!vm.view_contains(client, hidden));
+        assert!(!vm.view_contains(client, secret));
 
         vm.set_var(&Value::Ref(hidden), "invisibility", Value::Num(99.0)).unwrap();
         vm.send_views();
@@ -327,10 +327,10 @@ fn pixel_eye_edge_only_publishes_visible_terrain_for_rendering() {
     let rejected = read_view();
     assert!(!rejected["edgeGuard"].as_array().into_iter().flatten().any(|id| *id == visible.0));
     assert!(!rejected.to_string().contains("private.dmi"));
-    assert!(!vm.clients[&client].view_contains(private_image));
+    assert!(!vm.view_contains(client, private_image));
     assert!(!rows.iter().any(|row| row[0] == hidden.0 || row[0] == secret.0));
-    assert!(!vm.clients[&client].view_contains(visible));
-    assert!(vm.clients[&client].view_contains(wall));
+    assert!(!vm.view_contains(client, visible));
+    assert!(vm.view_contains(client, wall));
 
     assert!(vm.set_player_step(mob, 0.0, 0.0));
     vm.send_views();
@@ -344,24 +344,24 @@ fn pixel_eye_edge_only_publishes_visible_terrain_for_rendering() {
     vm.send_views();
     let settled = read_view();
     assert_eq!(settled["cx"], 4);
-    assert!(vm.clients[&client].view_contains(visible));
-    assert!(vm.clients[&client].view_contains(private_image));
-    assert!(!vm.clients[&client].view_contains(secret));
+    assert!(vm.view_contains(client, visible));
+    assert!(vm.view_contains(client, private_image));
+    assert!(!vm.view_contains(client, secret));
 
     vm.set_var(&Value::Ref(wall), "opacity", Value::Num(0.0)).unwrap();
     vm.send_views();
     read_view();
-    assert!(vm.clients[&client].view_contains(secret));
+    assert!(vm.view_contains(client, secret));
 
     vm.set_var(&Value::Ref(wall), "opacity", Value::Num(1.0)).unwrap();
     vm.send_views();
     read_view();
-    assert!(!vm.clients[&client].view_contains(secret));
+    assert!(!vm.view_contains(client, secret));
 
     vm.set_var(&Value::Ref(wall), "opacity", Value::Num(0.0)).unwrap();
     vm.send_views();
     read_view();
-    assert!(vm.clients[&client].view_contains(secret));
+    assert!(vm.view_contains(client, secret));
     vm.set_var(&Value::Ref(wall), "opacity", Value::Num(1.0)).unwrap();
     vm.relocate(mob, vm.grid.get(&(3, 3, 1)).copied());
     assert!(vm.set_player_step(mob, 8.0, 0.0));
@@ -370,7 +370,7 @@ fn pixel_eye_edge_only_publishes_visible_terrain_for_rendering() {
     let revoked = moving["edgeForget"].as_array().unwrap();
     assert!(revoked.contains(&serde_json::json!([6, 3])));
     assert!(!revoked.contains(&serde_json::json!([6, 5])));
-    assert!(!vm.clients[&client].view_contains(secret));
+    assert!(!vm.view_contains(client, secret));
 
     vm.set_var(&Value::Ref(wall), "opacity", Value::Num(0.0)).unwrap();
     vm.relocate(mob, vm.grid.get(&(4, 4, 1)).copied());
@@ -917,7 +917,7 @@ fn shadow_mask_tracks_authorized_los_without_hidden_rows_or_ghost_shading() {
     assert_eq!(opaque_bits & 0b0110, 0b0010);
     assert!(full["sightFlags"].is_null());
     assert!(!full.to_string().contains("secret.dmi"));
-    assert!(!vm.clients[&client].view_contains(secret));
+    assert!(!vm.view_contains(client, secret));
 
     wall_opacity(&mut vm, 0.);
     vm.send_views();
@@ -925,7 +925,7 @@ fn shadow_mask_tracks_authorized_los_without_hidden_rows_or_ghost_shading() {
     assert_eq!(opened["t"], "view_delta");
     assert_eq!(opened["sightShade"], "0000000");
     assert_eq!(opened["sightOpaque"], "0000000");
-    assert!(vm.clients[&client].view_contains(secret));
+    assert!(vm.view_contains(client, secret));
     assert!(opened.to_string().contains("\"surface\":true"));
 
     wall_opacity(&mut vm, 1.);
@@ -944,7 +944,7 @@ fn shadow_mask_tracks_authorized_los_without_hidden_rows_or_ghost_shading() {
         vm.send_views();
         let msg = read_view();
         assert_eq!(msg["sightFlags"], flags);
-        assert_eq!(vm.clients[&client].view_contains(secret), reveals_secret, "flags={flags}");
+        assert_eq!(vm.view_contains(client, secret), reveals_secret, "flags={flags}");
         if keeps_fog {
             assert_eq!(msg["sightShade"], mask, "flags={flags}");
             assert_eq!(msg["sightOpaque"], opaque_mask, "flags={flags}");
@@ -1318,8 +1318,8 @@ fn shared_windows_replay_only_the_matching_previous_wire_state() {
     for peer in &peers {
         let snap = vm.clients[&peer.id].last_snapshot.as_ref().unwrap();
         let ids: crate::fast::HashSet<_> = snap.atoms.order.iter().chain(&snap.screen.order).map(|r| r.id).collect();
-        assert!(ids.iter().all(|id| vm.clients[&peer.id].view_contains(*id)));
-        assert!(!vm.clients[&peer.id].view_contains(ObjId(u32::MAX)));
+        assert!(ids.iter().all(|id| vm.view_contains(peer.id, *id)));
+        assert!(!vm.view_contains(peer.id, ObjId(u32::MAX)));
     }
 }
 
@@ -1674,12 +1674,12 @@ fn ray_shade_fast_walk_retains_prev_eye_tiles_for_one_tick() {
     vm.send_views();
     let _v1 = read_view();
     let peek_turf = vm.grid.get(&(5, 3, 1)).copied().unwrap();
-    assert!(vm.clients[&client].view_contains(peek_turf), "gliding transition tick must retain prev_eye-visible (5,3)");
+    assert!(vm.view_contains(client, peek_turf), "gliding transition tick must retain prev_eye-visible (5,3)");
 
     // On the next stationary tick at (3, 3), (5, 3) is no longer swept and hides behind (4, 3).
     vm.send_views();
     let _v2 = read_view();
-    assert!(!vm.clients[&client].view_contains(peek_turf), "stationary tick at (3,3) should hide occluded (5,3)");
+    assert!(!vm.view_contains(client, peek_turf), "stationary tick at (3,3) should hide occluded (5,3)");
 }
 
 #[test]
@@ -3735,7 +3735,7 @@ fn client_pixel_offset_and_animate_expand_pvs_preserve_los_and_stream_json_and_d
     let j0 = read_json(&mut ws_json);
     assert!(j0.get("eyePixel").is_none());
     assert!(j0.get("clientAnim").is_none());
-    assert!(!vm.clients[&client_j].view_contains(beacon_id));
+    assert!(!vm.view_contains(client_j, beacon_id));
     let b0_raw = read_dmrb(&mut ws_bin);
     let b0_frame = decode_view_frame(&b0_raw).unwrap();
     assert_eq!(b0_frame.extras.eye_pixel, None);
@@ -3782,8 +3782,8 @@ fn client_pixel_offset_and_animate_expand_pvs_preserve_los_and_stream_json_and_d
     if let Some(opaque) = j1["sightOpaque"].as_str() {
         assert_eq!(opaque.len(), 7, "sightOpaque must stay 5x5 (7 hex nibbles)");
     }
-    assert!(vm.clients[&client_j].view_contains(beacon_id), "peered hallway beacon must be streamed");
-    assert!(!vm.clients[&client_j].view_contains(hidden_id), "crate behind wall must stay occluded");
+    assert!(vm.view_contains(client_j, beacon_id), "peered hallway beacon must be streamed");
+    assert!(!vm.view_contains(client_j, hidden_id), "crate behind wall must stay occluded");
 
     let b1_raw = read_dmrb(&mut ws_bin);
     let b1_frame = decode_view_frame(&b1_raw).unwrap();
@@ -3829,7 +3829,7 @@ fn client_pixel_offset_and_animate_expand_pvs_preserve_los_and_stream_json_and_d
         j2["clientAnim"][0]["st"][0]["v"],
         serde_json::json!([["x", 192, 0], ["y", 0, 0]])
     );
-    assert!(vm.clients[&client_j].view_contains(beacon_id), "peered tiles stay streamed while sliding back");
+    assert!(vm.view_contains(client_j, beacon_id), "peered tiles stay streamed while sliding back");
     let b2_frame = decode_view_frame(&read_dmrb(&mut ws_bin)).unwrap();
     assert_eq!(b2_frame.extras.eye_pixel, None);
     assert!(b2_frame.extras.client_anim.is_some());
@@ -3842,7 +3842,7 @@ fn client_pixel_offset_and_animate_expand_pvs_preserve_los_and_stream_json_and_d
     let j3 = read_json(&mut ws_json);
     assert!(j3.get("eyePixel").is_none());
     assert!(j3.get("clientAnim").is_none(), "expired clientAnim must be cleared");
-    assert!(!vm.clients[&client_j].view_contains(beacon_id), "beacon must leave view after slide-back finishes");
+    assert!(!vm.view_contains(client_j, beacon_id), "beacon must leave view after slide-back finishes");
     let b3_frame = decode_view_frame(&read_dmrb(&mut ws_bin)).unwrap();
     assert_eq!(b3_frame.extras.eye_pixel, None);
     assert_eq!(b3_frame.extras.client_anim, None);
@@ -3856,12 +3856,12 @@ fn client_pixel_offset_and_animate_expand_pvs_preserve_los_and_stream_json_and_d
     vm.send_views();
     let j4 = read_json(&mut ws_json);
     assert_eq!(j4["eyePixel"], serde_json::json!([192.0, -32.0]));
-    assert!(vm.clients[&client_j].view_contains(beacon_id));
+    assert!(vm.view_contains(client_j, beacon_id));
 
     vm.set_var(&Value::Ref(client_j), "pixel_x", Value::Num(100_000.0)).unwrap();
     vm.send_views();
     let _j5 = read_json(&mut ws_json);
-    assert!(!vm.clients[&client_j].view_contains(too_far_id), "PVS expansion must clamp safely to +-16 tiles");
+    assert!(!vm.view_contains(client_j, too_far_id), "PVS expansion must clamp safely to +-16 tiles");
 
     parallel::set_test_view_threads(None);
     let _ = ws_json.close(None);
@@ -4138,7 +4138,7 @@ fn subtile_recoil_keeps_parallel_path_los_pvs_and_departing_ground() {
     let departing_before_b = vm.clients[&client_b].last_snapshot.as_ref().unwrap().departing_ground.len();
     assert!(departing_before_j > 0 && departing_before_b > 0, "expected departing_ground after 1-tile step");
     // At (7, 6) with rx=2, nominal view spans x=5..=9, so edge_marker at x=10 is 1 tile outside.
-    assert!(!vm.clients[&client_j].view_contains(marker_id));
+    assert!(!vm.view_contains(client_j, marker_id));
 
     // 2. Fire a weapon with sub-tile recoil_camera (pixel_x = 4, pixel_y = -3.2 <= 8 px).
     vm.time = 20.0;
@@ -4162,7 +4162,7 @@ fn subtile_recoil_keeps_parallel_path_los_pvs_and_departing_ground() {
     let j_recoil = read_json(&mut ws_json);
     assert_eq!(j_recoil["eyePixel"], serde_json::json!([4.0, -3.2]));
     assert!(j_recoil["clientAnim"].is_array(), "JSON parallel path must emit clientAnim");
-    assert!(!vm.clients[&client_j].view_contains(marker_id), "sub-tile recoil must not expand PVS");
+    assert!(!vm.view_contains(client_j, marker_id), "sub-tile recoil must not expand PVS");
     assert_eq!(
         vm.clients[&client_j].last_snapshot.as_ref().unwrap().departing_ground.len(),
         departing_before_j,
@@ -4202,7 +4202,7 @@ fn subtile_recoil_keeps_parallel_path_los_pvs_and_departing_ground() {
     vm.send_views();
     let j_pan = read_json(&mut ws_json);
     assert_eq!(j_pan["eyePixel"], serde_json::json!([16.0, 0.0]));
-    assert!(vm.clients[&client_j].view_contains(marker_id), "deliberate >8px camera shift must expand PVS");
+    assert!(vm.view_contains(client_j, marker_id), "deliberate >8px camera shift must expand PVS");
 
     parallel::set_test_view_threads(None);
     let _ = ws_json.close(None);
@@ -4453,10 +4453,10 @@ fn camera_eye_cursor_image_emits_despite_invisible_eye_and_gates_image_invisibil
 
     let j1_cursor = j1["atoms"].as_array().unwrap().iter().find(|r| r[0] == cursor_imgs[0].0).expect("moved cursor");
     assert_eq!((j1_cursor[1].as_i64(), j1_cursor[2].as_i64()), (Some(7), Some(6)));
-    assert!(vm.clients[&clients[0]].view_contains(tray_imgs[0]), "t_ray_scan image stays visible");
-    assert!(!vm.clients[&clients[0]].view_contains(invis_imgs[0]), "INVISIBILITY_ABSTRACT (101) image stays hidden");
-    assert!(vm.clients[&clients[0]].view_contains(secret_imgs[0]), "SEE_OBJS permits image on obj behind wall");
-    assert!(!vm.clients[&clients[0]].view_contains(inside_imgs[0]), "contained item image stays hidden");
+    assert!(vm.view_contains(clients[0], tray_imgs[0]), "t_ray_scan image stays visible");
+    assert!(!vm.view_contains(clients[0], invis_imgs[0]), "INVISIBILITY_ABSTRACT (101) image stays hidden");
+    assert!(vm.view_contains(clients[0], secret_imgs[0]), "SEE_OBJS permits image on obj behind wall");
+    assert!(!vm.view_contains(clients[0], inside_imgs[0]), "contained item image stays hidden");
 
     let b1_cursor = b1.atoms.iter().find(|a| a.id == cursor_imgs[1].0).expect("moved cursor in DMRB");
     assert_eq!((b1_cursor.x, b1_cursor.y), (7, 6));

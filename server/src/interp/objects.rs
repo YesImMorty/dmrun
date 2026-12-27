@@ -1040,7 +1040,7 @@ impl Vm {
             self.pose_base_rev.clear();
             self.appearance_json_cache.clear();
             self.appearance_json_inherited_cache.clear();
-            self.caches.native_appearances.clear();
+            self.caches.native_mirror.clear();
             self.opacity_rev = self.opacity_rev.wrapping_add(1);
             crate::interp::bump_light_rev();
         }
@@ -1974,6 +1974,15 @@ impl Vm {
                 push_holders(self, holder, depth + 1, &mut visited, &mut stack);
             }
         }
+    }
+
+    /// The variables of `id` to watch, not to write.
+    pub(crate) fn watched_vars(&mut self, id: ObjId) -> Option<&mut VarStore> {
+        let changes = self.interned_appearance_changes;
+        let vars = self.obj_mut(id).map(|o| std::ptr::from_mut(&mut o.vars));
+        self.interned_appearance_changes = changes;
+        // SAFETY: the borrow of `self` this returns still covers the object.
+        vars.map(|vars| unsafe { &mut *vars })
     }
 
     #[inline]
@@ -3540,7 +3549,10 @@ impl Vm {
 
     /// Destroys `id` without invoking `Del()`, detaching any remaining owned contents to null.
     pub(crate) fn destroy_without_del(&mut self, id: ObjId) -> Vec<ObjId> {
-        if let Some(o) = self.obj(id) { o.vars.invalidate_huds(); }
+        if let Some(o) = self.obj(id) {
+            o.vars.invalidate_huds();
+            if o.kind != Kind::Appearance { note_changed(id); }
+        }
         if crate::replay_visual::recording() {
             if let Some(pos) = self.coords(id) { self.grid.bump_chunk_rev(pos); }
         }
@@ -4292,6 +4304,7 @@ impl Vm {
             for &tile in old.iter().chain(&extra) { self.dirty_opacity_tile(tile); }
         }
         let mut removed_any = false;
+        for &t in old.iter().chain(&extra) { note_tile(Some(t)); }
         for &t in &old {
             if !extra.contains(&t) {
                 if let Some(to) = self.obj_mut(t) {
@@ -4435,6 +4448,7 @@ impl Vm {
         }
         if let Some(old_extra) = self.ext.bound_locs.remove(&id) {
             for t in old_extra {
+                note_tile(Some(t));
                 if let Some(to) = self.obj_mut(t) {
                     if to.contents.remove(id) {
                         self.gc_release_id(id);
@@ -4443,6 +4457,8 @@ impl Vm {
             }
         }
         if old != new {
+            let own = self.obj(id).filter(|o| o.kind == Kind::Turf).map(|_| id);
+            for tile in [old, new, own] { note_tile(tile); }
             self.clear_player_step(id);
             if self.obj(id).is_some_and(|o| {
                 o.kind.is_atom()
@@ -4462,13 +4478,7 @@ impl Vm {
             }
         }
         if let Some(o) = self.obj_mut(id) {
-            if old != new {
-                if o.kind.is_movable() {
-                    o.vars.bump_pose_rev();
-                } else {
-                    o.vars.bump_rev();
-                }
-            }
+            if old != new { o.vars.bump_rev_quietly(); }
             o.loc = new;
         }
         if let Some(new) = new {

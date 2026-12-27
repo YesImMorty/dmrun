@@ -598,35 +598,49 @@ impl VarStore {
         self.own_mask = own_mask;
     }
 
-    /// High bit of `rev` records that every visual mutation since `rows::Builder`
+    /// High bit of an atom's `rev` records that every visual mutation since `rows::Builder`
     /// recorded `Vm::pose_base_rev[id]` touched ONLY pose fields
     /// (`STEP_X | STEP_Y | DIR | GLIDE_SIZE`) or a movable's turf-to-turf `relocate`.
     /// Cleared unconditionally by `bump_rev()` on ANY other visual mutation.
     const POSE_CHAIN_BIT: u32 = 1 << 31;
-    const REV_VALUE_MASK: u32 = !Self::POSE_CHAIN_BIT;
+    // These bits are for atoms and images only, the JIT counts writes to other datums on its own.
+    const WATCHED: u32 = 1 << 30;
+    const SHARED: u32 = 1 << 29;
+    const COUNT: u32 = Self::SHARED - 2;
 
     #[inline]
     pub fn rev(&self) -> u32 {
-        (self.rev & Self::REV_VALUE_MASK) >> 1
+        if self.rev & 1 == 0 { return self.rev >> 1; }
+        match self.rev & Self::COUNT {
+            Self::COUNT => Self::LAST_REV,
+            count => count >> 1,
+        }
     }
 
-    pub(crate) const LAST_REV: u32 = Self::REV_VALUE_MASK >> 1;
+    pub(crate) const LAST_REV: u32 = u32::MAX >> 1;
 
     #[inline]
     pub fn bump_rev(&mut self) {
-        self.invalidate_huds();
-        let val = self.rev & Self::REV_VALUE_MASK;
-        let max_val = Self::REV_VALUE_MASK - (1 - (val & 1));
-        self.rev = val.saturating_add(2).min(max_val);
+        self.tell_owner();
+        if self.rev & 1 != 0 { self.rev &= !Self::POSE_CHAIN_BIT; }
+        self.bump_rev_quietly();
     }
 
     #[inline]
     pub(crate) fn bump_pose_rev(&mut self) {
+        self.tell_owner();
+        self.bump_rev_quietly();
+    }
+
+    /// For a change that has nothing to do with how the atom looks, like its place.
+    #[inline]
+    pub(crate) fn bump_rev_quietly(&mut self) {
         self.invalidate_huds();
-        let chain = self.rev & Self::POSE_CHAIN_BIT;
-        let val = self.rev & Self::REV_VALUE_MASK;
-        let max_val = Self::REV_VALUE_MASK - (1 - (val & 1));
-        self.rev = val.saturating_add(2).min(max_val) | chain;
+        if self.rev & 1 == 0 {
+            self.rev = self.rev.saturating_add(2);
+        } else if self.rev & Self::COUNT != Self::COUNT {
+            self.rev += 2;
+        }
     }
 
     #[inline]
@@ -642,12 +656,40 @@ impl VarStore {
 
     #[inline]
     pub(crate) fn pose_chain_intact(&self) -> bool {
-        (self.rev & Self::POSE_CHAIN_BIT) != 0
+        self.rev & 1 != 0 && (self.rev & Self::POSE_CHAIN_BIT) != 0
     }
 
     #[inline]
     pub(crate) fn is_pose_sym(k: Sym) -> bool {
         matches!(k, sym::STEP_X | sym::STEP_Y | sym::DIR | sym::GLIDE_SIZE)
+    }
+
+    /// The next visual change puts `id` on the list `Changed::take` hands out. False when it cannot be told.
+    pub(crate) fn watch_owner(&mut self, id: ObjId) -> bool {
+        if self.rev & 1 == 0 { return false; }
+        CHANGED.with_borrow_mut(|changed| changed.owners.insert(self as *const _ as usize, id));
+        self.rev |= Self::WATCHED;
+        true
+    }
+
+    /// For an appearance many atoms use, any change to it counts for all of them.
+    pub(crate) fn watch_shared(&mut self) -> bool {
+        self.rev |= if self.rev & 1 == 0 { 0 } else { Self::SHARED };
+        self.rev & 1 != 0
+    }
+
+    #[inline]
+    pub(crate) fn tell_owner(&mut self) {
+        if self.rev & 1 != 0 && self.rev & (Self::WATCHED | Self::SHARED) != 0 { self.tell_owner_slow(); }
+    }
+
+    #[cold]
+    fn tell_owner_slow(&mut self) {
+        CHANGED.with_borrow_mut(|changed| {
+            changed.all |= self.rev & Self::SHARED != 0;
+            if let Some(id) = changed.owners.remove(&(self as *const _ as usize)) { changed.ids.push(id); }
+        });
+        self.rev &= !(Self::WATCHED | Self::SHARED);
     }
 
     #[inline]
@@ -763,7 +805,15 @@ impl VarStore {
                     | sym::PARTICLES
                     | sym::GLIDE_SIZE
                     | sym::ANIMATE_MOVEMENT
+                    | sym::STEP_SIZE_PROC
+                    | sym::MOUSE_OVER_POINTER
                     | sym::MOUSE_DRAG_POINTER
+                    | sym::MOUSE_DROP_POINTER
+                    | sym::MOUSE_DROP_ZONE
+                    | sym::OPACITY
+                    | sym::DENSITY
+                    | sym::LUMINOSITY
+                    | sym::VERBS
             )
     }
 
@@ -1860,6 +1910,48 @@ const _: () = assert!(std::mem::size_of::<ObjContents>() == 8);
 const _: () = assert!(std::mem::size_of::<VarStore>() == 32);
 const _: () = assert!(std::mem::size_of::<Obj>() == 80);
 
+thread_local! {
+    static CHANGED: std::cell::RefCell<Changed> = Default::default();
+    static LISTENING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What changed since the native views last looked, see `VarStore::watch_owner`.
+#[derive(Default)]
+pub(crate) struct Changed {
+    owners: crate::fast::HashMap<usize, ObjId>,
+    /// Atoms and images that may look different.
+    pub ids: Vec<ObjId>,
+    /// Turfs that got or lost something standing on them.
+    pub tiles: Vec<ObjId>,
+    pub all: bool,
+    pub listener: u64,
+}
+
+impl Changed {
+    /// Everything since the last call. Another listener's news are of no use to this one.
+    pub fn take(listener: u64) -> Self {
+        LISTENING.set(true);
+        CHANGED.with_borrow_mut(|changed| {
+            let owners = std::mem::take(&mut changed.owners);
+            let next = Self { owners: if changed.listener == listener { owners } else { Default::default() }, listener, ..Self::default() };
+            std::mem::replace(changed, next)
+        })
+    }
+
+    pub fn stop() {
+        LISTENING.set(false);
+        CHANGED.with_borrow_mut(|changed| *changed = Self::default());
+    }
+}
+
+pub(crate) fn note_changed(id: ObjId) {
+    if LISTENING.get() { CHANGED.with_borrow_mut(|changed| changed.ids.push(id)); }
+}
+
+pub(crate) fn note_tile(turf: Option<ObjId>) {
+    if let Some(turf) = turf.filter(|_| LISTENING.get()) { CHANGED.with_borrow_mut(|changed| changed.tiles.push(turf)); }
+}
+
 // Obj is boxed. Use its stable variable-store address only as an opaque
 // invalidation key. Weak flags never own clients or HUD objects. Reusing an
 // address can only cause an extra validation.
@@ -1942,7 +2034,6 @@ pub struct ClientConn {
     /// Last BYOND `world.map_format` sent to a browser/WebSocket client (0 = TOPDOWN_MAP, 2 = SIDE_MAP).
     pub last_map_format: i32,
     /// Visible IDs for native sessions. Browser sessions use their row indexes.
-    pub view_ids: crate::fast::HashSet<ObjId>,
     pub delta_enabled: bool,
     pub(crate) binary_seq: u32,
     pub last_snapshot: Option<crate::world::view::ViewSnapshot>,
@@ -3357,8 +3448,11 @@ pub(crate) struct Caches {
     pub(crate) early_observer_budget: crate::world::view::EarlyObserverBudget,
     pub(crate) input_observer_steps: crate::world::view::InputObserverSteps,
     pub(crate) early_input_views: crate::world::view::EarlyInputViews,
-    pub(crate) native_appearances: crate::world::view::AppearanceCache,
+    pub(crate) native_mirror: Box<crate::world::native_view::Mirror>,
+    pub(crate) native_pace: crate::world::view::NativePace,
     pub(crate) view_time: Option<f32>,
+    /// Set while an atom is written without its animations, visual children and area.
+    pub(crate) own_look: bool,
     var_layouts: Rc<VarLayouts>,
     empty_inits: Rc<Vec<VarInit>>,
     synthesized_name_types: HashSet<NodeIndex>,

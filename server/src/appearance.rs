@@ -1158,6 +1158,7 @@ impl Vm {
         });
         let keep_dir = !mutable && !self.is_subtype_path(id, "/mutable_appearance");
         self.obj_mut(id).unwrap().dir_mode = self.obj(app).unwrap().dir_mode;
+        crate::interp::note_changed(id);
         for &k in APPEARANCE_VAR_SYMS {
             if (k == sym::DIR && keep_dir) || (k == sym::SCREEN_LOC && atom && !mutable) {
                 continue;
@@ -1299,6 +1300,9 @@ impl Vm {
         alpha_scale: Option<f32>,
     ) -> bool {
         use std::fmt::Write as _;
+        if self.caches.own_look {
+            return false;
+        }
         let Some(tracks) = self.ext.animations.get(&id) else {
             return false;
         };
@@ -1729,12 +1733,12 @@ impl Vm {
         }
     }
 
-    /// DreamSeeker draws an area itself, so a tile's look must not repeat it.
-    pub(crate) fn turf_appearance_without_area(&mut self, turf: ObjId, area: ObjId) -> Option<Rc<str>> {
-        let hidden = [area].into_iter().collect();
-        let mut out = String::with_capacity(128);
-        self.appearance_json_str_inner(&mut out, &Value::Ref(turf), None, 0, None, None, true, Some(&hidden), false, None, &mut TurfVisibility::new(0.0))
-            .then(|| Rc::from(out))
+    /// What DreamSeeker needs of an atom: areas, visual children and animations reach it by themselves.
+    pub(crate) fn own_appearance_json(&mut self, id: ObjId, parent_icon: Option<&str>, depth: u32) -> Option<Rc<str>> {
+        self.caches.own_look = true;
+        let json = self.appearance_json_str(&Value::Ref(id), parent_icon, depth);
+        self.caches.own_look = false;
+        json
     }
 
     /// Write directly into a new wire row after its exact dependency check missed.
@@ -2287,8 +2291,10 @@ impl Vm {
                         .get(&id)
                         .cloned()
                         .map(Value::List)
-                        .or_else(|| o.vars.get_sym(sym::VIS_CONTENTS).cloned());
-                    let area_overlay_id = (depth == 0 && o.kind == Kind::Turf)
+                        .or_else(|| o.vars.get_sym(sym::VIS_CONTENTS).cloned())
+                        .filter(|_| !self.caches.own_look);
+                    let max_layers = if self.caches.own_look && depth == 0 { usize::MAX } else { MAX_LAYERS };
+                    let area_overlay_id = (depth == 0 && o.kind == Kind::Turf && !self.caches.own_look)
                         .then(|| o.loc.filter(|&aid| self.area_has_visuals(aid)))
                         .flatten()
                         .filter(|aid| hidden_vis.is_none_or(|hidden| !hidden.contains(aid)));
@@ -2391,7 +2397,7 @@ impl Vm {
                     let ov_items: Option<Vec<Value>> = match ov {
                         Some(Value::List(l)) => {
                             let l = l.borrow();
-                            (!l.items.is_empty()).then(|| l.items.iter().take(MAX_LAYERS).cloned().collect())
+                            (!l.items.is_empty()).then(|| l.items.iter().take(max_layers).cloned().collect())
                         }
                         _ => None,
                     };
@@ -2442,7 +2448,7 @@ impl Vm {
                     let un_items: Option<Vec<Value>> = match un {
                         Some(Value::List(l)) => {
                             let l = l.borrow();
-                            (!l.items.is_empty()).then(|| l.items.iter().take(MAX_LAYERS).cloned().collect())
+                            (!l.items.is_empty()).then(|| l.items.iter().take(max_layers).cloned().collect())
                         }
                         _ => None,
                     };

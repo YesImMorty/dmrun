@@ -80,7 +80,7 @@ impl GridWindow {
         })
     }
 
-    fn world_index(&self, cell: usize) -> (i32, i32) {
+    pub fn world_index(&self, cell: usize) -> (i32, i32) {
         let width = usize::from(self.size[0]);
         ((cell % width) as i32 + 1 + i32::from(self.origin[0]), (cell / width) as i32 + 1 + i32::from(self.origin[1]))
     }

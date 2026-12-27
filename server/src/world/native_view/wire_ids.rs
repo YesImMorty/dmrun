@@ -57,6 +57,10 @@ impl WireIds {
         }
     }
 
+    pub(super) fn forget_use(&mut self) {
+        self.used.fill(false);
+    }
+
     pub(super) fn get(&self, id: ObjId) -> Option<u32> {
         self.by_obj.get(&id).copied()
     }
@@ -72,7 +76,8 @@ impl WireIds {
     /// An id untouched by a whole view update has already had its removal sent, so it
     /// enters cooldown and is only handed out again after `COOLDOWN_VIEWS` later view
     /// updates (unless emergency recycling caps table growth).
-    pub(super) fn finish_view(&mut self) {
+    /// With `release` only what was touched since `forget_use` stays.
+    pub(super) fn finish_view(&mut self, release: bool) {
         self.view_seq = self.view_seq.saturating_add(1);
         let seq = self.view_seq;
         while let Some(&(freed_at, wire)) = self.cooldown.front() {
@@ -83,6 +88,7 @@ impl WireIds {
                 break;
             }
         }
+        if !release { return; }
         for (wire, used) in self.used.iter_mut().enumerate() {
             if !std::mem::take(used) {
                 if let Some(id) = self.objs[wire].take() {
@@ -146,19 +152,19 @@ mod tests {
         let kept = ids.wire(ObjId(500_000));
         let gone_first = ids.wire(ObjId(600_000));
         let gone_second = ids.wire(ObjId(600_001));
-        ids.finish_view();
+        ids.finish_view(true);
 
         // Removal tick still names gone_first so its removal packet uses its old wire ID.
         ids.wire(ObjId(500_000));
         ids.wire(ObjId(600_000));
         ids.wire(ObjId(600_001));
-        ids.finish_view();
+        ids.finish_view(true);
 
         // Update that never names gone_first releases it into cooldown; gone_second leaves one view later.
         ids.wire(ObjId(500_000));
         ids.wire(ObjId(600_001));
         assert_eq!(ids.wire(ObjId(700_000)), 4);
-        ids.finish_view();
+        ids.finish_view(true);
         assert_eq!(ids.get(ObjId(600_000)), None);
         assert_eq!(ids.obj(gone_first), None);
 
@@ -168,7 +174,7 @@ mod tests {
         let during_cooldown = ids.wire(ObjId(800_000));
         assert_ne!(during_cooldown, gone_first);
         assert_eq!(ids.obj(gone_first), None);
-        ids.finish_view();
+        ids.finish_view(true);
         // Now gone_second was released one view after gone_first.
         assert_eq!(ids.obj(gone_second), None);
 
@@ -182,7 +188,7 @@ mod tests {
                 let still_fresh = ids.wire(ObjId(800_001));
                 assert_ne!(still_fresh, gone_first);
             }
-            ids.finish_view();
+            ids.finish_view(true);
         }
 
         // After COOLDOWN_VIEWS updates, gone_first is recycled first (FIFO) with a bumped serial,
@@ -191,7 +197,7 @@ mod tests {
         assert_eq!(ids.wire(ObjId(500_000)), kept);
         assert_eq!((ids.serial(kept), ids.serial(gone_first)), (1, 2));
         assert_ne!(ids.wire(ObjId(900_001)), gone_second);
-        ids.finish_view();
+        ids.finish_view(true);
 
         // One view later, gone_second matures out of cooldown too.
         assert_eq!(ids.wire(ObjId(900_002)), gone_second);
@@ -211,7 +217,7 @@ mod tests {
                 next_obj += 1;
                 max_steady_wire = max_steady_wire.max(wire);
             }
-            ids.finish_view();
+            ids.finish_view(true);
         }
         assert!(
             max_steady_wire <= 20 * (COOLDOWN_VIEWS as u32 + 2),
@@ -228,7 +234,7 @@ mod tests {
                 next_obj += 1;
                 max_burst_wire = max_burst_wire.max(wire);
             }
-            burst.finish_view();
+            burst.finish_view(true);
         }
         assert!(
             max_burst_wire <= EMERGENCY_RECYCLE_LIMIT as u32,

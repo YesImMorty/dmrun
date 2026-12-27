@@ -2,55 +2,21 @@
 
 use super::*;
 
-#[derive(Hash)]
-pub(super) struct Placement {
-    pub(super) screen_loc: String,
-    pub(super) screen_only: bool,
-    order: usize,
-}
-
-pub(super) fn collect(
-    vm: &mut Vm,
-    client: ObjId,
-    appearances: &mut HashMap<ObjId, Option<Rc<str>>>,
-    rows: &mut Vec<DrawRow>,
-) -> u32 {
+/// The members of `client.screen` in their order, each once.
+pub(super) fn collect(vm: &mut Vm, client: ObjId, mirror: &mut mirror::Mirror, extras: &mut HashMap<ObjId, known::Extra>) -> (Vec<ObjId>, u32) {
     let Some(Value::List(list)) = vm.obj(client).and_then(|c| c.vars.get_sym(sym::SCREEN)) else {
-        return 0;
+        return (Vec::new(), 0);
     };
     let list = list.clone();
     let screen = list.borrow();
-    if screen.items.is_empty() { return 0; }
-    let shown: crate::fast::HashSet<_> = screen.items.iter().filter_map(Value::as_ref).collect();
-    let mut indices: HashMap<_, _> = rows.iter().enumerate().filter(|(_, r)| shown.contains(&r.id))
-        .map(|(n, r)| (r.id, n)).collect();
+    let mut members = Vec::with_capacity(screen.items.len());
     let mut omitted = 0;
-    for (order, id) in screen.items.iter().filter_map(Value::as_ref).enumerate() {
-        let Some(obj) = vm.obj(id) else { continue };
-        if !obj.kind.is_movable() { continue; }
-        let loc = match obj.vars.get_sym(sym::SCREEN_LOC) {
-            Some(Value::Text(loc)) if !loc.as_str().contains('\0') => loc.as_str(),
-            None | Some(Value::Null) => "",
-            _ => { omitted |= OMIT_SCREEN; "" }
-        };
-        if let Some(&n) = indices.get(&id) {
-            rows[n].ring = false;
-            if rows[n].hud.is_none() {
-                rows[n].hud = Some(Placement { screen_loc: loc.to_owned(), screen_only: false, order });
-            }
-            continue;
-        }
-        let hud = Some(Placement { screen_loc: loc.to_owned(), screen_only: true, order });
-        let kind = obj.kind;
-        let flags = native_flags(vm, id);
-        let app_json = visual::appearance(vm, id, appearances).unwrap_or_else(|| visual::blank(vm, id));
-        indices.insert(id, rows.len());
-        rows.push(DrawRow {
-            id, kind, x: 0, y: 0, z: 0, visual_only: false, ring: false, invisibility: 0, rank: 1, flags, mouse_track: false, mouse_flags: 0,
-            revision: 0, dir: 2, offset: [0; 4], step: streams::DEFAULT_STEP, appearance: 0, app_json, hud,
-        });
+    for id in screen.items.iter().filter_map(Value::as_ref) {
+        let Some(record) = mirror.record(vm, id).filter(|record| record.kind.is_movable()) else { continue };
+        if record.screen_loc == mirror::ScreenLoc::Bad { omitted |= OMIT_SCREEN; }
+        if extras.insert(id, known::Extra { screen_loc: Some(record.screen_loc.clone()), at: (0, 0, 0) }).is_none() { members.push(id); }
     }
-    omitted
+    (members, omitted)
 }
 
 const T_SCREEN: u16 = 118;
@@ -58,20 +24,18 @@ const T_SCREEN: u16 = 118;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Member {
     kind: u8,
-    id: u32,
+    pub id: u32,
     serial: u16,
     appearance: u32,
 }
 
-pub(super) fn members(rows: &[DrawRow], wire: &mut wire_ids::WireIds) -> Vec<Member> {
-    let mut ordered: Vec<_> = rows.iter().filter_map(|row| {
-        let order = row.hud.as_ref()?.order;
-        let kind = if row.kind == Kind::Mob { 3 } else { 2 };
-        let id = wire.wire(row.id);
-        Some((order, Member { kind, id, serial: wire.serial(id), appearance: row.appearance }))
-    }).collect();
-    ordered.sort_unstable_by_key(|&(order, _)| order);
-    ordered.into_iter().map(|(_, member)| member).collect()
+pub(super) fn members(order: &[ObjId], known: &known::Known, wire: &mut wire_ids::WireIds) -> Vec<Member> {
+    order.iter().filter_map(|&id| {
+        let placed = known.get(id)?.placed?;
+        let kind = if placed.kind == T_MOB_POSITION { 3 } else { 2 };
+        let id = wire.wire(id);
+        Some(Member { kind, id, serial: wire.serial(id), appearance: placed.appearance })
+    }).collect()
 }
 
 pub(super) fn update(previous: &[Member], current: &[Member], frames: &mut Vec<(u16, Vec<u8>)>) {
@@ -245,7 +209,7 @@ mod tests {
         let (owner, first) = connect(&mut vm, "First");
         let (other, second) = connect(&mut vm, "Second");
         let view = |vm: &mut Vm, client, rx: &Receiver<WsPayload>| {
-            vm.send_native_view(client, &mut HashMap::default());
+            vm.send_native_view(client);
             rx.try_iter().filter_map(|p| match p {
                 WsPayload::Native(kind, body) => Some((kind, body)), _ => None,
             }).collect::<Vec<_>>()
@@ -268,7 +232,7 @@ mod tests {
         assert!(definition < screen_frame && screen_frame < binding);
         assert!(view(&mut vm, owner, &first).is_empty());
         assert!(view(&mut vm, other, &second).is_empty());
-        assert!(!vm.clients[&other].view_ids.contains(&id));
+        assert!(!vm.view_contains(other, id));
 
         vm.set_var(&Value::Ref(id), "screen_loc", Value::str("2:3,4:5")).unwrap();
         let moved = view(&mut vm, owner, &first);
@@ -278,17 +242,13 @@ mod tests {
         assert!(removed.contains(&membership(&[member], &[])));
         assert!(removed.iter().any(|(k, b)| *k == T_OBJ_POSITION
             && b.starts_with(&[1, 1]) && b[2..6] == wire.to_le_bytes()));
-        assert!(!vm.clients[&owner].view_ids.contains(&id));
+        assert!(!vm.view_contains(owner, id));
 
         // Stock retains screen membership even before screen_loc is assigned.
         let unplaced = vm.create(ty, Vec::new(), Value::Null).unwrap();
         vm.set_var(&Value::Ref(unplaced), "screen_loc", Value::Null).unwrap();
         vm.set_var(&Value::Ref(owner), "screen", Value::list(vec![Value::Ref(unplaced)])).unwrap();
-        let mut omitted = 0;
-        let mut dummy_rows = Vec::new();
-        let mut dummy_apps = HashMap::default();
-        omitted |= collect(&mut vm, owner, &mut dummy_apps, &mut dummy_rows);
-        assert_eq!(omitted & OMIT_SCREEN, 0);
-        assert_eq!(dummy_rows[0].id, unplaced);
+        let (members, omitted) = collect(&mut vm, owner, &mut Default::default(), &mut HashMap::default());
+        assert_eq!((members, omitted), (vec![unplaced], 0));
     }
 }

@@ -1510,6 +1510,7 @@ impl Vm {
 
     pub(crate) fn copy_appearance_vars(&mut self, src: ObjId, dst: ObjId, skip: &[Sym]) -> RtResult<()> {
         self.obj_mut(dst).unwrap().dir_mode = self.obj(src).unwrap().dir_mode;
+        note_changed(dst);
         let live_owner = self.obj(dst).is_some_and(|o| self.is_live_overlay_owner(o.kind, o.ty));
         let raw: Vec<(Sym, Value)> = crate::appearance::APPEARANCE_VAR_SYMS
             .iter()

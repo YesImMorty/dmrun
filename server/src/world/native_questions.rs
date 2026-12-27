@@ -249,10 +249,8 @@ impl Vm {
             return false;
         }
         if strict_los && !strict_world_ok {
-            let in_view = self.clients.get(&client).is_some_and(|c| {
-                c.view_contains(id)
-                    || c.native.as_ref().is_some_and(|n| n.wire_id(id).is_some())
-            });
+            let in_view = self.view_contains(client, id)
+                || self.clients.get(&client).and_then(|c| c.native.as_ref()).is_some_and(|n| n.wire_id(id).is_some());
             if !in_view {
                 return false;
             }
@@ -261,13 +259,9 @@ impl Vm {
     }
 
     fn view_turfs_sorted(&self, client: ObjId) -> Vec<ObjId> {
-        let mut turfs: Vec<ObjId> = self.clients.get(&client).map_or_else(Vec::new, |c| {
-            c.view_ids
-                .iter()
-                .copied()
-                .filter(|&id| self.obj(id).is_some_and(|o| o.kind == Kind::Turf))
-                .collect()
-        });
+        let mut turfs: Vec<ObjId> = self.native_view_ids(client).iter().copied()
+            .filter(|&id| self.obj(id).is_some_and(|o| o.kind == Kind::Turf))
+            .collect();
         turfs.sort_unstable_by_key(|id| id.0);
         turfs
     }

@@ -22,52 +22,13 @@ fn contents(vm: &Vm, id: ObjId) -> Option<ListRef> {
     })
 }
 
-fn has_contents(vm: &Vm, id: ObjId) -> bool {
+pub(super) fn has_contents(vm: &Vm, id: ObjId) -> bool {
     contents(vm, id).is_some_and(|l| !l.borrow().items.is_empty())
 }
 
-/// The browser serializes visual children into the parent's layer arrays.
-/// Rebuild just the two ordinary arrays when native membership supplies the
-/// visual children separately. Also recover ordinary layers beyond the
-/// browser's per-appearance display limit.
-pub(super) fn appearance(
-    vm: &mut Vm,
-    id: ObjId,
-    pass: &mut HashMap<ObjId, Option<Rc<str>>>,
-) -> Option<Rc<str>> {
-    let mut cache = std::mem::take(&mut vm.caches.native_appearances);
-    let known = cache.get(vm, id);
-    #[cfg(test)]
-    if let Some(known) = &known {
-        assert_eq!(known, &serialize(vm, id), "stale appearance of {id:?}");
-    }
-    // Looks that depend on the clock are only shared within a pass.
-    let json = known.or_else(|| pass.get(&id).cloned()).unwrap_or_else(|| {
-        let fresh = serialize(vm, id);
-        if !cache.store(vm, id, &fresh) { pass.insert(id, fresh.clone()); }
-        fresh
-    });
-    vm.caches.native_appearances = cache;
-    json
-}
-
-fn serialize(vm: &mut Vm, id: ObjId) -> Option<Rc<str>> {
-    let area = vm.obj(id).filter(|o| o.kind == Kind::Turf).and_then(|o| o.loc).filter(|&area| vm.area_has_visuals(area));
-    let raw = match area {
-        Some(area) => vm.turf_appearance_without_area(id, area),
-        None => vm.appearance_json_str(&Value::Ref(id), None, 0),
-    };
-    let has_visual = has_contents(vm, id);
+pub(super) fn serialize(vm: &mut Vm, id: ObjId) -> Option<Rc<str>> {
+    let raw = vm.own_appearance_json(id, None, 0);
     let obj = vm.obj(id)?;
-    let layers = [sym::OVERLAYS, sym::UNDERLAYS].map(|k| match obj.vars.get_sym(k) {
-        Some(Value::List(l)) => Some(l.clone()),
-        _ => None,
-    });
-    let rebuild_layers = has_visual
-        || layers
-            .iter()
-            .flatten()
-            .any(|list| list.borrow().items.len() > crate::appearance::MAX_LAYERS);
     // The shared JSON writer includes gradients with a color space. A plain
     // DM list also has a wire representation (RGB), with ordered color stops.
     let gradient = obj
@@ -83,22 +44,11 @@ fn serialize(vm: &mut Vm, id: ObjId) -> Option<Rc<str>> {
                 None
             }
         });
-    if !rebuild_layers && gradient.is_none() {
+    if gradient.is_none() {
         return raw;
     }
     let base = raw.unwrap_or_else(|| blank(vm, id));
     let mut app: serde_json::Value = serde_json::from_str(&base).ok()?;
-    if rebuild_layers {
-        let icon = app["i"].as_str().map(str::to_owned);
-        for (key, list) in ["o", "u"].into_iter().zip(layers) {
-            let items = list.map(|l| l.borrow().items.clone()).unwrap_or_default();
-            let own: Vec<_> = items
-                .iter()
-                .filter_map(|v| vm.appearance_json(v, icon.as_deref(), 1))
-                .collect();
-            app[key] = own.into();
-        }
-    }
     if let Some(list) = gradient {
         if app["particles"].is_object() && app["particles"]["gradient"].is_null() {
             app["particles"]["gradient"] = list
@@ -117,7 +67,7 @@ fn serialize(vm: &mut Vm, id: ObjId) -> Option<Rc<str>> {
     Some(Rc::from(app.to_string()))
 }
 
-fn children(vm: &Vm, id: ObjId) -> Vec<(ObjId, Member)> {
+pub(super) fn children(vm: &Vm, id: ObjId) -> Vec<(ObjId, Member)> {
     let Some(l) = contents(vm, id) else {
         return Vec::new();
     };
@@ -139,108 +89,57 @@ fn children(vm: &Vm, id: ObjId) -> Vec<(ObjId, Member)> {
         .collect()
 }
 
-#[derive(Default, Hash)]
+#[derive(Default)]
 pub(super) struct Scene {
     pub children: BTreeMap<ObjId, Vec<Member>>,
     pub truncated: bool,
     referenced_turfs: BTreeSet<ObjId>,
 }
 
+/// Follows vis_contents from everything shown and adds what stands nowhere in sight to `extras`.
 pub(super) fn collect(
     vm: &mut Vm,
     images: &[images::Image],
-    cache: &mut HashMap<ObjId, Option<Rc<str>>>,
-    rows: &mut Vec<DrawRow>,
+    mirror: &mut mirror::Mirror,
+    known: &known::Known,
+    extras: &mut HashMap<ObjId, known::Extra>,
 ) -> Scene {
     let mut scene = Scene::default();
-    // Owners pop from the end, so children reachable from the view are bound before ring-only ones.
-    let mut owners: Vec<_> = rows
-        .iter()
-        .filter(|r| r.ring)
-        .chain(rows.iter().filter(|r| !r.ring))
-        .map(|r| (r.id, r.ring))
-        .chain(images.iter().map(|i| (i.id, false)))
-        .filter(|&(id, _)| has_contents(vm, id))
+    let mut owners: Vec<_> = known.owners()
+        .chain(extras.keys().copied().filter(|&id| !known.on_map(id) && mirror.known(id).is_some_and(|r| r.has_visuals)))
+        .chain(images.iter().map(|image| image.id).filter(|&id| has_contents(vm, id)))
         .collect();
-    if owners.is_empty() { return scene; }
-    let mut indices: HashMap<_, _> = rows.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
-    while let Some((owner, ring)) = owners.pop() {
-        let ring = indices.get(&owner).map_or(ring, |&i| rows[i].ring);
+    while let Some(owner) = owners.pop() {
+        if scene.children.contains_key(&owner) { continue; }
         let mut children = children(vm, owner);
         if children.len() > usize::from(u16::MAX) {
             children.truncate(usize::from(u16::MAX));
             scene.truncated = true;
         }
-        if !children.is_empty() {
-            scene
-                .children
-                .insert(owner, children.iter().map(|&(_, m)| m).collect());
-        }
+        if children.is_empty() { continue; }
+        scene.children.insert(owner, children.iter().map(|&(_, m)| m).collect());
         let mut add = Vec::new();
         for (id, (kind, _)) in children {
             add.push((id, false));
-            if kind == 1 && scene.referenced_turfs.insert(id) {
-                add.extend(
-                    vm.obj(id)
-                        .unwrap()
-                        .contents
-                        .iter()
-                        .filter(|child| vm.obj(*child).is_some_and(|obj| obj.loc == Some(id)))
-                        .map(|child| (child, true)),
-                );
-            }
+            if kind == 1 && scene.referenced_turfs.insert(id) { add.extend(standing_on(vm, id).map(|child| (child, true))); }
         }
         for (id, on_turf) in add {
-            if let Some(&index) = indices.get(&id) {
-                if on_turf && rows[index].visual_only {
-                    let (x, y, z) = vm.atom_var_coords(id);
-                    (rows[index].x, rows[index].y, rows[index].z) = (x, y, z);
-                }
-                // Shown by something in view, so it stays as reachable as before the ring existed.
-                if !ring && rows[index].ring {
-                    rows[index].ring = false;
-                    owners.push((id, false));
-                }
-                continue;
-            }
-            let Some(obj) = vm.obj(id) else { continue };
-            let kind = obj.kind;
-            if kind != Kind::Turf && !kind.is_movable() {
-                continue;
-            }
-            let (x, y, z) = if kind == Kind::Turf || on_turf {
-                vm.atom_var_coords(id)
-            } else {
-                (0, 0, 0)
-            };
-            let flags = native_flags(vm, id);
-            let app_json = appearance(vm, id, cache).unwrap_or_else(|| blank(vm, id));
-            indices.insert(id, rows.len());
-            rows.push(DrawRow {
-                id,
-                kind,
-                x,
-                y,
-                z,
-                rank: 1,
-                flags,
-                visual_only: true,
-                ring,
-                invisibility: 0,
-                mouse_track: false,
-                mouse_flags: 0,
-                revision: 0,
-                dir: 2,
-                offset: [0; 4],
-                step: streams::DEFAULT_STEP,
-                appearance: 0,
-                app_json,
-                hud: None,
-            });
-            owners.push((id, ring));
+            if known.on_map(id) { continue; }
+            let known_extra = extras.get(&id).map(|extra| extra.screen_loc.is_some());
+            if known_extra == Some(true) || (known_extra.is_some() && !on_turf) { continue; }
+            let Some(record) = mirror.record(vm, id) else { continue };
+            if record.kind != Kind::Turf && !record.kind.is_movable() { continue; }
+            if known_extra.is_none() && record.has_visuals { owners.push(id); }
+            let at = if record.kind == Kind::Turf || on_turf { vm.atom_var_coords(id) } else { (0, 0, 0) };
+            extras.insert(id, known::Extra { screen_loc: None, at });
         }
     }
     scene
+}
+
+/// The atoms on a turf that move along with it when it is shown elsewhere.
+pub(super) fn standing_on(vm: &Vm, turf: ObjId) -> impl Iterator<Item = ObjId> + '_ {
+    vm.obj(turf).into_iter().flat_map(|tile| tile.contents.iter()).filter(move |&id| vm.obj(id).is_some_and(|o| o.loc == Some(turf)))
 }
 
 /// A native binding can have no drawable icon of its own (for example a
@@ -249,7 +148,7 @@ pub(super) fn blank(vm: &mut Vm, id: ObjId) -> Rc<str> {
     // A layer can inherit an empty icon. This keeps e.g. filters and
     // transforms even when the browser normally discards an iconless row.
     let mut app = vm
-        .serialize_appearance(&Value::Ref(id), Some(""), 1, false, 0.0)
+        .own_appearance_json(id, Some(""), 1)
         .and_then(|raw| {
             serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw).ok()
         })
@@ -281,27 +180,20 @@ pub(super) enum Owner {
 pub(super) type Membership = BTreeMap<Owner, (u32, Vec<Member>)>;
 
 impl Scene {
-    pub(super) fn membership(&self, rows: &[DrawRow], wire: &mut wire_ids::WireIds) -> Membership {
-        rows.iter()
-            .filter_map(|r| {
-                let members = self.children.get(&r.id);
-                if members.is_none() && !self.referenced_turfs.contains(&r.id) {
-                    return None;
-                }
-                let (owner, app) = match r.kind {
-                    Kind::Turf => (
-                        Owner::Turf([r.x, r.y, r.z].map(|n| word(n - 1))),
-                        r.appearance,
-                    ),
-                    k if k.is_movable() => {
-                        let id = wire.wire(r.id);
-                        (Owner::Entity(if k == Kind::Mob { 3 } else { 2 }, id, wire.serial(id)), 0)
-                    }
-                    _ => return None,
-                };
-                Some((owner, (app, members.map_or_else(Vec::new, |m| wire_members(m, wire)))))
-            })
-            .collect()
+    pub(super) fn membership(&self, vm: &Vm, known: &known::Known, wire: &mut wire_ids::WireIds) -> Membership {
+        let owners = self.children.keys().chain(self.referenced_turfs.iter().filter(|id| !self.children.contains_key(id)));
+        owners.filter_map(|&id| {
+            let look = known.get(id)?.look.as_ref()?;
+            let obj = vm.obj(id)?;
+            let (owner, app) = if obj.kind == Kind::Turf {
+                let (x, y, z) = obj.xyz;
+                (Owner::Turf([x, y, z].map(|n| word(n - 1))), look.appearance)
+            } else {
+                let entity = wire.wire(id);
+                (Owner::Entity(if obj.kind == Kind::Mob { 3 } else { 2 }, entity, wire.serial(entity)), 0)
+            };
+            Some((owner, (app, self.children.get(&id).map_or_else(Vec::new, |m| wire_members(m, wire)))))
+        }).collect()
     }
 }
 

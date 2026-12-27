@@ -142,12 +142,14 @@ const NATIVE_ITEM_BYTES: usize = 64;
 
 struct NativeSocketState {
     queued_bytes: AtomicUsize,
+    queued_views: AtomicUsize,
     closed: AtomicBool,
     max_bytes: usize,
 }
 
 pub(crate) struct QueuedBytesGuard {
     bytes: usize,
+    views: usize,
     state: Arc<NativeSocketState>,
 }
 
@@ -155,6 +157,7 @@ impl Drop for QueuedBytesGuard {
     fn drop(&mut self) {
         let prev = self.state.queued_bytes.fetch_sub(self.bytes, Ordering::AcqRel);
         debug_assert!(prev >= self.bytes, "native queued_bytes underflow");
+        self.state.queued_views.fetch_sub(self.views, Ordering::AcqRel);
     }
 }
 
@@ -203,14 +206,17 @@ impl NativeSocketSender {
             return Err(std::sync::mpsc::SendError(p));
         }
         let bytes = p.queued_bytes().saturating_add(NATIVE_ITEM_BYTES);
+        let views = usize::from(matches!(p, WsPayload::NativeBatch(_)));
         if !self.try_reserve(bytes) {
             self.close();
             return Err(std::sync::mpsc::SendError(p));
         }
+        self.state.queued_views.fetch_add(views, Ordering::AcqRel);
         let item = NativeQueueItem {
             payload: p,
             _guard: QueuedBytesGuard {
                 bytes,
+                views,
                 state: Arc::clone(&self.state),
             },
         };
@@ -271,6 +277,7 @@ impl NativeSender {
         let (tx, rx) = channel();
         let state = Arc::new(NativeSocketState {
             queued_bytes: AtomicUsize::new(0),
+            queued_views: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             max_bytes,
         });
@@ -289,6 +296,13 @@ impl NativeSender {
         match self {
             Self::Local(_) => 0,
             Self::Socket(inner) => inner.state.queued_bytes.load(Ordering::Acquire),
+        }
+    }
+
+    fn queued_views(&self) -> usize {
+        match self {
+            Self::Local(_) => 0,
+            Self::Socket(inner) => inner.state.queued_views.load(Ordering::Acquire),
         }
     }
 
@@ -332,6 +346,13 @@ impl WsOut {
     }
     pub(crate) fn ckey_owned_by_http_auth(&self) -> bool {
         matches!(&self.sink, OutSink::Browser(out) if out.ckey_owned_by_http_auth)
+    }
+    /// Native views the socket has not taken yet.
+    pub(crate) fn queued_native_views(&self) -> usize {
+        match &self.sink {
+            OutSink::Payload(tx) => tx.queued_views(),
+            _ => 0,
+        }
     }
     pub(crate) fn close_with_reason(&self, reason: &'static str) {
         match &self.sink {
@@ -2534,7 +2555,11 @@ mod native_queue_tests {
         let (tx, rx) = NativeSender::socket_channel(Arc::new(listener.accept().unwrap().0));
         let out = WsOut::with_native_catalog(tx, Default::default());
         for _ in 0..5000 { assert!(out.send_native(39, b"hello".to_vec())); }
-        for _ in 0..5000 { drop(rx.try_recv().unwrap()); }
+        assert_eq!(out.queued_native_views(), 0);
+        for _ in 0..3 { assert!(out.send_native_frames(vec![(38, vec![1])])); }
+        assert_eq!(out.queued_native_views(), 3);
+        for _ in 0..5001 { drop(rx.try_recv().unwrap()); }
+        assert_eq!(out.queued_native_views(), 2);
     }
 
     #[test]

@@ -1164,6 +1164,7 @@ impl Vm {
             }
         }
         self.objs.set(old.0 as usize, new_obj);
+        note_changed(old);
         self.mark_replay_dirty(old);
         for (_, value) in old_obj.vars.own {
             self.gc_release(&value);

@@ -15,7 +15,7 @@ mod proof;
 mod rows;
 mod tiles;
 
-pub(crate) use proof::AppearanceCache;
+pub(in crate::world) use proof::{Input, ObjTable, Watch};
 use rows::{Budget, Handle, Placement, Rows};
 
 const BLIND: i32 = 1;
@@ -37,6 +37,7 @@ fn eye_shift_limit(radius: i32) -> i32 {
 /// `LOS_CACHE`, churn outer-ring tiles, or clear `departing_ground`.
 const EYE_PIXEL_SHIFT_DEADZONE_FRAC: f32 = 0.25;
 const MAX_CLIENT_ANIM_BYTES: usize = 65_536;
+const MAX_UNSENT_VIEWS: usize = 4;
 
 fn byond_dir_to_deg(dir: i32) -> i16 {
     match dir {
@@ -614,9 +615,19 @@ fn with_eye_anim(mut packet: String, eye: Eye, time: Option<f32>, edge_guard: &c
     packet
 }
 
+impl Vm {
+    /// Whether the client may name `id`, going by what it was last shown.
+    pub(crate) fn view_contains(&self, client: ObjId, id: ObjId) -> bool {
+        let Some(c) = self.clients.get(&client) else { return false };
+        match &c.native {
+            Some(native) => native.shows(id) && self.native_view_ids(client).contains(&id),
+            None => c.snapshot_contains(id),
+        }
+    }
+}
+
 impl ClientConn {
-    pub(crate) fn view_contains(&self, id: ObjId) -> bool {
-        if self.native.is_some() { return self.view_ids.contains(&id); }
+    pub(crate) fn snapshot_contains(&self, id: ObjId) -> bool {
         self.last_snapshot.as_ref().or(self.spare_snapshot.as_ref()).is_some_and(|s| {
             (s.atoms.index.contains_key(&id) && !s.edge_guard.contains(&id)) || s.screen.index.contains_key(&id)
         })
@@ -624,9 +635,7 @@ impl ClientConn {
 }
 
 pub(super) struct ClientMap {
-    pub mob: ObjId,
     pub eye: ObjId,
-    pub center: (i32, i32, i32),
     pub extent: (i32, i32),
     pub atoms: Vec<ObjId>,
 }
@@ -1056,6 +1065,36 @@ fn changed_mask(a: &Option<Rc<[bool]>>, b: &Option<Rc<[bool]>>) -> bool {
         _ => a.is_some() != b.is_some(),
     }
 }
+/// Shares out the part of a tick native views may take once they do not all fit.
+#[derive(Default)]
+pub(crate) struct NativePace {
+    view_us: f32,
+}
+
+impl NativePace {
+    // The game's own work goes first, views take what it leaves within these shares of a tick.
+    const TICK_FILL: f32 = 0.85;
+    const LEAST: f32 = 0.3;
+    const MOST: f32 = 0.65;
+
+    #[cfg(test)]
+    pub(crate) fn with_cost(view_us: f32) -> Self {
+        Self { view_us }
+    }
+
+    fn capacity(&self, tick: Duration, spent: Duration) -> usize {
+        if self.view_us <= 0.0 { return usize::MAX; }
+        let share = (Self::TICK_FILL - spent.as_secs_f32() / tick.as_secs_f32()).clamp(Self::LEAST, Self::MOST);
+        ((tick.as_secs_f32() * 1e6 * share / self.view_us) as usize).max(1)
+    }
+
+    fn record(&mut self, views: usize, spent: Duration) {
+        if views == 0 { return; }
+        let each = spent.as_secs_f32() * 1e6 / views as f32;
+        self.view_us = if self.view_us == 0.0 { each } else { self.view_us * 0.95 + each * 0.05 };
+    }
+}
+
 fn paced(pending: usize, tick: u64) -> bool {
     match pending {
         0..=1 => true,
@@ -1720,8 +1759,8 @@ impl Vm {
         }
         let mut ws_msg: Option<String> = None;
         for (&client_id, conn) in &self.clients {
-            let in_view = conn.view_contains(spec.start_id)
-                || conn.view_contains(spec.end_id)
+            let in_view = self.view_contains(client_id, spec.start_id)
+                || self.view_contains(client_id, spec.end_id)
                 || self.view_window(client_id).is_some_and(|(_, _, (cx, cy, cz), (rx, ry))| {
                     cz == spec.start.2
                         && (((spec.start.0 - cx).abs() <= rx && (spec.start.1 - cy).abs() <= ry)
@@ -3096,71 +3135,31 @@ impl Vm {
         Some((mob, center, (rx, ry)))
     }
 
-    /// Turfs over the client's cached `buffer` and movables within `reach` that are not in `atoms` yet.
+    /// Which atoms around the eye go to a native client.
     ///
-    /// Always gates on `EyeSight::None` (pure `BLIND` or out-of-range/cross-Z `MOB_PERSPECTIVE` remote
-    /// eye) so blind clients never receive hidden map data. When `strict_los` is `false` (default,
-    /// matching stock DreamDaemon 516), sighted native clients receive outer turfs and occluded movables
-    /// within `reach` (DreamSeeker hides them visually while `view_ids` blocks input). When `strict_los`
-    /// is `true` (`DMRUN_NATIVE_STRICT_LOS=1`), outer-buffer turfs are still prefetched to avoid blank
-    /// tiles while scrolling, but wall-occluded movables are omitted so only server-side LOS-visible
-    /// movables (including `SEE_MOBS`/`SEE_OBJS`) are streamed.
-    pub(super) fn client_map_margin(
-        &self,
-        client: ObjId,
-        buffer: [(i32, i32); 2],
-        reach: (i32, i32),
-        strict_los: bool,
-        atoms: &mut Vec<ObjId>,
-    ) {
-        let Some((mob, eye, center @ (cx, cy, cz), (rx, ry))) = self.view_window(client) else { return };
+    /// A blind client (or a remote eye out of range) gets nothing. Otherwise outer turfs and occluded movables
+    /// go out as well, like with DreamDaemon: DreamSeeker hides them and `native_view_ids` blocks input to them.
+    /// With `strict_los` only movables the server itself sees are sent.
+    pub(super) fn native_scope(&self, client: ObjId, reach: (i32, i32), window: [(i32, i32); 2], strict_los: bool) -> NativeScope {
+        let nothing = NativeScope { center: (0, 0), reach, sight: ScopeSight::Blocked };
+        let Some((mob, eye, center @ (cx, cy, _), (rx, ry))) = self.view_window(client) else { return nothing };
         let view_now = self.caches.view_time.unwrap_or(self.time);
         let shift @ (min_dx, max_dx, min_dy, max_dy) = self.client_eye_tile_shift(client, self.world_icon_size(), view_now);
         let (los_rx, los_ry) = expanded_los_extent((rx, ry), shift);
-        if self.eye_sight_blocked(client, mob, eye, center, los_rx, los_ry) {
-            return;
-        }
-        let [(x0, x1), (y0, y1)] = buffer;
-        let wide_sight = strict_los.then(|| {
+        if self.eye_sight_blocked(client, mob, eye, center, los_rx, los_ry) { return nothing; }
+        let sight = if strict_los {
             let ray = crate::appearance::render_pipeline() && self.clients.get(&client).is_some_and(|c| c.out.sight_shade());
             let eye_step = self.eye_step(eye);
+            let [(x0, x1), (y0, y1)] = window;
             let wide_rx = (cx - x0).max(x1 - cx).max(reach.0).max(los_rx);
             let wide_ry = (cy - y0).max(y1 - cy).max(reach.1).max(los_ry);
-            self.eye_sight(client, mob, eye, center, wide_rx, wide_ry, ray, eye_step, [0, 0])
-        });
-        let in_view = |x: i32, y: i32| {
-            (cx - rx + min_dx..=cx + rx + max_dx).contains(&x)
-                && (cy - ry + min_dy..=cy + ry + max_dy).contains(&y)
-        };
-        let mut known: crate::fast::HashSet<ObjId> = atoms.iter().copied().collect();
-        let has_multi = !self.ext.bound_locs.is_empty();
-        for y in y0..=y1 {
-            let row = self.grid.row_slice(y, cz);
-            for x in x0..=x1 {
-                let Some(turf) = self.grid.get_in_row(row, x, y, cz) else { continue };
-                if known.insert(turf) { atoms.push(turf); }
-                if (x - cx).abs() > reach.0 || (y - cy).abs() > reach.1 { continue; }
-                let Some(tile) = self.obj(turf) else { continue };
-                for id in tile.contents.iter() {
-                    let (ax, ay) = if has_multi && self.ext.bound_locs.contains_key(&id) {
-                        self.coords(id).map_or((x, y), |(bx, by, _)| (bx, by))
-                    } else {
-                        (x, y)
-                    };
-                    if (ax - cx).abs() > reach.0 || (ay - cy).abs() > reach.1 {
-                        continue;
-                    }
-                    if let Some(sight) = &wide_sight {
-                        if in_view(ax, ay) || !sight.sees(self, id, ax, ay) {
-                            continue;
-                        }
-                    }
-                    if known.insert(id) {
-                        atoms.push(id);
-                    }
-                }
+            ScopeSight::Strict {
+                in_view: [(cx - rx + min_dx, cx + rx + max_dx), (cy - ry + min_dy, cy + ry + max_dy)],
+                near: self.eye_sight(client, mob, eye, center, los_rx, los_ry, ray, eye_step, [0, 0]),
+                wide: self.eye_sight(client, mob, eye, center, wide_rx, wide_ry, ray, eye_step, [0, 0]),
             }
-        }
+        } else { ScopeSight::Open };
+        NativeScope { center: (cx, cy), reach, sight }
     }
 
     /// Tiles the client's pixel offset uncovers to the left, bottom, right and top.
@@ -3174,10 +3173,10 @@ impl Vm {
 
     pub(super) fn client_map(&self, client: ObjId) -> Option<ClientMap> {
         let mut positioned = Vec::new();
-        let (mob, center, extent) = self.client_map_positioned(client, &mut positioned)?;
+        let (mob, _, extent) = self.client_map_positioned(client, &mut positioned)?;
         let eye = self.obj(client)?.vars.get_sym(sym::EYE).and_then(Value::as_ref).unwrap_or(mob);
         let atoms = positioned.into_iter().map(|(id, ..)| id).collect();
-        Some(ClientMap { mob, eye, center, extent, atoms })
+        Some(ClientMap { eye, extent, atoms })
     }
 
     pub(super) fn send_views(&mut self) {
@@ -4316,10 +4315,15 @@ impl Vm {
             }
             static INITIAL:std::sync::LazyLock<usize>=std::sync::LazyLock::new(||crate::settings::env_var("DMRUN_INITIAL_VIEW_BUDGET").ok().and_then(|s|s.parse().ok()).unwrap_or(24).max(1));
             let mut remaining=*INITIAL;
+            let due = if selected.is_some() { None } else { self.due_native_views() };
             pass.clients.retain(|id|{
                 let Some(c)=self.clients.get_mut(id) else{return false};
                 if c.deferring_first_view(self.time) { return false; }
-                if c.native.is_some(){return true}
+                if let Some(native) = &c.native {
+                    // A connection that lags behind is better served by one later view than by all of them.
+                    if native.has_view() && c.out.queued_native_views() >= MAX_UNSENT_VIEWS { return false; }
+                    return !native.has_view() || due.as_ref().is_none_or(|due| due.contains(id));
+                }
                 if c.out.waiting_for_full(){
                     c.force_full |= c.out.take_needs_full_resync();
                     return c.force_full;
@@ -4402,6 +4406,12 @@ impl Vm {
                 }
                 paced(pending,self.tick_count.wrapping_add(u64::from(id.0)))
             });
+            let (mut native_views, mut native_spent) = (0usize, Duration::ZERO);
+            if self.clients.values().any(|c| c.native.is_some()) {
+                let mut mirror = std::mem::take(&mut self.caches.native_mirror);
+                mirror.open(self);
+                self.caches.native_mirror = mirror;
+            }
             let mut browser_count = 0usize;
             let opacity_rev = self.opacity_rev;
             let view_now = self.caches.view_time.unwrap_or(self.time);
@@ -4509,7 +4519,10 @@ impl Vm {
                     let client = pass.clients[i];
                     let pre_images = pass.pre_filtered_images.get_mut(i).and_then(Option::take);
                     if self.clients[&client].native.is_some() {
-                        self.send_native_view(client, &mut pass.appearances);
+                        let start = Instant::now();
+                        self.send_native_view(client);
+                        native_spent += start.elapsed();
+                        native_views += 1;
                     } else if !is_subpass
                         && self.try_skip_early_flushed_client(
                             client,
@@ -4713,7 +4726,10 @@ impl Vm {
                 for i in 0..pass.clients.len() {
                     let client = pass.clients[i];
                     if self.clients[&client].native.is_some() {
-                        self.send_native_view(client, &mut pass.appearances);
+                        let start = Instant::now();
+                        self.send_native_view(client);
+                        native_spent += start.elapsed();
+                        native_views += 1;
                     } else if !is_subpass
                         && self.try_skip_early_flushed_client(
                             client,
@@ -4747,6 +4763,8 @@ impl Vm {
             if self.tick_count % 1200 == 1 && crate::settings::env_var_os("DMRUN_VIEW_CACHE_STATS").is_some() {
                 eprintln!("[view-cache] rows={} bytes={}", budget.rows.get(), budget.bytes.get());
             }
+            self.caches.native_mirror.close();
+            self.caches.native_pace.record(native_views, native_spent);
             pass.multi_turfs.clear();
             pass.multi_turf_chunks.clear();
             if selected.is_some() {
@@ -4795,6 +4813,30 @@ impl Vm {
             LOS_CACHE.with(|cell| cell.borrow_mut().opacity_pass = false);
         }
         any_sent
+    }
+
+    /// Whose turn it is, or None for everyone. Players who act or move go first and nobody waits past `MAX_WAIT` passes.
+    fn due_native_views(&mut self) -> Option<crate::fast::HashSet<ObjId>> {
+        const MAX_WAIT: u8 = 8;
+        let tick = Duration::from_secs_f32((self.tick_lag() * 0.1).max(0.001));
+        let capacity = self.caches.native_pace.capacity(tick, self.tick_start.elapsed());
+        let shown: Vec<ObjId> = self.clients.iter()
+            .filter(|(_, c)| c.native.as_ref().is_some_and(|n| n.has_view())).map(|(&id, _)| id).collect();
+        if shown.len() <= capacity { return None; }
+        let mut queue: Vec<_> = shown.into_iter().map(|id| {
+            let center = self.view_window(id).map(|(_, _, center, _)| center);
+            let native = self.clients.get_mut(&id).and_then(|c| c.native.as_mut()).unwrap();
+            let waited = native.wait_turn();
+            let weight = if native.acted() || native.left(center) { 3 } else if native.quiet() { 1 } else { 2 };
+            (std::cmp::Reverse(if waited >= MAX_WAIT { u8::MAX } else { waited * weight }), id)
+        }).collect();
+        queue.sort_unstable();
+        let overdue = queue.iter().take_while(|(rank, _)| rank.0 == u8::MAX).count();
+        queue.truncate(capacity.max(overdue));
+        Some(queue.into_iter().map(|(_, id)| {
+            self.clients.get_mut(&id).and_then(|c| c.native.as_mut()).unwrap().take_turn();
+            id
+        }).collect())
     }
 
     fn send_map_cursor(&mut self, client: ObjId, cursor_sym: Option<Sym>) {
@@ -4859,7 +4901,7 @@ impl Vm {
         })
     }
 
-    fn view_window(&self, client: ObjId) -> Option<(ObjId, ObjId, (i32, i32, i32), (i32, i32))> {
+    pub(super) fn view_window(&self, client: ObjId) -> Option<(ObjId, ObjId, (i32, i32, i32), (i32, i32))> {
         let mob = self.client_mob(client)?;
         let eye = self.obj(client)?.vars.get_sym(sym::EYE).and_then(Value::as_ref).unwrap_or(mob);
         Some((mob, eye, self.coords(eye)?, self.client_view_extent(client)))
@@ -7554,6 +7596,31 @@ impl Vm {
     }
 }
 
+pub(super) struct NativeScope {
+    center: (i32, i32),
+    reach: (i32, i32),
+    sight: ScopeSight,
+}
+
+enum ScopeSight {
+    Blocked,
+    Open,
+    Strict { in_view: [(i32, i32); 2], near: EyeSight, wide: EyeSight },
+}
+
+impl NativeScope {
+    /// The layers of a tile the client gets, see `mirror`.
+    #[inline]
+    pub(super) fn layers(&self, x: i32, y: i32) -> u8 {
+        use super::native_view::mirror::{ALL, TURF};
+        if matches!(self.sight, ScopeSight::Blocked) { return 0; }
+        if (x - self.center.0).abs() > self.reach.0 || (y - self.center.1).abs() > self.reach.1 { return TURF; }
+        let ScopeSight::Strict { in_view: [columns, rows], near, wide } = &self.sight else { return ALL };
+        let in_view = (columns.0..=columns.1).contains(&x) && (rows.0..=rows.1).contains(&y);
+        TURF | if in_view { near } else { wide }.layers(x, y)
+    }
+}
+
 enum EyeSight {
     None,
     All,
@@ -7647,6 +7714,14 @@ impl EyeSight {
                         })
             }
         }
+    }
+
+    fn layers(&self, x: i32, y: i32) -> u8 {
+        use super::native_view::mirror::{ALL, MOB, OBJ, SELF};
+        if self.tile_fully_visible(x, y) { return ALL; }
+        let Self::Remote { x: ex, y: ey, rx, ry, flags, .. } = self else { return 0 };
+        if (x - ex).abs() > *rx || (y - ey).abs() > *ry { return 0; }
+        [(SEE_OBJS, OBJ), (SEE_MOBS, MOB), (SEE_SELF, SELF)].iter().filter(|(sight, _)| flags & sight != 0).map(|(_, layer)| layer).sum()
     }
 
     fn sees(&self, vm: &Vm, id: ObjId, ax: i32, ay: i32) -> bool {

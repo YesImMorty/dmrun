@@ -930,7 +930,7 @@ fn handle_snapshot_restore(
             // Reset incremental view caches so the next `flush_views()` emits a
             // complete, consistent full view of the rewound world.
             conn.last_view.clear();
-            conn.view_ids.clear();
+            if let Some(native) = &mut conn.native { native.forget_reach(); }
             conn.last_snapshot = None;
             conn.spare_snapshot = None;
             conn.last_stat.clear();
@@ -2810,7 +2810,7 @@ fn clear_other_disconnected_keyed_mobs_for_control(vm: &mut Vm, keep: ObjId, wan
 fn reset_client_view_caches(vm: &mut Vm, client_id: ObjId) {
     if let Some(conn) = vm.clients.get_mut(&client_id) {
         conn.last_view.clear();
-        conn.view_ids.clear();
+        if let Some(native) = &mut conn.native { native.forget_reach(); }
         conn.last_snapshot = None;
         conn.spare_snapshot = None;
         conn.last_stat.clear();

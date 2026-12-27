@@ -104,12 +104,11 @@ impl<'a> Menu<'a> {
             Some(map) if map.eye == mob => {
                 let sight: HashSet<_> =
                     vm.atoms_in_view(mob, QueryBox::around(map.extent.0, map.extent.1), false, false, true).into_iter().collect();
-                let published = vm.clients.get(&client);
                 // DM view() includes the viewer's inventory; only map rows or
                 // an explicitly displayed HUD child can supply a mouse target.
                 map.atoms
                     .into_iter()
-                    .filter(|id| sight.contains(id) || published.is_some_and(|c| c.view_contains(*id)))
+                    .filter(|id| sight.contains(id) || vm.view_contains(client, *id))
                     .collect()
             }
             Some(map) => map.atoms.into_iter().collect(),
@@ -140,7 +139,7 @@ impl<'a> Menu<'a> {
                 return false;
             }
             on_screen(id)
-                || (self.world.contains(&id) && vm.clients.get(&self.client).is_some_and(|c| c.view_contains(id)))
+                || (self.world.contains(&id) && vm.view_contains(self.client, id))
                 || vm.published_image_anchor(self.client, id).is_some_and(|anchor| {
                     vm.visible_to(self.mob, anchor)
                         && (self.world.contains(&anchor)
@@ -1214,7 +1213,7 @@ mod tests {
             vm.obj(id).is_some_and(|o| o.kind == Kind::Obj)
         }).unwrap();
         let menu = Menu::new(&vm, client, mob);
-        assert!(vm.clients[&client].view_contains(target), "ray-visible target should be in published view");
+        assert!(vm.view_contains(client, target), "ray-visible target should be in published view");
         assert!(menu.visible(target), "ray-visible target in published view must appear in context menu");
     }
 

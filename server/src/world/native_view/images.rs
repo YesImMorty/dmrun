@@ -3,7 +3,6 @@
 use super::*;
 use crate::fast::HashSet;
 
-#[derive(Hash)]
 pub(super) struct Image {
     pub id: ObjId,
     pub host_kind: u8,
@@ -11,14 +10,9 @@ pub(super) struct Image {
     pub image_override: bool,
     pub invisibility: u8,
     pub explicit_dir: bool,
-    pub appearance: Rc<str>,
 }
 
-pub(super) fn collect(
-    vm: &mut Vm,
-    client: ObjId,
-    appearances: &mut HashMap<ObjId, Option<Rc<str>>>,
-) -> (Vec<Image>, u32) {
+pub(super) fn collect(vm: &mut Vm, client: ObjId, mirror: &mut mirror::Mirror) -> (Vec<Image>, u32) {
     let Some(Value::List(list)) = vm.obj(client).and_then(|o| o.vars.get_sym(sym::IMAGES)) else {
         return (Vec::new(), 0);
     };
@@ -58,16 +52,15 @@ pub(super) fn collect(
         }
         let image_override = image.vars.get_sym(sym::OVERRIDE).is_some_and(Value::truthy);
         let explicit_dir = vm.appearance_has_explicit_dir(id);
-        let appearance =
-            visual::appearance(vm, id, appearances).unwrap_or_else(|| visual::blank(vm, id));
+        let invisibility = native_visibility(vm, id, sym::INVISIBILITY);
+        if mirror.record(vm, id).is_none() { continue; }
         images.push(Image {
             id,
             host_kind,
             host: host_id,
-            invisibility: native_visibility(vm, id, sym::INVISIBILITY),
+            invisibility,
             image_override,
             explicit_dir,
-            appearance,
         });
     }
     (images, omitted)
@@ -100,6 +93,8 @@ pub(super) struct Membership {
 }
 
 impl Membership {
+    pub(super) fn ids(&self) -> impl Iterator<Item = ObjId> + '_ { self.bound.keys().copied() }
+
     pub(super) fn handle(&self, id: ObjId) -> Option<u32> { self.bound.get(&id).map(|v| v.0) }
 
     pub(super) fn update(&mut self, images: &[(ObjId, Binding)], frames: &mut Vec<(u16, Vec<u8>)>) {

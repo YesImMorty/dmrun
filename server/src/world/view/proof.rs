@@ -107,7 +107,9 @@ const PARTICLE_FIELDS: &[&str] = &[
 ];
 
 #[derive(Default)]
-pub(super) struct Dependencies {
+pub(in crate::world) struct Dependencies {
+    // The native look leaves out running animations, visual children and the area.
+    native: bool,
     children: Vec<(ObjId, Stamp)>,
     turf_children: Vec<TurfChildDep>,
     interned: Vec<(ObjId, Stamp)>,
@@ -297,7 +299,7 @@ impl Dependencies {
         if depth > 0 && o.kind == Kind::Turf && !allow_turf {
             return None;
         }
-        if vm.ext.animations.contains_key(&id) {
+        if !self.native && vm.ext.animations.contains_key(&id) {
             if depth == 0 {
                 let mut tracks = Vec::new();
                 animation(vm, &mut tracks, id)?;
@@ -338,7 +340,7 @@ impl Dependencies {
         if let Some(Value::List(l)) = o.vars.get_sym(sym::FILTERS) {
             self.list(l, lists)?;
             for fid in l.borrow().items.iter().filter_map(Value::as_ref) {
-                if vm.ext.animations.contains_key(&fid)
+                if !self.native && vm.ext.animations.contains_key(&fid)
                     && !self.child_animations.iter().any(|(cid, _)| *cid == fid)
                 {
                     if self.child_animations.len() >= 16 {
@@ -371,6 +373,10 @@ impl Dependencies {
                 }) else {
                     continue;
                 };
+                if self.native && depth == 0 && k == sym::VIS_CONTENTS {
+                    lists.push(l.clone());
+                    continue;
+                }
                 self.list(l, lists)?;
                 for child in l.borrow().items.iter().filter_map(Value::as_ref) {
                     if k == sym::VIS_CONTENTS {
@@ -398,7 +404,7 @@ impl Dependencies {
                     }
                 }
             }
-            if depth == 0 && o.kind == Kind::Turf {
+            if depth == 0 && o.kind == Kind::Turf && !self.native {
                 if let Some(aid) = o.loc.filter(|&aid| vm.obj(aid).is_some_and(|a| a.kind == Kind::Area)) {
                     if vm.area_has_visuals(aid) {
                         self.child(vm, aid)?;
@@ -484,100 +490,120 @@ impl Dependencies {
     }
 }
 
-/// Serialized appearances native views reuse between passes while their inputs stand.
-#[derive(Default)]
-pub(crate) struct AppearanceCache {
-    entries: crate::fast::HashMap<ObjId, CachedAppearance>,
-    scratch: Vec<Input>,
-    settled: usize,
+/// A map from atoms to entries that answers without hashing. Slot zero means none.
+pub(in crate::world) struct ObjTable<T> {
+    slots: Vec<u32>,
+    entries: Vec<Option<(ObjId, T)>>,
+    free: Vec<u32>,
 }
 
-struct CachedAppearance {
-    proof: Proof,
-    json: Option<Rc<str>>,
-    used: u64,
+impl<T> Default for ObjTable<T> {
+    fn default() -> Self {
+        Self { slots: Vec::new(), entries: Vec::new(), free: Vec::new() }
+    }
 }
 
-impl AppearanceCache {
-    const SLACK: usize = 8192;
-    const IDLE_TICKS: u64 = 200;
-    const MAX_ENTRIES: usize = 65_536;
-
-    pub(crate) fn clear(&mut self) {
-        self.entries.clear();
-        self.entries.shrink_to_fit();
-        self.scratch.clear();
-        self.scratch.shrink_to_fit();
-        self.settled = 0;
+impl<T> ObjTable<T> {
+    fn slot(&self, id: ObjId) -> usize {
+        self.slots.get(id.0 as usize).map_or(0, |&slot| slot as usize)
     }
 
-    pub(in crate::world) fn get(&mut self, vm: &Vm, id: ObjId) -> Option<Option<Rc<str>>> {
-        if !vm.ext.animations.is_empty() && vm.ext.animations.contains_key(&id) {
-            return None;
-        }
-        let hit = self.entries.get_mut(&id)?;
-        let stamp = Stamp::of(vm, vm.obj(id)?);
-        if hit.proof.matches_revision_with_stamp(vm, id, stamp, &mut self.scratch) != Some(true) {
-            return None;
-        }
-        hit.used = vm.tick_count;
-        Some(hit.json.clone())
+    pub(in crate::world) fn get(&self, id: ObjId) -> Option<&T> {
+        self.entries.get(self.slot(id))?.as_ref().map(|(_, entry)| entry)
     }
 
-    /// False when the look cannot outlive this pass.
-    pub(in crate::world) fn store(&mut self, vm: &mut Vm, id: ObjId, json: &Option<Rc<str>>) -> bool {
-        self.sweep_with_cap(vm, Self::MAX_ENTRIES, Self::SLACK);
-        let Some(proof) = Proof::capture(vm, id, &mut self.scratch).filter(Proof::is_timeless) else {
-            self.entries.remove(&id);
-            return false;
-        };
-        self.entries.insert(id, CachedAppearance { proof, json: json.clone(), used: vm.tick_count });
-        true
+    pub(in crate::world) fn get_mut(&mut self, id: ObjId) -> Option<&mut T> {
+        let slot = self.slot(id);
+        self.entries.get_mut(slot)?.as_mut().map(|(_, entry)| entry)
     }
 
-    fn sweep_with_cap(&mut self, vm: &Vm, max_entries: usize, slack: usize) {
-        let over_cap = self.entries.len() >= max_entries;
-        if !over_cap && self.entries.len() <= self.settled.saturating_mul(2).saturating_add(slack) {
-            return;
+    pub(in crate::world) fn insert(&mut self, id: ObjId, entry: T) {
+        let mut slot = self.slot(id);
+        if self.entries.is_empty() { self.entries.push(None); }
+        if slot == 0 {
+            slot = self.free.pop().map_or_else(|| { self.entries.push(None); self.entries.len() - 1 }, |slot| slot as usize);
+            let at = id.0 as usize;
+            if at >= self.slots.len() { self.slots.resize(at + 1, 0); }
+            self.slots[at] = slot as u32;
         }
-        if max_entries == 0 {
-            self.clear();
-            return;
-        }
-        let now = vm.tick_count;
-        self.entries.retain(|id, entry| {
-            vm.obj(*id).is_some() && now.saturating_sub(entry.used) < Self::IDLE_TICKS
-        });
-        if self.entries.len() >= max_entries {
-            let target = max_entries / 2;
-            let drop_count = self.entries.len().saturating_sub(target);
-            if drop_count > 0 {
-                let mut by_age: Vec<(u64, ObjId)> = self.entries.iter().map(|(&id, e)| (e.used, id)).collect();
-                by_age.select_nth_unstable(drop_count - 1);
-                for &(_, id) in &by_age[..drop_count] {
-                    self.entries.remove(&id);
-                }
-            }
-        }
-        if self.entries.capacity() > self.entries.len().saturating_mul(4).max(slack) {
-            self.entries.shrink_to_fit();
-        }
-        self.settled = self.entries.len();
+        self.entries[slot] = Some((id, entry));
+    }
+
+    pub(in crate::world) fn remove(&mut self, id: ObjId) {
+        let slot = self.slot(id);
+        if slot != 0 { self.clear(slot); }
+    }
+
+    fn clear(&mut self, slot: usize) {
+        let Some((id, _)) = self.entries[slot].take() else { return };
+        self.slots[id.0 as usize] = 0;
+        self.free.push(slot as u32);
     }
 
     #[cfg(test)]
     pub(in crate::world) fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.len().saturating_sub(1) - self.free.len()
     }
 
     #[cfg(test)]
-    pub(in crate::world) fn contains(&self, id: ObjId) -> bool {
-        self.entries.contains_key(&id)
+    pub(in crate::world) fn iter(&self) -> impl Iterator<Item = (ObjId, &T)> {
+        self.entries.iter().flatten().map(|(id, entry)| (*id, entry))
     }
 
-    #[cfg(test)]
-    pub(in crate::world) fn sweep_for_test(&mut self, vm: &Vm, max_entries: usize, slack: usize) {
-        self.sweep_with_cap(vm, max_entries, slack);
+    pub(in crate::world) fn for_each_mut(&mut self, change: impl Fn(&mut T)) {
+        self.entries.iter_mut().flatten().for_each(|(_, entry)| change(entry));
+    }
+
+    pub(in crate::world) fn retain(&mut self, keep: impl Fn(ObjId, &T) -> bool) {
+        for slot in 1..self.entries.len() {
+            if self.entries[slot].as_ref().is_some_and(|(id, entry)| !keep(*id, entry)) { self.clear(slot); }
+        }
+    }
+}
+
+/// How the native look of an atom gets noticed when it changes.
+pub(in crate::world) enum Watch {
+    /// The atom turns up in `Changed`.
+    Told,
+    /// As above, but these inputs have to be compared.
+    Polled(Box<Dependencies>),
+    /// Nothing is known, so it has to be worked out again.
+    Unknown,
+}
+
+impl Watch {
+    pub(in crate::world) fn start(vm: &mut Vm, id: ObjId) -> Self {
+        let mut deps = Dependencies { native: true, ..Default::default() };
+        let mut lists = Vec::new();
+        if deps.atom(vm, id, 0, &mut lists).is_none() { return Self::Unknown; }
+        if let Some(Value::List(verbs)) = vm.obj(id).and_then(|o| o.vars.get_sym(sym::VERBS)) { lists.push(verbs.clone()); }
+        lists.sort_unstable_by_key(Rc::as_ptr);
+        lists.dedup_by(|a, b| Rc::ptr_eq(a, b));
+        let valid = Rc::new(std::cell::Cell::new(true));
+        for list in lists {
+            let Ok(mut list) = list.try_borrow_mut() else { return Self::Unknown };
+            if !list.watch_owner(id) {
+                list.watch_items(&valid);
+                deps.lists_valid = Some(valid.clone());
+            }
+        }
+        for (interned, _) in std::mem::take(&mut deps.interned) {
+            if !vm.watched_vars(interned).is_some_and(VarStore::watch_shared) { return Self::Unknown; }
+        }
+        if !vm.watched_vars(id).is_some_and(|vars| vars.rev() != VarStore::LAST_REV && vars.watch_owner(id)) { return Self::Unknown; }
+        if deps.children.is_empty() && deps.icon_resources.is_empty() && deps.lists_valid.is_none() {
+            Self::Told
+        } else {
+            Self::Polled(Box::new(deps))
+        }
+    }
+
+    pub(in crate::world) fn holds(&self, vm: &Vm, id: ObjId, scratch: &mut Vec<Input>) -> bool {
+        match self {
+            Self::Told => true,
+            Self::Polled(deps) => deps.matches(vm, id, scratch),
+            Self::Unknown => false,
+        }
     }
 }
 
@@ -757,12 +783,6 @@ impl Proof {
         }
     }
 
-    /// Running animations also depend on the clock, and a graph has to be walked in full.
-    fn is_timeless(&self) -> bool {
-        matches!(self, Self::Revision(_, deps) if deps.as_ref()
-            .is_none_or(|d| d.animation.is_none() && d.child_animations.is_empty()))
-    }
-
     /// Return the root `Stamp` if this proof is a simple dependency-free
     /// `Proof::Revision(stamp, None)`.
     #[inline]
@@ -791,7 +811,7 @@ impl Proof {
 }
 
 #[derive(Clone)]
-pub(super) struct JsonInput(serde_json::Value);
+pub(in crate::world) struct JsonInput(serde_json::Value);
 
 impl PartialEq for JsonInput {
     fn eq(&self, other: &Self) -> bool {
@@ -816,7 +836,7 @@ impl PartialEq for JsonInput {
 // Structure and order are part of the witness. Numeric keys retain all f32
 // bits. Lists are sampled by value, never by their Rc or their length alone.
 #[derive(Clone, PartialEq)]
-pub(super) enum Input {
+pub(in crate::world) enum Input {
     Atom(usize, Kind, AppearanceDir),
     Missing,
     Scalar(Key),
