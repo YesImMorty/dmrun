@@ -2107,6 +2107,41 @@ fn hidden_tiles_reach_the_client_and_can_be_clicked_there() {
     assert!(vm.clients[&client].native.as_ref().unwrap().known.atoms().all(|(_, atom)| atom.placed.is_none()));
 }
 
+// DreamDaemon 516.1689 names the next object on the tile, and names it anew for the neighbours of what came or went.
+#[test]
+fn objects_on_one_tile_are_chained_in_the_order_they_came() {
+    let (_root, mut vm) = open_room("");
+    let turf = |vm: &Vm, x| *vm.grid.get(&(x, 20, 1)).unwrap();
+    let pile: Vec<ObjId> = (0..3).map(|_| {
+        let token = create(&mut vm, "/obj/token");
+        let at = turf(&vm, 22);
+        vm.relocate(token, Some(at));
+        token
+    }).collect();
+    let (client, rx) = connect(&mut vm, "pile");
+    let mut told = HashMap::default();
+    let mut chain = |vm: &mut Vm| {
+        let frames = view(vm, client, &rx);
+        let links = section(&frames, T_OBJ_POSITION, 2);
+        for (id, _, next) in &links { told.insert(*id, u32::from_le_bytes(next[..].try_into().unwrap())); }
+        let next = pile.iter().map(|&id| {
+            let next = told[&on_wire(vm, client, id)];
+            pile.iter().position(|&other| on_wire(vm, client, other) == next)
+        }).collect::<Vec<_>>();
+        (links.len(), next)
+    };
+    assert_eq!(chain(&mut vm).1, [Some(1), Some(2), None]);
+
+    let away = turf(&vm, 18);
+    vm.relocate(pile[1], Some(away));
+    assert_eq!(chain(&mut vm), (2, vec![Some(2), None, None]));
+
+    let back = turf(&vm, 22);
+    vm.relocate(pile[1], Some(back));
+    assert_eq!(chain(&mut vm), (2, vec![Some(2), None, Some(1)]));
+    assert_eq!(chain(&mut vm).0, 0);
+}
+
 #[test]
 fn an_invisible_door_still_blocks_the_view() {
     let (_root, mut vm) = open_room("");

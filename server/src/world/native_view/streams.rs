@@ -6,12 +6,13 @@ const SECTIONS: usize = 10;
 /// DreamDaemon starts another message after this many records.
 const MAX_RECORDS: u8 = 250;
 const MAX_BYTES: usize = 32 * 1024;
+const NOTHING: u32 = 0xffff;
 
 #[derive(Clone, Copy)]
 enum Section {
     Removed = 0,
     Position = 1,
-    Location = 2,
+    Next = 2,
     Dir = 3,
     Appearance = 4,
     PixelOffset = 5,
@@ -43,6 +44,7 @@ pub(super) struct Stream {
     default_step_size: u32,
     counts: [u8; SECTIONS],
     bodies: [Vec<u8>; SECTIONS],
+    links: std::collections::BTreeMap<u32, (u16, u32)>,
     done: Vec<Vec<u8>>,
 }
 
@@ -54,6 +56,7 @@ impl Stream {
             default_step_size: DEFAULT_STEP.1,
             counts: [0; SECTIONS],
             bodies: Default::default(),
+            links: Default::default(),
             done: Vec::new(),
         }
     }
@@ -61,6 +64,11 @@ impl Stream {
     pub(super) fn with_default_step_size(mut self, step_size: u32) -> Self {
         self.default_step_size = step_size;
         self
+    }
+
+    /// What lies above `id` on its tile. Comes before the `place` of the same movable.
+    pub(super) fn link(&mut self, id: u32, serial: u16, next: Option<u32>) {
+        self.links.insert(id, (serial, next.unwrap_or(NOTHING)));
     }
 
     pub(super) fn remove(&mut self, id: u32, serial: u16) {
@@ -80,7 +88,8 @@ impl Stream {
                 }
             }
             self.record(Section::Position, id, serial, &cell);
-            self.record(Section::Location, id, serial, &0xffff_u32.to_le_bytes());
+            let next = self.links.remove(&id).map_or(NOTHING, |(_, next)| next);
+            self.record(Section::Next, id, serial, &next.to_le_bytes());
         }
         if old.is_none_or(|o| o.dir != new.dir) {
             self.record(Section::Dir, id, serial, &[new.dir]);
@@ -119,6 +128,10 @@ impl Stream {
     }
 
     pub(super) fn finish(mut self, always: bool, frames: &mut Vec<(u16, Vec<u8>)>) {
+        for (id, (serial, next)) in std::mem::take(&mut self.links) {
+            self.reserve(0);
+            self.record(Section::Next, id, serial, &next.to_le_bytes());
+        }
         if always || self.header.is_some() || self.counts.iter().any(|&n| n != 0) { self.flush(false); }
         frames.extend(self.done.into_iter().map(|body| (self.kind, body)));
     }

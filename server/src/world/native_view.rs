@@ -1928,7 +1928,7 @@ impl Vm {
             let kind = if kind == 3 { T_MOB_POSITION } else { T_OBJ_POSITION };
             (seat, streams::Placed { kind, on_map: true, position: center, dir: 2, offset: [0; 4], step: default_step, appearance: 0 })
         });
-        let mut moves: Vec<(ObjId, Option<streams::Placed>, Option<streams::Placed>)> = Vec::with_capacity(changed.len());
+        let mut moves: Vec<known::Move> = Vec::with_capacity(changed.len());
         let mut attachments = None;
         for &id in &changed {
             let known = &mut view.known;
@@ -2104,6 +2104,12 @@ impl Vm {
             let wire = view.wire.wire(*id);
             let stream = if old.kind == T_MOB_POSITION { &mut mobs } else { &mut objects };
             stream.remove(wire, view.wire.serial(wire));
+        }
+        for (id, next) in view.known.relink(&moves, mob) {
+            let Some(placed) = view.known.get(id).and_then(|atom| atom.placed) else { continue };
+            let (wire, next) = (view.wire.wire(id), next.map(|next| view.wire.wire(next)));
+            let stream = if placed.kind == T_MOB_POSITION { &mut mobs } else { &mut objects };
+            stream.link(wire, view.wire.serial(wire), next);
         }
         for (id, old, new) in &moves {
             let Some(new) = new else { continue };

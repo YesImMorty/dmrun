@@ -31,7 +31,12 @@ pub(super) struct Atom {
     pub on_map: bool,
     pub look: Option<Rc<Look>>,
     pub placed: Option<streams::Placed>,
+    /// What the client was told lies above it on the tile.
+    next: Option<ObjId>,
 }
+
+/// What a client was told about a movable and what it is told now.
+pub(super) type Move = (ObjId, Option<streams::Placed>, Option<streams::Placed>);
 
 #[derive(Default, Clone)]
 struct Cell {
@@ -76,6 +81,8 @@ pub(super) struct Known {
     /// Icons the client could not get yet.
     pub unsettled: HashSet<ObjId>,
     changed: Vec<ObjId>,
+    /// Cells whose contents may have a new order.
+    piles: Vec<u32>,
 }
 
 impl Known {
@@ -137,6 +144,7 @@ impl Known {
     pub(super) fn begin(&mut self) {
         self.view = self.view.wrapping_add(1).max(1);
         self.changed.clear();
+        self.piles.clear();
         for id in self.unsettled.drain().collect::<Vec<_>>() { self.note(id); }
     }
 
@@ -169,7 +177,7 @@ impl Known {
         if atom.tiles == 0 {
             self.atoms.remove(&id);
         } else {
-            (atom.look, atom.placed) = (None, None);
+            (atom.look, atom.placed, atom.next) = (None, None, None);
         }
     }
 
@@ -196,6 +204,7 @@ impl Known {
             if !new.shown(mob).any(|row| row.layer == TURF) { new.turf = 0; }
             let old = std::mem::replace(&mut self.cells[index], new.clone());
             self.replace(&old, &new, mob);
+            self.piles.push(index as u32);
         }
     }
 
@@ -233,6 +242,39 @@ impl Known {
             self.note(row.id);
             self.atoms.get_mut(&row.id).unwrap().tiles += 1;
         }
+    }
+
+    /// DreamSeeker draws a pile in the order of these links, without them upside down.
+    pub(super) fn relink(&mut self, moves: &[Move], mob: ObjId) -> Vec<(ObjId, Option<ObjId>)> {
+        let mut piles = std::mem::take(&mut self.piles);
+        let Some(window) = &self.window else { return Vec::new() };
+        let spot = |placed: &streams::Placed| (placed.kind, placed.position);
+        let mut links: HashMap<ObjId, Option<ObjId>> = HashMap::default();
+        for (id, old, new) in moves {
+            let (old, new) = (old.as_ref().filter(|p| p.on_map), new.as_ref().filter(|p| p.on_map));
+            if old.map(spot) == new.map(spot) { continue; }
+            piles.extend([old, new].into_iter().flatten().filter_map(|p| window.index(p.position[0].into(), p.position[1].into())));
+            if new.is_some() { links.insert(*id, None); } else if let Some(atom) = self.atoms.get_mut(id) { atom.next = None; }
+        }
+        piles.sort_unstable();
+        piles.dedup();
+        for at in piles {
+            let (x, y) = window.world_index(at as usize);
+            let here = [x as u16, y as u16, window.origin[2] + 1];
+            for kind in [T_OBJ_POSITION, T_MOB_POSITION] {
+                let pile: smallvec::SmallVec<[ObjId; 16]> = self.cells[at as usize].shown(mob).map(|row| row.id).filter(|id| {
+                    self.atoms.get(id).and_then(|atom| atom.placed).is_some_and(|p| p.on_map && spot(&p) == (kind, here))
+                }).collect();
+                for (n, id) in pile.iter().enumerate() {
+                    let next = pile.get(n + 1).copied();
+                    if links.contains_key(id) || self.atoms[id].next != next { links.insert(*id, next); }
+                }
+            }
+        }
+        for (id, next) in &links {
+            if let Some(atom) = self.atoms.get_mut(id) { atom.next = *next; }
+        }
+        links.into_iter().collect()
     }
 
     /// Decides what of the noted atoms is drawn where it stands.
