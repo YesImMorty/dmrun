@@ -43,8 +43,14 @@ export class TabList {
       }
       list.active = active ?? list.tabs[0];
     } catch {
-      return new TabList();
+      return TabList.firstVisit();
     }
+    return list;
+  }
+
+  private static firstVisit(): TabList {
+    const list = new TabList();
+    list.tabs.unshift(list.active = { kind: "overview" });
     return list;
   }
 

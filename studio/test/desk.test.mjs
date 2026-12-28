@@ -58,7 +58,7 @@ test("docks shrink in a small window and keep their saved size", () => {
 });
 
 test("the map tab stays, other tabs open once per file and are remembered", () => {
-  const list = TabList.parse(null);
+  const list = new TabList();
   list.show("dmi", "icons/obj/chairs.dmi");
   list.show("operator");
   list.show("dmi", "icons/obj/tables.dmi");
@@ -80,8 +80,19 @@ test("the map tab stays, other tabs open once per file and are remembered", () =
   }
 });
 
-test("every open map has a tab that comes and goes with it", () => {
+test("the first visit starts on the overview, later ones on the last tab", () => {
+  for (const raw of [null, "", "{broken"]) {
+    const list = TabList.parse(raw);
+    assert.deepEqual(list.tabs, [{ kind: "overview" }, { kind: "map", map: "" }]);
+    assert.equal(list.active, list.tabs[0]);
+  }
   const list = TabList.parse(null);
+  list.show("map");
+  assert.equal(TabList.parse(String(list)).active.kind, "map");
+});
+
+test("every open map has a tab that comes and goes with it", () => {
+  const list = new TabList();
   list.show("dmi", "a.dmi");
   list.show("map");
   list.sync(["", "m2"], "m2");

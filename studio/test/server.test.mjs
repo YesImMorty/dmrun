@@ -67,7 +67,7 @@ test("the lamp and the lock tell the state", () => {
 });
 
 test("a server tab is kept, takes the empty tab and goes with its server", () => {
-  const list = TabList.parse(null);
+  const list = new TabList();
   list.showServer();
   assert.equal(list.showServer("a").server, "a");
   list.showServer("b");
