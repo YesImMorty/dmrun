@@ -258,6 +258,7 @@ impl Vm {
             o.vars.insert_sym(sym::BYOND_VERSION, Value::Num(version.major as f32));
             o.vars.insert_sym(sym::BYOND_BUILD, Value::Num(f32::from(version.build)));
             o.vars.insert_sym(sym::GENDER, Value::str("neuter"));
+            o.vars.insert_sym(sym::INACTIVITY, Value::Num(0.0));
         }
         let declared = [sym::FPS, sym::TICK_LAG].map(|s| (s, self.obj(client).and_then(|o| o.vars.get_sym(s)).cloned().unwrap_or(Value::Null)));
         let (name, value) = declared.iter().find(|(_, v)| v.as_num().is_some_and(|n| n > 0.0)).unwrap_or(&declared[0]);
@@ -291,7 +292,7 @@ impl Vm {
                 self.native_compiled_resource_package(),
             )
         });
-        self.clients.insert(client, ClientConn { extent_cache:Default::default(),last_input_seq:None,force_full:false, cache_scope, out, locale: locale.to_string(), last_view: String::new(), last_map_format, last_stat: String::new(), sent_verbs: Default::default(), stat_ids: Default::default(), stat_tabs: Vec::new(), delta_enabled: login.view_delta, binary_seq: 0, last_snapshot: None, spare_snapshot: None, early_observer_view_tick: None, early_observer_sent_tick: None, early_observer_view_order: None, input_observer_view_cost: None, move_trace_seq: 0, move_trace: None, client_new_pending: true, client_new_deadline: self.time + CLIENT_NEW_FIRST_VIEW_DEFER_DS, native: initial_native });
+        self.clients.insert(client, ClientConn { extent_cache:Default::default(),last_input_seq:None,last_action:self.time,force_full:false, cache_scope, out, locale: locale.to_string(), last_view: String::new(), last_map_format, last_stat: String::new(), sent_verbs: Default::default(), stat_ids: Default::default(), stat_tabs: Vec::new(), delta_enabled: login.view_delta, binary_seq: 0, last_snapshot: None, spare_snapshot: None, early_observer_view_tick: None, early_observer_sent_tick: None, early_observer_view_order: None, input_observer_view_cost: None, move_trace_seq: 0, move_trace: None, client_new_pending: true, client_new_deadline: self.time + CLIENT_NEW_FIRST_VIEW_DEFER_DS, native: initial_native });
         // New sees the returning mob as usr before its parent attaches client.mob.
         self.top_level(move |vm| {
             let usr = vm.returning_mob(client).map(Value::Ref).unwrap_or(Value::Null);

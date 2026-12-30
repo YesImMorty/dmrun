@@ -2052,6 +2052,8 @@ pub(crate) fn bump_light_rev() {
 pub struct ClientConn {
     pub(crate) extent_cache:std::cell::RefCell<Option<(String,(i32,i32))>>,
     pub(crate) last_input_seq:Option<u32>,
+    /// `world.time` of the last action `client.inactivity` counts from.
+    pub(crate) last_action: f32,
     pub(crate) force_full:bool,
     pub cache_scope: String,
     pub out: crate::net::WsOut,
