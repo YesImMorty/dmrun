@@ -33,10 +33,6 @@ pub(super) fn start(
         .unwrap_or_else(|| serde_json::json!({ "windows": {}, "fonts": skin_fonts }).to_string());
     let next_conn = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
     if let Some(port) = byond_native_port {
-        let world_name = vm.server_status()["name"]
-            .as_str()
-            .unwrap_or("")
-            .to_string();
         let args: Vec<_> = std::env::args_os().collect();
         let archive = args
             .iter()
@@ -69,7 +65,6 @@ pub(super) fn start(
             (bind_ip, port).into(),
             tx.clone(),
             next_conn.clone(),
-            world_name,
             crate::standby::native_view(view),
             resources,
             skin_source,

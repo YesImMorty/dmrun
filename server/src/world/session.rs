@@ -330,6 +330,9 @@ impl Vm {
             Ok(Value::Text(t)) => t.flat().to_string(),
             _ => String::new(),
         };
+        if !self.standby_mode {
+            crate::byond_native::set_world_name(&crate::text::strip_markers(&name));
+        }
         // native_resources is installed after the native listener is configured.
         // The regular network status tick also catches changes made by sleeping DM procs.
         if !self.standby_mode && self.ext.native_resources.is_some() {

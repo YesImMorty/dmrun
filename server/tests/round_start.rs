@@ -556,3 +556,83 @@ fn malformed_or_unknown_ready_signal_stops_before_world_new() {
         assert!(!dir.path().join("ran.txt").exists());
     }
 }
+
+#[test]
+fn native_window_title_follows_a_name_set_during_startup() {
+    use dmrun_protocol::byond::{runsub_decrypt, runsub_encrypt};
+    use std::io::{Read, Write};
+    fn read(peer: &mut TcpStream) -> (u16, Vec<u8>) {
+        let mut head = [0; 4];
+        peer.read_exact(&mut head).unwrap();
+        let mut kind = u16::from_be_bytes([head[0], head[1]]);
+        let mut size = u32::from(u16::from_be_bytes([head[2], head[3]]));
+        if kind == 160 && size == 6 {
+            let mut long = [0; 6];
+            peer.read_exact(&mut long).unwrap();
+            kind = u16::from_be_bytes([long[0], long[1]]);
+            size = u32::from_be_bytes(long[2..].try_into().unwrap());
+        }
+        let mut body = vec![0; size as usize];
+        peer.read_exact(&mut body).unwrap();
+        (kind, body)
+    }
+    fn send(peer: &mut TcpStream, sequence: Option<u16>, kind: u16, body: &[u8]) {
+        let mut out = Vec::new();
+        out.extend(sequence.into_iter().flat_map(u16::to_be_bytes));
+        out.extend(kind.to_be_bytes());
+        out.extend((body.len() as u16).to_be_bytes());
+        out.extend(body);
+        peer.write_all(&out).unwrap();
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("world.dme"),
+        r#"
+/world
+    name = "CompiledName"
+    maxx = 3
+    maxy = 3
+    maxz = 1
+/world/New()
+    ..()
+    spawn(1)
+        world.name = "StartupName"
+"#,
+    )
+    .unwrap();
+    let bind = || TcpListener::bind("127.0.0.1:0").unwrap();
+    let listeners = [bind(), bind(), bind()];
+    let [http, legacy, native] = listeners.each_ref().map(|l| l.local_addr().unwrap().port());
+    let mut cmd = fixture(dir.path());
+    cmd.args(["--http", &http.to_string(), "--ws", &legacy.to_string(), "--byond-native", &native.to_string()]);
+    drop(listeners);
+    let mut server = Server(cmd.spawn().unwrap());
+    until_probe(&mut server, http, "status", |_, v| v["name"] == "StartupName");
+
+    let mut peer = TcpStream::connect(("127.0.0.1", native)).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let (seed, sequence) = (0x1234_5678u32, 1u16);
+    let mut hello = Vec::new();
+    for value in [516u32, 490, seed] {
+        hello.extend(value.to_le_bytes());
+    }
+    hello.extend(sequence.to_le_bytes());
+    hello.extend(1688u16.to_le_bytes());
+    send(&mut peer, None, 1, &hello);
+    let base = seed.wrapping_add(490 << 16).wrapping_add(516);
+    let reply = runsub_decrypt(&read(&mut peer).1, base).unwrap();
+    let key = base.wrapping_add(u32::from_le_bytes(reply[15..19].try_into().unwrap()));
+    send(&mut peer, Some(sequence), 26, &runsub_encrypt(b"guest\0", key));
+    while read(&mut peer).0 != 205 {}
+    let next = u32::from(sequence) * 0x43d4;
+    let next = next + next / 0xfff1 * 15;
+    send(&mut peer, Some(next as u16), 183, &runsub_encrypt(&[], key));
+    let entry = loop {
+        let (kind, body) = read(&mut peer);
+        if kind == 114 {
+            break runsub_decrypt(&body, key).unwrap();
+        }
+    };
+    assert_eq!(entry.split(|b| *b == 0).next().unwrap(), b"StartupName");
+}

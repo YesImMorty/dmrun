@@ -603,6 +603,15 @@ impl EntrySkin {
     }
 }
 
+static WORLD_NAME: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+
+/// DM usually names the world during init, after the listener is already up.
+pub fn set_world_name(name: &str) {
+    if *WORLD_NAME.read().unwrap() != name {
+        *WORLD_NAME.write().unwrap() = name.to_owned();
+    }
+}
+
 /// Stock 516 world entry after READY. 141 carries output styles, 175 installs
 /// the interface, and 114 supplies the world information before Login UI calls.
 fn send_world_entry<W: Write>(writer: &mut W, key: u32, world_name: &str, skin: &EntrySkin) -> io::Result<()> {
@@ -1325,7 +1334,7 @@ fn link_only_allows(kind: u16) -> bool {
     matches!(kind, 58 | 11 | 25)
 }
 
-fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Handshake, conn: u64, events: Sender<NetEvent>, world_name: String, initial_view: Arc<std::sync::RwLock<Arc<Vec<u8>>>>, resources: Arc<Resources>, skin: Arc<EntrySkin>, allow_topic: bool, tick_ms: u32, layout: MapLayout, caps: ClientCapabilities, initial_package: Arc<str>, rsc_root: Arc<PathBuf>) -> io::Result<()> {
+fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Handshake, conn: u64, events: Sender<NetEvent>, initial_view: Arc<std::sync::RwLock<Arc<Vec<u8>>>>, resources: Arc<Resources>, skin: Arc<EntrySkin>, allow_topic: bool, tick_ms: u32, layout: MapLayout, caps: ClientCapabilities, initial_package: Arc<str>, rsc_root: Arc<PathBuf>) -> io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(15)))?;
     stream.set_write_timeout(Some(HANDSHAKE_WRITE_TIMEOUT))?;
@@ -1411,6 +1420,7 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
     send_ready_state(&mut stream, key, tick_ms, layout).map_err(|e| phase_err("world_entry", e))?;
     let initial_view=initial_view.read().unwrap().clone();
     write_frame(&mut stream, 62, &initial_view, key).map_err(|e| phase_err("world_entry", e))?;
+    let world_name = WORLD_NAME.read().unwrap().clone();
     send_world_entry(&mut stream, key, &world_name, &skin).map_err(|e| phase_err("world_entry", e))?;
     if crate::settings::env_var_os("DMRUN_NATIVE_UI_STATS").is_some() {
         use sha2::{Digest, Sha256};
@@ -1651,7 +1661,7 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
     result
 }
 
-pub fn spawn(bind: std::net::SocketAddr, events: Sender<NetEvent>, next_conn: Arc<AtomicU64>, world_name: String, initial_view: Arc<std::sync::RwLock<Arc<Vec<u8>>>>, resources: Arc<Resources>, skin_source: Option<String>, world_hub: String, allow_topic: bool, tick_ms: u32, layout: MapLayout, caps: ClientCapabilities, initial_package: String, rsc_root: PathBuf) -> anyhow::Result<()> {
+pub fn spawn(bind: std::net::SocketAddr, events: Sender<NetEvent>, next_conn: Arc<AtomicU64>, initial_view: Arc<std::sync::RwLock<Arc<Vec<u8>>>>, resources: Arc<Resources>, skin_source: Option<String>, world_hub: String, allow_topic: bool, tick_ms: u32, layout: MapLayout, caps: ClientCapabilities, initial_package: String, rsc_root: PathBuf) -> anyhow::Result<()> {
     let skin = Arc::new(EntrySkin::new(skin_source, world_hub)?);
     let initial_package: Arc<str> = initial_package.into();
     let rsc_root = Arc::new(rsc_root);
@@ -1661,7 +1671,6 @@ pub fn spawn(bind: std::net::SocketAddr, events: Sender<NetEvent>, next_conn: Ar
             let Some(handshake) = crate::net::admission::handshake() else { continue };
             let conn = next_conn.fetch_add(1, Ordering::Relaxed);
             let events = events.clone();
-            let world_name = world_name.clone();
             let resources = resources.clone();
             let initial_view = initial_view.clone();
             let skin = skin.clone();
@@ -1670,7 +1679,7 @@ pub fn spawn(bind: std::net::SocketAddr, events: Sender<NetEvent>, next_conn: Ar
             let _ = thread::Builder::new()
                 .name("dmrun-byond-session".into())
                 .spawn(move || {
-                    if let Err(e) = native_session(stream, handshake, conn, events, world_name, initial_view, resources, skin, allow_topic, tick_ms, layout, caps, initial_package, rsc_root) {
+                    if let Err(e) = native_session(stream, handshake, conn, events, initial_view, resources, skin, allow_topic, tick_ms, layout, caps, initial_package, rsc_root) {
                         eprintln!("[byond] native session ended: {e}");
                     }
                 });
