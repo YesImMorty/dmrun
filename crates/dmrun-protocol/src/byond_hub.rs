@@ -88,7 +88,7 @@ impl Listing {
             out.push(revision);
             out.extend([0; 3]); // optional host, address and auxiliary string
             out.extend((u32::from(self.game_state == 1) << 1).to_le_bytes());
-            out.extend(self.players.to_le_bytes());
+            out.extend(0u32.to_le_bytes()); // stock sends 0 here with players online too
         }
         Ok(out)
     }
@@ -230,21 +230,22 @@ fn worker(address: &str, interval: Duration, debounce: Duration, rx: mpsc::Recei
                 }
             }
             if let Some(listing) = &desired {
+                // Stock renews on its own clock, even while the status text keeps changing.
+                if confirmed && next_heartbeat_at.is_some_and(|due| Instant::now() >= due) {
+                    let mut ping = id.to_le_bytes().to_vec();
+                    ping.extend(listing.players.to_le_bytes());
+                    let seconds = exchange(address, 0xae, &ping)?;
+                    confirmed = seconds > 0;
+                    if confirmed {
+                        next_heartbeat_at =
+                            Some(Instant::now() + interval.max(Duration::from_secs(seconds as u64)));
+                    }
+                }
                 let now = Instant::now();
                 if published.as_ref() == Some(listing) {
                     pending_publish_at = None;
                     if next_heartbeat_at.is_some_and(|due| now < due) {
                         return Ok(());
-                    }
-                    if confirmed {
-                        let mut ping = id.to_le_bytes().to_vec();
-                        ping.extend(listing.players.to_le_bytes());
-                        let seconds = exchange(address, 0xae, &ping)?;
-                        if seconds > 0 {
-                            next_heartbeat_at =
-                                Some(Instant::now() + interval.max(Duration::from_secs(seconds as u64)));
-                            return Ok(());
-                        }
                     }
                 } else if published.is_some() && !debounce.is_zero() {
                     if let Some(last) = last_publish_at {
@@ -257,7 +258,7 @@ fn worker(address: &str, interval: Duration, debounce: Duration, rx: mpsc::Recei
                 }
                 pending_publish_at = None;
                 if published.as_ref() != Some(listing) {
-                    revision = if revision >= 254 { 1 } else { revision + 1 };
+                    revision = if revision >= 127 { 1 } else { revision + 1 };
                 }
                 let record = listing.record(id, true, revision)?;
                 // A lost acknowledgment can still leave a live listing. Retain
@@ -269,7 +270,9 @@ fn worker(address: &str, interval: Duration, debounce: Duration, rx: mpsc::Recei
                 confirmed = true;
                 let done_at = Instant::now();
                 last_publish_at = Some(done_at);
-                next_heartbeat_at = Some(done_at + interval);
+                if next_heartbeat_at.is_none_or(|due| due <= done_at) {
+                    next_heartbeat_at = Some(done_at + interval);
+                }
             }
             Ok(())
         })();
@@ -404,7 +407,8 @@ mod tests {
         assert_eq!(kind, 170);
         assert_eq!(&update[..4], id);
         assert!(update.windows(11).any(|bytes| bytes == b"new status\0"));
-        assert_eq!(update[update.len() - 4..], 3u32.to_le_bytes());
+        assert_eq!(update[update.len() - 16..update.len() - 12], 3u32.to_le_bytes());
+        assert_eq!(update[update.len() - 4..], 0u32.to_le_bytes());
         let mut heartbeat = id.clone();
         heartbeat.extend(3u32.to_le_bytes());
         assert_eq!(next(), (174, heartbeat));
@@ -420,6 +424,48 @@ mod tests {
         publisher.stop();
         assert_eq!(next(), (170, hide));
         hub.join().unwrap();
+    }
+
+    #[test]
+    fn heartbeat_keeps_running_while_the_status_changes() {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = server.local_addr().unwrap().to_string();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || loop {
+            let (mut peer, _) = server.accept().unwrap();
+            read(&mut peer).unwrap();
+            let mut hello = [0; 29];
+            hello[12..16].copy_from_slice(&7u32.to_le_bytes());
+            frame(&mut peer, 66, &hello).unwrap();
+            read(&mut peer).unwrap();
+            let (kind, _) = read(&mut peer).unwrap();
+            frame(&mut peer, 67, &runsub_encrypt(&[1, 0], 7)).unwrap();
+            if tx.send(kind).is_err() {
+                break;
+            }
+        });
+        let mut world = Listing {
+            hub: "Fixture.Clock".into(),
+            password: listing_password("FixtureSeed"),
+            name: "Clock".into(),
+            status: String::new(),
+            port: 40382,
+            players: 5,
+            game_state: 0,
+            version: 0,
+        };
+        let mut publisher = Publisher::new(address, Duration::from_millis(200));
+        let start = Instant::now();
+        let mut tick = 0;
+        while start.elapsed() < Duration::from_millis(900) {
+            tick += 1;
+            world.status = format!("Starting: {tick}");
+            publisher.update(Some(world.clone()));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let kinds: Vec<u16> = rx.try_iter().collect();
+        assert_eq!(kinds[0], 170);
+        assert!(kinds.contains(&174), "no heartbeat among {} messages", kinds.len());
     }
 
     #[test]
@@ -489,7 +535,7 @@ mod tests {
         // After debounce window elapses: exactly ONE coalesced update carrying final players=12.
         let (kind, coalesced) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(kind, 170);
-        assert_eq!(coalesced[coalesced.len() - 4..], 12u32.to_le_bytes());
+        assert_eq!(coalesced[coalesced.len() - 16..coalesced.len() - 12], 12u32.to_le_bytes());
         assert!(coalesced.windows(12).any(|w| w == b"Players: 12\0"));
 
         // 3. Visibility hide immediately after a publish bypasses debounce.
@@ -508,7 +554,7 @@ mod tests {
         publisher.update(Some(world));
         let (kind, reopened) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(kind, 170);
-        assert_eq!(reopened[reopened.len() - 4..], 12u32.to_le_bytes());
+        assert_eq!(reopened[reopened.len() - 16..reopened.len() - 12], 12u32.to_le_bytes());
         assert!(
             reopen_start.elapsed() < debounce,
             "re-open publish must bypass debounce"
