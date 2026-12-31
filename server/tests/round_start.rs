@@ -557,8 +557,7 @@ fn malformed_or_unknown_ready_signal_stops_before_world_new() {
     }
 }
 
-#[test]
-fn native_window_title_follows_a_name_set_during_startup() {
+fn native_world_entry_title(native: u16) -> Vec<u8> {
     use dmrun_protocol::byond::{runsub_decrypt, runsub_encrypt};
     use std::io::{Read, Write};
     fn read(peer: &mut TcpStream) -> (u16, Vec<u8>) {
@@ -585,6 +584,35 @@ fn native_window_title_follows_a_name_set_during_startup() {
         peer.write_all(&out).unwrap();
     }
 
+    let mut peer = TcpStream::connect(("127.0.0.1", native)).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let (seed, sequence) = (0x1234_5678u32, 1u16);
+    let mut hello = Vec::new();
+    for value in [516u32, 490, seed] {
+        hello.extend(value.to_le_bytes());
+    }
+    hello.extend(sequence.to_le_bytes());
+    hello.extend(1688u16.to_le_bytes());
+    send(&mut peer, None, 1, &hello);
+    let base = seed.wrapping_add(490 << 16).wrapping_add(516);
+    let reply = runsub_decrypt(&read(&mut peer).1, base).unwrap();
+    let key = base.wrapping_add(u32::from_le_bytes(reply[15..19].try_into().unwrap()));
+    send(&mut peer, Some(sequence), 26, &runsub_encrypt(b"guest\0", key));
+    while read(&mut peer).0 != 205 {}
+    let next = u32::from(sequence) * 0x43d4;
+    let next = next + next / 0xfff1 * 15;
+    send(&mut peer, Some(next as u16), 183, &runsub_encrypt(&[], key));
+    let entry = loop {
+        let (kind, body) = read(&mut peer);
+        if kind == 114 {
+            break runsub_decrypt(&body, key).unwrap();
+        }
+    };
+    entry.split(|b| *b == 0).next().unwrap().to_vec()
+}
+
+#[test]
+fn native_window_title_follows_a_name_set_during_startup() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
         dir.path().join("world.dme"),
@@ -610,29 +638,73 @@ fn native_window_title_follows_a_name_set_during_startup() {
     let mut server = Server(cmd.spawn().unwrap());
     until_probe(&mut server, http, "status", |_, v| v["name"] == "StartupName");
 
-    let mut peer = TcpStream::connect(("127.0.0.1", native)).unwrap();
-    peer.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    let (seed, sequence) = (0x1234_5678u32, 1u16);
-    let mut hello = Vec::new();
-    for value in [516u32, 490, seed] {
-        hello.extend(value.to_le_bytes());
-    }
-    hello.extend(sequence.to_le_bytes());
-    hello.extend(1688u16.to_le_bytes());
-    send(&mut peer, None, 1, &hello);
-    let base = seed.wrapping_add(490 << 16).wrapping_add(516);
-    let reply = runsub_decrypt(&read(&mut peer).1, base).unwrap();
-    let key = base.wrapping_add(u32::from_le_bytes(reply[15..19].try_into().unwrap()));
-    send(&mut peer, Some(sequence), 26, &runsub_encrypt(b"guest\0", key));
-    while read(&mut peer).0 != 205 {}
-    let next = u32::from(sequence) * 0x43d4;
-    let next = next + next / 0xfff1 * 15;
-    send(&mut peer, Some(next as u16), 183, &runsub_encrypt(&[], key));
-    let entry = loop {
-        let (kind, body) = read(&mut peer);
-        if kind == 114 {
-            break runsub_decrypt(&body, key).unwrap();
+    assert_eq!(native_world_entry_title(native), b"StartupName");
+}
+
+#[test]
+fn native_window_title_updates_immediately_on_world_name_write_with_utf8_and_markers() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("world.dme"),
+        r#"
+/world
+    name = "CompiledName"
+    maxx = 3
+    maxy = 3
+    maxz = 1
+    tick_lag = 10
+/mob/Login()
+    ..()
+    loc = locate(2, 2, 1)
+/mob/verb/rename_utf8()
+    world.name = "\improper 天宫空间站 #190"
+    src << "RENAMED_UTF8"
+/mob/verb/clear_name()
+    world.name = null
+    src << "CLEARED_NAME"
+"#,
+    )
+    .unwrap();
+    let bind = || TcpListener::bind("127.0.0.1:0").unwrap();
+    let listeners = [bind(), bind(), bind()];
+    let [http, legacy, native] = listeners.each_ref().map(|l| l.local_addr().unwrap().port());
+    let mut cmd = fixture(dir.path());
+    cmd.args(["--http", &http.to_string(), "--ws", &legacy.to_string(), "--byond-native", &native.to_string()]);
+    drop(listeners);
+    let mut server = Server(cmd.spawn().unwrap());
+    until_probe(&mut server, http, "status", |_, v| v["name"] == "CompiledName");
+
+    let stream = TcpStream::connect(("127.0.0.1", legacy)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let (mut ws, _) = tungstenite::client(format!("ws://127.0.0.1:{legacy}/?key=Renamer"), stream).unwrap();
+    let wait_msg = |ws: &mut tungstenite::WebSocket<TcpStream>, needle: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < deadline, "timed out waiting for {needle}");
+            if let Message::Text(s) = ws.read().unwrap() {
+                if s.contains(needle) {
+                    return;
+                }
+            }
         }
     };
-    assert_eq!(entry.split(|b| *b == 0).next().unwrap(), b"StartupName");
+    wait_msg(&mut ws, "\"t\":\"view\"");
+
+    // With tick_lag = 10 (1s/tick), server_status() refreshes only once every 10s.
+    // Writing world.name must update the native window title immediately with markers stripped.
+    let started = Instant::now();
+    ws.send(Message::Text(r#"{"t":"cmd","verb":"rename_utf8"}"#.into())).unwrap();
+    wait_msg(&mut ws, "RENAMED_UTF8");
+    assert_eq!(native_world_entry_title(native), "天宫空间站 #190".as_bytes());
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "title rename waited for periodic server_status() refresh ({:?})",
+        started.elapsed()
+    );
+
+    ws.send(Message::Text(r#"{"t":"cmd","verb":"clear_name"}"#.into())).unwrap();
+    wait_msg(&mut ws, "CLEARED_NAME");
+    assert_eq!(native_world_entry_title(native), b"");
 }

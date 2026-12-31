@@ -2454,7 +2454,14 @@ impl Vm {
             && !(matches!(v, Value::List(_)) && self.has_type_flag(ty, tflags::MUTABLE_APPEARANCE))));
         let anchored_truthy = k.is_movable() && sym == self.sym_anchored && v.truthy();
         let (v, alpha) = if appearance_color { crate::appearance::normalize_color(&v) } else { (v, None) };
+        let world_name_update = (k == Kind::World && sym == sym::NAME && !self.standby_mode).then(|| match &v {
+            Value::Text(t) => crate::text::strip_markers(&t.flat()),
+            _ => String::new(),
+        });
         self.gc_assign_own_sym(id, sym, v);
+        if let Some(name) = world_name_update {
+            crate::byond_native::set_world_name(&name);
+        }
         if k.is_movable()
             && (matches!(sym, sym::TRANSFORM | sym::ICON | sym::BOUND_WIDTH | sym::BOUND_HEIGHT)
                 || (matches!(

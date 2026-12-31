@@ -607,8 +607,8 @@ static WORLD_NAME: std::sync::RwLock<String> = std::sync::RwLock::new(String::ne
 
 /// DM usually names the world during init, after the listener is already up.
 pub fn set_world_name(name: &str) {
-    if *WORLD_NAME.read().unwrap() != name {
-        *WORLD_NAME.write().unwrap() = name.to_owned();
+    if *WORLD_NAME.read().unwrap_or_else(|e| e.into_inner()) != name {
+        *WORLD_NAME.write().unwrap_or_else(|e| e.into_inner()) = name.to_owned();
     }
 }
 
@@ -1420,7 +1420,7 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
     send_ready_state(&mut stream, key, tick_ms, layout).map_err(|e| phase_err("world_entry", e))?;
     let initial_view=initial_view.read().unwrap().clone();
     write_frame(&mut stream, 62, &initial_view, key).map_err(|e| phase_err("world_entry", e))?;
-    let world_name = WORLD_NAME.read().unwrap().clone();
+    let world_name = WORLD_NAME.read().unwrap_or_else(|e| e.into_inner()).clone();
     send_world_entry(&mut stream, key, &world_name, &skin).map_err(|e| phase_err("world_entry", e))?;
     if crate::settings::env_var_os("DMRUN_NATIVE_UI_STATS").is_some() {
         use sha2::{Digest, Sha256};
