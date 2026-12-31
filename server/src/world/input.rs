@@ -76,7 +76,14 @@ impl Vm {
                 "turf" => *self.grid.get(&native.turf_place(spec["x"].as_i64()?, spec["y"].as_i64()?)?)?,
                 _ => return None,
             };
-            self.obj(id).map(|_| (Some(id), Value::Ref(id), None))
+            // Invisible opacity/luminosity blockers are streamed to the map for
+            // sight/lighting, but must remain non-clickable unless visible to `mob`.
+            let obj = self.obj(id)?;
+            let inv = obj.vars.get_sym(sym::INVISIBILITY).and_then(Value::as_num).unwrap_or(0.0);
+            if inv >= 101.0 || !self.visible_to(mob, id) {
+                return None;
+            }
+            Some((Some(id), Value::Ref(id), None))
         };
         on_map().or_else(|| self.resolve_native_ref(client, mob, spec))
     }

@@ -99,6 +99,9 @@ pub(super) struct Parsed {
 
 impl Mirror {
     pub(crate) fn clear(&mut self) {
+        if self.listener != 0 {
+            Changed::clear_owners(self.listener);
+        }
         *self = Self { epoch: self.epoch.wrapping_add(1), clock: self.clock, listener: self.listener, ..Self::default() };
     }
 
@@ -256,7 +259,7 @@ impl Mirror {
         let version = match &level_tiles.tiles[cell] {
             Some(old) if old.area == area && *old.rows == *rows => old.version,
             _ => {
-                self.clock += 1;
+                self.clock = self.clock.wrapping_add(1).max(1);
                 level_tiles.tiles[cell] = Some(Box::new(Tile { version: self.clock, area, rows: Rc::from(&*rows), used: vm.tick_count }));
                 self.clock
             }

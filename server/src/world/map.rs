@@ -1116,7 +1116,9 @@ impl Vm {
         }
         let Some(mut new_obj) = self.objs.take(fresh.0 as usize) else { return };
         self.obj_del_epoch = self.obj_del_epoch.wrapping_add(1).max(1);
-        let Some(old_obj) = self.objs.take(old.0 as usize) else { return };
+        let Some(mut old_obj) = self.objs.take(old.0 as usize) else { return };
+        old_obj.vars.clear_watch();
+        new_obj.vars.clear_watch();
         if let Some(counts) = &mut self.flight_counts {
             counts.remove(old_obj.ty.index());
         }

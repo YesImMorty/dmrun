@@ -76,7 +76,9 @@ impl NativeView {
     }
 
     fn compare_client(&self, model: &Model, wrong: &mut Vec<String>) {
-        let bodies: HashMap<u32, &[u8]> = self.palette.entries.iter().map(|(body, &id)| (id, &body[4..])).collect();
+        let bodies: HashMap<u32, &[u8]> = self.palette.entries.iter().map(|(body, &id)| (id, &body[4..]))
+            .chain(self.palette.superseded.iter().map(|(id, body)| (*id, &body[4..])))
+            .collect();
         let looks = self.known.atoms().filter_map(|(_, atom)| atom.look.as_ref()).chain(&self.held);
         let pins = self.sent_anims.values().flat_map(|entry| &entry.pins);
         for id in looks.flat_map(|look| look.pins.iter().chain([&look.appearance])).chain(pins) {

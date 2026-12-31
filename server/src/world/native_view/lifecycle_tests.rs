@@ -4455,3 +4455,123 @@ fn a_changed_cursor_or_name_reaches_a_row_that_was_reused() {
         assert!(view(&mut vm, client, &rx).is_empty());
     }
 }
+
+#[test]
+fn changed_owners_cleaned_on_delete_change_turf_and_mirror_clear() {
+    let (_root, mut vm) = open_room("");
+    let place = *vm.grid.get(&(21, 20, 1)).unwrap();
+    let [tok1, tok2, kept] = [0; 3].map(|_| {
+        let id = create(&mut vm, "/obj/token");
+        vm.relocate(id, Some(place));
+        id
+    });
+    for id in [place, tok1, tok2, kept] {
+        look(&mut vm, id);
+    }
+    let before = Changed::owners_len();
+    assert!(before >= 4, "expected watched atoms in CHANGED.owners, got {before}");
+
+    vm.delete(tok1).unwrap();
+    assert_eq!(Changed::owners_len(), before - 1, "del() must remove watched VarStore from CHANGED.owners");
+
+    vm.destroy_without_del(tok2);
+    assert_eq!(Changed::owners_len(), before - 2, "destroy_without_del must remove watched VarStore from CHANGED.owners");
+
+    let wall_ty = vm.find_type("/turf/wall").unwrap();
+    let fresh_wall = vm.instantiate(wall_ty).unwrap();
+    vm.replace_turf(place, fresh_wall);
+    assert_eq!(Changed::owners_len(), before - 3, "ChangeTurf must clear old turf watch before dropping old_obj");
+
+    vm.caches.native_mirror.clear();
+    assert_eq!(Changed::owners_len(), 0, "Mirror::clear must flush remaining CHANGED.owners");
+
+    look(&mut vm, kept);
+    assert!(Changed::owners_len() >= 1);
+    let epoch_before = vm.caches.native_mirror.epoch;
+    vm.invalidate_proc_settings(&Default::default());
+    assert_eq!(vm.caches.native_mirror.epoch, epoch_before.wrapping_add(1));
+    assert_eq!(Changed::owners_len(), 0, "invalidate_proc_settings must clear native_mirror and CHANGED.owners");
+}
+
+#[test]
+fn invisible_shading_blocker_streams_to_map_but_cannot_be_clicked() {
+    let (_root, mut vm) = open_room("");
+    let make = |vm: &mut Vm, x, y, inv: f32, opacity: f32, lum: f32| {
+        let id = create(vm, "/obj/token");
+        vm.set_var(&Value::Ref(id), "invisibility", Value::Num(inv)).unwrap();
+        vm.set_var(&Value::Ref(id), "opacity", Value::Num(opacity)).unwrap();
+        vm.set_var(&Value::Ref(id), "luminosity", Value::Num(lum)).unwrap();
+        vm.relocate(id, Some(*vm.grid.get(&(x, y, 1)).unwrap()));
+        id
+    };
+    let visible = make(&mut vm, 19, 20, 0., 0., 0.);
+    let abstract_wall = make(&mut vm, 22, 20, 101., 1., 0.);
+    let abstract_light = make(&mut vm, 21, 20, 101., 0., 4.);
+    let hidden_wall = make(&mut vm, 20, 21, 100., 1., 0.);
+
+    let (client, rx) = connect(&mut vm, "blocker");
+    let frames = view(&mut vm, client, &rx);
+    let sent = positioned_ids(&frames);
+    let native = vm.clients[&client].native.as_ref().unwrap();
+    for id in [visible, abstract_wall, abstract_light, hidden_wall] {
+        assert!(native.has_movable(id), "{id:?} must stay on_map for sight/lighting");
+        assert!(sent.contains(&on_wire(&vm, client, id)), "{id:?} must be streamed");
+    }
+
+    assert_eq!(native_click(&mut vm, client, visible, (19, 20)), 1.);
+    assert_eq!(native_click(&mut vm, client, abstract_wall, (22, 20)), 1., "invisibility=101 opaque blocker must not be clickable");
+    assert_eq!(native_click(&mut vm, client, abstract_light, (21, 20)), 1., "invisibility=101 light blocker must not be clickable");
+    assert_eq!(native_click(&mut vm, client, hidden_wall, (20, 21)), 1., "invisibility=100 blocker must not be clickable with see_invisible=0");
+
+    let mob = vm.client_mob(client).unwrap();
+    vm.set_var(&Value::Ref(mob), "see_invisible", Value::Num(255.)).unwrap();
+    view(&mut vm, client, &rx);
+    assert_eq!(native_click(&mut vm, client, abstract_wall, (22, 20)), 1., "invisibility=101 stays non-clickable even at see_invisible=255");
+    assert_eq!(native_click(&mut vm, client, abstract_light, (21, 20)), 1., "invisibility=101 light stays non-clickable even at see_invisible=255");
+    assert_eq!(native_click(&mut vm, client, hidden_wall, (20, 21)), 2., "invisibility=100 becomes clickable once mob can see it");
+}
+
+#[test]
+fn intra_view_appearance_handoff_emits_fresh_appearance() {
+    let (_root, mut vm) = open_room("");
+    let (client, rx) = connect(&mut vm, "handoff");
+    let spawn = |vm: &mut Vm, (x, y): (i32, i32), name: &str| {
+        let id = create(vm, "/obj/token");
+        vm.set_var(&Value::Ref(id), "name", Value::str(name)).unwrap();
+        vm.set_var(&Value::Ref(id), "icon_state", Value::str("body")).unwrap();
+        vm.relocate(id, Some(*vm.grid.get(&(x, y, 1)).unwrap()));
+        id
+    };
+    let defined_ids = |frames: &[(u16, Vec<u8>)]| -> Vec<u32> {
+        frames.iter().filter(|(kind, _)| *kind == T_APPEARANCE)
+            .map(|(_, body)| u32::from_le_bytes(body[..4].try_into().unwrap()))
+            .collect()
+    };
+
+    // Case 1: old atom removed and new atom adopts identical appearance on the same tile in one view.
+    let old_a = spawn(&mut vm, (21, 20), "handoff_a");
+    view(&mut vm, client, &rx);
+    let old_app_a = vm.clients[&client].native.as_ref().unwrap().known.get(old_a).unwrap().placed.unwrap().appearance;
+
+    vm.delete(old_a).unwrap();
+    let new_a = spawn(&mut vm, (21, 20), "handoff_a");
+    let frames = view(&mut vm, client, &rx);
+    let new_app_a = vm.clients[&client].native.as_ref().unwrap().known.get(new_a).unwrap().placed.unwrap().appearance;
+    assert_ne!(new_app_a, old_app_a, "intra-view handoff must allocate a fresh appearance ID");
+    assert!(defined_ids(&frames).contains(&new_app_a), "fresh T_APPEARANCE must be emitted for {new_app_a}");
+
+    // Case 2: new atom appears on an earlier grid cell than the old atom that changes appearance in the same view.
+    let old_b = spawn(&mut vm, (21, 21), "handoff_b");
+    view(&mut vm, client, &rx);
+    let old_app_b = vm.clients[&client].native.as_ref().unwrap().known.get(old_b).unwrap().placed.unwrap().appearance;
+
+    vm.set_var(&Value::Ref(old_b), "name", Value::str("changed_b")).unwrap();
+    let new_b = spawn(&mut vm, (19, 19), "handoff_b");
+    let frames = view(&mut vm, client, &rx);
+    let new_app_b = vm.clients[&client].native.as_ref().unwrap().known.get(new_b).unwrap().placed.unwrap().appearance;
+    assert_ne!(new_app_b, old_app_b, "reverse-order intra-view handoff must allocate a fresh appearance ID");
+    assert!(defined_ids(&frames).contains(&new_app_b), "fresh T_APPEARANCE must be emitted for {new_app_b}");
+
+    // Retired IDs are reclaimed after finish_view with no lingering superseded entries.
+    assert!(vm.clients[&client].native.as_ref().unwrap().palette.superseded.is_empty());
+}

@@ -678,6 +678,22 @@ impl VarStore {
         self.rev & 1 != 0
     }
 
+    /// Removes any pending watch entry before this store is dropped or replaced.
+    #[inline]
+    pub(crate) fn clear_watch(&mut self) {
+        if self.rev & 1 != 0 && self.rev & Self::WATCHED != 0 {
+            self.clear_watch_slow();
+        }
+    }
+
+    #[cold]
+    fn clear_watch_slow(&mut self) {
+        CHANGED.with_borrow_mut(|changed| {
+            changed.owners.remove(&(self as *const _ as usize));
+        });
+        self.rev &= !Self::WATCHED;
+    }
+
     #[inline]
     pub(crate) fn tell_owner(&mut self) {
         if self.rev & 1 != 0 && self.rev & (Self::WATCHED | Self::SHARED) != 0 { self.tell_owner_slow(); }
@@ -1938,9 +1954,26 @@ impl Changed {
         })
     }
 
+    pub fn clear_owners(listener: u64) {
+        let _ = CHANGED.try_with(|cell| {
+            let mut changed = cell.borrow_mut();
+            if changed.listener == listener {
+                changed.owners = Default::default();
+                changed.ids.clear();
+                changed.tiles.clear();
+                changed.all = false;
+            }
+        });
+    }
+
     pub fn stop() {
         LISTENING.set(false);
         CHANGED.with_borrow_mut(|changed| *changed = Self::default());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owners_len() -> usize {
+        CHANGED.with_borrow(|changed| changed.owners.len())
     }
 }
 
@@ -3423,6 +3456,7 @@ impl Drop for Vm {
         drop(tasks);
         drop(same_tick_tasks);
         self.clear_vm_vars_caches();
+        self.caches.native_mirror.clear();
         self.ext.sf.io_flush_all_on_drop();
         release_text_refs_on_vm_drop();
     }

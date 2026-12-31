@@ -1001,6 +1001,7 @@ impl Vm {
         self.caches.verb_settings.get_mut().clear();
         self.caches.type_verbs.get_mut().clear();
         self.caches.resolved_verbs.get_mut().clear();
+        self.caches.native_mirror.clear();
         self.patch_proc_names(names);
         self.builtin_overridden.retain(|name,_| !names.contains(name));
         self.world_tick_cache = None;

@@ -3549,8 +3549,9 @@ impl Vm {
 
     /// Destroys `id` without invoking `Del()`, detaching any remaining owned contents to null.
     pub(crate) fn destroy_without_del(&mut self, id: ObjId) -> Vec<ObjId> {
-        if let Some(o) = self.obj(id) {
+        if let Some(o) = self.obj_mut(id) {
             o.vars.invalidate_huds();
+            o.vars.clear_watch();
             if o.kind != Kind::Appearance { note_changed(id); }
         }
         if crate::replay_visual::recording() {

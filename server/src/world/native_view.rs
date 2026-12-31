@@ -238,6 +238,9 @@ impl NativeView {
 #[derive(Default)]
 struct AppearanceTable {
     entries: HashMap<Vec<u8>, u32>,
+    /// Superseded `(id, body)` entries kept until `finish_view` frees them after
+    /// DreamSeeker finishes processing the current view's removals and updates.
+    superseded: Vec<(u32, Vec<u8>)>,
     used: Vec<bool>,
     recording: Option<smallvec::SmallVec<[u32; 2]>>,
     free: Vec<u32>,
@@ -265,10 +268,35 @@ impl AppearanceTable {
         id
     }
 
+    /// Retire `id` from `entries` without immediately recycling it so an intra-view
+    /// handoff allocates and emits a fresh `T_APPEARANCE` ID while DreamSeeker may
+    /// still drop `id` when its previous holder unbinds in the same view.
+    #[cold]
+    fn retire(&mut self, id: u32) {
+        let mut moved = None;
+        self.entries.retain(|body, &mut cur| {
+            if cur == id {
+                moved = Some((cur, body.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(entry) = moved {
+            self.superseded.push(entry);
+        }
+    }
+
     fn finish_view(&mut self) {
         self.entries.retain(|_, id| {
             if self.used[*id as usize] { true } else {
                 self.free.push(*id);
+                false
+            }
+        });
+        self.superseded.retain(|&(id, _)| {
+            if self.used[id as usize] { true } else {
+                self.free.push(id);
                 false
             }
         });
@@ -1928,6 +1956,27 @@ impl Vm {
             let kind = if kind == 3 { T_MOB_POSITION } else { T_OBJ_POSITION };
             (seat, streams::Placed { kind, on_map: true, position: center, dir: 2, offset: [0; 4], step: default_step, appearance: 0 })
         });
+        // Release looks owned by atoms leaving or changing appearance in this view
+        // before dressing replacements so intra-view handoffs see `strong_count == 1`
+        // regardless of tile iteration order.
+        for &id in &changed {
+            let extra = view.known.extra(id);
+            let on_map = view.known.on_map(id);
+            let Some(record) = mirror.known(id).filter(|_| on_map || extra.is_some()) else {
+                if let Some(atom) = view.known.get_mut(id) { atom.look = None; }
+                continue;
+            };
+            let screen_loc = extra.and_then(|extra| extra.screen_loc.as_ref());
+            let verbs: &[u16] = if id == mob { &view.mob_verb_ids } else {
+                own_lists.get(&id).or_else(|| view.type_verbs.get(&record.ty)).map_or(&[], |ids: &Rc<[u16]>| ids)
+            };
+            let key = dresser.key(id, record, screen_loc, verbs);
+            let keep = view.known.get(id).and_then(|atom| atom.look.as_ref())
+                .is_some_and(|old| dresser.looks.get(&key).is_some_and(|cur| Rc::ptr_eq(cur, old)));
+            if !keep {
+                if let Some(atom) = view.known.get_mut(id) { atom.look = None; }
+            }
+        }
         let mut moves: Vec<known::Move> = Vec::with_capacity(changed.len());
         let mut attachments = None;
         for &id in &changed {
@@ -2316,7 +2365,13 @@ impl Dresser<'_> {
     }
 
     fn look_with(&mut self, key: u64, encode: impl FnOnce(&mut LayerEncoder) -> (u32, u8, [i16; 4], ([i16; 2], u32))) -> Rc<known::Look> {
-        if let Some(look) = self.looks.get(&key) { return look.clone(); }
+        if let Some(look) = self.looks.get(&key) {
+            if Rc::strong_count(look) > 1 {
+                return look.clone();
+            }
+            let old = self.looks.remove(&key).unwrap();
+            self.encoder.palette.retire(old.appearance);
+        }
         let before = std::mem::take(&mut self.encoder.unsupported);
         self.encoder.palette.recording = Some(Default::default());
         let (appearance, dir, offset, step) = encode(&mut self.encoder);

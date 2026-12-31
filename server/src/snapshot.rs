@@ -2419,6 +2419,9 @@ fn restore_heap_into_vm(
     // 3. Reconstruct Vm scalar metadata & empty object table.
     vm.clear_vm_vars_caches();
     vm.caches.native_mirror.clear();
+    if !vm.clients.values().any(|c| c.native.is_some()) {
+        crate::interp::Changed::stop();
+    }
     vm.gc_invalidate();
     vm.world = ObjId(heap.world);
     vm.hub_password_written = heap.hub_password_written;
