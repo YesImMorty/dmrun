@@ -1936,13 +1936,16 @@ impl Vm {
         let mut visual_hit = visual_cache.initialized
             && visual_cache.mirror_epoch == mirror.epoch
             && visual_cache.mirror_sweep_rev == mirror.sweep_rev
-            && visual_cache.vis_contents_rev == self.vis_contents_rev
-            && visual_cache.obj_del_epoch == self.obj_del_epoch
             && visual_cache.world_dims == (self.maxx, self.maxy)
             && visual_cache.owners_rev == view.known.owners_rev()
             && visual_cache.on_map_rev == view.known.on_map_rev()
             && visual_cache.screen_sig == screen_sig
             && visual_cache.image_owners_sig == image_owners_sig;
+        if visual_hit
+            && (visual_cache.vis_contents_rev != self.vis_contents_rev || visual_cache.obj_del_epoch != self.obj_del_epoch)
+        {
+            visual_hit = visual_cache.scene.holds(self);
+        }
         if visual_hit && !visual_cache.referenced_turfs.is_empty() {
             visual_hit = visual_cache.referenced_turfs.iter().all(|(turf, expected)| {
                 let mut actual = visual::standing_on(self, *turf);
@@ -2000,6 +2003,9 @@ impl Vm {
             }
             visual_cache.mirror_stale_rev = mirror.stale_rev;
             visual_cache.mirror_pass = mirror.pass();
+            visual_cache.vis_contents_rev = self.vis_contents_rev;
+            visual_cache.obj_del_epoch = self.obj_del_epoch;
+            visual_cache.image_owners_sig = image_owners_sig;
         } else {
             let mut extras = HashMap::with_capacity_and_hasher(
                 screen_entries.len() + visual_cache.scene.children.len(),
@@ -2038,6 +2044,8 @@ impl Vm {
                 referenced_turfs,
                 membership_valid: false,
                 membership_wire_rev: 0,
+                #[cfg(test)]
+                collected: visual_cache.collected + 1,
             };
         }
         laps.mark("visual");
@@ -2159,8 +2167,7 @@ impl Vm {
             && !has_any_anims
             && images_cache.bindings_valid
             && images_cache.all_settled
-            && images_cache.bindings_wire_rev == view.wire.alloc_rev()
-            && images_cache.bindings_vis_rev == self.vis_contents_rev;
+            && images_cache.bindings_wire_rev == view.wire.alloc_rev();
         let mut image_entries: smallvec::SmallVec<[(usize, ObjId, u64); 8]> = smallvec::SmallVec::new();
         if !images_bindings_skip {
             image_entries.reserve(images_cache.images.len());
@@ -2470,7 +2477,6 @@ impl Vm {
             images_cache.all_settled = all_images_settled;
             images_cache.bindings_valid = !has_any_anims && all_images_settled;
             images_cache.bindings_wire_rev = view.wire.alloc_rev();
-            images_cache.bindings_vis_rev = self.vis_contents_rev;
             for (idx, id, key) in animated_images {
                 let (Some(handle), Some(chains)) = (view.images.handle(id), animation::chains(self, id)) else { continue };
                 let subject = animation::Subject { id, target: (13, handle), serial: 0, source: mirror::hash_of((mirror.tracks(self, id), key)) };
@@ -2684,6 +2690,8 @@ struct VisualCache {
     referenced_turfs: Vec<(ObjId, Vec<(ObjId, (i32, i32, i32))>)>,
     membership_valid: bool,
     membership_wire_rev: u64,
+    #[cfg(test)]
+    collected: u32,
 }
 
 /// Whose eyes the rows are for. Any change means going over all of them again.

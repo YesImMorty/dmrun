@@ -29,7 +29,6 @@ pub(super) struct ImagesCache {
     image_ids: HashSet<ObjId>,
     pub(super) bindings_valid: bool,
     pub(super) bindings_wire_rev: u64,
-    pub(super) bindings_vis_rev: u64,
     pub(super) all_settled: bool,
 }
 

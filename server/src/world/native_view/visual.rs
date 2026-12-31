@@ -105,6 +105,8 @@ pub(super) fn children(vm: &Vm, id: ObjId) -> Vec<(ObjId, Member)> {
 pub(super) struct Scene {
     pub children: HashMap<ObjId, MemberList>,
     pub truncated: bool,
+    /// Atoms followed that had nothing to show, one of them gaining something makes a new scene.
+    childless: Vec<ObjId>,
     referenced_turfs: HashSet<ObjId>,
 }
 
@@ -117,6 +119,20 @@ impl Scene {
     #[inline]
     pub(super) fn referenced_turfs(&self) -> &HashSet<ObjId> {
         &self.referenced_turfs
+    }
+
+    /// Whether every list this was made from still says the same.
+    pub(super) fn holds(&self, vm: &Vm) -> bool {
+        let mut now = Vec::new();
+        !self.truncated
+            && self.childless.iter().all(|&id| {
+                fill_children(vm, id, &mut now);
+                now.is_empty()
+            })
+            && self.children.iter().all(|(&id, members)| {
+                fill_children(vm, id, &mut now);
+                now.iter().map(|(_, member)| member).eq(members)
+            })
     }
 }
 
@@ -135,6 +151,7 @@ pub(super) fn collect(
     let mut scene = Scene {
         children: HashMap::with_capacity_and_hasher(owners.len(), Default::default()),
         truncated: false,
+        childless: Vec::new(),
         referenced_turfs: HashSet::default(),
     };
     let mut children_buf: Vec<(ObjId, Member)> = Vec::new();
@@ -146,7 +163,10 @@ pub(super) fn collect(
             children_buf.truncate(usize::from(u16::MAX));
             scene.truncated = true;
         }
-        if children_buf.is_empty() { continue; }
+        if children_buf.is_empty() {
+            scene.childless.push(owner);
+            continue;
+        }
         let mut members = MemberList::with_capacity(children_buf.len());
         add_buf.clear();
         for &(id, member) in &children_buf {
@@ -163,7 +183,9 @@ pub(super) fn collect(
             if known_extra == Some(true) || (known_extra.is_some() && !on_turf) { continue; }
             let Some(record) = mirror.record(vm, id) else { continue };
             if record.kind != Kind::Turf && !record.kind.is_movable() { continue; }
-            if known_extra.is_none() && record.has_visuals { owners.push(id); }
+            if known_extra.is_none() {
+                if record.has_visuals { owners.push(id) } else { scene.childless.push(id) }
+            }
             let at = if record.kind == Kind::Turf || on_turf { vm.atom_var_coords(id) } else { (0, 0, 0) };
             extras.insert(id, known::Extra { screen_loc: None, at });
         }

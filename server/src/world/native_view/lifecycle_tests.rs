@@ -5005,3 +5005,57 @@ fn cached_visual_scene_and_images_track_child_mutations_overrides_and_openspace(
     assert!(!unlinked.is_empty());
     assert!(view(&mut vm, client, &rx).is_empty());
 }
+
+#[test]
+fn a_visual_scene_outlives_changes_it_does_not_show() {
+    let (_root, mut vm) = room_from(
+        r#"/world
+    maxx = 40
+    maxy = 8
+    maxz = 1
+/turf
+    icon = 'equipment.dmi'
+    icon_state = "floor"
+/obj/light
+    icon = 'equipment.dmi'
+    icon_state = "body"
+/mob/player
+    icon = 'equipment.dmi'
+    icon_state = "body"
+/mob/player/Login()
+    ..()
+    loc = locate(4, 4, 1)
+"#,
+    );
+    let (client, rx) = connect(&mut vm, "viewer");
+    let near = *vm.grid.get(&(4, 4, 1)).unwrap();
+    let far = *vm.grid.get(&(38, 4, 1)).unwrap();
+    let light = create(&mut vm, "/obj/light");
+    vm.vis_link_at(near, &Value::Ref(light), None);
+    view(&mut vm, client, &rx);
+    view(&mut vm, client, &rx);
+    let collected = |vm: &Vm| vm.clients[&client].native.as_ref().unwrap().visual_cache.collected;
+    let before = collected(&vm);
+
+    let elsewhere = create(&mut vm, "/obj/light");
+    vm.vis_link_at(far, &Value::Ref(elsewhere), None);
+    assert!(view(&mut vm, client, &rx).is_empty());
+    vm.destroy_without_del(elsewhere);
+    assert!(view(&mut vm, client, &rx).is_empty());
+    assert_eq!(collected(&vm), before, "what happens out of sight must not cost a new scene");
+
+    // A shown child gets a child of its own, two of them swap places, then one is deleted.
+    let nested = create(&mut vm, "/obj/light");
+    vm.vis_link_at(light, &Value::Ref(nested), None);
+    assert!(!view(&mut vm, client, &rx).is_empty());
+    let second = create(&mut vm, "/obj/light");
+    vm.vis_link_at(light, &Value::Ref(second), None);
+    assert!(!view(&mut vm, client, &rx).is_empty());
+    vm.vis_unlink(light, nested);
+    vm.vis_link_at(light, &Value::Ref(nested), None);
+    assert!(!view(&mut vm, client, &rx).is_empty());
+    vm.destroy_without_del(nested);
+    assert!(!view(&mut vm, client, &rx).is_empty());
+    assert_eq!(collected(&vm), before + 4);
+    assert!(view(&mut vm, client, &rx).is_empty());
+}
