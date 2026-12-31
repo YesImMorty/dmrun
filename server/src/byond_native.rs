@@ -8,7 +8,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, IoSlice, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
@@ -20,6 +20,8 @@ use crate::byond_resources::{update_content_id, Resources};
 use crate::byond::{read_body, read_native_header, runsub_decrypt, runsub_encrypt, runsub_encrypt_into};
 use crate::byond_ui::decode_byond_text;
 use crate::net::{ByondVersion, NetEvent, WsOut, CLOSE};
+
+pub(crate) mod listener;
 
 #[path = "byond_browser_resource.rs"]
 pub(crate) mod browser_resource;
@@ -1799,10 +1801,10 @@ pub fn spawn(bind: std::net::SocketAddr, events: Sender<NetEvent>, next_conn: Ar
     let skin = Arc::new(EntrySkin::new(skin_source, world_hub)?);
     let initial_package: Arc<str> = initial_package.into();
     let rsc_root = Arc::new(rsc_root);
-    let listener = TcpListener::bind(bind)?;
+    let port = listener::GamePort::open(bind)?;
     thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let Some(handshake) = crate::net::admission::handshake() else { continue };
+        port.serve(&events, |stream| {
+            let Some(handshake) = crate::net::admission::handshake() else { return };
             let conn = next_conn.fetch_add(1, Ordering::Relaxed);
             let events = events.clone();
             let resources = resources.clone();
@@ -1817,7 +1819,7 @@ pub fn spawn(bind: std::net::SocketAddr, events: Sender<NetEvent>, next_conn: Ar
                         eprintln!("[byond] native session ended: {e}");
                     }
                 });
-        }
+        });
     });
     Ok(())
 }
@@ -1825,6 +1827,7 @@ pub fn spawn(bind: std::net::SocketAddr, events: Sender<NetEvent>, next_conn: Ar
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
 
     #[test]
     fn dreamseeker_516_viewport_replies_reach_dm() {

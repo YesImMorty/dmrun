@@ -275,6 +275,10 @@ pub(super) fn dispatch<'a>(
                 }
                 Some("input:disconnect")
             }
+            net::NetEvent::Turn(reply) => {
+                let _ = reply.send(());
+                None
+            }
             net::NetEvent::Topic {
                 query,
                 address,

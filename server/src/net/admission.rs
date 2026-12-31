@@ -66,6 +66,13 @@ pub(crate) fn joined_from(boot: u64) {
     }
 }
 
+/// A fresh server turns early clients away, a rebooted one lets them wait.
+#[cfg(unix)]
+pub(crate) fn between_rounds(rebooted: bool) -> bool {
+    let booting = if rebooted { INITIALIZING } else { 0 };
+    SLOTS.phase.load(Relaxed) & (STOPPING | SWAPPING | booting) != 0
+}
+
 pub(crate) fn swapping() -> bool { SLOTS.phase.load(Relaxed) & SWAPPING != 0 }
 
 const SWAPPING: usize=8;

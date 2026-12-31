@@ -729,6 +729,8 @@ pub enum NetEvent {
     },
     Input { conn: u64, text: String },
     Disconnect { conn: u64 },
+    /// Answered as soon as the world handles events again.
+    Turn(Sender<()>),
     Topic { query: crate::byond::IncomingTopic, address: String, reply: TopicReply },
     Mapping {
         cmd: crate::world::mapping_mode::MappingCmd,

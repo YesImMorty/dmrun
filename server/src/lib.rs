@@ -2587,6 +2587,7 @@ fn restart_process() -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        byond_native::listener::handover::prepare(&mut command);
         Err(command.exec().into())
     }
     #[cfg(windows)]
