@@ -275,6 +275,7 @@ pub(super) fn dispatch<'a>(
                 }
                 Some("input:disconnect")
             }
+            #[cfg(unix)]
             net::NetEvent::Turn(reply) => {
                 let _ = reply.send(());
                 None

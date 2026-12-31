@@ -66,11 +66,22 @@ pub(crate) fn joined_from(boot: u64) {
     }
 }
 
-/// A fresh server turns early clients away, a rebooted one lets them wait.
 #[cfg(unix)]
-pub(crate) fn between_rounds(rebooted: bool) -> bool {
-    let booting = if rebooted { INITIALIZING } else { 0 };
-    SLOTS.phase.load(Relaxed) & (STOPPING | SWAPPING | booting) != 0
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeAcceptGate {
+    /// Hold queued connections in the kernel backlog until the world can serve them.
+    Wait,
+    /// Admitting normally; accept once the world reaches an event turn.
+    OnTurn,
+    /// Fresh startup or deployment hold; accept and close without touching InputQueue.
+    RejectNow,
+}
+
+/// A fresh server or held deployment turns early clients away; a rebooted or
+/// stopping world leaves queued connections for the next world.
+#[cfg(unix)]
+pub(crate) fn native_accept_gate(rebooted: bool) -> NativeAcceptGate {
+    SLOTS.native_accept_gate(rebooted, crate::shutdown::requested())
 }
 
 pub(crate) fn swapping() -> bool { SLOTS.phase.load(Relaxed) & SWAPPING != 0 }
@@ -122,6 +133,22 @@ impl Counts {
     }
 
     fn admitting(&self) -> bool { self.phase.load(Relaxed) == 0 }
+
+    #[cfg(unix)]
+    fn native_accept_gate(&self, rebooted: bool, shutdown_requested: bool) -> NativeAcceptGate {
+        if shutdown_requested {
+            return NativeAcceptGate::Wait;
+        }
+        let phase = self.phase.load(Relaxed);
+        let booting = if rebooted { INITIALIZING } else { 0 };
+        if phase & (STOPPING | SWAPPING | booting) != 0 {
+            NativeAcceptGate::Wait
+        } else if phase == 0 {
+            NativeAcceptGate::OnTurn
+        } else {
+            NativeAcceptGate::RejectNow
+        }
+    }
 
     fn shard(&self, ip: IpAddr) -> std::sync::MutexGuard<'_, HashMap<IpAddr, usize>> {
         use std::hash::BuildHasher;
@@ -318,5 +345,33 @@ mod tests {
         assert!(!counts.take(local, &options));
         counts.release(UNKNOWN, &options);
         assert!(counts.take(UNKNOWN, &options));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_accept_gate_distinguishes_wait_turn_and_immediate_reject() {
+        let c = Counts::default();
+        assert_eq!(c.native_accept_gate(false, false), NativeAcceptGate::OnTurn);
+        assert_eq!(c.native_accept_gate(true, false), NativeAcceptGate::OnTurn);
+        assert_eq!(c.native_accept_gate(false, true), NativeAcceptGate::Wait);
+
+        // Fresh boot and deployment hold reject immediately without touching InputQueue.
+        c.set(INITIALIZING, true);
+        assert_eq!(c.native_accept_gate(false, false), NativeAcceptGate::RejectNow);
+        assert_eq!(c.native_accept_gate(true, false), NativeAcceptGate::Wait);
+        c.set(INITIALIZING, false);
+
+        c.set(VERIFYING, true);
+        assert_eq!(c.native_accept_gate(false, false), NativeAcceptGate::RejectNow);
+        assert_eq!(c.native_accept_gate(true, false), NativeAcceptGate::RejectNow);
+
+        // Stopping or swapping always holds queued connections for the next world.
+        c.set(SWAPPING, true);
+        assert_eq!(c.native_accept_gate(false, false), NativeAcceptGate::Wait);
+        assert_eq!(c.native_accept_gate(true, false), NativeAcceptGate::Wait);
+        c.set(SWAPPING, false);
+        c.set(STOPPING, true);
+        assert_eq!(c.native_accept_gate(false, false), NativeAcceptGate::Wait);
+        assert_eq!(c.native_accept_gate(true, false), NativeAcceptGate::Wait);
     }
 }

@@ -212,6 +212,7 @@ pub fn run(config: BridgeConfig) -> anyhow::Result<()> {
             NetEvent::Admission { .. }
             | NetEvent::CheckNativeLogin { .. }
             | NetEvent::NativeReady { .. } => {}
+            #[cfg(unix)]
             NetEvent::Turn(reply) => {
                 let _ = reply.send(());
             }

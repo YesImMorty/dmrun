@@ -928,6 +928,7 @@ impl Supervisor {
         // rather than exiting with a supervisor-only code.
         cmd.env("DMRUN_REBOOT_EXE", dmrun_bin)
             .env_remove("DMRUN_REBOOT_EXIT_CODE")
+            .env_remove("DMRUN_INHERITED_NATIVE_LISTENER")
             .env("DMRUN_DEPLOY_CHANNEL", PROTOCOL)
             .env_remove(dmrun_core::deployment::DEPLOY_SOCKET)
             .env_remove("DMRUN_DEPLOY_HOLD");

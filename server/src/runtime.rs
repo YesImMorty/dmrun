@@ -482,6 +482,8 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
         };
         eprintln!("[net] open http://{host}:{http_port}/");
     }
+    #[cfg(unix)]
+    byond_native::listener::handover::drop_unused();
     let shared = vm.compiled_resources.clone();
     let native = vm.ext.native_resources.clone();
     let cache = vm.ext.rsc_cache.clone();

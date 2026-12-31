@@ -2735,6 +2735,8 @@ pub fn cli_main() -> anyhow::Result<()> {
             Ok(())
         }
         (Some("run"), _) => {
+            #[cfg(unix)]
+            byond_native::listener::handover::adopt_on_startup();
             validate_run_cli_flags(&args)?;
             if let Some(admin_tok) = parse_cli_flag_str(&args, "--admin-token")? {
                 std::env::set_var("DMRUN_ADMIN_TOKEN", admin_tok);
