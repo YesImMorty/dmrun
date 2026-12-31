@@ -196,7 +196,6 @@ define_syms! {
     MOUSE_DROP_POINTER => "mouse_drop_pointer",
     MOUSE_OVER_POINTER => "mouse_over_pointer",
     MOUSE_POINTER_ICON => "mouse_pointer_icon",
-    INACTIVITY => "inactivity",
     ADD => "Add",
     FIND => "Find",
     COPY => "Copy",
@@ -218,6 +217,7 @@ define_syms! {
     BOUND1 => "bound1",
     BOUND2 => "bound2",
     PIXEL_STEP_SIZE => "pixel_step_size",
+    INACTIVITY => "inactivity",
 }
 
 // Names used through string lookups that do not need a compile-time symbol.

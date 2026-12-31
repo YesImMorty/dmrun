@@ -1665,6 +1665,7 @@ impl Vm {
             || (sym == sym::CONTENTS && (o.kind.is_atom() || o.kind == Kind::World))
             || (sym == sym::PIXLOC && o.kind.is_atom())
             || (sym == sym::VERBS && (o.kind.is_atom() || o.kind == Kind::Client))
+            || (o.kind == Kind::Client && sym == sym::INACTIVITY)
             || self.static_owner_sym(o.ty, sym).is_some()
             || (o.kind == Kind::World
                 && matches!(
@@ -1914,6 +1915,13 @@ impl Vm {
                     return Ok(Value::Num(((aa + ca) * 255.0).clamp(0.0, 255.0).trunc()));
                 }
             }
+        }
+        if kind == Kind::Client && sym == sym::INACTIVITY {
+            let idle = self
+                .clients
+                .get(&id)
+                .map_or(0.0, |c| (self.time - c.last_action).max(0.0));
+            return Ok(Value::Num(idle));
         }
         if kind == Kind::Client && matches!(sym, sym::SCREEN | sym::IMAGES) {
             return self.client_display_list(id, sym).map(Value::List);
@@ -2194,6 +2202,9 @@ impl Vm {
                 return self.transfer_client(c, "mob", Value::Ref(id));
             }
             return Ok(());
+        }
+        if k == Kind::Client && sym == sym::INACTIVITY {
+            return err("Cannot write to client.inactivity.");
         }
         if k == Kind::Client && matches!(sym, sym::FPS | sym::TICK_LAG) {
             self.set_client_tick(id, sym, &v);

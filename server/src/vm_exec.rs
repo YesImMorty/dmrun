@@ -364,6 +364,7 @@ pub(crate) fn is_special_field_sym(sym: Sym) -> bool {
             | sym::SIZE
             | sym::LEN
             | sym::VIEW
+            | sym::INACTIVITY
     )
 }
 

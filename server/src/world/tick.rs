@@ -387,7 +387,6 @@ impl Vm {
         let frame_time = self.time;
         self.time += self.clock_tick_lag;
         self.clock_tick += 1;
-        self.refresh_inactivity();
         let _ = self.flush_savefiles(false);
         // Legacy info panels: Stat() about once a second.
         let per_second = (10.0 / self.tick_lag()).round().max(1.0) as u64;

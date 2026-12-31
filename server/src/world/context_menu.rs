@@ -375,7 +375,7 @@ impl Vm {
         self.view_name(target, self.catalog_for(client)).into_owned()
     }
 
-    pub(super) fn send_context_menu(&mut self, client: ObjId, mob: ObjId, id: ObjId, request: &Json) {
+    pub(super) fn send_context_menu(&mut self, client: ObjId, mob: ObjId, id: ObjId, request: &Json) -> bool {
         struct PendingItem {
             target: ObjId,
             icon: Option<std::rc::Rc<str>>,
@@ -383,12 +383,14 @@ impl Vm {
             verbs: Vec<Json>,
         }
 
-        let pending = {
+        let (pending, accepted) = {
             let mut menu = Menu::new(self, client, mob);
             let mut ids = Vec::new();
+            let mut accepted = false;
             if self.popup_menus_enabled(client) && (id.0 == 0 || menu.visible(id)) {
                 if id.0 != 0 {
                     ids.push(id);
+                    accepted = true;
                 }
                 let turf = if let Some(xy) = request["tile"].as_array().filter(|p| p.len() == 2) {
                     let center = self
@@ -408,6 +410,7 @@ impl Vm {
                     self.turf_of(id)
                 };
                 if let Some(turf) = turf.filter(|t| menu.world.contains(t)) {
+                    accepted = true;
                     let mut stack: Vec<_> = self
                         .obj(turf)
                         .unwrap()
@@ -463,7 +466,7 @@ impl Vm {
                 let state = vars.get_sym(sym::ICON_STATE).map(|v| self.flat(v));
                 pending.push(PendingItem { target, icon, state, verbs });
             }
-            pending
+            (pending, accepted)
         };
 
         let locale = self.clients.get(&client).map(|c| c.locale.clone()).unwrap_or_default();
@@ -484,6 +487,7 @@ impl Vm {
             json!({"t":"context_menu", "x":request["x"].as_i64(), "y":request["y"].as_i64(),
             "request": request["request"].as_u64(), "items":items}),
         );
+        accepted
     }
 
     pub(super) fn invoke_context_verb(
@@ -493,20 +497,20 @@ impl Vm {
         id: ObjId,
         name: &str,
         holder: Option<u64>,
-    ) {
+    ) -> bool {
         let mut menu = Menu::new(self, client, mob);
         if !self.popup_menus_enabled(client) || !menu.visible(id) {
-            return;
+            return false;
         }
         let Some(v) = menu
             .verbs(id)
             .into_iter()
             .find(|v| v.name == name && holder.is_none_or(|h| h == u64::from(v.holder.0)))
         else {
-            return;
+            return false;
         };
-        let Some((owner, index)) = self.find_proc(v.owner, &v.name) else { return };
-        let Some(proc_val) = self.active_proc_at(owner, index, &v.name) else { return };
+        let Some((owner, index)) = self.find_proc(v.owner, &v.name) else { return false };
+        let Some(proc_val) = self.active_proc_at(owner, index, &v.name) else { return false };
         let params = &proc_val.parameters;
         let args_len = usize::from(v.argument.is_some());
         let prompted = params.len() > args_len;
@@ -514,7 +518,7 @@ impl Vm {
             && params[args_len..].iter().any(|p| can_prompt(p, true))
             && self.client_pending_prompts(client) > 0
         {
-            return;
+            return false;
         }
         if crate::replay_visual::capturing_inputs() {
             crate::replay_visual::record_input_verb(
@@ -549,6 +553,7 @@ impl Vm {
             }
             vm.invoke_pos(owner, index, &v.name, Value::Ref(v.holder), Value::Ref(mob), &args)
         });
+        true
     }
 
     pub(super) fn verb_parameters(&self, owner: NodeIndex, name: &str) -> Option<&'static [Parameter]> {

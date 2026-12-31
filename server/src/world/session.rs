@@ -258,7 +258,6 @@ impl Vm {
             o.vars.insert_sym(sym::BYOND_VERSION, Value::Num(version.major as f32));
             o.vars.insert_sym(sym::BYOND_BUILD, Value::Num(f32::from(version.build)));
             o.vars.insert_sym(sym::GENDER, Value::str("neuter"));
-            o.vars.insert_sym(sym::INACTIVITY, Value::Num(0.0));
         }
         let declared = [sym::FPS, sym::TICK_LAG].map(|s| (s, self.obj(client).and_then(|o| o.vars.get_sym(s)).cloned().unwrap_or(Value::Null)));
         let (name, value) = declared.iter().find(|(_, v)| v.as_num().is_some_and(|n| n > 0.0)).unwrap_or(&declared[0]);

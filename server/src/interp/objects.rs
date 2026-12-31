@@ -3036,6 +3036,9 @@ impl Vm {
                                 | sym::LOG
                         );
                     }
+                    if kind == Kind::Client && *sym == sym::INACTIVITY {
+                        return true;
+                    }
                     if matches!(kind, Kind::Turf | Kind::Area)
                         && matches!(*sym, sym::X | sym::Y | sym::Z | sym::LOC)
                     {
