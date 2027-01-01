@@ -162,11 +162,19 @@ impl Vm {
     }
 
     pub fn load_ext(&mut self, library: &str, func: &str) -> RtResult<Value> {
+        if crate::ops_guards::security_mode() == crate::ops_guards::SecurityMode::Ultrasafe {
+            self.warn_once("load_ext-ultrasafe", "load_ext() is blocked in --ultrasafe mode");
+            return Ok(Value::Null);
+        }
         self.extension(library, func, &[], false, Value::Null)?;
         Ok(Value::External(std::rc::Rc::new((library.to_owned(), func.to_owned()))))
     }
 
     pub fn call_ext(&mut self, library: &str, func: &str, a: &[Value], usr: Value) -> RtResult<Value> {
+        if crate::ops_guards::security_mode() == crate::ops_guards::SecurityMode::Ultrasafe {
+            self.warn_once("call_ext-ultrasafe", "call_ext() is blocked in --ultrasafe mode");
+            return Ok(Value::Null);
+        }
         self.extension(library, func, a, true, usr)
     }
 

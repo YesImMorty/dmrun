@@ -391,7 +391,7 @@ impl Vm {
             }
             _ => {}
         }
-        w.vars.insert_sym(sym::PARAMS, Value::list(Vec::new()));
+        w.vars.insert_sym(sym::PARAMS, crate::ops_guards::world_params_value());
         w.vars.insert_sym(sym::CPU, Value::Num(0.0));
         w.vars.insert_sym(sym::TICK_USAGE, Value::Num(0.0));
         w.vars.insert_sym(sym::MAP_CPU, Value::Num(0.0));

@@ -450,6 +450,7 @@ pub enum Op {
     SlotAddNum(u16),
     SlotSubNum(u16),
     SlotAddConst(u16, i16),
+    SlotAddSlot(u16, u16),
     SlotCompound(u32),
     GlobalCompound(u32),
     IdentCompound(u32),
@@ -535,8 +536,10 @@ pub enum Op {
     SetField(u32),
     SetFieldPop(u32),
     GetIndex,
+    LoadSlotIndex(u16, u16),
     SetIndex,
     SetIndexPop,
+    SetSlotIndexPop(u16, u16),
     GetVarsIndex,
     SetVarsIndex,
     SetVarsIndexPop,
@@ -690,6 +693,9 @@ pub enum Op {
     SlotAddNumFast(u16),
     SlotSubNumFast(u16),
     SlotAddConstNum(u16, i16),
+    SlotAddSlotNum(u16, u16),
+    SlotListPush(u16),
+    SlotListPushSlot(u16, u16),
     IncrSlotPopNum(u16, i8),
     LtNumJump(u32),
     LeNumJump(u32),
@@ -1035,6 +1041,8 @@ pub struct CProc {
     pub jit_code_ptr: std::cell::Cell<usize>,
     /// Cached per-proc Loop OSR table pointer (`0` = empty).
     pub jit_osr_ptr: std::cell::Cell<usize>,
+    /// Bitmask of loop header PCs (`pc < 64`) already rejected by Loop OSR to skip repeated calls.
+    pub osr_rejected_mask: std::cell::Cell<u64>,
 }
 
 impl CProc {
@@ -1062,6 +1070,7 @@ impl CProc {
         self.jit_code_ptr.set(0);
         self.jit_bailouts.set(0);
         self.jit_osr_ptr.set(0);
+        self.osr_rejected_mask.set(0);
     }
 
     pub fn has_global_call_ic_for(&self, names: &crate::fast::HashSet<&'static str>) -> bool {

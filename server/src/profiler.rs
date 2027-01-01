@@ -128,10 +128,18 @@ pub struct TickPhaseSample {
     pub clients: u32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
+struct TickTopProc {
+    label: Arc<TraceLabel>,
+    self_us: u64,
+    total_us: u64,
+}
+
+#[derive(Clone, Debug)]
 struct RecordedTick {
     ts_us: u64,
     sample: TickPhaseSample,
+    overrun_top_proc: Option<TickTopProc>,
 }
 
 #[derive(Debug)]
@@ -160,8 +168,132 @@ struct SpanEvent {
     dur_us: u64,
 }
 
+/// Compact fixed-size log2 microsecond latency histogram (24 `u32` buckets = 96 bytes,
+/// zero heap allocation per call). Bucket 0 records `0 us`, bucket `k` (`1..=22`) records
+/// `[2^(k-1), 2^k - 1]` us, and bucket 23 records `>= 2^22` us (~4.19s+).
+const LATENCY_HIST_BUCKETS: usize = 24;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct LatencyHistogram {
+    buckets: [u32; LATENCY_HIST_BUCKETS],
+}
+
+impl LatencyHistogram {
+    #[inline]
+    fn bucket_index(us: u64) -> usize {
+        if us == 0 {
+            0
+        } else {
+            ((64 - us.leading_zeros()) as usize).min(LATENCY_HIST_BUCKETS - 1)
+        }
+    }
+
+    #[inline]
+    fn bucket_bounds(idx: usize, max_us: u64) -> (u64, u64) {
+        if idx == 0 {
+            return (0, 0);
+        }
+        let lo = 1u64 << (idx - 1);
+        let hi = if idx + 1 == LATENCY_HIST_BUCKETS {
+            max_us.max(lo)
+        } else {
+            ((1u64 << idx) - 1).min(max_us.max(lo))
+        };
+        (lo, hi)
+    }
+
+    #[inline]
+    fn record_us(&mut self, us: u64) {
+        let idx = Self::bucket_index(us);
+        self.buckets[idx] = self.buckets[idx].saturating_add(1);
+    }
+
+    #[inline]
+    fn record_us_many(&mut self, us: u64, count: u64) {
+        if count == 0 {
+            return;
+        }
+        let idx = Self::bucket_index(us);
+        let add = count.min(u32::MAX as u64) as u32;
+        self.buckets[idx] = self.buckets[idx].saturating_add(add);
+    }
+
+    fn percentile_us(&self, pct: u64, max_us: u64) -> u64 {
+        let total: u64 = self.buckets.iter().map(|&c| u64::from(c)).sum();
+        if total == 0 {
+            return 0;
+        }
+        let target = ((total as u128 * pct as u128 + 99) / 100)
+            .clamp(1, total as u128) as u64;
+        let mut cum = 0u64;
+        for (idx, &raw_count) in self.buckets.iter().enumerate() {
+            if raw_count == 0 {
+                continue;
+            }
+            let count = u64::from(raw_count);
+            let next_cum = cum.saturating_add(count);
+            if next_cum >= target {
+                let (lo, hi) = Self::bucket_bounds(idx, max_us);
+                let rem = target - cum;
+                let span = hi.saturating_sub(lo);
+                let interp = if span == 0 {
+                    lo
+                } else {
+                    lo + ((span as u128 * rem as u128 + (count as u128 / 2))
+                        / count as u128) as u64
+                };
+                return interp.min(max_us);
+            }
+            cum = next_cum;
+        }
+        max_us
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct ProcAggregate {
+    calls: u64,
+    self_ns: u64,
+    total_ns: u64,
+    max_ns: u64,
+    overrun_calls: u64,
+    overrun_ns: u64,
+    hist: LatencyHistogram,
+}
+
+impl ProcAggregate {
+    #[inline]
+    fn max_us(&self) -> u64 {
+        ns_to_us_nonzero(self.max_ns)
+    }
+
+    #[inline]
+    fn p95_us(&self) -> u64 {
+        self.hist.percentile_us(95, self.max_us())
+    }
+
+    #[inline]
+    fn p99_us(&self) -> u64 {
+        self.hist.percentile_us(99, self.max_us())
+    }
+
+    #[inline]
+    fn overrun_us(&self) -> u64 {
+        ns_to_us_nonzero(self.overrun_ns)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CurrentTickSpanProc {
+    label: Arc<TraceLabel>,
+    calls: u64,
+    slices: u64,
+    self_ns: u64,
+    total_ns: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CurrentTickVmProc {
     calls: u64,
     self_ns: u64,
     total_ns: u64,
@@ -230,6 +362,10 @@ pub struct Profiler {
     span_procs: HashMap<String, ProcAggregate>,
     /// Snapshot-based VM proc aggregates (`world.Profile()` / `proc_stats`).
     vm_procs: HashMap<String, ProcAggregate>,
+    /// Per-current-tick span proc activity flushed at `record_tick()` for overrun attribution.
+    current_tick_span_procs: HashMap<String, CurrentTickSpanProc>,
+    /// Per-current-tick VM aggregate proc activity flushed at `record_tick()` for overrun attribution.
+    current_tick_vm_procs: HashMap<String, CurrentTickVmProc>,
     /// Native builtin aggregates (`native_stats` / `record_native_aggregate`).
     natives: BTreeMap<String, NativeAggregate>,
 }
@@ -273,6 +409,8 @@ impl Profiler {
             vm_labels: HashMap::default(),
             span_procs: HashMap::default(),
             vm_procs: HashMap::default(),
+            current_tick_span_procs: HashMap::default(),
+            current_tick_vm_procs: HashMap::default(),
             natives: BTreeMap::new(),
         }
     }
@@ -304,6 +442,8 @@ impl Profiler {
         self.vm_labels = HashMap::default();
         self.span_procs = HashMap::default();
         self.vm_procs = HashMap::default();
+        self.current_tick_span_procs = HashMap::default();
+        self.current_tick_vm_procs = HashMap::default();
         self.natives.clear();
         self.session_id
     }
@@ -314,6 +454,8 @@ impl Profiler {
             self.stopped_at = Some(Instant::now());
             self.end_proc = Some(sample_proc_self());
             self.vm_labels = HashMap::default();
+            self.current_tick_span_procs = HashMap::default();
+            self.current_tick_vm_procs = HashMap::default();
             self.flush_requested = false;
         }
     }
@@ -371,9 +513,82 @@ impl Profiler {
         }
         self.ticks_total += 1;
         self.tick_latency.add(sample.total_us);
-        if sample.budget_us > 0 && sample.total_us > sample.budget_us {
+        let is_overrun = sample.budget_us > 0 && sample.total_us > sample.budget_us;
+        let mut overrun_top_proc: Option<TickTopProc> = None;
+        if is_overrun {
             self.ticks_overruns += 1;
+            if !self.current_tick_span_procs.is_empty() {
+                let mut best: Option<(&str, &CurrentTickSpanProc)> = None;
+                for (name, tp) in &self.current_tick_span_procs {
+                    if let Some(agg) = self.span_procs.get_mut(name) {
+                        let attr_calls = tp.calls.max(u64::from(tp.slices > 0));
+                        agg.overrun_calls = agg.overrun_calls.saturating_add(attr_calls);
+                        if agg.calls > 0 {
+                            agg.overrun_calls = agg.overrun_calls.min(agg.calls);
+                        }
+                        agg.overrun_ns = agg.overrun_ns.saturating_add(tp.total_ns);
+                    }
+                    let replace = match best {
+                        None => true,
+                        Some((best_name, best_tp)) => {
+                            (tp.self_ns, tp.total_ns) > (best_tp.self_ns, best_tp.total_ns)
+                                || ((tp.self_ns, tp.total_ns)
+                                    == (best_tp.self_ns, best_tp.total_ns)
+                                    && name.as_str() < best_name)
+                        }
+                    };
+                    if replace {
+                        best = Some((name.as_str(), tp));
+                    }
+                }
+                if let Some((_, best_tp)) = best {
+                    overrun_top_proc = Some(TickTopProc {
+                        label: best_tp.label.clone(),
+                        self_us: ns_to_us_nonzero(best_tp.self_ns),
+                        total_us: ns_to_us_nonzero(best_tp.total_ns),
+                    });
+                }
+            }
+            if !self.current_tick_vm_procs.is_empty() {
+                let mut best: Option<(&str, CurrentTickVmProc)> = None;
+                for (name, &tp) in &self.current_tick_vm_procs {
+                    if let Some(agg) = self.vm_procs.get_mut(name) {
+                        let attr_calls = tp.calls.max(1);
+                        agg.overrun_calls = agg.overrun_calls.saturating_add(attr_calls);
+                        if agg.calls > 0 {
+                            agg.overrun_calls = agg.overrun_calls.min(agg.calls);
+                        }
+                        agg.overrun_ns = agg.overrun_ns.saturating_add(tp.total_ns);
+                    }
+                    if overrun_top_proc.is_none() {
+                        let replace = match best {
+                            None => true,
+                            Some((best_name, best_tp)) => {
+                                (tp.self_ns, tp.total_ns) > (best_tp.self_ns, best_tp.total_ns)
+                                    || ((tp.self_ns, tp.total_ns)
+                                        == (best_tp.self_ns, best_tp.total_ns)
+                                        && name.as_str() < best_name)
+                            }
+                        };
+                        if replace {
+                            best = Some((name.as_str(), tp));
+                        }
+                    }
+                }
+                if overrun_top_proc.is_none() {
+                    if let Some((best_name, best_tp)) = best {
+                        overrun_top_proc = Some(TickTopProc {
+                            label: TraceLabel::new(Cow::Owned(best_name.to_owned())),
+                            self_us: ns_to_us_nonzero(best_tp.self_ns),
+                            total_us: ns_to_us_nonzero(best_tp.total_ns),
+                        });
+                    }
+                }
+            }
         }
+        self.current_tick_span_procs.clear();
+        self.current_tick_vm_procs.clear();
+
         self.phase_hot_reload.add(sample.hot_reload_us);
         self.phase_input.add(sample.input_us);
         self.phase_vm.add(sample.vm_us);
@@ -384,7 +599,11 @@ impl Profiler {
             self.ticks.pop_front();
             self.ticks_dropped += 1;
         }
-        self.ticks.push_back(RecordedTick { ts_us, sample });
+        self.ticks.push_back(RecordedTick {
+            ts_us,
+            sample,
+            overrun_top_proc,
+        });
 
         let reached_ticks = self
             .config
@@ -399,6 +618,8 @@ impl Profiler {
             self.stopped_at = Some(Instant::now());
             self.end_proc = Some(sample_proc_self());
             self.vm_labels = HashMap::default();
+            self.current_tick_span_procs = HashMap::default();
+            self.current_tick_vm_procs = HashMap::default();
             return true;
         }
         false
@@ -439,6 +660,8 @@ impl Profiler {
             }
         }
         if event.cat == "proc" {
+            let call_ns = total_ns.max(self_ns);
+            let call_us = ns_to_us_nonzero(call_ns);
             let entry = match self.span_procs.get_mut(event.label.raw.as_ref()) {
                 Some(entry) => entry,
                 None => self.span_procs.entry(event.label.raw.to_string()).or_default(),
@@ -446,6 +669,28 @@ impl Profiler {
             entry.calls += u64::from(first);
             entry.self_ns = entry.self_ns.saturating_add(self_ns);
             entry.total_ns = entry.total_ns.saturating_add(total_ns);
+            if call_ns > entry.max_ns {
+                entry.max_ns = call_ns;
+            }
+            entry.hist.record_us(call_us);
+
+            let tick_entry = match self.current_tick_span_procs.get_mut(event.label.raw.as_ref()) {
+                Some(te) => te,
+                None => self
+                    .current_tick_span_procs
+                    .entry(event.label.raw.to_string())
+                    .or_insert_with(|| CurrentTickSpanProc {
+                        label: event.label.clone(),
+                        calls: 0,
+                        slices: 0,
+                        self_ns: 0,
+                        total_ns: 0,
+                    }),
+            };
+            tick_entry.calls += u64::from(first);
+            tick_entry.slices += 1;
+            tick_entry.self_ns = tick_entry.self_ns.saturating_add(self_ns);
+            tick_entry.total_ns = tick_entry.total_ns.saturating_add(call_ns);
         }
         self.spans.push_back(event);
     }
@@ -466,10 +711,25 @@ impl Profiler {
         if !self.active || (calls == 0 && self_ns == 0 && total_ns == 0) {
             return;
         }
+        let eff_total = total_ns.max(self_ns);
+        let avg_ns = if calls > 0 { eff_total / calls } else { eff_total };
+        let avg_us = ns_to_us_nonzero(avg_ns);
         let entry = self.vm_procs.entry(name.to_owned()).or_default();
         entry.calls = entry.calls.saturating_add(calls);
         entry.self_ns = entry.self_ns.saturating_add(self_ns);
         entry.total_ns = entry.total_ns.saturating_add(total_ns);
+        if avg_ns > entry.max_ns {
+            entry.max_ns = avg_ns;
+        }
+        entry.hist.record_us_many(avg_us, calls.max(1));
+
+        let tick_entry = self
+            .current_tick_vm_procs
+            .entry(name.to_owned())
+            .or_default();
+        tick_entry.calls = tick_entry.calls.saturating_add(calls);
+        tick_entry.self_ns = tick_entry.self_ns.saturating_add(self_ns);
+        tick_entry.total_ns = tick_entry.total_ns.saturating_add(eff_total);
     }
 
     pub fn record_native_aggregate(&mut self, name: &str, calls: u64, total_ns: u64) {
@@ -602,12 +862,15 @@ impl Profiler {
     pub fn export_chrome_trace(&self) -> Value {
         let pid = std::process::id();
         let mut events: Vec<Value> = Vec::with_capacity(
-            4 + self.ticks.len() * 6 + self.spans.len().min(MAX_SPAN_EVENTS),
+            7 + self.ticks.len() * 7 + self.spans.len().min(MAX_SPAN_EVENTS),
         );
         events.push(json!({"name": "process_name", "ph": "M", "pid": pid, "tid": 0, "args": {"name": "dmrun"}}));
         events.push(json!({"name": "thread_name", "ph": "M", "pid": pid, "tid": 1, "args": {"name": "world-tick"}}));
+        events.push(json!({"name": "thread_sort_index", "ph": "M", "pid": pid, "tid": 1, "args": {"sort_index": 1}}));
         events.push(json!({"name": "thread_name", "ph": "M", "pid": pid, "tid": 2, "args": {"name": "dm-procs"}}));
+        events.push(json!({"name": "thread_sort_index", "ph": "M", "pid": pid, "tid": 2, "args": {"sort_index": 2}}));
         events.push(json!({"name": "thread_name", "ph": "M", "pid": pid, "tid": 3, "args": {"name": "dm-natives"}}));
+        events.push(json!({"name": "thread_sort_index", "ph": "M", "pid": pid, "tid": 3, "args": {"sort_index": 3}}));
 
         for rec in &self.ticks {
             let s = rec.sample;
@@ -634,6 +897,59 @@ impl Profiler {
                     "overrun": overrun,
                 }
             }));
+            if overrun {
+                let tick_end = rec.ts_us.saturating_add(tick_dur);
+                let top_offender: Option<(&str, u64, u64)> = match rec.overrun_top_proc.as_ref() {
+                    Some(top) => Some((top.label.raw.as_ref(), top.self_us, top.total_us)),
+                    None => {
+                        let mut best: Option<(&str, u64)> = None;
+                        for span in &self.spans {
+                            if span.cat != "proc" {
+                                continue;
+                            }
+                            let span_end = span.ts_us.saturating_add(span.dur_us);
+                            if span.ts_us <= tick_end && span_end >= rec.ts_us {
+                                let name = span.label.raw.as_ref();
+                                let replace = match best {
+                                    None => true,
+                                    Some((bname, bdur)) => {
+                                        span.dur_us > bdur
+                                            || (span.dur_us == bdur && name < bname)
+                                    }
+                                };
+                                if replace {
+                                    best = Some((name, span.dur_us));
+                                }
+                            }
+                        }
+                        best.map(|(n, dur)| (n, dur, dur))
+                    }
+                };
+                let delta_us = s.total_us.saturating_sub(s.budget_us);
+                let ratio = round2(s.total_us as f64 / s.budget_us as f64);
+                let mut args = serde_json::Map::new();
+                args.insert("tick".into(), json!(s.tick));
+                args.insert("total_us".into(), json!(s.total_us));
+                args.insert("budget_us".into(), json!(s.budget_us));
+                args.insert("overrun_delta_us".into(), json!(delta_us));
+                args.insert("overrun_ratio".into(), json!(ratio));
+                args.insert("clients".into(), json!(s.clients));
+                if let Some((proc_name, self_us, total_us)) = top_offender {
+                    args.insert("top_proc".into(), json!(proc_name));
+                    args.insert("top_proc_self_us".into(), json!(self_us));
+                    args.insert("top_proc_total_us".into(), json!(total_us));
+                }
+                events.push(json!({
+                    "name": "tick_overrun",
+                    "cat": "overrun",
+                    "ph": "i",
+                    "s": "p",
+                    "ts": rec.ts_us,
+                    "pid": pid,
+                    "tid": 1,
+                    "args": Value::Object(args),
+                }));
+            }
             let mut cursor = rec.ts_us;
             for (phase_name, dur) in [
                 ("hot_reload", s.hot_reload_us),
@@ -730,6 +1046,7 @@ impl Profiler {
                 "pid": pid,
                 "session_id": self.session_id,
                 "ticks_captured": self.ticks_total,
+                "ticks_overruns": self.ticks_overruns,
                 "ticks_dropped": self.ticks_dropped,
                 "spans_captured": self.spans_total,
                 "spans_dropped": self.spans_dropped,
@@ -812,6 +1129,11 @@ impl Profiler {
                     "self_ms": round3(agg.self_ns as f64 / 1e6),
                     "total_ms": round3(agg.total_ns as f64 / 1e6),
                     "avg_self_us": round3(avg_self_us),
+                    "max_us": agg.max_us(),
+                    "p95_us": agg.p95_us(),
+                    "p99_us": agg.p99_us(),
+                    "overrun_calls": agg.overrun_calls,
+                    "overrun_us": agg.overrun_us(),
                     "share_pct": round2(share),
                 })
             })
@@ -916,6 +1238,20 @@ impl Profiler {
             ExportFormat::Chrome => self.export_chrome_trace().to_string(),
             ExportFormat::Json => self.export_json_summary().to_string(),
         }
+    }
+
+    /// Atomically write this profiler's export to `path`, inferring the export format
+    /// from the file extension (`.folded`/`.txt`, `.trace.json`/`.chrome.json`/`.perfetto.json`,
+    /// or `.json`) when `format` is `None`.
+    pub fn write_export_to_path(
+        &self,
+        path: &Path,
+        format: Option<ExportFormat>,
+    ) -> std::io::Result<(ExportFormat, usize)> {
+        let resolved = format.unwrap_or_else(|| ExportFormat::from_path(path));
+        let payload = self.export(resolved);
+        atomic_write_bytes(path, payload.as_bytes())?;
+        Ok((resolved, payload.len()))
     }
 }
 
@@ -1627,11 +1963,66 @@ pub(crate) fn on_vm_tick_end(vm: &mut Vm, vm_dur: Duration, view_dur: Duration, 
     }
 }
 
+fn atomic_write_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    std::io::Write::write_all(&mut tmp, data)?;
+    std::io::Write::flush(&mut tmp)?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Stop the active global profiling session (if running) and atomically write
+/// its export to `path`, inferring the format from the file extension when
+/// `format` is `None`.
+pub fn write_export_to_path(
+    path: &Path,
+    format: Option<ExportFormat>,
+) -> std::io::Result<(ExportFormat, usize)> {
+    let resolved = format.unwrap_or_else(|| ExportFormat::from_path(path));
+    let payload = stop_and_export(resolved);
+    atomic_write_bytes(path, payload.as_bytes())?;
+    Ok((resolved, payload.len()))
+}
+
 /// RAII handle for startup `DMRUN_PROFILE_OUT` profiling sessions.
 pub struct EnvProfileGuard {
     path: PathBuf,
     format: ExportFormat,
     flushed: bool,
+}
+
+impl EnvProfileGuard {
+    /// Start a global profiling session that atomically writes its export to `path`
+    /// on drop (inferring format from `path` when `format` is `None`).
+    pub fn start_to_path(
+        path: impl Into<PathBuf>,
+        format: Option<ExportFormat>,
+        config: ProfileConfig,
+    ) -> Self {
+        let path = path.into();
+        let resolved = format.unwrap_or_else(|| ExportFormat::from_path(&path));
+        start(config);
+        Self {
+            path,
+            format: resolved,
+            flushed: false,
+        }
+    }
+
+    pub fn format(&self) -> ExportFormat {
+        self.format
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
 /// Enable startup profiling if `DMRUN_PROFILE_OUT` is configured in the environment.
@@ -1689,15 +2080,11 @@ impl EnvProfileGuard {
             return;
         }
         self.flushed = true;
-        let payload = stop_and_export(self.format);
-        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        match std::fs::write(&self.path, &payload) {
-            Ok(()) => eprintln!(
+        match write_export_to_path(&self.path, Some(self.format)) {
+            Ok((fmt, bytes)) => eprintln!(
                 "[profiler] wrote {} bytes ({}) to {}",
-                payload.len(),
-                self.format.as_str(),
+                bytes,
+                fmt.as_str(),
                 self.path.display()
             ),
             Err(err) => eprintln!(
@@ -2377,5 +2764,198 @@ var/started = 0
             tick_summary["phases_ms"]["view"]["max_ms"].as_f64().unwrap() > 0.0,
             "early view wall time must be credited to profiler view phase: {tick_summary}"
         );
+    }
+
+    #[test]
+    fn proc_tail_latency_histogram_and_overrun_attribution_in_json_summary() {
+        // Fixed-size, zero-heap-allocation log-scale histogram (~96 bytes).
+        assert_eq!(std::mem::size_of::<LatencyHistogram>(), LATENCY_HIST_BUCKETS * 4);
+
+        let mut p = Profiler::with_capacities(128, 1024);
+        p.start(ProfileConfig::default());
+
+        // 95 fast calls (100 us) across 5 normal ticks (under 50ms budget).
+        for tick in 1..=5u64 {
+            for _ in 0..19 {
+                p.record_proc_duration("/datum/atmos/process", Duration::from_micros(100));
+            }
+            p.record_proc_duration("/proc/lightweight", Duration::from_micros(20));
+            p.record_tick(TickPhaseSample {
+                tick,
+                total_us: 10_000,
+                budget_us: 50_000,
+                vm_us: 8_000,
+                ..Default::default()
+            });
+        }
+
+        // 5 slow calls (60_000 us) in 2 overrun ticks (exceeding 50ms budget).
+        for tick in 6..=7u64 {
+            let calls_this_tick = if tick == 6 { 2 } else { 3 };
+            for _ in 0..calls_this_tick {
+                p.record_proc_duration("/datum/atmos/process", Duration::from_micros(60_000));
+            }
+            p.record_proc_duration("/proc/lightweight", Duration::from_micros(25));
+            p.record_tick(TickPhaseSample {
+                tick,
+                total_us: 125_000,
+                budget_us: 50_000,
+                vm_us: 120_000,
+                ..Default::default()
+            });
+        }
+        p.stop();
+
+        let summary = p.export_json_summary();
+        let top = summary["top_procs"].as_array().unwrap();
+        let atmos = top
+            .iter()
+            .find(|e| e["name"] == "/datum/atmos/process")
+            .expect("atmos proc present");
+        assert_eq!(atmos["calls"], 100);
+        assert_eq!(atmos["max_us"], 60_000);
+        let p95 = atmos["p95_us"].as_u64().unwrap();
+        let p99 = atmos["p99_us"].as_u64().unwrap();
+        let max_us = atmos["max_us"].as_u64().unwrap();
+        assert!(p95 <= 128, "95th percentile of 95x100us + 5x60000us should be <=128us, got {p95}");
+        assert!(p99 >= 32_768 && p99 <= max_us, "99th percentile should capture 60ms tail, got {p99}");
+        assert!(p95 <= p99 && p99 <= max_us);
+        assert_eq!(atmos["overrun_calls"], 5);
+        assert_eq!(atmos["overrun_us"], 300_000);
+
+        let light = top
+            .iter()
+            .find(|e| e["name"] == "/proc/lightweight")
+            .expect("lightweight proc present");
+        assert_eq!(light["calls"], 7);
+        assert_eq!(light["max_us"], 25);
+        assert_eq!(light["overrun_calls"], 2);
+        assert_eq!(light["overrun_us"], 50);
+    }
+
+    #[test]
+    fn chrome_trace_emits_perfetto_metadata_and_instant_overrun_markers() {
+        let mut p = Profiler::with_capacities(32, 64);
+        p.start(ProfileConfig::default());
+
+        // Tick 1: within budget -> NO instant overrun marker.
+        p.record_proc_duration("/proc/ok_work", Duration::from_micros(500));
+        p.record_tick(TickPhaseSample {
+            tick: 1,
+            total_us: 10_000,
+            budget_us: 50_000,
+            vm_us: 8_000,
+            ..Default::default()
+        });
+
+        // Tick 2: exceeds budget -> MUST emit instant overrun marker with top offending proc & delta.
+        p.record_proc_duration("/proc/small_helper", Duration::from_micros(200));
+        p.record_proc_duration("/datum/controller/atmos/fire", Duration::from_micros(75_000));
+        p.record_tick(TickPhaseSample {
+            tick: 2,
+            total_us: 82_000,
+            budget_us: 50_000,
+            vm_us: 78_000,
+            clients: 12,
+            ..Default::default()
+        });
+        p.stop();
+
+        let trace = p.export_chrome_trace();
+        assert_eq!(trace["metadata"]["ticks_overruns"], 1);
+        let events = trace["traceEvents"].as_array().unwrap();
+
+        // Perfetto M metadata events for process_name, thread_name, and thread_sort_index.
+        assert!(events.iter().any(|e| e["ph"] == "M" && e["name"] == "process_name" && e["args"]["name"] == "dmrun"));
+        assert!(events.iter().any(|e| e["ph"] == "M" && e["name"] == "thread_name" && e["args"]["name"] == "world-tick"));
+        assert!(events.iter().any(|e| e["ph"] == "M" && e["name"] == "thread_sort_index" && e["tid"] == 1));
+
+        // Exactly one instant ("ph": "i") overrun marker for tick 2.
+        let overruns: Vec<&Value> = events
+            .iter()
+            .filter(|e| e["ph"] == "i" && e["cat"] == "overrun" && e["name"] == "tick_overrun")
+            .collect();
+        assert_eq!(overruns.len(), 1, "expected exactly 1 overrun marker, got {overruns:?}");
+        let marker = overruns[0];
+        assert_eq!(marker["s"], "p");
+        assert_eq!(marker["args"]["tick"], 2);
+        assert_eq!(marker["args"]["total_us"], 82_000);
+        assert_eq!(marker["args"]["budget_us"], 50_000);
+        assert_eq!(marker["args"]["overrun_delta_us"], 32_000);
+        assert_eq!(marker["args"]["overrun_ratio"], 1.64);
+        assert_eq!(marker["args"]["clients"], 12);
+        assert_eq!(marker["args"]["top_proc"], "/datum/controller/atmos/fire");
+        assert_eq!(marker["args"]["top_proc_self_us"], 75_000);
+        assert_eq!(marker["args"]["top_proc_total_us"], 75_000);
+    }
+
+    #[test]
+    fn write_export_to_path_infers_formats_and_writes_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = Profiler::default();
+        p.start(ProfileConfig::default());
+        p.record_proc_duration("/proc/export_probe", Duration::from_micros(420));
+        p.record_tick(TickPhaseSample {
+            tick: 1,
+            total_us: 60_000,
+            budget_us: 50_000,
+            vm_us: 55_000,
+            ..Default::default()
+        });
+        p.stop();
+
+        // 1. `.folded` & `.txt` -> Folded format.
+        let folded_path = dir.path().join("nested/out.folded");
+        let (fmt, bytes) = p.write_export_to_path(&folded_path, None).unwrap();
+        assert_eq!(fmt, ExportFormat::Folded);
+        let folded_raw = std::fs::read_to_string(&folded_path).unwrap();
+        assert_eq!(folded_raw.len(), bytes);
+        assert!(folded_raw.contains("tick;vm;/proc/export_probe 420"));
+
+        let txt_path = dir.path().join("out.txt");
+        let (fmt_txt, _) = p.write_export_to_path(&txt_path, None).unwrap();
+        assert_eq!(fmt_txt, ExportFormat::Folded);
+
+        // 2. `.trace.json` -> Chrome/Perfetto format.
+        let trace_path = dir.path().join("perfetto.trace.json");
+        let (fmt_trace, _) = p.write_export_to_path(&trace_path, None).unwrap();
+        assert_eq!(fmt_trace, ExportFormat::Chrome);
+        let trace_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(&trace_path).unwrap()).unwrap();
+        assert!(trace_json["traceEvents"].is_array());
+
+        // 3. `.json` -> Summary JSON format.
+        let json_path = dir.path().join("summary.json");
+        let (fmt_json, _) = p.write_export_to_path(&json_path, None).unwrap();
+        assert_eq!(fmt_json, ExportFormat::Json);
+        let summary_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+        assert_eq!(summary_json["ok"], true);
+        assert_eq!(summary_json["top_procs"][0]["name"], "/proc/export_probe");
+        assert_eq!(summary_json["top_procs"][0]["overrun_calls"], 1);
+
+        // 4. Global RAII EnvProfileGuard::start_to_path dumps atomically on drop.
+        let _lock = GLOBAL_TEST_LOCK.lock().unwrap();
+        let guard_path = dir.path().join("raii.trace.json");
+        {
+            let guard = EnvProfileGuard::start_to_path(&guard_path, None, ProfileConfig::default());
+            assert_eq!(guard.format(), ExportFormat::Chrome);
+            record_proc_duration("/proc/raii_work", Duration::from_micros(150));
+            record_tick_phases(TickPhaseSample {
+                tick: 1,
+                total_us: 70_000,
+                budget_us: 50_000,
+                vm_us: 65_000,
+                ..Default::default()
+            });
+        }
+        assert!(!is_active());
+        let raii_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(&guard_path).unwrap()).unwrap();
+        assert!(raii_json["traceEvents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["ph"] == "i" && e["args"]["top_proc"] == "/proc/raii_work"));
     }
 }

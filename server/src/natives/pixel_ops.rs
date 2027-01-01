@@ -536,21 +536,7 @@ fn sweep_circle_circle(
 }
 
 #[inline]
-fn cell_hits(mask: &AlphaMask, bbox: [u16; 4], ix: i32, iy: i32, rad_x: i32, rad_y: i32) -> bool {
-    if rad_x == 0 && rad_y == 0 {
-        return u16::try_from(ix)
-            .ok()
-            .zip(u16::try_from(iy).ok())
-            .is_some_and(|(bx, by)| mask.get(bx, by));
-    }
-    let [bx1, by1, bx2, by2] = bbox;
-    let x_lo = (ix - rad_x).max(i32::from(bx1));
-    let x_hi = (ix + rad_x).min(i32::from(bx2));
-    let y_lo = (iy - rad_y).max(i32::from(by1));
-    let y_hi = (iy + rad_y).min(i32::from(by2));
-    if x_lo > x_hi || y_lo > y_hi {
-        return false;
-    }
+fn mask_rect_any_set(mask: &AlphaMask, x_lo: i32, y_lo: i32, x_hi: i32, y_hi: i32) -> bool {
     let w = mask.w as usize;
     let x_lo_0 = (x_lo - 1) as usize;
     let x_hi_0 = (x_hi - 1) as usize;
@@ -581,6 +567,25 @@ fn cell_hits(mask: &AlphaMask, bbox: [u16; 4], ix: i32, iy: i32, rad_x: i32, rad
         }
     }
     false
+}
+
+#[inline]
+fn cell_hits(mask: &AlphaMask, bbox: [u16; 4], ix: i32, iy: i32, rad_x: i32, rad_y: i32) -> bool {
+    if rad_x == 0 && rad_y == 0 {
+        return u16::try_from(ix)
+            .ok()
+            .zip(u16::try_from(iy).ok())
+            .is_some_and(|(bx, by)| mask.get(bx, by));
+    }
+    let [bx1, by1, bx2, by2] = bbox;
+    let x_lo = (ix - rad_x).max(i32::from(bx1));
+    let x_hi = (ix + rad_x).min(i32::from(bx2));
+    let y_lo = (iy - rad_y).max(i32::from(by1));
+    let y_hi = (iy + rad_y).min(i32::from(by2));
+    if x_lo > x_hi || y_lo > y_hi {
+        return false;
+    }
+    mask_rect_any_set(mask, x_lo, y_lo, x_hi, y_hi)
 }
 
 #[inline]
@@ -673,23 +678,44 @@ fn sprite_box_overlap_mask(
     }
 
     let is_rotated = b != 0.0 || d != 0.0;
+    if !is_rotated {
+        return mask_rect_any_set(mask, ix_min, iy_min, ix_max, iy_max);
+    }
     let cell_hx = (a.abs() + b.abs()) * 0.5;
     let cell_hy = (d.abs() + e.abs()) * 0.5;
+    let mask_w = mask.w as usize;
+    let x_lo_0 = (ix_min - 1) as usize;
+    let x_hi_0 = (ix_max - 1) as usize;
 
     for iy in iy_min..=iy_max {
         let ly = f64::from(iy) - 0.5 - hh;
-        for ix in ix_min..=ix_max {
-            if !mask.get_unchecked_1based(ix as u16, iy as u16) {
-                continue;
+        let b_ly = b * ly;
+        let e_ly = e * ly;
+        let row_base = (iy as usize - 1) * mask_w;
+        let start_bit = row_base + x_lo_0;
+        let end_bit = row_base + x_hi_0;
+        let w0 = start_bit >> 6;
+        let w1 = end_bit >> 6;
+        let lo_mask = !0u64 << (start_bit & 63);
+        let hi_mask = !0u64 >> (63 - (end_bit & 63));
+        for wi in w0..=w1 {
+            let mut word = mask.bits[wi];
+            if wi == w0 {
+                word &= lo_mask;
             }
-            if !is_rotated {
-                return true;
+            if wi == w1 {
+                word &= hi_mask;
             }
-            let lx = f64::from(ix) - 0.5 - hw;
-            let wx = pivot_x + a * lx + b * ly + c;
-            let wy = pivot_y + d * lx + e * ly + f;
-            if wx + cell_hx > ox1 && wx - cell_hx < ox2 && wy + cell_hy > oy1 && wy - cell_hy < oy2 {
-                return true;
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                let ix = ((wi << 6) + bit) - row_base + 1;
+                let lx = (ix as f64) - 0.5 - hw;
+                let wx = pivot_x + a * lx + b_ly + c;
+                let wy = pivot_y + d * lx + e_ly + f;
+                if wx + cell_hx > ox1 && wx - cell_hx < ox2 && wy + cell_hy > oy1 && wy - cell_hy < oy2 {
+                    return true;
+                }
             }
         }
     }
@@ -847,15 +873,49 @@ fn sprite_ray_hit_mask(
     None
 }
 
+thread_local! {
+    static OVERSIZED_QUERY_SEEN: std::cell::RefCell<crate::fast::HashSet<ObjId>> =
+        std::cell::RefCell::new(crate::fast::HashSet::default());
+}
+
+#[inline]
+fn with_oversized_seen<R>(f: impl FnOnce(&mut crate::fast::HashSet<ObjId>) -> R) -> R {
+    struct Guard<'a>(&'a mut crate::fast::HashSet<ObjId>);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            if self.0.capacity() > 4096 {
+                *self.0 = crate::fast::HashSet::default();
+            } else {
+                self.0.clear();
+            }
+        }
+    }
+    OVERSIZED_QUERY_SEEN.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let scoped = Guard(&mut guard);
+            f(scoped.0)
+        } else {
+            let mut local = crate::fast::HashSet::default();
+            f(&mut local)
+        }
+    })
+}
+
 impl Vm {
-    /// Read an atom's `TRANSFORM` matrix directly with zero `/matrix` allocation.
     #[inline]
-    pub(crate) fn atom_transform_mat(&self, id: ObjId) -> Mat {
-        let Some(o) = self.obj(id) else { return MAT_IDENTITY };
+    fn obj_transform_mat(&self, o: &Obj) -> Mat {
         match o.vars.get_sym(sym::TRANSFORM) {
             Some(v) if self.is_matrix(v) => self.mat_of(v.as_ref().unwrap()),
             _ => MAT_IDENTITY,
         }
+    }
+
+    #[inline]
+    fn obj_pixel_offset(o: &Obj) -> (f64, f64) {
+        (
+            obj_num(o, sym::PIXEL_X) + obj_num(o, sym::PIXEL_W),
+            obj_num(o, sym::PIXEL_Y) + obj_num(o, sym::PIXEL_Z),
+        )
     }
 
     /// Compute the conservative tile reach (`1..=16`) for a live movable atom if its
@@ -1107,14 +1167,6 @@ impl Vm {
         Some((f64::from(tx - 1) * 32.0 + sx, f64::from(ty - 1) * 32.0 + sy))
     }
 
-    pub(crate) fn atom_pixel_offset(&self, id: ObjId) -> (f64, f64) {
-        let Some(o) = self.obj(id) else { return (0.0, 0.0) };
-        (
-            obj_num(o, sym::PIXEL_X) + obj_num(o, sym::PIXEL_W),
-            obj_num(o, sym::PIXEL_Y) + obj_num(o, sym::PIXEL_Z),
-        )
-    }
-
     /// Fast world-pixel AABB `[x1, y1, x2, y2]` for hot spatial queries (`get_dist`, `range`/`view`)
     /// using cached icon dimensions, `bound_width/height`, `pixel_x/y`, and `transform` with zero
     /// DMI alpha-mask lookups or allocations.
@@ -1127,7 +1179,7 @@ impl Vm {
         if obj.kind == Kind::Turf {
             return [cx - half_tw, cy - half_th, cx + half_tw, cy + half_th];
         }
-        let mat = self.atom_transform_mat(id);
+        let mat = self.obj_transform_mat(obj);
         let bw = obj
             .vars
             .get_sym(sym::BOUND_WIDTH)
@@ -1147,7 +1199,7 @@ impl Vm {
             let ly1 = -half_th + by;
             return transform_aabb([cx, cy], [lx1, ly1, lx1 + bw, ly1 + bh], mat, 512.0);
         }
-        let (px, py) = self.atom_pixel_offset(id);
+        let (px, py) = Self::obj_pixel_offset(obj);
         let (iw, ih) = obj
             .vars
             .get_sym(sym::ICON)
@@ -1160,8 +1212,7 @@ impl Vm {
         transform_aabb([pivot_x, pivot_y], [-hw, -hh, hw, hh], mat, 512.0)
     }
 
-    fn atom_alpha_mask(&self, id: ObjId) -> Option<std::rc::Rc<AlphaMask>> {
-        let o = self.obj(id)?;
+    fn obj_alpha_mask(&self, id: ObjId, o: &Obj) -> Option<std::rc::Rc<AlphaMask>> {
         let icon_val = o.vars.get_sym(sym::ICON)?;
         if matches!(icon_val, Value::Null) {
             return None;
@@ -1251,11 +1302,11 @@ impl Vm {
             }
         };
         let (px, py) = if include_pixel_offset {
-            self.atom_pixel_offset(id)
+            Self::obj_pixel_offset(obj)
         } else {
             (0.0, 0.0)
         };
-        let mat = self.atom_transform_mat(id);
+        let mat = self.obj_transform_mat(obj);
         let [rx1, ry1, rx2, ry2] = transform_aabb([cx + px, cy + py], [lx1, ly1, lx2, ly2], mat, max_half);
         Value::list(vec![
             Value::Num(rx1 as f32),
@@ -1294,9 +1345,9 @@ impl Vm {
             return Value::bool(boxes_overlap(query, [cx - 16.0, cy - 16.0, cx + 16.0, cy + 16.0]));
         }
 
-        let (px, py) = self.atom_pixel_offset(id);
-        let mat = self.atom_transform_mat(id);
-        if let Some(mask) = self.atom_alpha_mask(id) {
+        let (px, py) = Self::obj_pixel_offset(obj);
+        let mat = self.obj_transform_mat(obj);
+        if let Some(mask) = self.obj_alpha_mask(id, obj) {
             if let Some(bbox) = mask.bbox {
                 let pivot_x = cx - 16.0 + f64::from(mask.w) * 0.5 + px;
                 let pivot_y = cy - 16.0 + f64::from(mask.h) * 0.5 + py;
@@ -1355,9 +1406,9 @@ impl Vm {
             ]);
         }
 
-        let (px, py) = self.atom_pixel_offset(id);
-        let mat = self.atom_transform_mat(id);
-        if let Some(mask) = self.atom_alpha_mask(id) {
+        let (px, py) = Self::obj_pixel_offset(obj);
+        let mat = self.obj_transform_mat(obj);
+        if let Some(mask) = self.obj_alpha_mask(id, obj) {
             if let Some(bbox) = mask.bbox {
                 let pivot = [cx - 16.0 + f64::from(mask.w) * 0.5 + px, cy - 16.0 + f64::from(mask.h) * 0.5 + py];
                 let Some([t, hx, hy, nx, ny]) =
@@ -1457,7 +1508,7 @@ impl Vm {
             let query_chunk_count = span_cx.saturating_mul(span_cy);
 
             let mut out = Vec::new();
-            let mut stale = Vec::new();
+            let mut stale: smallvec::SmallVec<[ObjId; 4]> = smallvec::SmallVec::new();
 
             if query_chunk_count > (z_chunks.len() as i64).saturating_mul(2).max(16) {
                 if let Some(z_set) = self.ext.oversized_by_z.get(&z) {
@@ -1478,34 +1529,36 @@ impl Vm {
                 }
             } else {
                 let multi_chunk_query = q_min_cx != q_max_cx || q_min_cy != q_max_cy;
-                let mut seen_multi: Option<crate::fast::HashSet<ObjId>> = None;
-                for cy in q_min_cy..=q_max_cy {
-                    for cx in q_min_cx..=q_max_cx {
-                        let Some(bucket) = z_chunks.get(&(cx, cy)) else {
-                            continue;
-                        };
-                        for &id in bucket {
-                            let Some(&entry) = self.ext.oversized_entries.get(&id) else {
-                                stale.push(id);
+                with_oversized_seen(|seen_multi| {
+                    seen_multi.clear();
+                    for cy in q_min_cy..=q_max_cy {
+                        for cx in q_min_cx..=q_max_cx {
+                            let Some(bucket) = z_chunks.get(&(cx, cy)) else {
                                 continue;
                             };
-                            if !entry.overlaps_tile_aabb(min_tx, min_ty, max_tx, max_ty) {
-                                continue;
-                            }
-                            if multi_chunk_query && entry.spans_multiple_chunks() {
-                                let set = seen_multi.get_or_insert_with(crate::fast::HashSet::default);
-                                if !set.insert(id) {
+                            for &id in bucket {
+                                let Some(&entry) = self.ext.oversized_entries.get(&id) else {
+                                    stale.push(id);
+                                    continue;
+                                };
+                                if !entry.overlaps_tile_aabb(min_tx, min_ty, max_tx, max_ty) {
                                     continue;
                                 }
-                            }
-                            if self.is_live_turf_movable_on_z(id, z) {
-                                out.push(Value::Ref(id));
-                            } else {
-                                stale.push(id);
+                                if multi_chunk_query
+                                    && entry.spans_multiple_chunks()
+                                    && !seen_multi.insert(id)
+                                {
+                                    continue;
+                                }
+                                if self.is_live_turf_movable_on_z(id, z) {
+                                    out.push(Value::Ref(id));
+                                } else {
+                                    stale.push(id);
+                                }
                             }
                         }
                     }
-                }
+                });
             }
 
             for id in stale {
@@ -1519,7 +1572,7 @@ impl Vm {
             return Value::list(Vec::new());
         };
         let mut out = Vec::with_capacity(z_set.len());
-        let mut stale = Vec::new();
+        let mut stale: smallvec::SmallVec<[ObjId; 4]> = smallvec::SmallVec::new();
         for &id in z_set {
             if self.is_live_turf_movable_on_z(id, z) {
                 out.push(Value::Ref(id));
@@ -3065,5 +3118,132 @@ mod tests {
         let z_in = ray(&mut vm, 31.6, 16.0, 31.6, 16.0, 30.0, 0.0, 32.0, 32.0).expect("zero inside");
         assert_eq!(z_in, vec![0.0, 31.6, 16.0, 1.0, 0.0]);
         assert!(ray(&mut vm, 40.0, 16.0, 40.0, 16.0, 30.0, 0.0, 32.0, 32.0).is_none());
+    }
+
+    #[test]
+    fn word_scanned_sprite_box_overlap_matches_pixel_oracle_across_sizes_and_rotations() {
+        // Exhaustive pixel-by-pixel reference oracle matching the pre-optimization loop verbatim.
+        fn oracle_overlap(
+            mask: &AlphaMask,
+            bbox: [u16; 4],
+            pivot_x: f64,
+            pivot_y: f64,
+            mat: Mat,
+            query: [f64; 4],
+        ) -> bool {
+            let w = f64::from(mask.w);
+            let h = f64::from(mask.h);
+            let hw = w * 0.5;
+            let hh = h * 0.5;
+            let [bx1, by1, bx2, by2] = bbox;
+            let lx1 = f64::from(bx1 - 1) - hw;
+            let ly1 = f64::from(by1 - 1) - hh;
+            let lx2 = f64::from(bx2) - hw;
+            let ly2 = f64::from(by2) - hh;
+            let broad = transform_aabb([pivot_x, pivot_y], [lx1, ly1, lx2, ly2], mat, 2048.0);
+            if !boxes_overlap(query, broad) {
+                return false;
+            }
+            let ox1 = query[0].max(broad[0]);
+            let oy1 = query[1].max(broad[1]);
+            let ox2 = query[2].min(broad[2]);
+            let oy2 = query[3].min(broad[3]);
+            if ox1 >= ox2 || oy1 >= oy2 {
+                return false;
+            }
+            let (a, b, c, d, e, f) = (
+                f64::from(mat[0]), f64::from(mat[1]), f64::from(mat[2]),
+                f64::from(mat[3]), f64::from(mat[4]), f64::from(mat[5]),
+            );
+            let det = a * e - b * d;
+            if det.abs() < 1e-4 {
+                return false;
+            }
+            let inv_det = 1.0 / det;
+            let (ux1, uy1, ux2, uy2) = (ox1 - pivot_x - c, oy1 - pivot_y - f, ox2 - pivot_x - c, oy2 - pivot_y - f);
+            let c1x = (e * ux1 - b * uy1) * inv_det + hw;
+            let c1y = (a * uy1 - d * ux1) * inv_det + hh;
+            let c2x = (e * ux2 - b * uy1) * inv_det + hw;
+            let c2y = (a * uy1 - d * ux2) * inv_det + hh;
+            let c3x = (e * ux1 - b * uy2) * inv_det + hw;
+            let c3y = (a * uy2 - d * ux1) * inv_det + hh;
+            let c4x = (e * ux2 - b * uy2) * inv_det + hw;
+            let c4y = (a * uy2 - d * ux2) * inv_det + hh;
+            let min_sx = c1x.min(c2x).min(c3x).min(c4x);
+            let max_sx = c1x.max(c2x).max(c3x).max(c4x);
+            let min_sy = c1y.min(c2y).min(c3y).min(c4y);
+            let max_sy = c1y.max(c2y).max(c3y).max(c4y);
+            if max_sx <= 0.0 || min_sx >= w || max_sy <= 0.0 || min_sy >= h {
+                return false;
+            }
+            let ix_min = ((min_sx + 1e-5).floor() as i32 + 1).max(i32::from(bx1));
+            let ix_max = ((max_sx - 1e-5).floor() as i32 + 1).min(i32::from(bx2));
+            let iy_min = ((min_sy + 1e-5).floor() as i32 + 1).max(i32::from(by1));
+            let iy_max = ((max_sy - 1e-5).floor() as i32 + 1).min(i32::from(by2));
+            if ix_min > ix_max || iy_min > iy_max {
+                return false;
+            }
+            let is_rotated = b != 0.0 || d != 0.0;
+            let cell_hx = (a.abs() + b.abs()) * 0.5;
+            let cell_hy = (d.abs() + e.abs()) * 0.5;
+            for iy in iy_min..=iy_max {
+                let ly = f64::from(iy) - 0.5 - hh;
+                for ix in ix_min..=ix_max {
+                    if !mask.get_unchecked_1based(ix as u16, iy as u16) {
+                        continue;
+                    }
+                    if !is_rotated {
+                        return true;
+                    }
+                    let lx = f64::from(ix) - 0.5 - hw;
+                    let wx = pivot_x + a * lx + b * ly + c;
+                    let wy = pivot_y + d * lx + e * ly + f;
+                    if wx + cell_hx > ox1 && wx - cell_hx < ox2 && wy + cell_hy > oy1 && wy - cell_hy < oy2 {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        // Test sizes crossing 64-bit word boundaries (32x32, 37x29, 70x70, 128x64).
+        let mats: [Mat; 5] = [
+            MAT_IDENTITY,
+            [2.0, 0.0, 3.5, 0.0, 1.5, -2.0],
+            [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            [0.70710677, -0.70710677, 1.5, 0.70710677, 0.70710677, -1.5],
+            [0.5, 1.2, -4.0, -0.8, 0.6, 2.0],
+        ];
+        for (w, h) in [(32u16, 32u16), (37, 29), (70, 70), (128, 64)] {
+            let total = usize::from(w) * usize::from(h);
+            let mut bits = vec![0u64; total.div_ceil(64)];
+            let (mut bx1, mut by1, mut bx2, mut by2) = (w, h, 1u16, 1u16);
+            for y in 1..=h {
+                for x in 1..=w {
+                    // Sparse diagonal + hollow ring + isolated corner pixels spanning multiple u64 words.
+                    let on = (x == y) || (x + y == w) || (x == 3 && y == h - 2) || (x == w - 1 && y == 2);
+                    if on {
+                        let idx = (usize::from(y) - 1) * usize::from(w) + (usize::from(x) - 1);
+                        bits[idx >> 6] |= 1u64 << (idx & 63);
+                        bx1 = bx1.min(x);
+                        by1 = by1.min(y);
+                        bx2 = bx2.max(x);
+                        by2 = by2.max(y);
+                    }
+                }
+            }
+            let bbox = [bx1, by1, bx2, by2];
+            let mask = AlphaMask { w, h, bbox: Some(bbox), bits };
+            for mat in mats {
+                for qy in (-40..=40).step_by(13) {
+                    for qx in (-40..=40).step_by(13) {
+                        let query = [f64::from(qx), f64::from(qy), f64::from(qx) + 7.5, f64::from(qy) + 6.5];
+                        let got = sprite_box_overlap_mask(&mask, bbox, 0.0, 0.0, mat, query);
+                        let exp = oracle_overlap(&mask, bbox, 0.0, 0.0, mat, query);
+                        assert_eq!(got, exp, "mismatch for {w}x{h} mat={mat:?} query={query:?}");
+                    }
+                }
+            }
+        }
     }
 }

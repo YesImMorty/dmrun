@@ -4786,9 +4786,29 @@ fn fuse_block(code: &mut Vec<Op>, handlers: &mut [TryHandlerSpec], tables: &mut 
         while read < code.len() {
             offsets[read] = write as u32;
             let mut op = code[read];
+            if read + 2 < code.len() && !target[read + 1] && !target[read + 2] {
+                let fused3 = match (op, code[read + 1], code[read + 2]) {
+                    (Op::LoadSlot(list_slot), Op::LoadSlot(idx_slot), Op::GetIndex) => {
+                        Some(Op::LoadSlotIndex(list_slot, idx_slot))
+                    }
+                    (Op::LoadSlot(list_slot), Op::LoadSlot(idx_slot), Op::SetIndexPop) => {
+                        Some(Op::SetSlotIndexPop(list_slot, idx_slot))
+                    }
+                    _ => None,
+                };
+                if let Some(fused) = fused3 {
+                    read += 2;
+                    op = fused;
+                    code[write] = op;
+                    write += 1;
+                    read += 1;
+                    continue;
+                }
+            }
             if read + 1 < code.len() && !target[read + 1] {
                 let fused = match (op, code[read + 1]) {
                     (Op::LoadSlot(slot), Op::KeepExprRoot) => Some(Op::LoadSlotRoot(slot)),
+                    (Op::LoadSlot(src), Op::SlotAddNum(dst)) => Some(Op::SlotAddSlot(dst, src)),
                     (Op::GetField(ic), Op::KeepExprRoot) => Some(Op::GetFieldRoot(ic)),
                     (Op::LoadSlotField(slot, ic), Op::Add) => Some(Op::AddSlotField(slot, ic)),
                     (Op::SelfFieldCompound(ic, aop), Op::Pop) => Some(Op::SelfFieldCompoundPop(ic, aop)),
@@ -4930,6 +4950,7 @@ fn compile_proc(
                     | Op::LoadGlobal(_)
                     | Op::LoadInstanceVar(_)
                     | Op::GetIndex
+                    | Op::LoadSlotIndex(_, _)
                     | Op::Add
                     | Op::Sub
                     | Op::Mul
@@ -5164,6 +5185,7 @@ fn compile_proc(
         jit_bailouts: std::cell::Cell::new(0),
         jit_code_ptr: std::cell::Cell::new(0),
         jit_osr_ptr: std::cell::Cell::new(0),
+        osr_rejected_mask: std::cell::Cell::new(0),
     })
 }
 
@@ -5343,6 +5365,9 @@ fn analyze_block_may_sleep(
             | Op::SlotAddNumFast(_)
             | Op::SlotSubNumFast(_)
             | Op::SlotAddConstNum(_, _)
+            | Op::SlotAddSlotNum(_, _)
+            | Op::SlotListPush(_)
+            | Op::SlotListPushSlot(_, _)
             | Op::IncrSlotPopNum(_, _)
             | Op::LtNumJump(_)
             | Op::LeNumJump(_)
@@ -5402,6 +5427,7 @@ fn analyze_block_may_sleep(
             | Op::SlotAddNum(_)
             | Op::SlotSubNum(_)
             | Op::SlotAddConst(_, _)
+            | Op::SlotAddSlot(_, _)
             | Op::SlotCompound(_)
             | Op::GlobalCompound(_)
             | Op::IndexCompound(_)
@@ -5413,8 +5439,10 @@ fn analyze_block_may_sleep(
             | Op::IncrIndex(_)
             | Op::AddSlotField(_, _)
             | Op::GetIndex
+            | Op::LoadSlotIndex(_, _)
             | Op::SetIndex
             | Op::SetIndexPop
+            | Op::SetSlotIndexPop(_, _)
             | Op::GetVarsIndex
             | Op::GetSrcVarsIndex
             | Op::Add

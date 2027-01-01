@@ -1,0 +1,21 @@
+// Clean-room benchmark: list construction, value iteration, and indexed reads across 30 chunks.
+/proc/list_chunk(seed, n)
+	var/list/L = list()
+	for(var/i = 1 to n)
+		L += (i + seed) % 97
+	var/s1 = 0
+	for(var/x in L)
+		s1 = (s1 + x) % 99991
+	var/s2 = 0
+	for(var/i = 1 to L.len)
+		s2 = (s2 + L[i]) % 99991
+	return (s1 + s2 * 2) % 99991
+
+/world/New()
+	..()
+	var/total = 0
+	for(var/c = 1 to 30)
+		total = (total + list_chunk(c, 15000)) % 99991
+		sleep(1)
+	world.log << "RESULT=[total]"
+	del(world)

@@ -12,6 +12,33 @@ fn help_prints_usage_and_starts_nothing() {
     assert_eq!(first_usage_word(&["run", "world.dme", "--help"]), "run");
 }
 
+#[test]
+fn run_help_lists_ops_guards_and_dreamdaemon_cli_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_dmrun"))
+        .args(["run", "--help"])
+        .current_dir(dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    for flag in [
+        "--ultrasafe",
+        "--safe",
+        "--trusted",
+        "--no-export-net",
+        "--worldlog-rate",
+        "--log",
+        "--memlimit",
+        "--once",
+        "--invisible",
+        "--params",
+    ] {
+        assert!(stdout.contains(flag), "run --help missing {flag}:\n{stdout}");
+    }
+}
+
 fn first_usage_word(args: &[&str]) -> String {
     let dir = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_dmrun"))

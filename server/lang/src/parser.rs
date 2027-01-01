@@ -36,6 +36,7 @@ pub struct Parser<'ctx> {
     labels: Vec<Ident2>,
     label_uses: Vec<(Ident2, Location)>,
     c_switch_counter: usize,
+    catch_counter: usize,
     inside_if_body: bool,
     has_relative_prefabs: bool,
     relative_procs: std::collections::BTreeSet<(crate::objtree::NodeIndex, usize)>,
@@ -188,6 +189,7 @@ impl<'ctx> Parser<'ctx> {
             ternary_depth: 0, ternary_bases: Vec::new(), paren_depth: 0, speculating: 0,
             labels: Vec::new(), label_uses: Vec::new(),
             c_switch_counter: 0,
+            catch_counter: 0,
             inside_if_body: false,
             has_relative_prefabs: false,
             relative_procs: Default::default(),
@@ -637,9 +639,12 @@ impl<'ctx> Parser<'ctx> {
         for part in &path.segments { self.tree.enter_declaration(Some(part)); }
 
         // Explicit var/proc/verb path components determine the declaration's
-        // owner. A parameter list also makes the final component a proc name,
-        // including `/world/New()` and bare `name()` overrides.
-        let marker = path.segments.iter().rposition(|part| matches!(part.as_str(), "var" | "proc" | "verb"));
+        // owner. Use the first marker so repeated `var` segments inside a
+        // variable path (e.g. `/var/foo/bar/var/const/x`) keep the original
+        // owner instead of treating `foo/bar` as a type path. A parameter list
+        // also makes the final component a proc name, including `/world/New()`
+        // and bare `name()` overrides.
+        let marker = path.segments.iter().position(|part| matches!(part.as_str(), "var" | "proc" | "verb"));
         if let Some(i) = marker.filter(|i| {
             path.segments[*i] != "var"
                 && self.at_punct(Punctuation::LBrace)
@@ -682,7 +687,7 @@ impl<'ctx> Parser<'ctx> {
         }
 
         if let Some(i) = marker.filter(|i| path.segments[*i] == "var") {
-            let Some(name) = path.segments.last().cloned().filter(|_| i + 1 < path.segments.len()) else {
+            let Some(name) = path.segments.last().cloned().filter(|name| i + 1 < path.segments.len() && name.as_str() != "var") else {
                 self.error("expected a variable name");
                 return;
             };
@@ -731,6 +736,7 @@ impl<'ctx> Parser<'ctx> {
 
     fn parse_proc_tail(&mut self, owner: &str, name: &str, kind: Option<ProcDeclKind>, flags: Option<ProcFlags>, location: Location) {
         let outer_relative = std::mem::take(&mut self.has_relative_prefabs);
+        self.catch_counter = 0;
         self.expect_punct(Punctuation::LParen, "`(` after proc name");
         let parameters = self.parse_parameters(owner);
         let return_type = if self.at_ident("as") {
@@ -802,15 +808,34 @@ impl<'ctx> Parser<'ctx> {
         }
     }
 
+    /// Whether the tokens at `pos` form a `.` path self-segment followed by `/`
+    /// (e.g. `./` inside `var/./var/const/y`).
+    fn at_dot_slash_segment(&mut self, pos: usize) -> bool {
+        self.tokens.ensure(pos + 2);
+        self.tokens.get(pos).is_some_and(|t| is_dot(&t.token))
+            && self.tokens.get(pos + 1).is_some_and(|t| t.token == Token::Punct(Punctuation::Slash))
+    }
+
     /// Parse a slash-separated declaration path. The first operation is kept
     /// separately because an empty leading operation means a relative path.
     fn parse_decl_path(&mut self) -> DeclPath {
         let first = match self.token() {
             Token::Punct(Punctuation::Slash) => {
                 self.advance();
-                // Collapse macro-expanded adjacent `/` tokens (e.g. `#define SEG /datum/a` -> `/SEG`).
-                while self.at_punct(Punctuation::Slash) && matches!(self.next_token(), Token::Ident(_, _) | Token::Punct(Punctuation::Slash)) {
-                    self.advance();
+                // Collapse macro-expanded adjacent `/` tokens (e.g. `#define SEG /datum/a` -> `/SEG`)
+                // and `.` self-segments (e.g. `var/./var/const/y`).
+                loop {
+                    if self.at_punct(Punctuation::Slash)
+                        && (matches!(self.next_token(), Token::Ident(_, _) | Token::Punct(Punctuation::Slash))
+                            || self.at_dot_slash_segment(self.pos + 1))
+                    {
+                        self.advance();
+                    } else if self.at_dot_slash_segment(self.pos) {
+                        self.advance();
+                        self.advance();
+                    } else {
+                        break;
+                    }
                 }
                 Some(PathOp::Slash)
             }
@@ -831,6 +856,21 @@ impl<'ctx> Parser<'ctx> {
             }
             if !segments.is_empty()
                 && self.at_punct(Punctuation::Slash)
+                && self.next_at_punct(Punctuation::Slash)
+            {
+                self.advance();
+                continue;
+            }
+            if !segments.is_empty()
+                && self.at_punct(Punctuation::Slash)
+                && self.at_dot_slash_segment(self.pos + 1)
+            {
+                self.advance();
+                self.advance();
+                continue;
+            }
+            if !segments.is_empty()
+                && is_dot(self.token())
                 && self.next_at_punct(Punctuation::Slash)
             {
                 self.advance();
@@ -900,6 +940,7 @@ impl<'ctx> Parser<'ctx> {
         let mut path_parts: Vec<Ident> = Vec::new();
         for component in components {
             if component.as_str() == "var" {
+                path_parts.clear();
                 continue;
             }
             let flag = match component.as_str() {
@@ -984,7 +1025,9 @@ impl<'ctx> Parser<'ctx> {
                     self.error("expected `/` after `/var`");
                     break;
                 }
-                while self.at_ident("var") && self.next_at_punct(Punctuation::Slash) {
+                while (self.at_ident("var") && self.next_at_punct(Punctuation::Slash))
+                    || self.at_dot_slash_segment(self.pos)
+                {
                     self.advance();
                     self.advance();
                 }
@@ -997,7 +1040,9 @@ impl<'ctx> Parser<'ctx> {
                 break;
             } else if self.consume_ident("var") {
                 if self.consume_punct(Punctuation::Slash) {
-                    while self.at_ident("var") && self.next_at_punct(Punctuation::Slash) {
+                    while (self.at_ident("var") && self.next_at_punct(Punctuation::Slash))
+                        || self.at_dot_slash_segment(self.pos)
+                    {
                         self.advance();
                         self.advance();
                     }
@@ -1055,6 +1100,12 @@ impl<'ctx> Parser<'ctx> {
     fn parse_var_components(&mut self, components: &mut Vec<Ident2>, allow_trailing_slash: bool, allow_path_ops: bool) {
         let mut prev_had_ws = false;
         let mut had_ident = false;
+        if allow_path_ops {
+            while self.at_dot_slash_segment(self.pos) {
+                self.advance();
+                self.advance();
+            }
+        }
         if let Some((name, had_ws)) = self.take_shared_ident_ws() {
             components.push(name);
             prev_had_ws = had_ws;
@@ -1066,6 +1117,11 @@ impl<'ctx> Parser<'ctx> {
                     self.advance();
                     break;
                 }
+                if allow_path_ops && self.at_dot_slash_segment(self.pos + 1) {
+                    self.advance();
+                    self.advance();
+                    continue;
+                }
                 let can_trail = allow_trailing_slash && had_ident && !prev_had_ws;
                 if can_trail && is_trailing_var_slash_follower(self.next_token()) {
                     self.advance();
@@ -1076,6 +1132,12 @@ impl<'ctx> Parser<'ctx> {
                     break;
                 }
                 self.advance();
+                if allow_path_ops {
+                    while self.at_dot_slash_segment(self.pos) {
+                        self.advance();
+                        self.advance();
+                    }
+                }
                 match self.take_shared_ident_ws() {
                     Some((name, had_ws)) => {
                         components.push(name);
@@ -1087,6 +1149,12 @@ impl<'ctx> Parser<'ctx> {
                         break;
                     }
                 }
+            } else if allow_path_ops
+                && had_ident
+                && is_dot(self.token())
+                && self.next_at_punct(Punctuation::Slash)
+            {
+                self.advance();
             } else if allow_path_ops
                 && had_ident
                 && matches!(

@@ -1,0 +1,25 @@
+// Clean-room benchmark: tight numeric loop, modulo, and branching across 30 chunks.
+/proc/arith_chunk(chunk, n)
+	var/acc = 0
+	for(var/i = 1 to n)
+		var/m = (i + chunk) % 13
+		if(m < 5)
+			acc += m * 3 + 1
+		else if(m < 10)
+			acc += m * 2 - 3
+		else
+			acc -= m - 7
+		if(acc >= 99991)
+			acc -= 99991
+		else if(acc < 0)
+			acc += 99991
+	return acc
+
+/world/New()
+	..()
+	var/total = 0
+	for(var/c = 1 to 30)
+		total = (total + arith_chunk(c, 50000)) % 99991
+		sleep(1)
+	world.log << "RESULT=[total]"
+	del(world)

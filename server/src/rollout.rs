@@ -380,6 +380,7 @@ pub(crate) fn status() -> Option<Value> {
         "control_socket": state.control_socket,
         "save_warnings": metrics::global().binary_savefile_warnings(),
         "runtime_errors": metrics::global().runtime_errors(),
+        "vm_defects": metrics::global().vm_defects(),
         "round": metrics::global().round.summary(),
     }))
 }
@@ -446,7 +447,7 @@ impl Channel {
             _ if busy || !idle || serial != request.serial => "busy",
             _ if metrics::global().binary_savefile_warnings() > 0 => "volatile_saves",
             Operation::Open if verifying && state.hold == Some(request.plan) => {
-                if metrics::global().runtime_errors() > 0 {
+                if metrics::global().runtime_errors() > 0 || metrics::global().vm_defects() > 0 {
                     "startup_errors"
                 } else if !flush() {
                     "flush_failed"

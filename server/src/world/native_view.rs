@@ -90,12 +90,16 @@ pub struct NativeView {
     senses: Senses,
     /// None until initialized or resent; holds the validated package URL last sent to the client.
     resource_package: Option<String>,
+    /// Raw `client.preload_rsc` text cached to avoid re-validating & allocating on every tick.
+    resource_package_raw: Option<String>,
     geometry: Option<(u16, u16, u16, u16)>,
     pub(super) mob: Option<ObjId>,
     mob_bound: bool,
     camera: Option<Camera>,
     viewer: Option<Viewer>,
     turfs: Option<grid_window::Cells>,
+    /// Reusable ping-pong buffer for `turfs` so grid updates avoid reallocating `Vec<u32>`.
+    turfs_scratch: Option<grid_window::Cells>,
     palette: AppearanceTable,
     looks: HashMap<u64, Rc<known::Look>>,
     /// Looks in use outside of `known` (client, visible areas, private images).
@@ -105,6 +109,7 @@ pub struct NativeView {
     known: known::Known,
     /// Atoms that count as drawn because a private image hangs on them.
     hosts: crate::fast::HashSet<ObjId>,
+    hosts_scratch: crate::fast::HashSet<ObjId>,
     /// What the camera hangs on, with or without a look of its own.
     anchor: Option<ObjId>,
     /// Worked out when an input asks for it after a view.
@@ -125,6 +130,12 @@ pub struct NativeView {
     gen_icon_slots: HashMap<Rc<str>, u32>,
     /// Reusable scratch buffer for zero-alloc type-38 encoding on palette hits.
     encode_scratch: Vec<u8>,
+    /// Reusable per-tick buffers to avoid heap churn on active views.
+    moves_scratch: Vec<known::Move>,
+    image_bindings_scratch: Vec<(ObjId, images::Binding)>,
+    image_edits_scratch: Vec<(u16, Vec<u8>)>,
+    sent_anims_scratch: animation::Sent,
+    anim_bodies_scratch: Vec<Vec<u8>>,
     reported: u32,
     pub(super) verbs: Vec<NativeVerb>,
     verb_ids: HashMap<NativeVerb, u16>,
@@ -343,18 +354,20 @@ impl AppearanceTable {
             keep
         });
         if !self.superseded.is_empty() {
-            let mut kept = Vec::new();
-            for (id, body) in std::mem::take(&mut self.superseded) {
-                if !self.used[id as usize] {
-                    self.free.push(id);
-                } else if !self.entries.contains_key(&body) {
-                    self.entries.insert(Rc::clone(&body), id);
-                    self.by_id[id as usize] = Some(body);
+            let Self { entries, by_id, superseded, used, free, .. } = self;
+            superseded.retain(|(id, body)| {
+                let id = *id;
+                if !used[id as usize] {
+                    free.push(id);
+                    false
+                } else if !entries.contains_key(body) {
+                    entries.insert(Rc::clone(body), id);
+                    by_id[id as usize] = Some(Rc::clone(body));
+                    false
                 } else {
-                    kept.push((id, body));
+                    true
                 }
-            }
-            self.superseded = kept;
+            });
         }
     }
 
@@ -1874,13 +1887,6 @@ impl Vm {
         }
     }
 
-    fn resource_package(&self, client: ObjId) -> String {
-        match self.obj(client).and_then(|c| c.vars.get(&self.syms, "preload_rsc")) {
-            Some(Value::Text(url)) => validate_preload_rsc_url(&url.flat()),
-            _ => String::new(),
-        }
-    }
-
     fn type_mouse_tracking(&self, ty: dm::objtree::NodeIndex, cache: &mut HashMap<dm::objtree::NodeIndex, (bool, u8)>) -> (bool, u8) {
         if let Some(&cached) = cache.get(&ty) {
             return cached;
@@ -2023,11 +2029,20 @@ impl Vm {
         let images_hit = images_cache.refresh(self, client, mirror);
         let mut unsupported = images_cache.omitted;
         if !images_hit && (!images_cache.images.is_empty() || !view.hosts.is_empty()) {
-            let hosts: crate::fast::HashSet<_> = images_cache.images.iter().filter(|i| matches!(i.host_kind, 1 | 2)).map(|i| ObjId(i.host)).collect();
+            let mut hosts = std::mem::take(&mut view.hosts_scratch);
+            hosts.clear();
+            hosts.extend(
+                images_cache
+                    .images
+                    .iter()
+                    .filter(|i| matches!(i.host_kind, 1 | 2))
+                    .map(|i| ObjId(i.host)),
+            );
             for &host in hosts.symmetric_difference(&view.hosts) {
                 if view.known.get(host).is_some() { view.known.note(host); }
             }
-            view.hosts = hosts;
+            view.hosts_scratch = std::mem::replace(&mut view.hosts, hosts);
+            view.hosts_scratch.clear();
         }
         view.known.settle(self, mirror, mob, sight, &view.hosts);
         laps.mark("atoms");
@@ -2253,7 +2268,30 @@ impl Vm {
         };
         let senses = Senses::of(self, mob);
         let popup_menus_hidden = !self.popup_menus_enabled(client);
-        let resource_package = self.resource_package(client);
+        let raw_pkg_text = match self.obj(client).and_then(|c| c.vars.get(&self.syms, "preload_rsc")) {
+            Some(Value::Text(url)) => Some(url.flat()),
+            _ => None,
+        };
+        let raw_pkg = raw_pkg_text.as_deref().unwrap_or("");
+        let package_update: Option<String> = if view.resource_package.is_some()
+            && view.resource_package_raw.as_deref() == Some(raw_pkg)
+        {
+            None
+        } else {
+            let validated = if raw_pkg.is_empty() {
+                String::new()
+            } else {
+                validate_preload_rsc_url(raw_pkg)
+            };
+            if view.resource_package_raw.as_deref() != Some(raw_pkg) {
+                view.resource_package_raw = Some(raw_pkg.to_owned());
+            }
+            if view.resource_package.as_deref() == Some(validated.as_str()) {
+                None
+            } else {
+                Some(validated)
+            }
+        };
         let tick_ms = self.tick_ms(client);
         let client_mouse = self.obj(client).map_or((false, 0), |o| mirror.mouse_tracking(self, o.ty));
         let client_cursor = self.obj(client).and_then(|o| o.vars.get_sym(sym::MOUSE_POINTER_ICON)).cloned()
@@ -2265,12 +2303,16 @@ impl Vm {
         let perspective_changed = perspective != view.perspective;
         if perspective_changed
             || view.popup_menus_hidden != Some(popup_menus_hidden)
-            || view.resource_package.as_deref() != Some(resource_package.as_str())
+            || package_update.is_some()
         {
+            let current_package = package_update
+                .as_deref()
+                .or(view.resource_package.as_deref())
+                .unwrap_or("");
             let mut caps = self.native_client_caps_cached(mirror);
             let package_changed = match &view.resource_package {
-                Some(sent) => *sent != resource_package,
-                None => self.native_compiled_resource_package() != resource_package,
+                Some(_) => package_update.is_some(),
+                None => self.native_compiled_resource_package() != current_package,
             };
             if perspective_changed
                 || package_changed
@@ -2279,7 +2321,7 @@ impl Vm {
                 caps.hide_popup_menus = popup_menus_hidden;
                 let resource_count = self.ext.native_resources.as_ref().map_or(0, |resources| resources.len());
                 frames.push((crate::byond_native::T_CLIENT_SETTINGS,
-                             crate::byond_native::client_settings(resource_count, perspective, caps, &resource_package)));
+                             crate::byond_native::client_settings(resource_count, perspective, caps, current_package)));
             }
         }
         if view.tick_ms != Some(tick_ms) {
@@ -2469,7 +2511,11 @@ impl Vm {
             let kind = if kind == 3 { T_MOB_POSITION } else { T_OBJ_POSITION };
             (seat, streams::Placed { kind, on_map: true, position: center, dir: 2, offset: [0; 4], step: default_step, appearance: 0 })
         });
-        let mut moves: Vec<known::Move> = Vec::with_capacity(changed.len());
+        let mut moves = std::mem::take(&mut view.moves_scratch);
+        moves.clear();
+        if moves.capacity() < changed.len() {
+            moves.reserve(changed.len());
+        }
         let mut attachments = None;
         for (&id, key_opt) in changed.iter().zip(changed_keys) {
             let known = &mut view.known;
@@ -2478,25 +2524,31 @@ impl Vm {
                 if let Some(turf) = self.obj(id).filter(|o| o.kind == Kind::Turf) { known.set_turf(turf.xyz, 0); }
                 let old = known.get(id).and_then(|atom| atom.placed);
                 if old.is_some() { moves.push((id, old, None)); }
-                if view.particles.keys().any(|key| key.1 == id) {
-                    attachments.get_or_insert_with(|| view.particles.clone()).retain(|key, _| key.1 != id);
+                if !view.particles.is_empty()
+                    && (view.particles.contains_key(&(T_OBJ_POSITION, id))
+                        || view.particles.contains_key(&(T_MOB_POSITION, id)))
+                {
+                    let map = attachments.get_or_insert_with(|| view.particles.clone());
+                    map.remove(&(T_OBJ_POSITION, id));
+                    map.remove(&(T_MOB_POSITION, id));
                 }
                 known.remove(id);
                 continue;
             };
-            let extra = known.extra(id).cloned();
             let on_map = known.on_map(id);
             let record = mirror.known(id).unwrap();
-            let screen_loc = extra.as_ref().and_then(|extra| extra.screen_loc.as_ref());
-            let verbs: &[u16] = if id == mob { &view.mob_verb_ids } else {
-                record.verbs_hash
-                    .and_then(|_| view.own_verbs.get(&id).map(|(_, ids)| ids))
-                    .or_else(|| view.type_verbs.get(&record.ty))
-                    .map_or(&[], |ids: &Rc<[u16]>| ids)
-            };
             let look = match known.get(id).and_then(|atom| atom.look.clone()) {
                 Some(kept) => kept,
-                None => dresser.dress_with_key(id, key, record, screen_loc, verbs),
+                None => {
+                    let screen_loc = known.extra(id).and_then(|extra| extra.screen_loc.as_ref());
+                    let verbs: &[u16] = if id == mob { &view.mob_verb_ids } else {
+                        record.verbs_hash
+                            .and_then(|_| view.own_verbs.get(&id).map(|(_, ids)| ids))
+                            .or_else(|| view.type_verbs.get(&record.ty))
+                            .map_or(&[], |ids: &Rc<[u16]>| ids)
+                    };
+                    dresser.dress_with_key(id, key, record, screen_loc, verbs)
+                }
             };
             if look.unsupported & OMIT_RESOURCES != 0 { known.unsettled.insert(id); }
             known.set_look(id, record.stamp, Some(look.clone()));
@@ -2509,7 +2561,11 @@ impl Vm {
                 }
                 continue;
             }
-            let at = if on_map { self.coords(id).unwrap_or_default() } else { extra.map_or((0, 0, 0), |extra| extra.at) };
+            let at = if on_map {
+                self.coords(id).unwrap_or_default()
+            } else {
+                known.extra(id).map_or((0, 0, 0), |extra| extra.at)
+            };
             let kind = if record.kind == Kind::Mob { T_MOB_POSITION } else { T_OBJ_POSITION };
             let new = streams::Placed {
                 kind, on_map: at.0 != 0, position: if at.0 != 0 { [word(at.0), word(at.1), word(at.2)] } else { [0; 3] },
@@ -2554,10 +2610,14 @@ impl Vm {
         view.anchor = anchor.map(|(seat, _)| seat);
         laps.mark("encode");
 
+        let mut anim_current = std::mem::take(&mut view.sent_anims_scratch);
+        anim_current.clear();
+        let mut anim_bodies = std::mem::take(&mut view.anim_bodies_scratch);
+        anim_bodies.clear();
         let mut animations = animation::Updates {
             previous: std::mem::take(&mut view.sent_anims),
-            current: HashMap::default(),
-            bodies: Vec::new(),
+            current: anim_current,
+            bodies: anim_bodies,
             // At the next tick's time a one-tick animation would already be over.
             now: self.caches.view_time.unwrap_or(self.time),
         };
@@ -2632,10 +2692,15 @@ impl Vm {
         }
         laps.mark("anim");
 
-        let mut image_edits = Vec::new();
+        let mut image_edits = std::mem::take(&mut view.image_edits_scratch);
+        image_edits.clear();
         if !images_bindings_skip {
             view.animated_images_cache.clear();
-            let mut bindings = Vec::with_capacity(image_entries.len());
+            let mut bindings = std::mem::take(&mut view.image_bindings_scratch);
+            bindings.clear();
+            if bindings.capacity() < image_entries.len() {
+                bindings.reserve(image_entries.len());
+            }
             let mut all_images_settled = true;
             for &(idx, img_id, key) in &image_entries {
                 let image = &images_cache.images[idx];
@@ -2675,6 +2740,8 @@ impl Vm {
                 bindings.push((img_id, images::Binding { appearance: look.appearance, host_kind: image.host_kind, host, members }));
             }
             view.images.update(&bindings, &mut image_edits);
+            bindings.clear();
+            view.image_bindings_scratch = bindings;
             images_cache.all_settled = all_images_settled;
             images_cache.has_animated = !view.animated_images_cache.is_empty();
             images_cache.bindings_valid = all_images_settled;
@@ -2724,7 +2791,17 @@ impl Vm {
             || areas_changed
             || view.turfs.as_ref().is_none_or(|t| t.window != window);
         let new_turfs = if need_cells {
-            let mut cells = grid_window::Cells::new(window);
+            let len = window.len();
+            let mut cells = match view.turfs_scratch.take() {
+                Some(mut reused) => {
+                    reused.window = window;
+                    reused.turfs.resize(len, 0);
+                    reused.areas.resize(len, 0);
+                    reused.area_apps.clear();
+                    reused
+                }
+                None => grid_window::Cells::new(window),
+            };
             for (at, (turf, area)) in view.known.grid().enumerate() { (cells.turfs[at], cells.areas[at]) = (turf, area); }
             for &(aid, app) in &area_apps {
                 cells.area_apps.insert(aid, app);
@@ -2737,6 +2814,7 @@ impl Vm {
         };
         let images_changed = !image_edits.is_empty();
         frames.append(&mut image_edits);
+        view.image_edits_scratch = image_edits;
         let previous_camera = view.camera.filter(|_| view.geometry == Some(geometry) && view.mob == Some(mob));
         // A transferred mob or resized view may reuse an already scrolled client.
         let rebind = previous_camera.is_none() && view.geometry.is_some();
@@ -2801,9 +2879,14 @@ impl Vm {
         objects.finish(images_changed || resized, &mut frames);
         mobs.finish(images_changed, &mut frames);
         turf_visuals.finish(&mut frames);
-        frames.extend(animations.bodies.into_iter().map(|body| (crate::byond_media::ANIMATE, body)));
+        frames.extend(animations.bodies.drain(..).map(|body| (crate::byond_media::ANIMATE, body)));
         laps.mark("movables");
 
+        moves.clear();
+        view.moves_scratch = moves;
+        animations.previous.clear();
+        view.sent_anims_scratch = animations.previous;
+        view.anim_bodies_scratch = animations.bodies;
         view.sent_anims = animations.current;
         if let Some(visual) = new_visual {
             view.visual = visual;
@@ -2813,12 +2896,14 @@ impl Vm {
         view.perspective = perspective;
         view.popup_menus_hidden = Some(popup_menus_hidden);
         view.senses = senses;
-        view.resource_package = Some(resource_package);
+        if let Some(pkg) = package_update {
+            view.resource_package = Some(pkg);
+        }
         view.geometry = Some(geometry);
         view.mob = Some(mob);
         view.camera = Some(camera);
         if let Some(cells) = new_turfs {
-            view.turfs = Some(cells);
+            view.turfs_scratch = view.turfs.replace(cells);
         }
         view.client_app_id = Some(client_look.appearance);
         view.tick_ms = Some(tick_ms);
@@ -3635,5 +3720,87 @@ mod tests {
             let body = encode_appearance(name, slot, 4, &app, &[], &Default::default());
             assert_eq!(&body[4..], &hex_at(idx, 38)[4..], "mismatch on {name} (B[{idx}])");
         }
+    }
+
+    #[test]
+    fn native_view_scratch_reuse_and_preload_rsc_cache_preserve_wire_audit_across_ticks() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("native_scratch.dme");
+        std::fs::write(
+            &dme,
+            r#"
+/world
+    maxx = 20
+    maxy = 20
+    maxz = 1
+/turf/floor
+    icon_state = "floor"
+/turf/wall
+    icon_state = "wall"
+    opacity = 1
+/mob/player
+    icon_state = "mob"
+/obj/mover
+    icon_state = "box"
+"#,
+        )
+        .unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.headless = true;
+        vm.boot(&[]).unwrap();
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let client = vm.connect(
+            &crate::net::Login {
+                key: "NativeScratch".into(),
+                locale: "en".into(),
+                address: "127.0.0.1".into(),
+                token: String::new(),
+                cid: String::new(),
+                view_delta: false,
+            },
+            crate::net::WsOut::from_channel(tx),
+        );
+        vm.clients.get_mut(&client).unwrap().native = Some(NativeView::default());
+
+        let mob = vm.instantiate(vm.find_type("/mob/player").unwrap()).unwrap();
+        vm.relocate(mob, Some(*vm.grid.get(&(10, 10, 1)).unwrap()));
+        vm.gc_assign_own_sym(client, sym::MOB, Value::Ref(mob));
+
+        let mover = vm.instantiate(vm.find_type("/obj/mover").unwrap()).unwrap();
+        vm.relocate(mover, Some(*vm.grid.get(&(11, 10, 1)).unwrap()));
+
+        // Tick 1: initial full native view + audit oracle.
+        vm.send_native_view(client);
+        assert!(vm.clients[&client].native.as_ref().unwrap().has_view());
+
+        // Tick 2: quiet tick (preload_rsc cached, zero frames).
+        vm.send_native_view(client);
+        assert!(vm.clients[&client].native.as_ref().unwrap().quiet());
+
+        // Tick 3: move object + mutate turf (exercises moves_scratch + turfs_scratch ping-pong + audit oracle).
+        vm.relocate(mover, Some(*vm.grid.get(&(12, 10, 1)).unwrap()));
+        let t11 = *vm.grid.get(&(11, 11, 1)).unwrap();
+        vm.set_var_sym(&Value::Ref(t11), sym::ICON_STATE, Value::str("wall")).unwrap();
+        vm.send_native_view(client);
+        let nv = vm.clients[&client].native.as_ref().unwrap();
+        assert!(!nv.quiet());
+        assert!(nv.turfs_scratch.is_some(), "turf update should retain ping-pong turfs_scratch");
+
+        // Tick 4: set preload_rsc URL, then keep same URL on Tick 5 (cache hit -> quiet).
+        vm.set_var(&Value::Ref(client), "preload_rsc", Value::str("https://cdn.example.com/rsc.zip")).unwrap();
+        vm.send_native_view(client);
+        assert_eq!(
+            vm.clients[&client].native.as_ref().unwrap().resource_package.as_deref(),
+            Some("https://cdn.example.com/rsc.zip")
+        );
+        vm.send_native_view(client);
+        assert!(vm.clients[&client].native.as_ref().unwrap().quiet());
+
+        // Tick 6: move mob multiple tiles to trigger grid scroll + second turfs_scratch swap + audit oracle.
+        vm.relocate(mob, Some(*vm.grid.get(&(15, 15, 1)).unwrap()));
+        vm.send_native_view(client);
+        assert!(!vm.clients[&client].native.as_ref().unwrap().quiet());
     }
 }

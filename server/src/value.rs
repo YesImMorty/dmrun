@@ -389,6 +389,145 @@ pub(crate) fn value_num_jit_layout() -> Option<(usize, u8, usize)> {
     })
 }
 
+/// Verified raw layout and bit-templates for reading and writing `Value::Num(f32)`
+/// (and `Value::Null`) directly from Cranelift JIT native code without enlarging `Value`.
+#[cfg(feature = "jit")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ValueNumJitLayout {
+    pub(crate) tag_off: usize,
+    pub(crate) num_tag: u8,
+    pub(crate) f32_off: usize,
+    pub(crate) null_tag: Option<u8>,
+    /// Exact 16-byte representation of `Value::Num(0.0)` with zeroed padding.
+    pub(crate) num_zero_words: [u64; 2],
+    /// Exact 16-byte representation of `Value::Null` with zeroed padding (if `null_tag` is unique).
+    pub(crate) null_words: Option<[u64; 2]>,
+}
+
+#[cfg(feature = "jit")]
+pub(crate) fn value_num_write_jit_layout() -> Option<ValueNumJitLayout> {
+    static CACHED: std::sync::OnceLock<Option<ValueNumJitLayout>> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let (tag_off, num_tag, f32_off) = value_num_jit_layout()?;
+        fn sample_bytes_zero_pad(v: Value) -> [u8; 16] {
+            let mut slot = std::mem::MaybeUninit::<Value>::uninit();
+            let ptr = slot.as_mut_ptr().cast::<u8>();
+            // SAFETY: `size_of::<Value>() == 16`; zero-prefill so padding bytes are deterministic.
+            unsafe {
+                std::ptr::write_bytes(ptr, 0, 16);
+                std::ptr::write(slot.as_mut_ptr(), v);
+                let mut out = [0u8; 16];
+                for (i, b) in out.iter_mut().enumerate() {
+                    *b = std::ptr::read_volatile(ptr.add(i));
+                }
+                std::ptr::drop_in_place(slot.as_mut_ptr());
+                out
+            }
+        }
+        fn sample_tag(v: Value, fill: u8, off: usize) -> u8 {
+            let mut slot = std::mem::MaybeUninit::<Value>::uninit();
+            let ptr = slot.as_mut_ptr().cast::<u8>();
+            unsafe {
+                std::ptr::write_bytes(ptr, fill, 16);
+                std::ptr::write(slot.as_mut_ptr(), v);
+                let byte = std::ptr::read_volatile(ptr.add(off));
+                std::ptr::drop_in_place(slot.as_mut_ptr());
+                byte
+            }
+        }
+        let num_bytes = sample_bytes_zero_pad(Value::Num(0.0));
+        let num_zero_words = [
+            u64::from_ne_bytes(num_bytes[0..8].try_into().ok()?),
+            u64::from_ne_bytes(num_bytes[8..16].try_into().ok()?),
+        ];
+        // Verify reconstructing `Value::Num(x)` from `num_zero_words` + `f32_off` store round-trips cleanly.
+        for sample in [0.0_f32, -0.0_f32, 1.25_f32, -42.5_f32, f32::INFINITY, f32::NAN] {
+            let mut raw = [0u8; 16];
+            raw[0..8].copy_from_slice(&num_zero_words[0].to_ne_bytes());
+            raw[8..16].copy_from_slice(&num_zero_words[1].to_ne_bytes());
+            raw[f32_off..f32_off + 4].copy_from_slice(&sample.to_ne_bytes());
+            let reconstructed: Value = unsafe { std::ptr::read(raw.as_ptr().cast::<Value>()) };
+            match reconstructed {
+                Value::Num(n) if n.to_bits() == sample.to_bits() => {}
+                _ => return None,
+            }
+        }
+
+        let null_aa = sample_tag(Value::Null, 0xAA, tag_off);
+        let null_55 = sample_tag(Value::Null, 0x55, tag_off);
+        let null_tag = if null_aa == null_55 && null_aa != num_tag {
+            let make_non_null = || {
+                vec![
+                    Value::Num(0.0),
+                    Value::Num(1.25),
+                    Value::Text(Text::plain("a")),
+                    Value::Ref(ObjId(0)),
+                    Value::Ref(ObjId(u32::MAX)),
+                    Value::DeletedSrc(ObjId(0)),
+                    Value::List(ListCell::new_rc(DmList::default())),
+                    Value::Path(NodeIndex::new(0)),
+                    Value::Resource(ResourceFile::Cached("a".into())),
+                    Value::Resource(ResourceFile::Filesystem("a".into())),
+                    Value::Icon(ObjId(0)),
+                    Value::WorldLog,
+                    Value::Global,
+                    Value::ProcRef(Rc::new(ProcRef {
+                        ty: None,
+                        name: "p".into(),
+                        global: true,
+                        idx: None,
+                    })),
+                    Value::External(Rc::new(("l".into(), "f".into()))),
+                    Value::Pointer(Rc::new(crate::interp::PointerTarget {
+                        place: crate::interp::Place::Void,
+                        frame: 0,
+                    })),
+                    Value::LazyEmptyList,
+                    Value::EmptyListInitializer(EmptyListInitializer::Literal),
+                    Value::EmptyListInitializer(EmptyListInitializer::Constructor),
+                    Value::ListTemplate(Rc::default()),
+                    Value::GlobalInitializer(0),
+                ]
+            };
+            let distinct = make_non_null()
+                .into_iter()
+                .zip(make_non_null())
+                .all(|(v1, v2)| {
+                    let t1 = sample_tag(v1, 0xAA, tag_off);
+                    let t2 = sample_tag(v2, 0x55, tag_off);
+                    t1 == t2 && t1 != null_aa
+                });
+            distinct.then_some(null_aa)
+        } else {
+            None
+        };
+
+        let null_words = if null_tag.is_some() {
+            let nb = sample_bytes_zero_pad(Value::Null);
+            let words = [
+                u64::from_ne_bytes(nb[0..8].try_into().ok()?),
+                u64::from_ne_bytes(nb[8..16].try_into().ok()?),
+            ];
+            let mut raw = [0u8; 16];
+            raw[0..8].copy_from_slice(&words[0].to_ne_bytes());
+            raw[8..16].copy_from_slice(&words[1].to_ne_bytes());
+            let reconstructed: Value = unsafe { std::ptr::read(raw.as_ptr().cast::<Value>()) };
+            matches!(reconstructed, Value::Null).then_some(words)
+        } else {
+            None
+        };
+
+        Some(ValueNumJitLayout {
+            tag_off,
+            num_tag,
+            f32_off,
+            null_tag,
+            num_zero_words,
+            null_words,
+        })
+    })
+}
+
 /// Plain keys reuse their text node (and its cached hash). A rich key keeps
 /// only its flattened string, so appearance and association indexes cannot
 /// pin an interpolation tree after the original DM value is released.
@@ -763,6 +902,39 @@ impl AssocTable {
         }
     }
 
+    #[inline]
+    fn upsert_value(&mut self, key: &Value, value: Value) -> Option<Value> {
+        let kr = KeyRef::from_value(key);
+        let h = hash_key_ref(kr);
+        let mask = self.hashes.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            // SAFETY: `self.hashes.len()` is a power of two and equals `self.entries.len()`.
+            let sh = unsafe { *self.hashes.get_unchecked(idx) };
+            if sh == 0 {
+                let owned_key = key.key();
+                if (self.len + 1) * 10 >= self.hashes.len() * 7 {
+                    self.grow();
+                    self.insert_prehashed(h, owned_key, value);
+                } else {
+                    unsafe {
+                        *self.hashes.get_unchecked_mut(idx) = h;
+                        *self.entries.get_unchecked_mut(idx) = (owned_key, value);
+                    }
+                    self.len += 1;
+                }
+                return None;
+            }
+            if sh == h {
+                let (ek, ev) = unsafe { self.entries.get_unchecked_mut(idx) };
+                if ek.eq_key_ref(kr) {
+                    return Some(std::mem::replace(ev, value));
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
     fn insert(&mut self, key: Key, value: Value) -> Option<Value> {
         if (self.len + 1) * 10 >= self.hashes.len() * 7 {
             self.grow();
@@ -950,7 +1122,39 @@ pub struct ListProperties {
     numeric_sum: Option<f32>,
     view_watchers: Option<Box<ListWatchers>>,
     iter_snap: Option<(Rc<[Value]>, bool)>,
+    live_iter_snap: Option<std::rc::Weak<LiveIterDetach>>,
     extra: Option<Box<ListSpecial>>,
+}
+
+/// Shared Copy-on-Write detach handle held by active plain-list iterators in `vm_exec`.
+/// On the first mutation to the list while an iterator is live, `DmList` snapshots
+/// `items` once into `snap` and flips `detached = true`. When no mutation occurs,
+/// zero snapshot allocation or element cloning happens.
+#[derive(Debug, Default)]
+pub(crate) struct LiveIterDetach {
+    detached: std::cell::Cell<bool>,
+    snap: RefCell<Option<Rc<[Value]>>>,
+}
+
+impl LiveIterDetach {
+    #[inline(always)]
+    pub(crate) fn is_detached(&self) -> bool {
+        self.detached.get()
+    }
+
+    #[inline]
+    pub(crate) fn take_snap(&self) -> Option<Rc<[Value]>> {
+        self.snap.borrow().clone()
+    }
+
+    #[cold]
+    fn detach_with(&self, items: &[Value]) {
+        let mut guard = self.snap.borrow_mut();
+        if guard.is_none() {
+            *guard = Some(Rc::from(items));
+            self.detached.set(true);
+        }
+    }
 }
 
 impl Default for ListProperties {
@@ -969,6 +1173,7 @@ impl Default for ListProperties {
             numeric_sum: None,
             view_watchers: None,
             iter_snap: None,
+            live_iter_snap: None,
             extra: None,
         }
     }
@@ -1052,11 +1257,80 @@ impl DmList {
     #[inline]
     fn storage_mut_keep_alist(&mut self) -> &mut ListStorage {
         if let Some(props) = &mut self.storage.properties {
+            if let Some(weak) = props.live_iter_snap.take() {
+                if let Some(handle) = weak.upgrade() {
+                    handle.detach_with(&self.storage.items);
+                }
+            }
             props.view_watchers = None;
             props.numeric_sum = None;
             props.iter_snap = None;
         }
         &mut self.storage
+    }
+
+    /// Push one value onto a plain list in-place, invalidating caches/watchers/live-iters
+    /// if `properties` is present. Returns `Err(val)` untouched for alists or hooked proxies.
+    #[inline(always)]
+    pub(crate) fn try_push_plain(&mut self, val: Value) -> Result<(), Value> {
+        if self.storage.properties.is_none() {
+            self.storage.items.push(val);
+            return Ok(());
+        }
+        if !self.is_plain() {
+            return Err(val);
+        }
+        self.items.push(val);
+        Ok(())
+    }
+
+    /// Attach a Copy-on-Write live-iterator handle without disturbing `view_watchers`,
+    /// `numeric_sum`, or `iter_snap`. Multiple nested loops share one detach handle.
+    #[inline]
+    pub(crate) fn attach_live_iter(&mut self) -> Rc<LiveIterDetach> {
+        let props = self.storage.properties.get_or_insert_with(Default::default);
+        if let Some(existing) = props.live_iter_snap.as_ref().and_then(|w| w.upgrade()) {
+            return existing;
+        }
+        let handle = Rc::new(LiveIterDetach::default());
+        props.live_iter_snap = Some(Rc::downgrade(&handle));
+        handle
+    }
+
+    /// Move `items` out into a `Vec<Value>` for read-only Cranelift JIT access without
+    /// disturbing `view_watchers`, `numeric_sum`, `iter_snap`, or `live_iter_snap`.
+    /// Returns `Some((vec, assoc_is_empty))` if plain, or `None` for alists / hooked lists.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn jit_take_items_for_read(&mut self) -> Option<(Vec<Value>, bool)> {
+        if !self.is_plain() {
+            return None;
+        }
+        let assoc_empty = self.storage.assoc.is_empty();
+        let vec = std::mem::take(&mut self.storage.items).into_vec();
+        Some((vec, assoc_empty))
+    }
+
+    /// Move `items` out into a `Vec<Value>` for mutating Cranelift JIT access, firing
+    /// `DerefMut` invalidation (`view_watchers`, `numeric_sum`, `iter_snap`, `live_iter_snap`)
+    /// BEFORE taking ownership of `items`.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn jit_take_items_for_write(&mut self) -> Option<(Vec<Value>, bool)> {
+        if !self.is_plain() {
+            return None;
+        }
+        let storage = std::ops::DerefMut::deref_mut(self);
+        let assoc_empty = storage.assoc.is_empty();
+        let vec = std::mem::take(&mut storage.items).into_vec();
+        Some((vec, assoc_empty))
+    }
+
+    /// Restore a checked-out `Vec<Value>` back into `items` without disturbing `properties`.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn jit_restore_items_raw(&mut self, vec: Vec<Value>) {
+        self.storage.items = smallvec::SmallVec::from_vec(vec);
     }
 
     #[inline]
@@ -1128,6 +1402,11 @@ impl std::ops::Deref for DmList {
 impl std::ops::DerefMut for DmList {
     fn deref_mut(&mut self) -> &mut Self::Target {
         if let Some(props) = &mut self.storage.properties {
+            if let Some(weak) = props.live_iter_snap.take() {
+                if let Some(handle) = weak.upgrade() {
+                    handle.detach_with(&self.storage.items);
+                }
+            }
             props.view_watchers = None;
             props.numeric_sum = None;
             props.iter_snap = None;
@@ -1156,6 +1435,7 @@ impl std::ops::Deref for ListStorage {
             numeric_sum: None,
             view_watchers: None,
             iter_snap: None,
+            live_iter_snap: None,
             extra: None,
         };
         self.properties.as_deref().unwrap_or(PLAIN)
@@ -1397,6 +1677,72 @@ impl Associations {
             Some(AssocStorage::Table(map)) => map.len(),
             Some(AssocStorage::Membership(set)) => set.keys.len(),
         }
+    }
+
+    /// Single-probe upsert by borrowed `&Value` key: overwrites in place without cloning
+    /// `Key`/`TextKey` on hit, or inserts directly at the empty slot found on miss.
+    #[inline]
+    pub fn upsert_value(&mut self, k: &Value, v: Value) -> Option<Value> {
+        let Some(shared) = &mut self.0 else {
+            self.0 = Some(Rc::new(AssocStorage::One((k.key(), v))));
+            return None;
+        };
+        let kr = KeyRef::from_value(k);
+        // Avoid cloning a shared Membership when writing the same scalar to an existing key.
+        if Rc::strong_count(shared) > 1 {
+            if let AssocStorage::Membership(set) = shared.as_ref() {
+                if let Some(i) = Membership::index_ref(set.objects, kr) {
+                    if set.keys.contains(&i) && Membership::same_scalar(&set.value, &v) {
+                        return Some(set.value.clone());
+                    }
+                }
+            }
+        }
+        let storage = Rc::make_mut(shared);
+        match storage {
+            AssocStorage::One((ek, ev)) => {
+                if ek.eq_key_ref(kr) {
+                    return Some(std::mem::replace(ev, v));
+                }
+                let first = std::mem::replace(storage, AssocStorage::Small(Vec::new()));
+                let AssocStorage::One(first) = first else { unreachable!() };
+                *storage = AssocStorage::Small(vec![first, (k.key(), v)]);
+            }
+            AssocStorage::Small(entries) => {
+                if let Some((_, old)) = entries.iter_mut().find(|(ek, _)| ek.eq_key_ref(kr)) {
+                    return Some(std::mem::replace(old, v));
+                }
+                let owned_key = k.key();
+                if entries.len() < Self::SMALL_LIMIT {
+                    if matches!(entries.len(), 4 | 6) && entries.len() == entries.capacity() {
+                        entries.reserve_exact(2);
+                    }
+                    entries.push((owned_key, v));
+                } else if let Some(set) = Membership::from_pairs(entries, &owned_key, &v) {
+                    *storage = AssocStorage::Membership(Box::new(set));
+                } else {
+                    let mut map = AssocTable::with_capacity(entries.len() + 1);
+                    for (ek, ev) in entries.drain(..) {
+                        map.insert(ek, ev);
+                    }
+                    map.insert(owned_key, v);
+                    *storage = AssocStorage::Table(Box::new(map));
+                }
+            }
+            AssocStorage::Table(map) => return map.upsert_value(k, v),
+            AssocStorage::Membership(set) => {
+                if let Some(i) = Membership::index_ref(set.objects, kr) {
+                    if Membership::same_scalar(&set.value, &v) {
+                        return (!set.keys.insert(i)).then(|| set.value.clone());
+                    }
+                }
+                let mut map = set.expand();
+                let old = map.upsert_value(k, v);
+                *storage = AssocStorage::Table(Box::new(map));
+                return old;
+            }
+        }
+        None
     }
 
     pub fn insert(&mut self, key: Key, value: Value) -> Option<Value> {
@@ -2011,17 +2357,18 @@ impl DmList {
     }
 
     /// Plain indexed assignment. A stored null still counts as a replacement.
+    /// Single-probe upsert with O(1) insert fast-path when every item is already in `assoc`
+    /// (`assoc.len() == items.len()` — e.g. empty or assoc-only lists like `typecacheof()`).
     #[inline]
     pub(crate) fn put_plain_assoc(&mut self, key: &Value, value: Value, retain_key: impl FnOnce()) -> Option<Value> {
-        debug_assert!(self.is_plain() && matches!(key, Value::Text(_) | Value::Ref(_) | Value::Path(_)));
+        debug_assert!(self.is_plain() && matches!(key, Value::Text(_) | Value::Ref(_) | Value::Path(_) | Value::Null));
         let (items, assoc) = self.entries_mut();
-        match assoc.replace_existing(key, value) {
-            Ok(old) => Some(old),
-            Err(value) => {
-                let full_index = assoc.len() == items.len();
-                assoc.insert(key.key(), value);
-                // For a new association only, check whether the key was positional.
-                // contains() would now always see the association just inserted.
+        let full_index = assoc.len() == items.len();
+        match assoc.upsert_value(key, value) {
+            Some(old) => Some(old),
+            None => {
+                // For a new association only, skip the O(n) linear scan whenever every item
+                // was already indexed in `assoc` (so `key` cannot have been positional).
                 if full_index || !items.iter().any(|item| item.dm_eq(key)) {
                     retain_key();
                     items.push(key.clone());
@@ -2042,10 +2389,10 @@ impl DmList {
         retain_key: impl FnOnce(),
     ) -> Option<Value> {
         let storage = self.storage_mut_keep_alist();
-        match storage.assoc.replace_existing(key, value) {
-            Ok(old) => Some(old),
-            Err(value) => {
-                let full_index = storage.assoc.len() == storage.items.len();
+        let full_index = !matches!(key, Value::Pointer(_)) && storage.assoc.len() == storage.items.len();
+        match storage.assoc.upsert_value(key, value) {
+            Some(old) => Some(old),
+            None => {
                 let known = !full_index && {
                     let items = &storage.items;
                     match key {
@@ -2073,7 +2420,6 @@ impl DmList {
                         }
                     }
                 }
-                storage.assoc.insert(key.key(), value);
                 None
             }
         }
@@ -3155,6 +3501,154 @@ mod compact_list_tests {
         assert!(diff.assoc.get_value(&Value::str("a")).is_none());
         assert_eq!(diff.assoc.get_value(&Value::str("b")).and_then(Value::as_num), Some(2.0));
         assert_eq!(diff.assoc.get_value(&Value::str("c")).and_then(Value::as_num), Some(3.0));
+    }
+
+    #[test]
+    fn assoc_upsert_and_live_iter_detach_and_watchers() {
+        // 1. Single-probe upsert across None -> One -> Small -> Membership -> Table + CoW copies.
+        let mut l = DmList::default();
+        assert!(l.fully_indexed());
+        for i in 1..=20usize {
+            let mut retained = false;
+            assert!(l.put_plain_assoc(&Value::Path(NodeIndex::new(i)), Value::Num(1.0), || retained = true).is_none());
+            assert!(retained);
+        }
+        assert!(l.fully_indexed());
+        assert!(matches!(l.assoc.0.as_deref(), Some(AssocStorage::Membership(_))));
+        // Overwrite existing Membership entry with same scalar -> retains membership and returns old.
+        let mut retained = false;
+        let old = l.put_plain_assoc(&Value::Path(NodeIndex::new(5)), Value::Num(1.0), || retained = true);
+        assert!(!retained);
+        assert_eq!(old.and_then(|v| v.as_num()), Some(1.0));
+        assert_eq!(l.items.len(), 20);
+        // CoW clone preserves shared Membership on same-scalar write and detaches on differing value.
+        let copy = l.copy();
+        let old2 = l.put_plain_assoc(&Value::Path(NodeIndex::new(5)), Value::Num(99.0), || {});
+        assert_eq!(old2.and_then(|v| v.as_num()), Some(1.0));
+        assert_eq!(l.get_plain_assoc(&Value::Path(NodeIndex::new(5))).and_then(Value::as_num), Some(99.0));
+        assert_eq!(copy.get_plain_assoc(&Value::Path(NodeIndex::new(5))).and_then(Value::as_num), Some(1.0));
+        // Null key support + mixed positional key detection after plain push.
+        assert!(l.put_plain_assoc(&Value::Null, Value::Num(7.0), || {}).is_none());
+        assert!(l.fully_indexed());
+        assert!(l.try_push_plain(Value::str("pos")).is_ok());
+        assert!(!l.fully_indexed());
+        let mut ret_pos = false;
+        assert!(l.put_plain_assoc(&Value::str("pos"), Value::Num(42.0), || ret_pos = true).is_none());
+        assert!(!ret_pos, "positional key must not be duplicated when later associated");
+        assert!(l.fully_indexed());
+
+        // 1b. Assoc-only O(1) fast-path & edge cases: Cut, Swap, numeric overwrite, duplicates, recovery.
+        let mut tc = DmList::default();
+        assert!(tc.fully_indexed());
+        for i in 1..=64usize {
+            let mut retained = false;
+            assert!(tc.put_plain_assoc(&Value::Path(NodeIndex::new(i)), Value::Num(1.0), || retained = true).is_none());
+            assert!(retained);
+            assert!(tc.fully_indexed());
+        }
+        assert_eq!(tc.items.len(), 64);
+        assert_eq!(tc.assoc.len(), 64);
+        // Swap preserves full_index and keys.
+        tc.items.swap(0, 63);
+        assert!(tc.fully_indexed());
+        let mut retained = false;
+        assert_eq!(tc.put_plain_assoc(&Value::Path(NodeIndex::new(1)), Value::Num(1.0), || retained = true).and_then(|v| v.as_num()), Some(1.0));
+        assert!(!retained);
+        assert_eq!(tc.items.len(), 64);
+        // Cut removes key & its assoc while preserving full_index.
+        let cut_key = tc.items.remove(0);
+        tc.assoc.remove_value(&cut_key);
+        assert!(tc.fully_indexed());
+        assert_eq!(tc.items.len(), 63);
+        // Re-inserting cut key pushes it back in O(1) without duplicating.
+        let mut retained = false;
+        assert!(tc.put_plain_assoc(&cut_key, Value::Num(1.0), || retained = true).is_none());
+        assert!(retained);
+        assert_eq!(tc.items.len(), 64);
+        assert!(tc.fully_indexed());
+        // Numeric overwrite (like L[1] = "z") clears old key's assoc, dropping full_index until "z" is associated.
+        let old_slot0 = std::mem::replace(&mut tc.items[0], Value::str("z"));
+        tc.assoc.remove_value(&old_slot0);
+        assert!(!tc.fully_indexed());
+        let mut retained = false;
+        assert!(tc.put_plain_assoc(&Value::str("z"), Value::Num(7.0), || retained = true).is_none());
+        assert!(!retained, "existing positional item must not be duplicated");
+        assert_eq!(tc.items.len(), 64);
+        assert!(tc.fully_indexed(), "associating the lone positional item restores full_index");
+        // Duplicate positional keys drop full_index and never duplicate further on assoc write.
+        let mut dup = DmList::default();
+        dup.items.extend([Value::str("a"), Value::str("a")]);
+        assert!(!dup.fully_indexed());
+        let mut retained = false;
+        assert!(dup.put_plain_assoc(&Value::str("a"), Value::Num(5.0), || retained = true).is_none());
+        assert!(!retained);
+        assert_eq!(dup.items.len(), 2);
+        assert!(!dup.fully_indexed());
+        assert_eq!(dup.get_plain_assoc(&Value::str("a")).and_then(Value::as_num), Some(5.0));
+
+        // 2. LiveIterDetach CoW behavior and watcher preservation/invalidation.
+        let mut plain = DmList::default();
+        for i in 1..=10 {
+            assert!(plain.try_push_plain(Value::Num(i as f32)).is_ok());
+        }
+        let valid = Rc::new(std::cell::Cell::new(true));
+        plain.watch_items(&valid);
+        let h1 = plain.attach_live_iter();
+        let h2 = plain.attach_live_iter();
+        assert!(Rc::ptr_eq(&h1, &h2), "nested iterators share one detach handle");
+        assert!(valid.get(), "attach_live_iter must preserve view_watchers");
+        assert!(!h1.is_detached());
+        // Mutating via try_push_plain triggers DerefMut -> invalidates watcher AND detaches snapshot!
+        assert!(plain.try_push_plain(Value::Num(99.0)).is_ok());
+        assert!(!valid.get(), "mutation must invalidate view_watchers");
+        assert!(h1.is_detached());
+        let snap = h1.take_snap().unwrap();
+        assert_eq!(snap.len(), 10);
+        assert_eq!(snap[9].as_num(), Some(10.0));
+        assert_eq!(plain.items.len(), 11);
+
+        // 3. Non-plain lists reject try_push_plain without mutating.
+        let mut al = DmList::default();
+        al.init_alist(false, 1);
+        assert!(al.try_push_plain(Value::Num(1.0)).is_err());
+        assert!(al.items.is_empty());
+
+        #[cfg(feature = "jit")]
+        {
+            // Verify ValueNumJitLayout round-trips and JIT read/write checkout watcher semantics.
+            let layout = value_num_write_jit_layout().expect("expected verified JIT value layout");
+            for sample in [0.0_f32, -0.0_f32, 1.0_f32, -123.5_f32, f32::INFINITY, f32::NAN] {
+                let words = layout.num_zero_words;
+                let mut raw = [0u8; 16];
+                raw[0..8].copy_from_slice(&words[0].to_ne_bytes());
+                raw[8..16].copy_from_slice(&words[1].to_ne_bytes());
+                raw[layout.f32_off..layout.f32_off + 4].copy_from_slice(&sample.to_ne_bytes());
+                let v: Value = unsafe { std::ptr::read(raw.as_ptr().cast::<Value>()) };
+                assert!(matches!(v, Value::Num(n) if n.to_bits() == sample.to_bits()));
+                assert_eq!(raw[layout.tag_off], layout.num_tag);
+            }
+            if let Some(nw) = layout.null_words {
+                let mut raw = [0u8; 16];
+                raw[0..8].copy_from_slice(&nw[0].to_ne_bytes());
+                raw[8..16].copy_from_slice(&nw[1].to_ne_bytes());
+                let v: Value = unsafe { std::ptr::read(raw.as_ptr().cast::<Value>()) };
+                assert!(matches!(v, Value::Null));
+            }
+            let mut watched = DmList::default();
+            watched.items.extend([Value::Num(1.0), Value::Num(2.0)]);
+            let w_ok = Rc::new(std::cell::Cell::new(true));
+            watched.watch_items(&w_ok);
+            let (vec, assoc_empty) = watched.jit_take_items_for_read().unwrap();
+            assert!(assoc_empty);
+            assert_eq!(vec.len(), 2);
+            watched.jit_restore_items_raw(vec);
+            assert!(w_ok.get(), "read checkout + restore must preserve view_watchers");
+            let (mut vec2, _) = watched.jit_take_items_for_write().unwrap();
+            assert!(!w_ok.get(), "write checkout must invalidate view_watchers");
+            vec2.push(Value::Num(3.0));
+            watched.jit_restore_items_raw(vec2);
+            assert_eq!(watched.items.len(), 3);
+        }
     }
 }
 

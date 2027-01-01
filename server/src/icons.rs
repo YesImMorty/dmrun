@@ -4,7 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use dm::dmi::Metadata;
 
@@ -16,9 +16,17 @@ const RENDER_CACHE_SIZE: usize = 4096;
 
 const DISK_STAT_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 
+static NEXT_LOADED_FILE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+fn next_loaded_file_id() -> u64 {
+    NEXT_LOADED_FILE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 // A file's metadata survives pixel eviction. Disk files and each VM's immutable
 // resources have separate metadata identities but share the same pixel budget.
 pub(crate) struct LoadedFile {
+    id: u64,
     meta: Metadata,
     stamp: Option<(std::time::SystemTime, u64)>,
     checked_at: Cell<Option<std::time::Instant>>,
@@ -42,6 +50,7 @@ type SelectionEntry = (Option<usize>, Option<usize>, Rc<Icon>);
 
 struct DecodedFile {
     icon: Rc<Icon>,
+    cost_bytes: usize,
     named_selections: RefCell<HashMap<String, smallvec::SmallVec<[SelectionEntry; 2]>>>,
     unfiltered_selections: RefCell<smallvec::SmallVec<[SelectionEntry; 4]>>,
     selection_count: Cell<usize>,
@@ -164,40 +173,193 @@ impl DecodedFile {
     }
 }
 
+const MAX_STRONG_DECODED_ENTRIES: usize = 4096;
+const MAX_WEAK_DECODED_ENTRIES: usize = 4096;
+const WEAK_PRUNE_INTERVAL: u64 = 256;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DecodedIconCacheStats {
+    pub strong_bytes: usize,
+    pub strong_entries: usize,
+    pub weak_entries: usize,
+    pub weak_live: usize,
+    pub strong_hits: u64,
+    pub weak_hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub limit_bytes: usize,
+}
+
+struct StrongDecodedEntry {
+    file_id: u64,
+    decoded: Rc<DecodedFile>,
+}
+
 struct FilePixels {
-    entries: BTreeMap<u64, (Rc<DecodedFile>, usize)>,
+    entries: BTreeMap<u64, StrongDecodedEntry>,
+    weak_entries: HashMap<u64, Weak<DecodedFile>>,
     clock: u64,
     bytes: usize,
     limit: usize,
+    strong_hits: u64,
+    weak_hits: u64,
+    misses: u64,
+    evictions: u64,
+    weak_inserts: u64,
 }
 
 impl FilePixels {
     fn new(limit: usize) -> Self {
-        Self { entries: BTreeMap::new(), clock: 0, bytes: 0, limit }
-    }
-
-    fn touch(&mut self, slot: &Cell<Option<u64>>) -> Option<Rc<DecodedFile>> {
-        if slot.get() == Some(self.clock) {
-            return self.entries.get(&self.clock).map(|(decoded, _)| decoded.clone());
+        Self {
+            entries: BTreeMap::new(),
+            weak_entries: HashMap::default(),
+            clock: 0,
+            bytes: 0,
+            limit,
+            strong_hits: 0,
+            weak_hits: 0,
+            misses: 0,
+            evictions: 0,
+            weak_inserts: 0,
         }
-        let entry = self.entries.remove(&slot.take()?)?;
-        let hit = entry.0.clone();
-        self.clock += 1;
-        slot.set(Some(self.clock));
-        self.entries.insert(self.clock, entry);
-        Some(hit)
     }
 
-    fn remember(&mut self, slot: &Cell<Option<u64>>, file: Rc<DecodedFile>, cost: usize) {
-        if self.limit == 0 || cost > self.limit { return; }
-        while self.bytes > self.limit - cost || self.entries.len() >= 4096 {
-            let (_, (_, bytes)) = self.entries.pop_first().unwrap();
-            self.bytes -= bytes;
+    fn stats(&self) -> DecodedIconCacheStats {
+        let weak_live = self
+            .weak_entries
+            .values()
+            .filter(|weak| weak.strong_count() > 0)
+            .count();
+        DecodedIconCacheStats {
+            strong_bytes: self.bytes,
+            strong_entries: self.entries.len(),
+            weak_entries: self.weak_entries.len(),
+            weak_live,
+            strong_hits: self.strong_hits,
+            weak_hits: self.weak_hits,
+            misses: self.misses,
+            evictions: self.evictions,
+            limit_bytes: self.limit,
+        }
+    }
+
+    fn prune_dead_weak(&mut self) {
+        if self.weak_entries.is_empty() {
+            return;
+        }
+        self.weak_entries.retain(|_, weak| weak.strong_count() > 0);
+        if self.weak_entries.capacity() > MAX_WEAK_DECODED_ENTRIES * 2
+            && self.weak_entries.len() * 4 < self.weak_entries.capacity()
+        {
+            self.weak_entries.shrink_to(MAX_WEAK_DECODED_ENTRIES);
+        }
+    }
+
+    fn insert_weak(&mut self, file_id: u64, decoded: &Rc<DecodedFile>) {
+        self.weak_inserts += 1;
+        if self.weak_inserts % WEAK_PRUNE_INTERVAL == 0 {
+            self.prune_dead_weak();
+        }
+        if !self.weak_entries.contains_key(&file_id)
+            && self.weak_entries.len() >= MAX_WEAK_DECODED_ENTRIES
+        {
+            self.prune_dead_weak();
+            if self.weak_entries.len() >= MAX_WEAK_DECODED_ENTRIES {
+                return;
+            }
+        }
+        self.weak_entries.insert(file_id, Rc::downgrade(decoded));
+    }
+
+    fn insert_strong(&mut self, file_id: u64, slot: &Cell<Option<u64>>, file: Rc<DecodedFile>) {
+        if let Some(old_slot) = slot.take() {
+            if self.entries.get(&old_slot).is_some_and(|e| e.file_id == file_id) {
+                if let Some(old) = self.entries.remove(&old_slot) {
+                    self.bytes -= old.decoded.cost_bytes;
+                }
+            }
+        }
+        self.weak_entries.remove(&file_id);
+        let cost = file.cost_bytes;
+        if self.limit == 0 {
+            return;
+        }
+        if cost > self.limit {
+            self.insert_weak(file_id, &file);
+            return;
+        }
+        while self.bytes > self.limit - cost || self.entries.len() >= MAX_STRONG_DECODED_ENTRIES {
+            let Some((_, evicted)) = self.entries.pop_first() else {
+                break;
+            };
+            self.bytes -= evicted.decoded.cost_bytes;
+            self.evictions += 1;
+            let demoted = Rc::strong_count(&evicted.decoded) > 1;
+            if demoted {
+                self.insert_weak(evicted.file_id, &evicted.decoded);
+            }
+            if self.evictions % WEAK_PRUNE_INTERVAL == 0
+                && (!demoted || self.weak_inserts % WEAK_PRUNE_INTERVAL != 0)
+            {
+                self.prune_dead_weak();
+            }
         }
         self.clock += 1;
         self.bytes += cost;
         slot.set(Some(self.clock));
-        self.entries.insert(self.clock, (file, cost));
+        self.entries.insert(
+            self.clock,
+            StrongDecodedEntry {
+                file_id,
+                decoded: file,
+            },
+        );
+    }
+
+    fn touch(&mut self, file_id: u64, slot: &Cell<Option<u64>>) -> Option<Rc<DecodedFile>> {
+        if slot.get() == Some(self.clock) {
+            if let Some(entry) = self.entries.get(&self.clock) {
+                if entry.file_id == file_id {
+                    self.strong_hits += 1;
+                    return Some(entry.decoded.clone());
+                }
+            }
+        }
+        if let Some(old_slot) = slot.take() {
+            if self.entries.get(&old_slot).is_some_and(|e| e.file_id == file_id) {
+                let entry = self.entries.remove(&old_slot).unwrap();
+                let hit = entry.decoded.clone();
+                self.clock += 1;
+                slot.set(Some(self.clock));
+                self.entries.insert(self.clock, entry);
+                self.strong_hits += 1;
+                return Some(hit);
+            }
+        }
+        if let Some(weak) = self.weak_entries.remove(&file_id) {
+            if let Some(decoded) = weak.upgrade() {
+                self.weak_hits += 1;
+                self.insert_strong(file_id, slot, decoded.clone());
+                return Some(decoded);
+            }
+        }
+        self.misses += 1;
+        None
+    }
+
+    fn remember(&mut self, file_id: u64, slot: &Cell<Option<u64>>, file: Rc<DecodedFile>) {
+        self.insert_strong(file_id, slot, file);
+    }
+
+    fn remove(&mut self, file_id: u64, slot: Option<u64>) {
+        if let Some(slot) = slot {
+            if self.entries.get(&slot).is_some_and(|e| e.file_id == file_id) {
+                if let Some(entry) = self.entries.remove(&slot) {
+                    self.bytes -= entry.decoded.cost_bytes;
+                }
+            }
+        }
+        self.weak_entries.remove(&file_id);
     }
 }
 
@@ -210,14 +372,17 @@ thread_local! {
     ));
 }
 
+pub(crate) fn decoded_cache_stats() -> DecodedIconCacheStats {
+    DECODED.with_borrow(FilePixels::stats)
+}
+
 impl Drop for LoadedFile {
     fn drop(&mut self) {
-        if let Some(slot) = self.slot.take() {
-            let _ = DECODED.try_with(|cache| {
-                let mut cache = cache.borrow_mut();
-                if let Some((_, cost)) = cache.entries.remove(&slot) { cache.bytes -= cost; }
-            });
-        }
+        let id = self.id;
+        let slot = self.slot.take();
+        let _ = DECODED.try_with(|cache| {
+            cache.borrow_mut().remove(id, slot);
+        });
     }
 }
 
@@ -323,6 +488,7 @@ fn with_file_inner<T>(
     let bytes = read()?;
     let meta = read_layout(&bytes)?;
     let file = LoadedFile {
+        id: next_loaded_file_id(),
         meta,
         stamp,
         checked_at: Cell::new(now),
@@ -337,7 +503,7 @@ fn with_file_inner<T>(
 
 impl LoadedFile {
     fn decoded(&self, read: &dyn Fn() -> std::io::Result<Vec<u8>>, bytes: Option<&[u8]>) -> std::io::Result<Rc<DecodedFile>> {
-        if let Some(hit) = DECODED.with_borrow_mut(|cache| cache.touch(&self.slot)) { return Ok(hit); }
+        if let Some(hit) = DECODED.with_borrow_mut(|cache| cache.touch(self.id, &self.slot)) { return Ok(hit); }
         let owned;
         let bytes = if let Some(g) = &self.generated { &g.png } else if let Some(bytes) = bytes { bytes } else {
             owned = read()?;
@@ -356,12 +522,13 @@ impl LoadedFile {
             .map(|p| p.capacity() * size_of::<RGBA>()).sum();
         let decoded = Rc::new(DecodedFile {
             icon: Rc::new(icon),
+            cost_bytes: cost,
             named_selections: RefCell::default(),
             unfiltered_selections: RefCell::default(),
             selection_count: Cell::new(0),
             state_index: std::cell::OnceCell::new(),
         });
-        DECODED.with_borrow_mut(|cache| cache.remember(&self.slot, decoded.clone(), cost));
+        DECODED.with_borrow_mut(|cache| cache.remember(self.id, &self.slot, decoded.clone()));
         Ok(decoded)
     }
 
@@ -1220,6 +1387,7 @@ impl Vm {
                 if let Some(png) = encoded.or_else(|| encode_dmi(&icon).ok()) {
                     if let Ok(meta) = read_layout(&png) {
                         slot.insert(LoadedFile {
+                            id: next_loaded_file_id(),
                             meta,
                             stamp: None,
                             checked_at: Cell::new(None),
@@ -1936,6 +2104,7 @@ mod pixel_tests {
         reset_round();
         assert!(FILES.with_borrow(|f| f.is_empty()));
         assert_eq!(DECODED.with_borrow(|d| d.entries.len()), 0);
+        assert_eq!(DECODED.with_borrow(|d| d.weak_entries.len()), 0);
         assert_eq!(DECODED.with_borrow(|d| d.bytes), 0);
         assert!(RENDERS.with_borrow(|r| r.iter().all(Option::is_none)));
         assert!(dmrun_dmi::icons::pixel_caches_empty());
@@ -2061,6 +2230,7 @@ mod pixel_tests {
         let png = encode_dmi(&icon).unwrap();
         let meta = read_layout(&png).unwrap();
         let loaded = LoadedFile {
+            id: next_loaded_file_id(),
             meta,
             stamp: None,
             checked_at: Cell::new(None),
@@ -2094,6 +2264,172 @@ mod pixel_tests {
         }
     }
 
+    struct DecodedCacheGuard(Option<FilePixels>);
+
+    impl DecodedCacheGuard {
+        fn replace(limit: usize) -> Self {
+            let prev = DECODED.with_borrow_mut(|cache| std::mem::replace(cache, FilePixels::new(limit)));
+            Self(Some(prev))
+        }
+    }
+
+    impl Drop for DecodedCacheGuard {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0.take() {
+                let _ = DECODED.try_with(|cache| *cache.borrow_mut() = prev);
+            }
+        }
+    }
+
+    #[test]
+    fn file_pixels_weak_reuse_promotes_live_evicted_decoded_file_without_redecoding() {
+        let root = tempfile::tempdir().unwrap();
+        let _guard = DecodedCacheGuard::replace(32);
+        let files = RefCell::default();
+        for name in ["a", "b", "c"] {
+            crate::gags::write_test_icon(&root.path().join(name));
+        }
+        let reads = Cell::new(0usize);
+        let fetch = |name: &str| {
+            let path = root.path().join(name);
+            with_file(
+                &files,
+                name,
+                false,
+                || {
+                    reads.set(reads.get() + 1);
+                    std::fs::read(&path)
+                },
+                |entry, read, bytes| entry.decoded(read, bytes),
+            )
+            .unwrap()
+        };
+
+        let a = fetch("a");
+        let b = fetch("b");
+        let _c = fetch("c");
+        assert_eq!(reads.get(), 3);
+
+        // `a` was evicted from the 32-byte strong LRU budget into `weak_entries`
+        // because the caller still holds `a: Rc<DecodedFile>`.
+        let stats = decoded_cache_stats();
+        assert_eq!(stats.limit_bytes, 32);
+        assert_eq!(stats.strong_bytes, 32);
+        assert_eq!(stats.strong_entries, 2);
+        assert_eq!(stats.weak_entries, 1);
+        assert_eq!(stats.weak_live, 1);
+        assert_eq!(stats.evictions, 1);
+        assert_eq!(stats.strong_hits, 0);
+        assert_eq!(stats.weak_hits, 0);
+        assert_eq!(stats.misses, 3);
+
+        // Lookup of `a` must hit the Weak reuse pool, return the exact same Rc
+        // allocation without reading or decoding from disk, and promote it back
+        // into the strong LRU.
+        let a_reused = with_file(
+            &files,
+            "a",
+            false,
+            || panic!("weak cache hit must not re-read or re-decode from disk"),
+            |entry, read, bytes| entry.decoded(read, bytes),
+        )
+        .unwrap();
+        assert!(Rc::ptr_eq(&a, &a_reused));
+        assert_eq!(reads.get(), 3);
+
+        let stats = decoded_cache_stats();
+        assert_eq!(stats.weak_hits, 1);
+        assert_eq!(stats.misses, 3);
+        assert_eq!(stats.evictions, 2);
+        assert_eq!(stats.strong_entries, 2);
+        assert_eq!(stats.strong_bytes, 32);
+        assert_eq!(stats.weak_entries, 1);
+        assert_eq!(stats.weak_live, 1);
+
+        // Subsequent lookup of `a` is now a strong LRU hit.
+        let a_strong = with_file(
+            &files,
+            "a",
+            false,
+            || panic!("promoted strong cache hit must not re-read from disk"),
+            |entry, read, bytes| entry.decoded(read, bytes),
+        )
+        .unwrap();
+        assert!(Rc::ptr_eq(&a, &a_strong));
+        assert_eq!(decoded_cache_stats().strong_hits, 1);
+        assert_eq!(decoded_cache_stats().weak_hits, 1);
+
+        // Dropping `b` turns its demoted Weak entry dead; dropping `files` cleans all entries.
+        drop(b);
+        assert_eq!(decoded_cache_stats().weak_live, 0);
+        drop(a_strong);
+        drop(a_reused);
+        drop(a);
+        drop(files);
+        let stats = decoded_cache_stats();
+        assert_eq!(stats.strong_entries, 0);
+        assert_eq!(stats.strong_bytes, 0);
+        assert_eq!(stats.weak_entries, 0);
+        assert_eq!(stats.weak_live, 0);
+    }
+
+    #[test]
+    fn file_pixels_prunes_dead_weak_entries_across_thousands_of_evictions() {
+        let root = tempfile::tempdir().unwrap();
+        let icon_path = root.path().join("unit.dmi");
+        crate::gags::write_test_icon(&icon_path);
+        let png = std::fs::read(&icon_path).unwrap();
+
+        let _guard = DecodedCacheGuard::replace(32);
+        let files = RefCell::default();
+
+        // Hold each decoded file across its eviction so every evicted entry enters
+        // `weak_entries`, then drop it so it becomes a dead Weak entry. Keep all
+        // `LoadedFile` records alive in `files` so cleanup must come from periodic
+        // dead-Weak pruning inside `FilePixels` rather than `LoadedFile::drop`.
+        let mut held_prev: Option<Rc<DecodedFile>> = None;
+        let mut held_curr: Option<Rc<DecodedFile>> = None;
+        const ITERATIONS: usize = 3000;
+        for i in 0..ITERATIONS {
+            let name = format!("icon_{i}");
+            let decoded = with_file(
+                &files,
+                &name,
+                false,
+                || Ok(png.clone()),
+                |entry, read, bytes| entry.decoded(read, bytes),
+            )
+            .unwrap();
+            // Dropping `held_prev` kills the Weak entry that was just demoted on this step.
+            held_prev = held_curr;
+            held_curr = Some(decoded);
+        }
+        drop(held_prev);
+        drop(held_curr);
+
+        let stats = decoded_cache_stats();
+        assert!(stats.evictions >= (ITERATIONS - 2) as u64, "evictions={}", stats.evictions);
+        assert_eq!(stats.strong_entries, 2);
+        assert_eq!(stats.strong_bytes, 32);
+        assert_eq!(stats.weak_live, 0);
+        assert!(
+            stats.weak_entries <= WEAK_PRUNE_INTERVAL as usize,
+            "dead Weak entries should be periodically pruned, got {}",
+            stats.weak_entries
+        );
+        let weak_cap = DECODED.with_borrow(|cache| cache.weak_entries.capacity());
+        assert!(
+            weak_cap <= MAX_WEAK_DECODED_ENTRIES * 2,
+            "weak_entries capacity grew unboundedly: {weak_cap}"
+        );
+
+        drop(files);
+        let stats = decoded_cache_stats();
+        assert_eq!(stats.strong_entries, 0);
+        assert_eq!(stats.strong_bytes, 0);
+        assert_eq!(stats.weak_entries, 0);
+    }
+
 }
 
 pub(crate) fn reset_round() {
@@ -2104,8 +2440,15 @@ pub(crate) fn reset_round() {
     });
     DECODED.with_borrow_mut(|cache| {
         cache.entries.clear();
+        cache.weak_entries.clear();
+        cache.weak_entries.shrink_to_fit();
         cache.bytes = 0;
         cache.clock = 0;
+        cache.strong_hits = 0;
+        cache.weak_hits = 0;
+        cache.misses = 0;
+        cache.evictions = 0;
+        cache.weak_inserts = 0;
     });
     RENDERS.with_borrow_mut(|slots| slots.fill(None));
     dmrun_dmi::icons::reset_pixel_caches();

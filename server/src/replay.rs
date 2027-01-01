@@ -355,6 +355,70 @@ pub struct ReplayFile {
     pub events: Vec<ReplayEntry>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplayIntegrity {
+    pub ok: bool,
+    pub magic_valid: bool,
+    pub version_valid: bool,
+    pub sha256_valid: bool,
+    pub non_truncated: bool,
+    pub monotonic_ticks: bool,
+    pub checkpoint_continuity: bool,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct CheckpointSpacing {
+    pub min: Option<u64>,
+    pub avg: Option<f64>,
+    pub max: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct ReplayTimeline {
+    pub first_tick: Option<u64>,
+    pub last_tick: Option<u64>,
+    pub total_ticks: u64,
+    pub tick_span: u64,
+    pub duration_secs: f64,
+    pub checkpoint_count: usize,
+    pub checkpoint_spacing: CheckpointSpacing,
+    pub event_histogram: std::collections::BTreeMap<String, u64>,
+    pub compressed_bytes: u64,
+    pub uncompressed_bytes: u64,
+    pub compression_ratio: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ReplayVerificationReport {
+    pub ok: bool,
+    pub format: String,
+    pub version: Option<u32>,
+    pub file_bytes: u64,
+    pub integrity: ReplayIntegrity,
+    pub timeline: Option<ReplayTimeline>,
+}
+
+struct DecodedReplay {
+    file: ReplayFile,
+    compressed_bytes: u64,
+    uncompressed_bytes: u64,
+    trailing_zlib_bytes: usize,
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+fn is_chat_command(text: &str) -> bool {
+    let first = text.split_whitespace().next().unwrap_or("");
+    matches!(
+        first.to_ascii_lowercase().as_str(),
+        "say" | "whisper" | "ooc" | "looc" | "me" | "emote" | "asay" | "dsay" | "msay" | "say_hi"
+    )
+}
+
 impl ReplayFile {
     pub fn boot_seed(&self) -> u64 {
         match self.events.first().map(|e| &e.event) {
@@ -404,7 +468,7 @@ impl ReplayFile {
             .with_context(|| format!("decode replay {}", path.display()))
     }
 
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+    fn from_bytes_with_stats(bytes: &[u8]) -> Result<DecodedReplay> {
         ensure!(bytes.len() >= 12 + 32, "truncated replay file ({} bytes)", bytes.len());
         ensure!(&bytes[..8] == REPLAY_MAGIC, "invalid replay magic (expected DMRPLAY1)");
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
@@ -419,13 +483,17 @@ impl ReplayFile {
         );
 
         let compressed = &bytes[12..split];
-        let mut decoder = ZlibDecoder::new(compressed).take(MAX_REPLAY_BYTES + 1);
+        let mut zlib = ZlibDecoder::new(compressed);
         let mut raw = Vec::new();
-        decoder.read_to_end(&mut raw).context("decompress replay payload")?;
+        (&mut zlib)
+            .take(MAX_REPLAY_BYTES + 1)
+            .read_to_end(&mut raw)
+            .context("decompress replay payload")?;
         ensure!(
             (raw.len() as u64) <= MAX_REPLAY_BYTES,
             "replay payload exceeds maximum size ({MAX_REPLAY_BYTES} bytes)"
         );
+        let trailing_zlib_bytes = compressed.len().saturating_sub(zlib.total_in() as usize);
 
         let file: Self = bincode::DefaultOptions::new()
             .with_varint_encoding()
@@ -437,7 +505,16 @@ impl ReplayFile {
             "replay header version mismatch ({})",
             file.header.version
         );
-        Ok(file)
+        Ok(DecodedReplay {
+            file,
+            compressed_bytes: compressed.len() as u64,
+            uncompressed_bytes: raw.len() as u64,
+            trailing_zlib_bytes,
+        })
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        Ok(Self::from_bytes_with_stats(bytes)?.file)
     }
 
     /// Last tick covered by this replay (maximum of `header.total_ticks` and event ticks).
@@ -468,8 +545,284 @@ impl ReplayFile {
         Ok(())
     }
 
-    /// Return a structured JSON summary for `--replay-inspect`.
-    pub fn inspect_json(&self, file_bytes: u64) -> serde_json::Value {
+    fn analyze_frames(
+        &self,
+        mut integrity: ReplayIntegrity,
+        compressed_bytes: u64,
+        uncompressed_bytes: u64,
+    ) -> (ReplayIntegrity, ReplayTimeline) {
+        const MAX_DETAIL_ERRORS: usize = 16;
+        const MAX_DETAIL_WARNINGS: usize = 32;
+
+        if self.header.version != REPLAY_VERSION {
+            integrity.version_valid = false;
+            integrity.errors.push(format!(
+                "replay header version mismatch ({} != {REPLAY_VERSION})",
+                self.header.version
+            ));
+        }
+        if !self.header.tick_lag.is_finite() || self.header.tick_lag <= 0.0 {
+            integrity.errors.push(format!(
+                "invalid header tick_lag ({})",
+                self.header.tick_lag
+            ));
+        }
+        if self.header.dme_path.trim().is_empty() {
+            integrity.warnings.push("header dme_path is empty".into());
+        }
+
+        let mut histogram: std::collections::BTreeMap<String, u64> =
+            std::collections::BTreeMap::new();
+        for key in [
+            "inputs",
+            "connects",
+            "disconnects",
+            "moves",
+            "commands",
+            "chats",
+            "clicks",
+            "topics",
+            "world_topics",
+            "raw_inputs",
+            "checkpoints",
+            "warm_starts",
+        ] {
+            histogram.insert(key.to_owned(), 0);
+        }
+
+        let mut first_tick: Option<u64> = None;
+        let mut last_tick: Option<u64> = None;
+        let mut max_event_tick: u64 = 0;
+        let mut prev_tick: u64 = 0;
+        let mut suppressed_order_errors: usize = 0;
+
+        let mut checkpoint_count: usize = 0;
+        let mut prev_cp_tick: Option<u64> = None;
+        let mut prev_cp_world_time: Option<f32> = None;
+        let mut spacing_min: Option<u64> = None;
+        let mut spacing_max: Option<u64> = None;
+        let mut spacing_sum: u128 = 0;
+        let mut spacing_samples: u64 = 0;
+        let mut connected_clients: HashSet<String> = HashSet::default();
+
+        for (idx, entry) in self.events.iter().enumerate() {
+            if first_tick.is_none() {
+                first_tick = Some(entry.tick);
+            }
+            last_tick = Some(entry.tick);
+            if entry.tick > max_event_tick {
+                max_event_tick = entry.tick;
+            }
+            if idx > 0 && entry.tick < prev_tick {
+                integrity.monotonic_ticks = false;
+                if integrity.errors.len() < MAX_DETAIL_ERRORS {
+                    integrity.errors.push(format!(
+                        "non-monotonic tick at event #{idx}: tick {} < previous tick {prev_tick}",
+                        entry.tick
+                    ));
+                } else {
+                    suppressed_order_errors += 1;
+                }
+            }
+            prev_tick = entry.tick;
+
+            match &entry.event {
+                ReplayEvent::ClientConnect { client_key, ckey, .. } => {
+                    *histogram.get_mut("inputs").unwrap() += 1;
+                    *histogram.get_mut("connects").unwrap() += 1;
+                    let norm = if ckey.is_empty() {
+                        crate::world::ckey(client_key)
+                    } else {
+                        ckey.clone()
+                    };
+                    connected_clients.insert(norm);
+                }
+                ReplayEvent::ClientDisconnect { client_key } => {
+                    *histogram.get_mut("inputs").unwrap() += 1;
+                    *histogram.get_mut("disconnects").unwrap() += 1;
+                    let norm = crate::world::ckey(client_key);
+                    if !connected_clients.remove(&norm)
+                        && integrity.warnings.len() < MAX_DETAIL_WARNINGS
+                    {
+                        integrity.warnings.push(format!(
+                            "disconnect at tick {} for client {:?} without matching connect",
+                            entry.tick, client_key
+                        ));
+                    }
+                }
+                ReplayEvent::Move { .. } => {
+                    *histogram.get_mut("inputs").unwrap() += 1;
+                    *histogram.get_mut("moves").unwrap() += 1;
+                }
+                ReplayEvent::Command { text, .. } => {
+                    *histogram.get_mut("inputs").unwrap() += 1;
+                    *histogram.get_mut("commands").unwrap() += 1;
+                    if is_chat_command(text) {
+                        *histogram.get_mut("chats").unwrap() += 1;
+                    }
+                }
+                ReplayEvent::Click { .. } => {
+                    *histogram.get_mut("inputs").unwrap() += 1;
+                    *histogram.get_mut("clicks").unwrap() += 1;
+                }
+                ReplayEvent::Topic { .. } => {
+                    *histogram.get_mut("inputs").unwrap() += 1;
+                    *histogram.get_mut("topics").unwrap() += 1;
+                }
+                ReplayEvent::WorldTopic { .. } => {
+                    *histogram.get_mut("inputs").unwrap() += 1;
+                    *histogram.get_mut("world_topics").unwrap() += 1;
+                }
+                ReplayEvent::RawInput { .. } => {
+                    *histogram.get_mut("inputs").unwrap() += 1;
+                    *histogram.get_mut("raw_inputs").unwrap() += 1;
+                }
+                ReplayEvent::WarmStart { .. } => {
+                    *histogram.get_mut("warm_starts").unwrap() += 1;
+                    if idx != 0 {
+                        integrity.errors.push(format!(
+                            "WarmStart event at index {idx} must be at index 0"
+                        ));
+                    }
+                }
+                ReplayEvent::Checkpoint { tick: cp_tick, world_time, .. } => {
+                    *histogram.get_mut("checkpoints").unwrap() += 1;
+                    checkpoint_count += 1;
+                    if *cp_tick != entry.tick {
+                        integrity.checkpoint_continuity = false;
+                        if integrity.errors.len() < MAX_DETAIL_ERRORS {
+                            integrity.errors.push(format!(
+                                "checkpoint tick mismatch at event #{idx}: entry.tick={} != checkpoint.tick={cp_tick}",
+                                entry.tick
+                            ));
+                        }
+                    }
+                    if !world_time.is_finite() {
+                        integrity.checkpoint_continuity = false;
+                        if integrity.errors.len() < MAX_DETAIL_ERRORS {
+                            integrity.errors.push(format!(
+                                "non-finite checkpoint world_time at tick {cp_tick}"
+                            ));
+                        }
+                    } else if let Some(prev_wt) = prev_cp_world_time {
+                        if *world_time < prev_wt && integrity.warnings.len() < MAX_DETAIL_WARNINGS {
+                            integrity.warnings.push(format!(
+                                "checkpoint world_time regressed at tick {cp_tick} ({world_time} < {prev_wt})"
+                            ));
+                        }
+                    }
+                    if world_time.is_finite() {
+                        prev_cp_world_time = Some(*world_time);
+                    }
+                    if let Some(prev_cp) = prev_cp_tick {
+                        if *cp_tick == prev_cp {
+                            if integrity.warnings.len() < MAX_DETAIL_WARNINGS {
+                                integrity.warnings.push(format!(
+                                    "duplicate checkpoint recorded at tick {cp_tick}"
+                                ));
+                            }
+                        } else if *cp_tick > prev_cp {
+                            let gap = *cp_tick - prev_cp;
+                            spacing_min = Some(spacing_min.map_or(gap, |m| m.min(gap)));
+                            spacing_max = Some(spacing_max.map_or(gap, |m| m.max(gap)));
+                            spacing_sum += u128::from(gap);
+                            spacing_samples += 1;
+                            if self.header.checkpoint_interval > 0
+                                && gap > self.header.checkpoint_interval.saturating_mul(2)
+                                && integrity.warnings.len() < MAX_DETAIL_WARNINGS
+                            {
+                                integrity.warnings.push(format!(
+                                    "checkpoint gap of {gap} ticks between {prev_cp} and {cp_tick} exceeds configured interval {}",
+                                    self.header.checkpoint_interval
+                                ));
+                            }
+                        }
+                    }
+                    prev_cp_tick = Some(*cp_tick);
+                }
+            }
+        }
+
+        if suppressed_order_errors > 0 {
+            integrity.errors.push(format!(
+                "... plus {suppressed_order_errors} additional non-monotonic tick error(s)"
+            ));
+        }
+
+        let total_ticks = self.effective_total_ticks();
+        if max_event_tick > self.header.total_ticks {
+            integrity.warnings.push(format!(
+                "header.total_ticks ({}) is smaller than max event tick ({max_event_tick})",
+                self.header.total_ticks
+            ));
+        }
+        if self.events.is_empty() {
+            integrity.warnings.push("replay contains no events".into());
+        } else if checkpoint_count == 0 && total_ticks > 0 {
+            integrity.warnings.push("replay contains no checkpoints".into());
+        } else if let Some(last_cp) = prev_cp_tick {
+            if last_cp < total_ticks {
+                integrity.warnings.push(format!(
+                    "no final checkpoint at tick {total_ticks} (last checkpoint at tick {last_cp})"
+                ));
+            }
+        }
+
+        integrity.ok = integrity.errors.is_empty()
+            && integrity.magic_valid
+            && integrity.version_valid
+            && integrity.sha256_valid
+            && integrity.non_truncated
+            && integrity.monotonic_ticks
+            && integrity.checkpoint_continuity;
+
+        let tick_span = match (first_tick, last_tick) {
+            (Some(a), Some(b)) => b.saturating_sub(a),
+            _ => 0,
+        };
+        let duration_secs = if self.header.tick_lag.is_finite() && self.header.tick_lag > 0.0 {
+            round3((total_ticks as f64) * (f64::from(self.header.tick_lag) / 10.0))
+        } else {
+            0.0
+        };
+        let avg_spacing = if spacing_samples > 0 {
+            Some(round3(spacing_sum as f64 / spacing_samples as f64))
+        } else {
+            None
+        };
+        let compression_ratio = if compressed_bytes > 0 {
+            round3(uncompressed_bytes as f64 / compressed_bytes as f64)
+        } else {
+            0.0
+        };
+
+        let timeline = ReplayTimeline {
+            first_tick,
+            last_tick,
+            total_ticks,
+            tick_span,
+            duration_secs,
+            checkpoint_count,
+            checkpoint_spacing: CheckpointSpacing {
+                min: spacing_min,
+                avg: avg_spacing,
+                max: spacing_max,
+            },
+            event_histogram: histogram,
+            compressed_bytes,
+            uncompressed_bytes,
+            compression_ratio,
+        };
+        (integrity, timeline)
+    }
+
+    fn inspect_json_with_stats(
+        &self,
+        file_bytes: u64,
+        compressed_bytes: u64,
+        uncompressed_bytes: u64,
+        trailing_zlib_bytes: usize,
+    ) -> serde_json::Value {
         let mut by_kind: std::collections::BTreeMap<&'static str, u64> = std::collections::BTreeMap::new();
         let mut checkpoints: Vec<serde_json::Value> = Vec::new();
         let mut input_events = 0u64;
@@ -486,6 +839,25 @@ impl ReplayFile {
                 input_events += 1;
             }
         }
+        let mut base_integrity = ReplayIntegrity {
+            ok: true,
+            magic_valid: true,
+            version_valid: true,
+            sha256_valid: true,
+            non_truncated: true,
+            monotonic_ticks: true,
+            checkpoint_continuity: true,
+            errors: Vec::new(),
+            warnings: Vec::new(),
+        };
+        if trailing_zlib_bytes > 0 {
+            base_integrity.warnings.push(format!(
+                "trailing {trailing_zlib_bytes} byte(s) after zlib stream"
+            ));
+        }
+        let (integrity, timeline) =
+            self.analyze_frames(base_integrity, compressed_bytes, uncompressed_bytes);
+
         let ticks = self.effective_total_ticks();
         let duration_secs = (ticks as f64) * (f64::from(self.header.tick_lag) / 10.0);
         serde_json::json!({
@@ -499,7 +871,7 @@ impl ReplayFile {
             "created_unix_ms": self.header.created_unix_ms,
             "checkpoint_interval": self.header.checkpoint_interval,
             "ticks": ticks,
-            "duration_secs": (duration_secs * 1000.0).round() / 1000.0,
+            "duration_secs": round3(duration_secs),
             "events": self.events.len(),
             "input_events": input_events,
             "checkpoints": checkpoints.len(),
@@ -507,17 +879,211 @@ impl ReplayFile {
             "first_checkpoint": checkpoints.first().cloned(),
             "last_checkpoint": checkpoints.last().cloned(),
             "file_bytes": file_bytes,
+            "integrity": integrity,
+            "timeline": timeline,
         })
     }
+
+    /// Return a structured JSON summary for `--replay-inspect`.
+    pub fn inspect_json(&self, file_bytes: u64) -> serde_json::Value {
+        let uncompressed_bytes = bincode::DefaultOptions::new()
+            .with_varint_encoding()
+            .serialized_size(self)
+            .unwrap_or(0);
+        let compressed_bytes = file_bytes.saturating_sub(44);
+        self.inspect_json_with_stats(file_bytes, compressed_bytes, uncompressed_bytes, 0)
+    }
+}
+
+/// Validate every container header, SHA-256 footer, compressed frame, and event invariant
+/// in raw `.dmreplay` bytes without booting a VM. Never panics on truncated or corrupted input.
+pub fn verify_bytes(bytes: &[u8]) -> ReplayVerificationReport {
+    let file_bytes = bytes.len() as u64;
+    let mut integrity = ReplayIntegrity {
+        ok: false,
+        magic_valid: false,
+        version_valid: false,
+        sha256_valid: false,
+        non_truncated: true,
+        monotonic_ticks: true,
+        checkpoint_continuity: true,
+        errors: Vec::new(),
+        warnings: Vec::new(),
+    };
+    let mut version_out: Option<u32> = None;
+
+    if bytes.len() < 8 {
+        integrity.non_truncated = false;
+        integrity.errors.push(format!(
+            "truncated replay file ({} bytes; minimum header+footer is 44 bytes)",
+            bytes.len()
+        ));
+        return ReplayVerificationReport {
+            ok: false,
+            format: "DMRPLAY1".into(),
+            version: None,
+            file_bytes,
+            integrity,
+            timeline: None,
+        };
+    }
+
+    integrity.magic_valid = &bytes[..8] == REPLAY_MAGIC;
+    if !integrity.magic_valid {
+        integrity
+            .errors
+            .push("invalid replay magic (expected DMRPLAY1)".into());
+    }
+
+    if bytes.len() >= 12 {
+        let ver = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        version_out = Some(ver);
+        integrity.version_valid = ver == REPLAY_VERSION;
+        if !integrity.version_valid {
+            integrity.errors.push(format!(
+                "unsupported replay version {ver} (expected {REPLAY_VERSION})"
+            ));
+        }
+    }
+
+    if bytes.len() < 12 + 32 {
+        integrity.non_truncated = false;
+        integrity.errors.push(format!(
+            "truncated replay file ({} bytes; minimum header+footer is 44 bytes)",
+            bytes.len()
+        ));
+        return ReplayVerificationReport {
+            ok: false,
+            format: "DMRPLAY1".into(),
+            version: version_out,
+            file_bytes,
+            integrity,
+            timeline: None,
+        };
+    }
+
+    let split = bytes.len() - 32;
+    let expected_digest = &bytes[split..];
+    let actual_digest: [u8; 32] = Sha256::digest(&bytes[..split]).into();
+    integrity.sha256_valid = actual_digest.as_slice() == expected_digest;
+    if !integrity.sha256_valid {
+        integrity
+            .errors
+            .push("replay SHA-256 integrity check failed (corrupted or truncated file)".into());
+    }
+
+    if !integrity.magic_valid || !integrity.version_valid {
+        return ReplayVerificationReport {
+            ok: false,
+            format: "DMRPLAY1".into(),
+            version: version_out,
+            file_bytes,
+            integrity,
+            timeline: None,
+        };
+    }
+
+    let compressed = &bytes[12..split];
+    let mut zlib = ZlibDecoder::new(compressed);
+    let mut raw = Vec::new();
+    match (&mut zlib)
+        .take(MAX_REPLAY_BYTES + 1)
+        .read_to_end(&mut raw)
+    {
+        Ok(_) => {}
+        Err(err) => {
+            integrity.non_truncated = false;
+            integrity
+                .errors
+                .push(format!("failed to decompress replay payload: {err}"));
+            return ReplayVerificationReport {
+                ok: false,
+                format: "DMRPLAY1".into(),
+                version: version_out,
+                file_bytes,
+                integrity,
+                timeline: None,
+            };
+        }
+    }
+
+    if (raw.len() as u64) > MAX_REPLAY_BYTES {
+        integrity.errors.push(format!(
+            "replay payload exceeds maximum size ({MAX_REPLAY_BYTES} bytes)"
+        ));
+        return ReplayVerificationReport {
+            ok: false,
+            format: "DMRPLAY1".into(),
+            version: version_out,
+            file_bytes,
+            integrity,
+            timeline: None,
+        };
+    }
+
+    let trailing = compressed.len().saturating_sub(zlib.total_in() as usize);
+    if trailing > 0 {
+        integrity
+            .warnings
+            .push(format!("trailing {trailing} byte(s) after zlib stream"));
+    }
+
+    let file: ReplayFile = match bincode::DefaultOptions::new()
+        .with_varint_encoding()
+        .with_limit(MAX_REPLAY_BYTES)
+        .deserialize(&raw)
+    {
+        Ok(file) => file,
+        Err(err) => {
+            integrity.non_truncated = false;
+            integrity
+                .errors
+                .push(format!("failed to deserialize replay payload: {err}"));
+            return ReplayVerificationReport {
+                ok: false,
+                format: "DMRPLAY1".into(),
+                version: version_out,
+                file_bytes,
+                integrity,
+                timeline: None,
+            };
+        }
+    };
+
+    let (integrity, timeline) =
+        file.analyze_frames(integrity, compressed.len() as u64, raw.len() as u64);
+    let ok = integrity.ok;
+    ReplayVerificationReport {
+        ok,
+        format: "DMRPLAY1".into(),
+        version: version_out,
+        file_bytes,
+        integrity,
+        timeline: Some(timeline),
+    }
+}
+
+/// Validate every container header, checksum, compressed stream, and recorded event frame
+/// in a `.dmreplay` file on disk without needing to boot a VM.
+pub fn verify_file(path: &Path) -> Result<ReplayVerificationReport> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("read replay {}", path.display()))?;
+    Ok(verify_bytes(&bytes))
 }
 
 /// Inspect a `.dmreplay` file on disk and return its pretty JSON summary string.
 pub fn inspect_file_json(path: &Path) -> Result<String> {
-    let meta = std::fs::metadata(path)
-        .with_context(|| format!("stat replay {}", path.display()))?;
-    let file = ReplayFile::load(path)?;
-    serde_json::to_string_pretty(&file.inspect_json(meta.len()))
-        .context("format replay inspection JSON")
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("read replay {}", path.display()))?;
+    let decoded = ReplayFile::from_bytes_with_stats(&bytes)
+        .with_context(|| format!("decode replay {}", path.display()))?;
+    serde_json::to_string_pretty(&decoded.file.inspect_json_with_stats(
+        bytes.len() as u64,
+        decoded.compressed_bytes,
+        decoded.uncompressed_bytes,
+        decoded.trailing_zlib_bytes,
+    ))
+    .context("format replay inspection JSON")
 }
 
 // ---------------------------------------------------------------------------
@@ -2142,5 +2708,243 @@ mod tests {
             msg.contains("tick 5"),
             "expected divergence reported at first checkpoint tick 5, got: {msg}"
         );
+    }
+
+    #[test]
+    fn verify_file_and_enriched_inspect_json_report_timeline_checkpoints_and_compression() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("enriched.dmreplay");
+        let replay = ReplayFile {
+            header: ReplayHeader {
+                version: REPLAY_VERSION,
+                dme_path: "station/tg.dme".into(),
+                dme_fingerprint: [0x11; 32],
+                random_seed: 99_001,
+                tick_lag: 0.5,
+                defines: vec![],
+                created_unix_ms: 1_710_000_000_000,
+                checkpoint_interval: 10,
+                total_ticks: 35,
+            },
+            events: vec![
+                ReplayEntry {
+                    tick: 1,
+                    event: ReplayEvent::ClientConnect {
+                        client_key: "Alice".into(),
+                        ckey: "alice".into(),
+                        addr: "127.0.0.1".into(),
+                        cid: "1".into(),
+                        locale: "en".into(),
+                    },
+                },
+                ReplayEntry {
+                    tick: 2,
+                    event: ReplayEvent::Command {
+                        client_key: "Alice".into(),
+                        text: "say hello crew".into(),
+                    },
+                },
+                ReplayEntry {
+                    tick: 3,
+                    event: ReplayEvent::Topic {
+                        client_key: "Alice".into(),
+                        href: "?src=1;act=open".into(),
+                    },
+                },
+                ReplayEntry {
+                    tick: 10,
+                    event: ReplayEvent::Checkpoint {
+                        tick: 10,
+                        state_hash: [0x10; 32],
+                        obj_count: 100,
+                        world_time: 5.0,
+                    },
+                },
+                ReplayEntry {
+                    tick: 15,
+                    event: ReplayEvent::Move {
+                        client_key: "Alice".into(),
+                        dir: 1,
+                        held: false,
+                    },
+                },
+                ReplayEntry {
+                    tick: 20,
+                    event: ReplayEvent::Checkpoint {
+                        tick: 20,
+                        state_hash: [0x20; 32],
+                        obj_count: 105,
+                        world_time: 10.0,
+                    },
+                },
+                ReplayEntry {
+                    tick: 35,
+                    event: ReplayEvent::ClientDisconnect {
+                        client_key: "Alice".into(),
+                    },
+                },
+                ReplayEntry {
+                    tick: 35,
+                    event: ReplayEvent::Checkpoint {
+                        tick: 35,
+                        state_hash: [0x35; 32],
+                        obj_count: 104,
+                        world_time: 17.5,
+                    },
+                },
+            ],
+        };
+        replay.save(&path).unwrap();
+
+        let report = verify_file(&path).expect("verify_file I/O ok");
+        assert!(report.ok, "valid replay should pass: {report:?}");
+        assert!(report.integrity.ok);
+        assert!(report.integrity.magic_valid);
+        assert!(report.integrity.version_valid);
+        assert!(report.integrity.sha256_valid);
+        assert!(report.integrity.non_truncated);
+        assert!(report.integrity.monotonic_ticks);
+        assert!(report.integrity.checkpoint_continuity);
+        assert!(report.integrity.errors.is_empty());
+        assert!(report.integrity.warnings.is_empty(), "expected no warnings: {:?}", report.integrity.warnings);
+
+        let tl = report.timeline.as_ref().expect("timeline present");
+        assert_eq!(tl.first_tick, Some(1));
+        assert_eq!(tl.last_tick, Some(35));
+        assert_eq!(tl.total_ticks, 35);
+        assert_eq!(tl.tick_span, 34);
+        assert_eq!(tl.duration_secs, 1.75);
+        assert_eq!(tl.checkpoint_count, 3);
+        // Checkpoints at 10, 20, 35 -> gaps 10 and 15 -> min=10, max=15, avg=12.5
+        assert_eq!(tl.checkpoint_spacing.min, Some(10));
+        assert_eq!(tl.checkpoint_spacing.max, Some(15));
+        assert_eq!(tl.checkpoint_spacing.avg, Some(12.5));
+        assert_eq!(tl.event_histogram["inputs"], 5);
+        assert_eq!(tl.event_histogram["connects"], 1);
+        assert_eq!(tl.event_histogram["disconnects"], 1);
+        assert_eq!(tl.event_histogram["commands"], 1);
+        assert_eq!(tl.event_histogram["chats"], 1);
+        assert_eq!(tl.event_histogram["topics"], 1);
+        assert_eq!(tl.event_histogram["moves"], 1);
+        assert_eq!(tl.event_histogram["checkpoints"], 3);
+        assert!(tl.compressed_bytes > 0);
+        assert!(tl.uncompressed_bytes > 0);
+        assert!(tl.compression_ratio > 0.0);
+
+        let inspected: serde_json::Value =
+            serde_json::from_str(&inspect_file_json(&path).unwrap()).unwrap();
+        assert_eq!(inspected["integrity"]["ok"], true);
+        assert_eq!(inspected["timeline"]["checkpoint_count"], 3);
+        assert_eq!(inspected["timeline"]["checkpoint_spacing"]["min"], 10);
+        assert_eq!(inspected["timeline"]["checkpoint_spacing"]["max"], 15);
+        assert_eq!(inspected["timeline"]["checkpoint_spacing"]["avg"], 12.5);
+        assert_eq!(inspected["timeline"]["event_histogram"]["chats"], 1);
+        assert_eq!(
+            inspected["timeline"]["compressed_bytes"].as_u64().unwrap(),
+            tl.compressed_bytes
+        );
+        assert_eq!(
+            inspected["timeline"]["uncompressed_bytes"].as_u64().unwrap(),
+            tl.uncompressed_bytes
+        );
+    }
+
+    #[test]
+    fn verify_file_detects_truncated_corrupted_and_semantic_errors_without_panicking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let valid_path = tmp.path().join("valid.dmreplay");
+        let valid = ReplayFile {
+            header: ReplayHeader {
+                version: REPLAY_VERSION,
+                dme_path: "test.dme".into(),
+                dme_fingerprint: [0x22; 32],
+                random_seed: 7,
+                tick_lag: 1.0,
+                defines: vec![],
+                created_unix_ms: 1_700_000_000_000,
+                checkpoint_interval: 5,
+                total_ticks: 5,
+            },
+            events: vec![ReplayEntry {
+                tick: 5,
+                event: ReplayEvent::Checkpoint {
+                    tick: 5,
+                    state_hash: [0xAA; 32],
+                    obj_count: 10,
+                    world_time: 5.0,
+                },
+            }],
+        };
+        valid.save(&valid_path).unwrap();
+        let raw = std::fs::read(&valid_path).unwrap();
+
+        // 1. Empty and short truncated buffers never panic.
+        for cut in [0, 3, 8, 12, 24, 43, raw.len() - 1] {
+            let rep = verify_bytes(&raw[..cut]);
+            assert!(!rep.ok, "cut={cut} must fail verification");
+            assert!(!rep.integrity.errors.is_empty());
+        }
+
+        // 2. Bad magic & unsupported version.
+        let mut bad_magic = raw.clone();
+        bad_magic[0] = b'X';
+        let r_magic = verify_bytes(&bad_magic);
+        assert!(!r_magic.ok);
+        assert!(!r_magic.integrity.magic_valid);
+
+        let mut bad_ver = raw.clone();
+        bad_ver[8..12].copy_from_slice(&99u32.to_le_bytes());
+        let r_ver = verify_bytes(&bad_ver);
+        assert!(!r_ver.ok);
+        assert!(!r_ver.integrity.version_valid);
+        assert_eq!(r_ver.version, Some(99));
+
+        // 3. Bit-flipped payload fails SHA-256 without panicking, and inspect_file_json returns Err.
+        let mut tampered = raw.clone();
+        tampered[16] ^= 0xFF;
+        let tampered_path = tmp.path().join("tampered.dmreplay");
+        std::fs::write(&tampered_path, &tampered).unwrap();
+        let r_tampered = verify_file(&tampered_path).unwrap();
+        assert!(!r_tampered.ok);
+        assert!(!r_tampered.integrity.sha256_valid);
+        assert!(inspect_file_json(&tampered_path).is_err());
+
+        // 4. Valid container with semantic errors: out-of-order ticks & mismatched checkpoint tick.
+        let bad_semantic = ReplayFile {
+            header: valid.header.clone(),
+            events: vec![
+                ReplayEntry {
+                    tick: 10,
+                    event: ReplayEvent::Move {
+                        client_key: "Alice".into(),
+                        dir: 2,
+                        held: false,
+                    },
+                },
+                ReplayEntry {
+                    tick: 4,
+                    event: ReplayEvent::Checkpoint {
+                        tick: 99,
+                        state_hash: [0xBB; 32],
+                        obj_count: 10,
+                        world_time: 4.0,
+                    },
+                },
+            ],
+        };
+        let bad_sem_path = tmp.path().join("bad_semantic.dmreplay");
+        bad_semantic.save(&bad_sem_path).unwrap();
+        let r_sem = verify_file(&bad_sem_path).unwrap();
+        assert!(!r_sem.ok);
+        assert!(r_sem.integrity.sha256_valid);
+        assert!(!r_sem.integrity.monotonic_ticks);
+        assert!(!r_sem.integrity.checkpoint_continuity);
+        assert!(r_sem.integrity.errors.len() >= 2);
+
+        let sem_json: serde_json::Value =
+            serde_json::from_str(&inspect_file_json(&bad_sem_path).unwrap()).unwrap();
+        assert_eq!(sem_json["integrity"]["ok"], false);
+        assert_eq!(sem_json["integrity"]["monotonic_ticks"], false);
+        assert_eq!(sem_json["integrity"]["checkpoint_continuity"], false);
     }
 }

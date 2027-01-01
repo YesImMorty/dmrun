@@ -314,6 +314,70 @@ fn smaps_rollup() -> Option<[usize; 3]> {
     None
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct IconMemoryCensus {
+    pub live_icon_objects: usize,
+    pub live_icon_pixel_bytes: usize,
+    pub decoded_icon_cache_bytes: usize,
+    pub decoded_icon_cache_limit_bytes: usize,
+    pub decoded_icon_cache_entries: usize,
+    pub decoded_icon_cache_weak_entries: usize,
+    pub decoded_icon_cache_weak_live: usize,
+    pub decoded_icon_cache_hits: u64,
+    pub decoded_icon_cache_weak_hits: u64,
+    pub decoded_icon_cache_misses: u64,
+    pub decoded_icon_cache_evictions: u64,
+}
+
+pub(crate) fn icon_memory_census(vm: &Vm) -> IconMemoryCensus {
+    let mut seen_pixels = HashSet::default();
+    let mut live_icon_pixel_bytes = 0;
+    for icon in vm.ext.icons.values() {
+        if let crate::icons::IconSrc::Data(icon) = &icon.src {
+            for (_, state) in &icon.states {
+                for pixels in &state.images {
+                    if seen_pixels.insert(Rc::as_ptr(pixels) as usize) {
+                        live_icon_pixel_bytes += RC_HEADER
+                            + size_of::<Vec<lodepng::RGBA>>()
+                            + pixels.capacity() * size_of::<lodepng::RGBA>();
+                    }
+                }
+            }
+        }
+    }
+    let cache = crate::icons::decoded_cache_stats();
+    IconMemoryCensus {
+        live_icon_objects: vm.ext.icons.len(),
+        live_icon_pixel_bytes,
+        decoded_icon_cache_bytes: cache.strong_bytes,
+        decoded_icon_cache_limit_bytes: cache.limit_bytes,
+        decoded_icon_cache_entries: cache.strong_entries,
+        decoded_icon_cache_weak_entries: cache.weak_entries,
+        decoded_icon_cache_weak_live: cache.weak_live,
+        decoded_icon_cache_hits: cache.strong_hits,
+        decoded_icon_cache_weak_hits: cache.weak_hits,
+        decoded_icon_cache_misses: cache.misses,
+        decoded_icon_cache_evictions: cache.evictions,
+    }
+}
+
+fn format_icon_census_line(icons: &IconMemoryCensus) -> String {
+    format!(
+        "[heap-icons] live_icon_objects={} live_icon_pixel_bytes={} decoded_icon_cache_bytes={} decoded_icon_cache_limit_bytes={} decoded_icon_cache_entries={} decoded_icon_cache_weak_entries={} decoded_icon_cache_weak_live={} decoded_icon_cache_hits={} decoded_icon_cache_weak_hits={} decoded_icon_cache_misses={} decoded_icon_cache_evictions={}",
+        icons.live_icon_objects,
+        icons.live_icon_pixel_bytes,
+        icons.decoded_icon_cache_bytes,
+        icons.decoded_icon_cache_limit_bytes,
+        icons.decoded_icon_cache_entries,
+        icons.decoded_icon_cache_weak_entries,
+        icons.decoded_icon_cache_weak_live,
+        icons.decoded_icon_cache_hits,
+        icons.decoded_icon_cache_weak_hits,
+        icons.decoded_icon_cache_misses,
+        icons.decoded_icon_cache_evictions,
+    )
+}
+
 pub(crate) fn dump(vm: &Vm) {
     // Capture process memory before allocating the census's working sets.
     let smaps = smaps_rollup();
@@ -385,21 +449,9 @@ pub(crate) fn dump(vm: &Vm) {
         + vm.gc_lists.approx_heap_bytes()
         + map_bytes(&vm.gc_pointers)
         + vm.gc_expr_pointers.approx_heap_bytes();
-    let mut seen_pixels = HashSet::default();
-    let mut pixel_bytes = 0;
-    for icon in vm.ext.icons.values() {
-        if let crate::icons::IconSrc::Data(icon) = &icon.src {
-            for (_, state) in &icon.states {
-                for pixels in &state.images {
-                    if seen_pixels.insert(Rc::as_ptr(pixels) as usize) {
-                        pixel_bytes += RC_HEADER
-                            + size_of::<Vec<lodepng::RGBA>>()
-                            + pixels.capacity() * size_of::<lodepng::RGBA>();
-                    }
-                }
-            }
-        }
-    }
+    let icon_census = icon_memory_census(vm);
+    let pixel_bytes = icon_census.live_icon_pixel_bytes;
+    let decoded_icon_cache_bytes = icon_census.decoded_icon_cache_bytes;
     let mut resources = HashSet::default();
     let rsc_bytes: usize = vm
         .ext
@@ -430,16 +482,18 @@ pub(crate) fn dump(vm: &Vm) {
         + gc_bytes
         + census.compiled_bytes
         + pixel_bytes
+        + decoded_icon_cache_bytes
         + rsc_bytes
         + symbols
         + text_bytes;
     let mib = |bytes: usize| bytes as f64 / (1024.0 * 1024.0);
     eprintln!(
-        "[heap-bytes] tracked_mib={:.2} slots_mib={:.2} objs_mib={:.2} own_vars_mib={:.2} contents_mib={:.2} lists_mib={:.2} assoc_mib={:.2} pointers_mib={:.2} globals_mib={:.2} type_defaults_mib={:.2} text_mib={:.2} symbols_mib={:.2} gc_mib={:.2} cproc_mib={:.2} icons_px_mib={:.2} rsc_cache_mib={:.2}",
+        "[heap-bytes] tracked_mib={:.2} slots_mib={:.2} objs_mib={:.2} own_vars_mib={:.2} contents_mib={:.2} lists_mib={:.2} assoc_mib={:.2} pointers_mib={:.2} globals_mib={:.2} type_defaults_mib={:.2} text_mib={:.2} symbols_mib={:.2} gc_mib={:.2} cproc_mib={:.2} icons_px_mib={:.2} decoded_icon_cache_mib={:.2} rsc_cache_mib={:.2}",
         mib(tracked), mib(slot_bytes), mib(obj_bytes), mib(own_var_bytes), mib(contents_bytes),
         mib(census.list_bytes), mib(census.assoc_bytes), mib(pointer_bytes), mib(global_bytes), mib(default_bytes),
-        mib(text_bytes), mib(symbols), mib(gc_bytes), mib(census.compiled_bytes), mib(pixel_bytes), mib(rsc_bytes),
+        mib(text_bytes), mib(symbols), mib(gc_bytes), mib(census.compiled_bytes), mib(pixel_bytes), mib(decoded_icon_cache_bytes), mib(rsc_bytes),
     );
+    eprintln!("{}", format_icon_census_line(&icon_census));
     // VarStore lives inline in Obj, so its size is reported for layout
     // diagnostics and its inline bytes are only charged to Obj.
     eprintln!(
@@ -623,5 +677,72 @@ mod tests {
         }
         contents.push(ObjId(3));
         assert!(contents.approx_bytes() > 3 * size_of::<ObjId>());
+    }
+
+    #[test]
+    fn census_reports_decoded_icon_cache_and_live_icon_pixels() {
+        crate::icons::reset_round();
+        let root = tempfile::tempdir().unwrap();
+        let icon_path = root.path().join("census_icon.dmi");
+        crate::gags::write_test_icon(&icon_path);
+        let path_str = icon_path.to_string_lossy().into_owned();
+
+        // Populate thread-local decoded icon cache with one miss and one strong hit.
+        let loaded = crate::icons::load(&path_str).unwrap();
+        let loaded_again = crate::icons::load(&path_str).unwrap();
+        assert!(Rc::ptr_eq(&loaded, &loaded_again));
+
+        let ctx = Box::leak(Box::new(dm::Context::default()));
+        let tree = Box::leak(Box::new(dm::objtree::ObjectTree::with_builtins()));
+        let mut vm = Vm::new(ctx, tree, root.path().into(), HashMap::default());
+        let icon_ty = tree.find("/icon").unwrap().index();
+        let icon_id = vm.instantiate(icon_ty).unwrap();
+        vm.icon_init(icon_id, &[Value::str(&path_str)]).unwrap();
+        // Force materialization into IconSrc::Data so live `/icon` pixel bytes are counted.
+        vm.icon_method(
+            icon_id,
+            "DrawBox",
+            &[
+                Value::str("#ff0000"),
+                Value::Num(1.0),
+                Value::Num(1.0),
+                Value::Num(1.0),
+                Value::Num(1.0),
+            ],
+        )
+        .unwrap();
+
+        let icons = icon_memory_census(&vm);
+        assert_eq!(icons.live_icon_objects, 1);
+        assert!(icons.live_icon_pixel_bytes > 0);
+        assert!(icons.decoded_icon_cache_bytes > 0);
+        assert!(icons.decoded_icon_cache_limit_bytes >= icons.decoded_icon_cache_bytes);
+        assert_eq!(icons.decoded_icon_cache_entries, 1);
+        assert_eq!(icons.decoded_icon_cache_weak_entries, 0);
+        assert_eq!(icons.decoded_icon_cache_weak_live, 0);
+        assert!(icons.decoded_icon_cache_hits >= 1);
+        assert_eq!(icons.decoded_icon_cache_weak_hits, 0);
+        assert!(icons.decoded_icon_cache_misses >= 1);
+        assert_eq!(icons.decoded_icon_cache_evictions, 0);
+
+        let line = format_icon_census_line(&icons);
+        for key in [
+            "[heap-icons]",
+            "live_icon_objects=1",
+            "live_icon_pixel_bytes=",
+            "decoded_icon_cache_bytes=",
+            "decoded_icon_cache_limit_bytes=",
+            "decoded_icon_cache_entries=1",
+            "decoded_icon_cache_weak_live=0",
+            "decoded_icon_cache_hits=",
+            "decoded_icon_cache_weak_hits=0",
+            "decoded_icon_cache_evictions=0",
+        ] {
+            assert!(line.contains(key), "missing {key} in {line}");
+        }
+
+        drop(loaded_again);
+        drop(loaded);
+        crate::icons::reset_round();
     }
 }

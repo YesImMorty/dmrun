@@ -138,6 +138,10 @@ static CURRENT_STARTED_MS: AtomicU64 = AtomicU64::new(0);
 static CURRENT_CHAT_COUNT: AtomicU64 = AtomicU64::new(0);
 static CURRENT_STAT_COUNT: AtomicU64 = AtomicU64::new(0);
 static CURRENT_INPUT_COUNT: AtomicU64 = AtomicU64::new(0);
+static CURRENT_UNIQUE_ICONS: AtomicU64 = AtomicU64::new(0);
+static CURRENT_ICON_REFS: AtomicU64 = AtomicU64::new(0);
+static CURRENT_KEYFRAME_COUNT: AtomicU64 = AtomicU64::new(0);
+static CURRENT_BOOKMARK_COUNT: AtomicU64 = AtomicU64::new(0);
 static COMMANDS: Mutex<VecDeque<Command>> = Mutex::new(VecDeque::new());
 pub static DETERMINISTIC: AtomicBool = AtomicBool::new(false);
 
@@ -361,6 +365,9 @@ pub fn status() -> Json {
     } else {
         0
     };
+    let unique_icons = CURRENT_UNIQUE_ICONS.load(Relaxed);
+    let total_icon_refs = CURRENT_ICON_REFS.load(Relaxed);
+    let icon_stats = IconDedupStats::from_counts(unique_icons, total_icon_refs, 0, 0);
     json!({
         "recovered": recovered(),
         "recording": recording,
@@ -373,9 +380,507 @@ pub fn status() -> Json {
         "chat_count": CURRENT_CHAT_COUNT.load(Relaxed),
         "stat_snapshots": CURRENT_STAT_COUNT.load(Relaxed),
         "input_count": CURRENT_INPUT_COUNT.load(Relaxed),
+        "unique_icons": icon_stats.unique_icons,
+        "total_icon_refs": icon_stats.total_icon_refs,
+        "icon_dedup_ratio": icon_stats.icon_dedup_ratio,
+        "keyframe_count": CURRENT_KEYFRAME_COUNT.load(Relaxed),
+        "bookmark_count": CURRENT_BOOKMARK_COUNT.load(Relaxed),
         "config": cfg.as_ref().map(|c| json!(c)),
         "storage": cfg.as_ref().map(storage_stats),
     })
+}
+
+const MAX_INTERNED_ICONS: usize = 65_536;
+
+/// Compact statistics for shared icon/resource deduplication across visual replay frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct IconDedupStats {
+    pub unique_icons: u64,
+    pub total_icon_refs: u64,
+    pub icon_dedup_ratio: f64,
+    pub total_rows: u64,
+    pub reused_rows: u64,
+}
+
+impl IconDedupStats {
+    pub fn from_counts(
+        unique_icons: u64,
+        total_icon_refs: u64,
+        total_rows: u64,
+        reused_rows: u64,
+    ) -> Self {
+        let icon_dedup_ratio = if unique_icons > 0 && total_icon_refs > 0 {
+            ((total_icon_refs as f64 / unique_icons as f64) * 1000.0).round() / 1000.0
+        } else {
+            0.0
+        };
+        Self {
+            unique_icons,
+            total_icon_refs,
+            icon_dedup_ratio,
+            total_rows,
+            reused_rows,
+        }
+    }
+}
+
+/// Zero-allocation JSON-string-aware scanner extracting icon resource values from
+/// serialized wire appearance rows (`"i":"..."` or `"icon":"..."`), including nested
+/// overlays and underlays, without misidentifying substrings inside atom names.
+fn scan_row_icon_refs(row: &str, mut f: impl FnMut(&str)) {
+    let bytes = row.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    fn read_json_str(bytes: &[u8], open_quote: usize) -> Option<(usize, usize, usize)> {
+        let start = open_quote + 1;
+        let mut idx = start;
+        while idx < bytes.len() {
+            match bytes[idx] {
+                b'\\' => idx = idx.saturating_add(2),
+                b'"' => return Some((start, idx, idx + 1)),
+                _ => idx += 1,
+            }
+        }
+        None
+    }
+
+    while i < len {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let Some((k_start, k_end, next_i)) = read_json_str(bytes, i) else {
+            break;
+        };
+        i = next_i;
+        let mut j = i;
+        while j < len && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j < len && bytes[j] == b':' {
+            let key = &bytes[k_start..k_end];
+            let is_icon_key = key == b"i" || key == b"icon";
+            j += 1;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if is_icon_key && j < len && bytes[j] == b'"' {
+                if let Some((v_start, v_end, after_val)) = read_json_str(bytes, j) {
+                    if v_end > v_start {
+                        f(&row[v_start..v_end]);
+                    }
+                    i = after_val;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Bounded shared icon/resource interning pool deduplicating icon strings across
+/// atoms, chunks, and ticks via shared `Arc<str>` handles.
+#[derive(Default)]
+pub struct IconResourcePool {
+    interned: FastHashMap<Arc<str>, u32>,
+    total_icon_refs: u64,
+    total_rows: u64,
+    reused_rows: u64,
+}
+
+impl IconResourcePool {
+    /// Intern `icon` into the pool, returning a shared `Arc<str>` handle and stable ID.
+    pub fn intern(&mut self, icon: &str) -> (Option<Arc<str>>, u32) {
+        self.total_icon_refs = self.total_icon_refs.saturating_add(1);
+        if let Some((existing, &id)) = self.interned.get_key_value(icon) {
+            return (Some(Arc::clone(existing)), id);
+        }
+        if self.interned.len() >= MAX_INTERNED_ICONS {
+            return (None, u32::MAX);
+        }
+        let id = self.interned.len() as u32;
+        let shared: Arc<str> = Arc::from(icon);
+        self.interned.insert(Arc::clone(&shared), id);
+        (Some(shared), id)
+    }
+
+    /// Observe a newly constructed appearance row, interning every icon resource
+    /// referenced by it and returning the number of icon references found.
+    pub fn observe_new_row(&mut self, row: &str) -> u32 {
+        self.total_rows = self.total_rows.saturating_add(1);
+        let mut refs = 0u32;
+        scan_row_icon_refs(row, |icon| {
+            let _ = self.intern(icon);
+            refs = refs.saturating_add(1);
+        });
+        refs
+    }
+
+    /// Observe a row reused unchanged via `Arc<str>` from a prior tick or baseline in O(1).
+    pub fn observe_reused_row(&mut self, cached_icon_refs: u32) {
+        self.total_rows = self.total_rows.saturating_add(1);
+        self.reused_rows = self.reused_rows.saturating_add(1);
+        self.total_icon_refs = self.total_icon_refs.saturating_add(u64::from(cached_icon_refs));
+    }
+
+    pub fn unique_icons(&self) -> usize {
+        self.interned.len()
+    }
+
+    pub fn stats(&self) -> IconDedupStats {
+        IconDedupStats::from_counts(
+            self.interned.len() as u64,
+            self.total_icon_refs,
+            self.total_rows,
+            self.reused_rows,
+        )
+    }
+}
+
+/// Indexed segment metadata entry inside a finalized `.dmrec` archive.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexedSegment {
+    pub id: u32,
+    pub start_tick: u32,
+    pub end_tick: u32,
+    pub start_wt: f64,
+    pub end_wt: f64,
+    pub offset: u64,
+    pub byte_len: u64,
+    pub keyframe: bool,
+    pub has_base: bool,
+}
+
+/// Indexed timeline marker / bookmark entry sorted by `tick`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexedMarker {
+    pub tick: u32,
+    pub wt: f64,
+    pub kind: String,
+    pub label: String,
+    pub is_admin: bool,
+}
+
+/// Minimal segment decode range required to seek to an arbitrary tick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeekPlan {
+    pub target_tick: u32,
+    pub needs_base_segment: bool,
+    pub keyframe_segment_id: u32,
+    pub target_segment_id: u32,
+}
+
+impl SeekPlan {
+    pub fn segment_ids(&self) -> std::ops::RangeInclusive<u32> {
+        self.keyframe_segment_id..=self.target_segment_id
+    }
+}
+
+/// Compact summary statistics reported by [`VisualReplayIndex`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VisualReplayStats {
+    pub segment_count: usize,
+    pub keyframe_count: usize,
+    pub marker_count: usize,
+    pub bookmark_count: usize,
+    pub total_ticks: u32,
+    pub duration_ms: u64,
+    pub unique_icons: u64,
+    pub total_icon_refs: u64,
+    pub icon_dedup_ratio: f64,
+}
+
+/// O(log N) binary-search seek index for `.dmrec` archives covering keyframes,
+/// segments, timeline markers, and bookmarks without linear scans over tick lists.
+#[derive(Clone, Debug)]
+pub struct VisualReplayIndex {
+    segments: Vec<IndexedSegment>,
+    /// Indices into `segments` for keyframe segments, ordered by `start_tick`.
+    keyframes: Vec<usize>,
+    /// All markers sorted stably by `tick`.
+    markers: Vec<IndexedMarker>,
+    /// Indices into `markers` where `kind == "bookmark"`, ordered by `tick`.
+    bookmarks: Vec<usize>,
+    stats: VisualReplayStats,
+}
+
+impl VisualReplayIndex {
+    pub fn from_reader<R>(reader: &ReplayArchiveReader<R>) -> Result<Self> {
+        Self::from_index_json(&reader.index)
+    }
+
+    pub fn from_index_json(index: &Json) -> Result<Self> {
+        let raw_segments = index
+            .get("segments")
+            .and_then(Json::as_array)
+            .context("visual replay index missing segments array")?;
+        anyhow::ensure!(!raw_segments.is_empty(), "visual replay index has no segments");
+
+        let mut segments = Vec::with_capacity(raw_segments.len());
+        let mut keyframes = Vec::new();
+        for (i, s) in raw_segments.iter().enumerate() {
+            let id = u32::try_from(
+                s.get("id")
+                    .and_then(Json::as_u64)
+                    .unwrap_or(i as u64),
+            )
+            .context("segment id overflow")?;
+            let start_tick = u32::try_from(
+                s.get("start_tick")
+                    .and_then(Json::as_u64)
+                    .context("missing segment start_tick")?,
+            )
+            .context("segment start_tick overflow")?;
+            let end_tick = u32::try_from(
+                s.get("end_tick")
+                    .and_then(Json::as_u64)
+                    .context("missing segment end_tick")?,
+            )
+            .context("segment end_tick overflow")?;
+            anyhow::ensure!(end_tick >= start_tick, "invalid segment tick range");
+            if let Some(prev) = segments.last() {
+                let prev: &IndexedSegment = prev;
+                anyhow::ensure!(
+                    start_tick >= prev.start_tick,
+                    "visual replay segments are not sorted by start_tick"
+                );
+            }
+            let keyframe = s.get("keyframe").and_then(Json::as_bool).unwrap_or(false);
+            let seg = IndexedSegment {
+                id,
+                start_tick,
+                end_tick,
+                start_wt: s.get("start_wt").and_then(Json::as_f64).unwrap_or(0.0),
+                end_wt: s.get("end_wt").and_then(Json::as_f64).unwrap_or(0.0),
+                offset: s.get("offset").and_then(Json::as_u64).unwrap_or(0),
+                byte_len: s.get("byte_len").and_then(Json::as_u64).unwrap_or(0),
+                keyframe,
+                has_base: s.get("has_base").and_then(Json::as_bool).unwrap_or(false),
+            };
+            if keyframe {
+                keyframes.push(segments.len());
+            }
+            segments.push(seg);
+        }
+
+        let mut markers = Vec::new();
+        if let Some(raw_markers) = index.get("markers").and_then(Json::as_array) {
+            markers.reserve(raw_markers.len());
+            for m in raw_markers {
+                let Some(obj) = m.as_object() else { continue };
+                let tick = obj
+                    .get("tick")
+                    .and_then(Json::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                let wt = obj.get("wt").and_then(Json::as_f64).unwrap_or(0.0);
+                let kind = obj
+                    .get("kind")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let label = obj
+                    .get("label")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let is_admin = obj.get("vis").and_then(Json::as_str) == Some("admin");
+                markers.push(IndexedMarker {
+                    tick,
+                    wt,
+                    kind,
+                    label,
+                    is_admin,
+                });
+            }
+        }
+        markers.sort_by_key(|m| m.tick);
+        let bookmarks: Vec<usize> = markers
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, m)| (m.kind == "bookmark").then_some(idx))
+            .collect();
+
+        let round_meta = index.get("round_meta").and_then(Json::as_object);
+        let unique_icons = round_meta
+            .and_then(|m| m.get("unique_icons"))
+            .and_then(Json::as_u64)
+            .unwrap_or(0);
+        let total_icon_refs = round_meta
+            .and_then(|m| m.get("total_icon_refs"))
+            .and_then(Json::as_u64)
+            .unwrap_or(0);
+        let icon_dedup_ratio = round_meta
+            .and_then(|m| m.get("icon_dedup_ratio"))
+            .and_then(Json::as_f64)
+            .unwrap_or_else(|| {
+                IconDedupStats::from_counts(unique_icons, total_icon_refs, 0, 0).icon_dedup_ratio
+            });
+
+        let total_ticks = index
+            .get("total_ticks")
+            .and_then(Json::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or_else(|| segments.last().map_or(0, |s| s.end_tick));
+        let duration_ms = index.get("duration_ms").and_then(Json::as_u64).unwrap_or(0);
+
+        let stats = VisualReplayStats {
+            segment_count: segments.len(),
+            keyframe_count: keyframes.len(),
+            marker_count: markers.len(),
+            bookmark_count: bookmarks.len(),
+            total_ticks,
+            duration_ms,
+            unique_icons,
+            total_icon_refs,
+            icon_dedup_ratio,
+        };
+
+        Ok(Self {
+            segments,
+            keyframes,
+            markers,
+            bookmarks,
+            stats,
+        })
+    }
+
+    /// Binary search (`partition_point`) for the latest keyframe segment at or before `tick`.
+    pub fn seek_keyframe_for_tick(&self, tick: u32) -> Option<&IndexedSegment> {
+        let pos = self
+            .keyframes
+            .partition_point(|&idx| self.segments[idx].start_tick <= tick);
+        let seg_idx = *self.keyframes.get(pos.checked_sub(1)?)?;
+        self.segments.get(seg_idx)
+    }
+
+    /// Binary search (`partition_point`) for the segment containing `tick` (or the nearest
+    /// preceding segment if `tick` falls between sampled segments).
+    pub fn seek_segment_for_tick(&self, tick: u32) -> Option<&IndexedSegment> {
+        let pos = self.segments.partition_point(|s| s.start_tick <= tick);
+        self.segments.get(pos.checked_sub(1)?)
+    }
+
+    /// Build an O(log N) seek plan (keyframe -> target segment range) for `tick`.
+    pub fn seek_plan_for_tick(&self, tick: u32) -> Option<SeekPlan> {
+        let keyframe = self.seek_keyframe_for_tick(tick)?;
+        let target = self.seek_segment_for_tick(tick)?;
+        let target_id = target.id.max(keyframe.id);
+        Some(SeekPlan {
+            target_tick: tick,
+            needs_base_segment: keyframe.id > 0,
+            keyframe_segment_id: keyframe.id,
+            target_segment_id: target_id,
+        })
+    }
+
+    /// Binary search (`partition_point`) for the latest bookmark at or before `tick`.
+    pub fn seek_bookmark_at_or_before(&self, tick: u32) -> Option<&IndexedMarker> {
+        let pos = self
+            .bookmarks
+            .partition_point(|&idx| self.markers[idx].tick <= tick);
+        let marker_idx = *self.bookmarks.get(pos.checked_sub(1)?)?;
+        self.markers.get(marker_idx)
+    }
+
+    /// Binary search (`partition_point`) for the earliest bookmark strictly after `tick`.
+    pub fn seek_bookmark_after(&self, tick: u32) -> Option<&IndexedMarker> {
+        let pos = self
+            .bookmarks
+            .partition_point(|&idx| self.markers[idx].tick <= tick);
+        let marker_idx = *self.bookmarks.get(pos)?;
+        self.markers.get(marker_idx)
+    }
+
+    /// Return all markers with `start_tick <= tick <= end_tick` using two binary searches.
+    pub fn markers_in_tick_range(&self, start_tick: u32, end_tick: u32) -> &[IndexedMarker] {
+        if start_tick > end_tick || self.markers.is_empty() {
+            return &[];
+        }
+        let lo = self.markers.partition_point(|m| m.tick < start_tick);
+        let hi = self.markers.partition_point(|m| m.tick <= end_tick);
+        &self.markers[lo..hi]
+    }
+
+    /// Binary search (`partition_point`) inside a decoded segment's `ticks` array for the
+    /// latest tick entry at or before `target_tick`.
+    pub fn seek_tick_in_segment(ticks: &[Json], target_tick: u32) -> Option<usize> {
+        let target = u64::from(target_tick);
+        let pos = ticks.partition_point(|t| {
+            t.get("tick").and_then(Json::as_u64).unwrap_or(0) <= target
+        });
+        pos.checked_sub(1)
+    }
+
+    pub fn segments(&self) -> &[IndexedSegment] {
+        &self.segments
+    }
+
+    pub fn markers(&self) -> &[IndexedMarker] {
+        &self.markers
+    }
+
+    pub fn stats(&self) -> &VisualReplayStats {
+        &self.stats
+    }
+
+    pub fn stats_json(&self) -> Json {
+        json!({
+            "segment_count": self.stats.segment_count,
+            "keyframe_count": self.stats.keyframe_count,
+            "marker_count": self.stats.marker_count,
+            "bookmark_count": self.stats.bookmark_count,
+            "total_ticks": self.stats.total_ticks,
+            "duration_ms": self.stats.duration_ms,
+            "unique_icons": self.stats.unique_icons,
+            "total_icon_refs": self.stats.total_icon_refs,
+            "icon_dedup_ratio": self.stats.icon_dedup_ratio,
+        })
+    }
+}
+
+/// Scan every segment in a `.dmrec` archive through [`IconResourcePool`] to compute
+/// exact icon/resource deduplication stats (works even for legacy archives without
+/// `round_meta` icon counters).
+pub fn scan_archive_icon_stats<R: std::io::Read + std::io::Seek>(
+    reader: &mut ReplayArchiveReader<R>,
+) -> Result<IconDedupStats> {
+    let seg_count = reader
+        .index
+        .get("segments")
+        .and_then(Json::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let mut pool = IconResourcePool::default();
+    let mut buf: Vec<u8> = Vec::with_capacity(256);
+    for sid in 0..seg_count {
+        let body = reader.read_segment(sid as u32)?;
+        let Some(ticks) = body.get("ticks").and_then(Json::as_array) else {
+            continue;
+        };
+        for tick in ticks {
+            let Some(chunks) = tick.get("chunks").and_then(Json::as_array) else {
+                continue;
+            };
+            for chunk in chunks {
+                for field in ["rows", "put"] {
+                    let Some(rows) = chunk.get(field).and_then(Json::as_array) else {
+                        continue;
+                    };
+                    for row in rows {
+                        buf.clear();
+                        if serde_json::to_writer(&mut buf, row).is_ok() {
+                            if let Ok(s) = std::str::from_utf8(&buf) {
+                                pool.observe_new_row(s);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(pool.stats())
 }
 
 pub fn valid_archive_id(id: &str) -> bool {
@@ -431,15 +936,41 @@ pub(crate) fn archive_summary_json(id: &str, r: &ReplayArchiveReader<File>) -> J
     let markers_count = markers.map(|a| a.len()).unwrap_or(0);
     let mut death_count = 0usize;
     let mut join_count = 0usize;
+    let mut bookmark_count = 0usize;
     if let Some(arr) = markers {
         for m in arr {
             match m.get("kind").and_then(Json::as_str) {
                 Some("death") => death_count += 1,
                 Some("join") => join_count += 1,
+                Some("bookmark") => bookmark_count += 1,
                 _ => {}
             }
         }
     }
+    let keyframe_count = r
+        .index
+        .get("segments")
+        .and_then(Json::as_array)
+        .map(|segs| {
+            segs.iter()
+                .filter(|s| s.get("keyframe").and_then(Json::as_bool) == Some(true))
+                .count()
+        })
+        .unwrap_or(0);
+    let unique_icons = round_meta
+        .and_then(|m| m.get("unique_icons"))
+        .and_then(Json::as_u64)
+        .unwrap_or(0);
+    let total_icon_refs = round_meta
+        .and_then(|m| m.get("total_icon_refs"))
+        .and_then(Json::as_u64)
+        .unwrap_or(0);
+    let icon_dedup_ratio = round_meta
+        .and_then(|m| m.get("icon_dedup_ratio"))
+        .and_then(Json::as_f64)
+        .unwrap_or_else(|| {
+            IconDedupStats::from_counts(unique_icons, total_icon_refs, 0, 0).icon_dedup_ratio
+        });
     let mobs_count = r.index["mobs"].as_array().map(|a| a.len()).unwrap_or(0);
     let z_levels_count = r
         .index
@@ -459,6 +990,10 @@ pub(crate) fn archive_summary_json(id: &str, r: &ReplayArchiveReader<File>) -> J
         "started_unix_ms": r.header["started_unix_ms"],
         "ended_unix_ms": r.header["ended_unix_ms"],
         "markers_count": markers_count,
+        "bookmark_count": bookmark_count,
+        "keyframe_count": keyframe_count,
+        "unique_icons": unique_icons,
+        "icon_dedup_ratio": icon_dedup_ratio,
         "mobs_count": mobs_count,
         "death_count": death_count,
         "join_count": join_count,
@@ -2444,6 +2979,10 @@ fn start(vm: &mut Vm) -> Result<()> {
     CURRENT_CHAT_COUNT.store(0, Relaxed);
     CURRENT_STAT_COUNT.store(0, Relaxed);
     CURRENT_INPUT_COUNT.store(0, Relaxed);
+    CURRENT_UNIQUE_ICONS.store(0, Relaxed);
+    CURRENT_ICON_REFS.store(0, Relaxed);
+    CURRENT_KEYFRAME_COUNT.store(0, Relaxed);
+    CURRENT_BOOKMARK_COUNT.store(0, Relaxed);
     LAST_STAT_KEY.set(None);
     LATEST_STAT.set(None);
     PENDING_STAT.set(None);
@@ -2463,9 +3002,10 @@ fn start(vm: &mut Vm) -> Result<()> {
                 // Immutable first-seen chunk baseline + current per-atom row state.
                 // Keyframes diff against `baseline` (`from_base: true`), while delta ticks
                 // emit per-atom `put`/`del` patches and batch into ~15s segments.
-                // Share row payloads via `Arc<str>` so `baseline` and `latest` avoid
-                // deep-cloning unchanged row strings across the map.
-                type RowMap = BTreeMap<u64, Arc<str>>;
+                // Share row payloads via `Arc<str>` (plus cached icon-ref count) so
+                // `baseline` and `latest` avoid deep-cloning unchanged rows or rescanning icons.
+                type RowEntry = (Arc<str>, u32);
+                type RowMap = BTreeMap<u64, RowEntry>;
                 struct DeltaBatch {
                     ticks_json: Vec<u8>,
                     tick_count: usize,
@@ -2546,20 +3086,26 @@ fn start(vm: &mut Vm) -> Result<()> {
                     rows: Vec<String>,
                     prev: Option<&RowMap>,
                     base: Option<&RowMap>,
+                    icon_pool: &mut IconResourcePool,
                 ) -> Option<RowMap> {
                     let mut map = RowMap::new();
                     for r in rows {
                         let id = row_atom_id(&r)?;
-                        let shared = prev
+                        let reused = prev
                             .and_then(|m| m.get(&id))
-                            .filter(|existing| existing.as_ref() == r.as_str())
+                            .filter(|existing| existing.0.as_ref() == r.as_str())
                             .or_else(|| {
                                 base.and_then(|m| m.get(&id))
-                                    .filter(|existing| existing.as_ref() == r.as_str())
-                            })
-                            .cloned()
-                            .unwrap_or_else(|| Arc::<str>::from(r));
-                        map.insert(id, shared);
+                                    .filter(|existing| existing.0.as_ref() == r.as_str())
+                            });
+                        let entry = if let Some(existing) = reused {
+                            icon_pool.observe_reused_row(existing.1);
+                            (Arc::clone(&existing.0), existing.1)
+                        } else {
+                            let refs = icon_pool.observe_new_row(&r);
+                            (Arc::<str>::from(r), refs)
+                        };
+                        map.insert(id, entry);
                     }
                     Some(map)
                 }
@@ -2587,7 +3133,7 @@ fn start(vm: &mut Vm) -> Result<()> {
                                 if i > 0 {
                                     out.push(b',');
                                 }
-                                out.extend_from_slice(r.as_bytes());
+                                out.extend_from_slice(r.0.as_bytes());
                             }
                             out.extend_from_slice(b"]}");
                         }
@@ -2631,9 +3177,11 @@ fn start(vm: &mut Vm) -> Result<()> {
                     for (id, row) in next {
                         let unchanged = prev
                             .get(id)
-                            .is_some_and(|old| Arc::ptr_eq(old, row) || old.as_ref() == row.as_ref());
+                            .is_some_and(|old| {
+                                Arc::ptr_eq(&old.0, &row.0) || old.0.as_ref() == row.0.as_ref()
+                            });
                         if !unchanged {
-                            put.push(row.as_ref());
+                            put.push(row.0.as_ref());
                         }
                     }
                     for id in prev.keys() {
@@ -2656,9 +3204,12 @@ fn start(vm: &mut Vm) -> Result<()> {
 
                 let mut baseline: BTreeMap<(i32, i32, i32), RowMap> = BTreeMap::new();
                 let mut latest: BTreeMap<(i32, i32, i32), RowMap> = BTreeMap::new();
+                let mut icon_pool = IconResourcePool::default();
                 let mut latest_z_levels: Vec<ReplayZLevelMeta> = initial_z_levels;
                 let mut latest_round_meta: Option<RoundMeta> = None;
                 let mut track_chat_counts: Vec<u64> = vec![0; tracks.len()];
+                let mut track_keyframe_counts: Vec<u64> = vec![0; tracks.len()];
+                let mut track_bookmark_counts: Vec<u64> = vec![0; tracks.len()];
                 let mut batches: Vec<DeltaBatch> = (0..tracks.len()).map(|_| DeltaBatch::new()).collect();
                 let mut worker_mobs: BTreeMap<u32, SampleMob> = BTreeMap::new();
                 let mut mobs_gen: u64 = 0;
@@ -2690,6 +3241,11 @@ fn start(vm: &mut Vm) -> Result<()> {
                             if let Some(cnt) = track_chat_counts.get_mut(track_idx) {
                                 *cnt = cnt.saturating_add(1);
                             }
+                        } else if *k == "markers" && v["kind"] == "bookmark" {
+                            let track_idx = usize::from(v["vis"] == "admin");
+                            if let Some(cnt) = track_bookmark_counts.get_mut(track_idx) {
+                                *cnt = cnt.saturating_add(1);
+                            }
                         }
                     }
                     let mut delta_ops: Vec<((i32, i32, i32), bool, Option<RowMap>)> =
@@ -2697,7 +3253,13 @@ fn start(vm: &mut Vm) -> Result<()> {
                     let mut newly_baselined: HashSet<(i32, i32, i32)> = HashSet::new();
 
                     for Chunk { i, rows } in sample.chunks {
-                        let next_map = rows_to_map(rows, latest.get(&i), baseline.get(&i)).unwrap_or_default();
+                        let next_map = rows_to_map(
+                            rows,
+                            latest.get(&i),
+                            baseline.get(&i),
+                            &mut icon_pool,
+                        )
+                        .unwrap_or_default();
                         if sample.prune_empty && next_map.is_empty() {
                             if let Some(prev) = latest.remove(&i) {
                                 delta_ops.push((i, false, Some(prev)));
@@ -2916,6 +3478,10 @@ fn start(vm: &mut Vm) -> Result<()> {
                                     if is_first_part { &mobs_index_buf } else { &[] },
                                     &raw_buf,
                                 )?;
+                                if part_key {
+                                    track_keyframe_counts[n] =
+                                        track_keyframe_counts[n].saturating_add(1);
+                                }
                                 part += 1;
                                 if idx >= key_entries.len() {
                                     break;
@@ -3052,8 +3618,15 @@ fn start(vm: &mut Vm) -> Result<()> {
                     }
 
                     if ACTIVE_GENERATION.load(Acquire) == worker_gen {
+                        let istats = icon_pool.stats();
                         CURRENT_TICKS.store(sample.tick, Relaxed);
                         CURRENT_BYTES.store(written_bytes, Relaxed);
+                        CURRENT_UNIQUE_ICONS.store(istats.unique_icons, Relaxed);
+                        CURRENT_ICON_REFS.store(istats.total_icon_refs, Relaxed);
+                        CURRENT_KEYFRAME_COUNT
+                            .store(track_keyframe_counts.first().copied().unwrap_or(0), Relaxed);
+                        CURRENT_BOOKMARK_COUNT
+                            .store(track_bookmark_counts.first().copied().unwrap_or(0), Relaxed);
                     }
                     progress.fetch_add(1, Release);
 
@@ -3092,16 +3665,42 @@ fn start(vm: &mut Vm) -> Result<()> {
                     }
                 }
                 let mut pending_files = Vec::with_capacity(tracks.len());
+                let final_icon_stats = icon_pool.stats();
                 for (n, (pending, mut writer)) in tracks.into_iter().enumerate() {
                     if !latest_z_levels.is_empty() {
                         writer.set_z_levels(&latest_z_levels);
                     }
                     let chat_cnt = track_chat_counts.get(n).copied().unwrap_or(0);
-                    if let Some(rm) = &latest_round_meta {
-                        writer.set_round_meta(rm.to_json(chat_cnt));
+                    let mut meta_val = if let Some(rm) = &latest_round_meta {
+                        rm.to_json(chat_cnt)
                     } else if chat_cnt > 0 {
-                        writer.set_round_meta(json!({ "chat_count": chat_cnt }));
+                        json!({ "chat_count": chat_cnt })
+                    } else {
+                        json!({})
+                    };
+                    if let Some(obj) = meta_val.as_object_mut() {
+                        obj.insert(
+                            "unique_icons".to_string(),
+                            json!(final_icon_stats.unique_icons),
+                        );
+                        obj.insert(
+                            "total_icon_refs".to_string(),
+                            json!(final_icon_stats.total_icon_refs),
+                        );
+                        obj.insert(
+                            "icon_dedup_ratio".to_string(),
+                            json!(final_icon_stats.icon_dedup_ratio),
+                        );
+                        obj.insert(
+                            "keyframe_count".to_string(),
+                            json!(track_keyframe_counts.get(n).copied().unwrap_or(0)),
+                        );
+                        obj.insert(
+                            "bookmark_count".to_string(),
+                            json!(track_bookmark_counts.get(n).copied().unwrap_or(0)),
+                        );
                     }
+                    writer.set_round_meta(meta_val);
                     writer.finish(now())?.sync_all()?;
                     pending_files.push(pending);
                 }
@@ -7229,6 +7828,252 @@ var/global/datum/controller/subsystem/mapping/SSmapping
         // Seek index retains the mob's latest metadata cleanly.
         assert_eq!(reader.index["mobs"][0]["name"], "Captain One");
         assert_eq!(reader.index["mobs"][0]["area"], "Bridge Annex");
+
+        *CONFIG_STATE.write().unwrap() = prev_cfg;
+    }
+
+    #[test]
+    fn visual_replay_index_binary_search_seeks_keyframes_segments_and_bookmarks() {
+        // Construct a 100-segment archive index with keyframes every 10 segments
+        // and out-of-order bookmarks/markers to verify sorting and partition_point seeks.
+        let mut segments = Vec::new();
+        let mut offset = 1024u64;
+        for sid in 0..100u32 {
+            let start_tick = sid * 10;
+            let end_tick = start_tick + 9;
+            let keyframe = sid % 10 == 0;
+            segments.push(json!({
+                "id": sid,
+                "start_tick": start_tick,
+                "end_tick": end_tick,
+                "start_wt": f64::from(start_tick) * 0.5,
+                "end_wt": f64::from(end_tick) * 0.5,
+                "offset": offset,
+                "byte_len": 256,
+                "keyframe": keyframe,
+                "has_base": sid == 0,
+            }));
+            offset += 256;
+        }
+        let index_json = json!({
+            "segments": segments,
+            "markers": [
+                {"tick": 420, "wt": 210.0, "kind": "bookmark", "label": "Shuttle called", "vis": "public"},
+                {"tick": 55, "wt": 27.5, "kind": "join", "label": "Alice", "vis": "public"},
+                {"tick": 120, "wt": 60.0, "kind": "bookmark", "label": "Power outage", "vis": "public"},
+                {"tick": 750, "wt": 375.0, "kind": "death", "label": "Bob", "vis": "public"},
+                {"tick": 880, "wt": 440.0, "kind": "bookmark", "label": "Explosion", "vis": "public"},
+            ],
+            "mobs": [],
+            "total_ticks": 999,
+            "duration_ms": 500_000,
+            "round_meta": {
+                "unique_icons": 12,
+                "total_icon_refs": 1200,
+                "icon_dedup_ratio": 100.0
+            }
+        });
+
+        let idx = VisualReplayIndex::from_index_json(&index_json).unwrap();
+        assert_eq!(idx.stats().segment_count, 100);
+        assert_eq!(idx.stats().keyframe_count, 10);
+        assert_eq!(idx.stats().marker_count, 5);
+        assert_eq!(idx.stats().bookmark_count, 3);
+        assert_eq!(idx.stats().unique_icons, 12);
+        assert_eq!(idx.stats().icon_dedup_ratio, 100.0);
+
+        // Keyframe & segment binary-search seeks across arbitrary ticks.
+        let kf0 = idx.seek_keyframe_for_tick(0).unwrap();
+        assert_eq!(kf0.id, 0);
+        let kf_mid = idx.seek_keyframe_for_tick(455).unwrap();
+        assert_eq!(kf_mid.id, 40);
+        assert_eq!(kf_mid.start_tick, 400);
+        let seg_mid = idx.seek_segment_for_tick(455).unwrap();
+        assert_eq!(seg_mid.id, 45);
+
+        let plan = idx.seek_plan_for_tick(455).unwrap();
+        assert_eq!(plan.keyframe_segment_id, 40);
+        assert_eq!(plan.target_segment_id, 45);
+        assert!(plan.needs_base_segment);
+        assert_eq!(plan.segment_ids(), 40..=45);
+
+        let plan0 = idx.seek_plan_for_tick(5).unwrap();
+        assert_eq!(plan0.keyframe_segment_id, 0);
+        assert_eq!(plan0.target_segment_id, 0);
+        assert!(!plan0.needs_base_segment);
+
+        // Bookmark binary-search seeks (before, exact, between, after).
+        assert!(idx.seek_bookmark_at_or_before(100).is_none());
+        assert_eq!(idx.seek_bookmark_after(100).unwrap().label, "Power outage");
+        assert_eq!(idx.seek_bookmark_at_or_before(120).unwrap().label, "Power outage");
+        assert_eq!(idx.seek_bookmark_after(120).unwrap().label, "Shuttle called");
+        assert_eq!(idx.seek_bookmark_at_or_before(500).unwrap().label, "Shuttle called");
+        assert_eq!(idx.seek_bookmark_at_or_before(999).unwrap().label, "Explosion");
+        assert!(idx.seek_bookmark_after(880).is_none());
+
+        // Range marker query via dual partition_point.
+        let range = idx.markers_in_tick_range(100, 750);
+        let labels: Vec<&str> = range.iter().map(|m| m.label.as_str()).collect();
+        assert_eq!(labels, ["Power outage", "Shuttle called", "Bob"]);
+
+        // Tick binary-search inside a decoded segment.
+        let seg_ticks = vec![
+            json!({"tick": 100}),
+            json!({"tick": 102}),
+            json!({"tick": 105}),
+            json!({"tick": 109}),
+        ];
+        assert_eq!(VisualReplayIndex::seek_tick_in_segment(&seg_ticks, 99), None);
+        assert_eq!(VisualReplayIndex::seek_tick_in_segment(&seg_ticks, 100), Some(0));
+        assert_eq!(VisualReplayIndex::seek_tick_in_segment(&seg_ticks, 104), Some(1));
+        assert_eq!(VisualReplayIndex::seek_tick_in_segment(&seg_ticks, 109), Some(3));
+        assert_eq!(VisualReplayIndex::seek_tick_in_segment(&seg_ticks, 200), Some(3));
+    }
+
+    #[test]
+    fn icon_resource_pool_deduplicates_icons_across_rows_and_overlays() {
+        let mut pool = IconResourcePool::default();
+        // Fake `"i":"bogus.dmi"` inside atom name must NOT be misclassified as an icon key.
+        let r1 = r#"[1,1,1,1,"fake \"i\":\"bogus.dmi\" floor",{"i":"icons/floors.dmi","s":"tile","o":[{"i":"icons/decals.dmi","s":"stripe"}]}]"#;
+        let r2 = r#"[2,2,1,1,"floor",{"i":"icons/floors.dmi","s":"tile"}]"#;
+        let r3 = r#"[3,3,1,1,"wall",{"i":"icons/walls.dmi","s":"metal","o":[{"i":"icons/floors.dmi"}]}]"#;
+
+        let refs1 = pool.observe_new_row(r1);
+        let refs2 = pool.observe_new_row(r2);
+        let refs3 = pool.observe_new_row(r3);
+        assert_eq!(refs1, 2);
+        assert_eq!(refs2, 1);
+        assert_eq!(refs3, 2);
+        // Simulate reusing r1 and r2 unchanged across 3 more ticks.
+        for _ in 0..3 {
+            pool.observe_reused_row(refs1);
+            pool.observe_reused_row(refs2);
+        }
+
+        // Interning returns identical Arc<str> pointer and stable ID.
+        let (h1, id1) = pool.intern("icons/floors.dmi");
+        let (h2, id2) = pool.intern("icons/floors.dmi");
+        assert_eq!(id1, id2);
+        assert!(Arc::ptr_eq(h1.as_ref().unwrap(), h2.as_ref().unwrap()));
+
+        let stats = pool.stats();
+        assert_eq!(stats.unique_icons, 3); // floors.dmi, decals.dmi, walls.dmi (NOT bogus.dmi)
+        // 5 initial + 3*(2+1) reused + 2 direct interns = 16 total refs
+        assert_eq!(stats.total_icon_refs, 16);
+        assert_eq!(stats.total_rows, 9);
+        assert_eq!(stats.reused_rows, 6);
+        assert_eq!(stats.icon_dedup_ratio, ((16.0 / 3.0) * 1000.0f64).round() / 1000.0);
+    }
+
+    #[test]
+    fn recorded_visual_archive_reports_icon_dedup_keyframes_and_bookmarks() {
+        let _guard = TEST_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_cfg = CONFIG_STATE.read().unwrap().clone();
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("dedup_stats.dme");
+        let src = r#"
+/world
+	maxx = 8
+	maxy = 8
+	maxz = 1
+	turf = /turf/floor
+/turf/floor
+	icon = 'floors.dmi'
+	icon_state = "steel"
+/obj/crate
+	icon = 'crates.dmi'
+	icon_state = "crate"
+/world/New()
+	..()
+	new /obj/crate(locate(2, 2, 1))
+	new /obj/crate(locate(3, 2, 1))
+"#;
+        fs::write(&dme, src).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+        vm.headless = true;
+        vm.boot(&[]).unwrap();
+
+        let replay_dir = dir.path().join("replays");
+        configure(
+            Config {
+                enabled: true,
+                mode: "visual".into(),
+                dir: replay_dir.clone(),
+                record_hz: 2,
+                keyframe_secs: 1, // force multiple keyframes quickly
+                ..Config::default()
+            },
+            &[],
+            dir.path(),
+        )
+        .unwrap();
+
+        let wait_sealed = |expected: u64| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while CAP.with_borrow(|c| {
+                c.as_ref()
+                    .is_some_and(|cap| cap.sealed.load(Acquire) < expected)
+            }) && Instant::now() < deadline
+            {
+                thread::yield_now();
+            }
+        };
+
+        vm.time = 0.0;
+        vm.tick_count = 0;
+        begin(&mut vm).unwrap();
+        wait_sealed(1);
+
+        // Add bookmarks and advance past keyframe interval.
+        assert!(enqueue(Command::Bookmark("Alpha".into())));
+        vm.time = 5.0;
+        vm.tick_count = 1;
+        tick(&mut vm);
+        wait_sealed(2);
+
+        assert!(enqueue(Command::Bookmark("Bravo".into())));
+        vm.time = 15.0;
+        vm.tick_count = 3;
+        tick(&mut vm);
+        wait_sealed(3);
+
+        let live_status = status();
+        assert!(live_status["unique_icons"].as_u64().unwrap() >= 2);
+        assert!(live_status["icon_dedup_ratio"].as_f64().unwrap() > 1.0);
+        assert!(live_status["keyframe_count"].as_u64().unwrap() >= 2);
+        assert_eq!(live_status["bookmark_count"], 2);
+
+        vm.time = 20.0;
+        vm.tick_count = 4;
+        finish(&mut vm).unwrap();
+
+        let archive = fs::read_dir(&replay_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("dmrec"))
+            .unwrap();
+        let mut reader = ReplayArchiveReader::new(File::open(&archive).unwrap()).unwrap();
+        reader.verify().unwrap();
+
+        let summary = archive_summary_json("dedup-test", &reader);
+        assert!(summary["keyframe_count"].as_u64().unwrap() >= 2);
+        assert_eq!(summary["bookmark_count"], 2);
+        assert!(summary["unique_icons"].as_u64().unwrap() >= 2);
+        assert!(summary["icon_dedup_ratio"].as_f64().unwrap() > 1.0);
+
+        let index = VisualReplayIndex::from_reader(&reader).unwrap();
+        assert!(index.stats().keyframe_count >= 2);
+        assert_eq!(index.stats().bookmark_count, 2);
+        assert_eq!(index.seek_bookmark_at_or_before(1).unwrap().label, "Alpha");
+        assert_eq!(index.seek_bookmark_after(1).unwrap().label, "Bravo");
+        assert!(index.seek_plan_for_tick(3).is_some());
+
+        let scanned = scan_archive_icon_stats(&mut reader).unwrap();
+        assert!(scanned.unique_icons >= 2);
+        assert!(scanned.total_icon_refs >= 66); // 64 floor tiles + 2 crates
+        assert!(scanned.icon_dedup_ratio > 10.0);
 
         *CONFIG_STATE.write().unwrap() = prev_cfg;
     }

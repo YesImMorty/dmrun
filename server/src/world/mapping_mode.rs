@@ -47,6 +47,7 @@ pub(crate) struct MappingState {
     pub step_budget: u32,
     pub initializing: bool,
     pub snapshots: HashMap<String, PathBuf>,
+    pub mem_snapshots: crate::net::diagnostics::MemProfileStore,
 }
 
 impl MappingState {
@@ -175,6 +176,23 @@ pub(crate) enum MappingCmd {
         mob_id: Option<u32>,
         resume: bool,
     },
+    RefScan {
+        id: u32,
+        max_depth: usize,
+        max_paths: usize,
+    },
+    MemProfile {
+        top: usize,
+        text: bool,
+    },
+    MemProfileSnapshot {
+        label: Option<String>,
+    },
+    MemProfileDiff {
+        from: Option<String>,
+        to: Option<String>,
+        top: usize,
+    },
 }
 
 impl MappingCmd {
@@ -298,7 +316,168 @@ pub(crate) fn handle_mapping_cmd(
         } => handle_map_control(
             vm, mapping, action, ckey, x, y, z, relative_z, type_path, mob_id, resume,
         ),
+        MappingCmd::RefScan {
+            id,
+            max_depth,
+            max_paths,
+        } => handle_refscan(vm, id, max_depth, max_paths),
+        MappingCmd::MemProfile { top, text } => handle_memprofile(vm, top, text),
+        MappingCmd::MemProfileSnapshot { label } => {
+            handle_memprofile_snapshot(vm, mapping, label)
+        }
+        MappingCmd::MemProfileDiff { from, to, top } => {
+            handle_memprofile_diff(vm, mapping, from, to, top)
+        }
     }
+}
+
+fn ok_serialized<T: Serialize>(value: &T) -> MappingReply {
+    match serde_json::to_value(value) {
+        Ok(JsonValue::Object(mut map)) => {
+            map.insert("ok".to_owned(), JsonValue::Bool(true));
+            (200, JsonValue::Object(map))
+        }
+        Ok(other) => (200, json!({ "ok": true, "data": other })),
+        Err(err) => (
+            500,
+            json!({ "ok": false, "error": format!("serialization failed: {err}") }),
+        ),
+    }
+}
+
+fn handle_refscan(vm: &Vm, id: u32, max_depth: usize, max_paths: usize) -> MappingReply {
+    let report = crate::net::diagnostics::scan_references(vm, ObjId(id), max_depth, max_paths);
+    ok_serialized(&report)
+}
+
+fn handle_memprofile(vm: &Vm, top: usize, text: bool) -> MappingReply {
+    let report = crate::net::diagnostics::build_mem_profile(vm, top);
+    if text {
+        (
+            200,
+            json!({
+                "ok": true,
+                "format": "text",
+                "text": report.format_text(),
+            }),
+        )
+    } else {
+        ok_serialized(&report)
+    }
+}
+
+fn handle_memprofile_snapshot(
+    vm: &Vm,
+    mapping: &mut MappingState,
+    label: Option<String>,
+) -> MappingReply {
+    let clean_label = match label {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
+                return (
+                    400,
+                    json!({
+                        "ok": false,
+                        "error": "invalid snapshot label (max 128 non-control characters)",
+                    }),
+                );
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        None => None,
+    };
+    let snap = crate::net::diagnostics::MemProfileSnapshot::capture(vm, clean_label);
+    let summary = mapping.mem_snapshots.push(snap);
+    ok_serialized(&summary)
+}
+
+fn handle_memprofile_diff(
+    vm: &Vm,
+    mapping: &MappingState,
+    from: Option<String>,
+    to: Option<String>,
+    top: usize,
+) -> MappingReply {
+    let live_snap;
+    let (before, after): (
+        &crate::net::diagnostics::MemProfileSnapshot,
+        &crate::net::diagnostics::MemProfileSnapshot,
+    ) = match (from.as_deref(), to.as_deref()) {
+        (Some(from_ref), Some(to_ref)) => {
+            let Some(b) = mapping.mem_snapshots.get_by_ref(from_ref) else {
+                return (
+                    404,
+                    json!({
+                        "ok": false,
+                        "error": format!("from snapshot '{from_ref}' not found"),
+                    }),
+                );
+            };
+            let Some(a) = mapping.mem_snapshots.get_by_ref(to_ref) else {
+                return (
+                    404,
+                    json!({
+                        "ok": false,
+                        "error": format!("to snapshot '{to_ref}' not found"),
+                    }),
+                );
+            };
+            (b, a)
+        }
+        (Some(from_ref), None) => {
+            let Some(b) = mapping.mem_snapshots.get_by_ref(from_ref) else {
+                return (
+                    404,
+                    json!({
+                        "ok": false,
+                        "error": format!("from snapshot '{from_ref}' not found"),
+                    }),
+                );
+            };
+            live_snap = crate::net::diagnostics::MemProfileSnapshot::capture(vm, None);
+            (b, &live_snap)
+        }
+        (None, Some(to_ref)) => {
+            let Some(a) = mapping.mem_snapshots.get_by_ref(to_ref) else {
+                return (
+                    404,
+                    json!({
+                        "ok": false,
+                        "error": format!("to snapshot '{to_ref}' not found"),
+                    }),
+                );
+            };
+            let Some(b) = mapping.mem_snapshots.previous_before(a.id) else {
+                return (
+                    404,
+                    json!({
+                        "ok": false,
+                        "error": format!("no earlier snapshot stored before '{to_ref}'"),
+                    }),
+                );
+            };
+            (b, a)
+        }
+        (None, None) => {
+            let Some(b) = mapping.mem_snapshots.latest() else {
+                return (
+                    404,
+                    json!({
+                        "ok": false,
+                        "error": "no memprofile snapshots stored; POST /admin/memprofile/snapshot first",
+                    }),
+                );
+            };
+            live_snap = crate::net::diagnostics::MemProfileSnapshot::capture(vm, None);
+            (b, &live_snap)
+        }
+    };
+    let diff = before.diff(after, top);
+    ok_serialized(&diff)
 }
 
 // ---------------------------------------------------------------------------

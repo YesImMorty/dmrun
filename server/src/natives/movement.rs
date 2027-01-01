@@ -48,23 +48,26 @@ pub fn turn_dir(dir: i32, angle: f32) -> i32 {
 }
 
 /// Stack-allocated small set for spatial query area deduplication (<= 4 areas
-/// covers almost every range/view query without heap or RandomState allocation).
-struct SmallObjSet {
+/// covers almost every range/view query without heap or HashSet overhead, and
+/// overflows into a reusable thread-local HashSet with zero heap allocation).
+struct SmallObjSet<'a> {
     inline: [ObjId; 4],
     len: u8,
-    overflow: Option<crate::fast::HashSet<ObjId>>,
+    overflowed: bool,
+    overflow: &'a mut crate::fast::HashSet<ObjId>,
 }
 
-impl SmallObjSet {
+impl<'a> SmallObjSet<'a> {
     #[inline]
-    fn new() -> Self {
-        Self { inline: [ObjId(0); 4], len: 0, overflow: None }
+    fn new(overflow: &'a mut crate::fast::HashSet<ObjId>) -> Self {
+        overflow.clear();
+        Self { inline: [ObjId(0); 4], len: 0, overflowed: false, overflow }
     }
 
     #[inline]
     fn insert(&mut self, id: ObjId) -> bool {
-        if let Some(set) = &mut self.overflow {
-            return set.insert(id);
+        if self.overflowed {
+            return self.overflow.insert(id);
         }
         let n = self.len as usize;
         if self.inline[..n].contains(&id) {
@@ -75,14 +78,115 @@ impl SmallObjSet {
             self.len = (n + 1) as u8;
             return true;
         }
-        let mut set = crate::fast::HashSet::with_capacity_and_hasher(8, Default::default());
+        self.overflow.reserve(8);
         for &x in &self.inline {
-            set.insert(x);
+            self.overflow.insert(x);
         }
-        set.insert(id);
-        self.overflow = Some(set);
-        true
+        self.overflowed = true;
+        self.overflow.insert(id)
     }
+}
+
+#[derive(Default)]
+struct SpatialScratch {
+    areas_overflow: crate::fast::HashSet<ObjId>,
+    seen_multi: crate::fast::HashSet<ObjId>,
+    oversized_seen_multi: crate::fast::HashSet<ObjId>,
+    oversized_existing: crate::fast::HashSet<ObjId>,
+}
+
+impl SpatialScratch {
+    fn clear(&mut self) {
+        const MAX_CAP: usize = 4096;
+        let reset = |set: &mut crate::fast::HashSet<ObjId>| {
+            if set.capacity() > MAX_CAP {
+                *set = crate::fast::HashSet::default();
+            } else {
+                set.clear();
+            }
+        };
+        reset(&mut self.areas_overflow);
+        reset(&mut self.seen_multi);
+        reset(&mut self.oversized_seen_multi);
+        reset(&mut self.oversized_existing);
+    }
+}
+
+#[derive(Default)]
+struct PathScratch {
+    dist: HashMap<(i32, i32, i32), i32>,
+    prev: HashMap<(i32, i32, i32), ((i32, i32, i32), i32)>,
+    queue_dist: std::collections::VecDeque<((i32, i32, i32), i32)>,
+    queue_pos: std::collections::VecDeque<(i32, i32, i32)>,
+}
+
+impl PathScratch {
+    fn clear(&mut self) {
+        const MAX_CAP: usize = 4096;
+        if self.dist.capacity() > MAX_CAP {
+            self.dist = HashMap::default();
+        } else {
+            self.dist.clear();
+        }
+        if self.prev.capacity() > MAX_CAP {
+            self.prev = HashMap::default();
+        } else {
+            self.prev.clear();
+        }
+        if self.queue_dist.capacity() > MAX_CAP {
+            self.queue_dist = std::collections::VecDeque::new();
+        } else {
+            self.queue_dist.clear();
+        }
+        if self.queue_pos.capacity() > MAX_CAP {
+            self.queue_pos = std::collections::VecDeque::new();
+        } else {
+            self.queue_pos.clear();
+        }
+    }
+}
+
+thread_local! {
+    static SPATIAL_SCRATCH: std::cell::RefCell<SpatialScratch> = std::cell::RefCell::new(SpatialScratch::default());
+    static PATH_SCRATCH: std::cell::RefCell<PathScratch> = std::cell::RefCell::new(PathScratch::default());
+}
+
+#[inline]
+fn with_spatial_scratch<R>(f: impl FnOnce(&mut SpatialScratch) -> R) -> R {
+    struct Guard<'a>(&'a mut SpatialScratch);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            self.0.clear();
+        }
+    }
+    SPATIAL_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let scoped = Guard(&mut guard);
+            f(scoped.0)
+        } else {
+            let mut local = SpatialScratch::default();
+            f(&mut local)
+        }
+    })
+}
+
+#[inline]
+fn with_path_scratch<R>(f: impl FnOnce(&mut PathScratch) -> R) -> R {
+    struct Guard<'a>(&'a mut PathScratch);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            self.0.clear();
+        }
+    }
+    PATH_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let scoped = Guard(&mut guard);
+            f(scoped.0)
+        } else {
+            let mut local = PathScratch::default();
+            f(&mut local)
+        }
+    })
 }
 
 const SIGHT_BLIND: i32 = 1;
@@ -121,12 +225,12 @@ impl Vm {
     }
 
     #[inline]
-    fn sight_matches_kind(&self, sight: i32, target: ObjId) -> bool {
-        match self.obj(target).map(|o| o.kind) {
-            Some(Kind::Mob) => sight & SIGHT_SEE_MOBS != 0,
-            Some(Kind::Obj | Kind::Movable) => sight & SIGHT_SEE_OBJS != 0,
-            Some(Kind::Turf | Kind::Area) => sight & SIGHT_SEE_TURFS != 0,
-            _ => false,
+    fn obj_sight_bit(kind: Kind) -> i32 {
+        match kind {
+            Kind::Mob => SIGHT_SEE_MOBS,
+            Kind::Obj | Kind::Movable => SIGHT_SEE_OBJS,
+            Kind::Turf | Kind::Area => SIGHT_SEE_TURFS,
+            _ => 0,
         }
     }
 
@@ -158,12 +262,6 @@ impl Vm {
         }
     }
 
-    #[inline]
-    fn mob_can_see_atom(&self, viewer: ObjId, target: ObjId, sight: i32, see_invis: f32) -> bool {
-        let Some(obj) = self.obj(target) else { return false };
-        Self::mob_can_see_obj(viewer, target, obj, sight, see_invis)
-    }
-
     /// Visibility parameters for fused `for(var/turf/T in view/oview(...))` loops,
     /// matching `spatial_query("view" | "oview", ...)`.
     /// Returns `None` if `center` is a `BLIND` mob; otherwise returns
@@ -187,8 +285,9 @@ impl Vm {
 
     /// Single-pass spatial collector: filters inline while each `&Obj` is loaded
     /// and emits `Value::Ref` directly into one pre-sized `Vec<Value>`, avoiding
-    /// unconditional `HashSet` allocations (`SmallObjSet` + lazy `seen_multi`),
-    /// redundant `retain()` object lookups, and secondary `Vec<Value>` copies.
+    /// per-call `HashSet` heap allocations (reusable TLS scratch buffers + stack
+    /// `SmallObjSet`), redundant `self.obj(area_id)` lookups, and secondary copies.
+    #[allow(clippy::too_many_arguments)]
     fn collect_spatial_values(
         &self,
         center: ObjId,
@@ -198,6 +297,7 @@ impl Vm {
         use_los: bool,
         include_contents: bool,
         need_areas: bool,
+        scratch: &mut SpatialScratch,
         mut pred: impl FnMut(ObjId, &Obj) -> bool,
     ) -> (Vec<Value>, Option<std::rc::Rc<[bool]>>) {
         let Some(origin) = self.obj(center) else { return (Vec::new(), None) };
@@ -272,8 +372,10 @@ impl Vm {
             out.reserve((w.saturating_mul(h) + 16).min(4096));
         }
         let has_multi = !self.ext.bound_locs.is_empty();
-        let mut seen_multi: Option<crate::fast::HashSet<ObjId>> = None;
-        let mut areas = SmallObjSet::new();
+        let SpatialScratch { areas_overflow, seen_multi, .. } = scratch;
+        seen_multi.clear();
+        let mut areas = SmallObjSet::new(areas_overflow);
+        let mut last_area: Option<ObjId> = None;
         let mut add_turf = |x: i32, y: i32| {
             if let Some(ref s) = seen {
                 if !s[((y - cy + ry) * width + (x - cx + rx)) as usize] {
@@ -290,9 +392,14 @@ impl Vm {
                     out.push(Value::Ref(turf));
                 }
                 if let Some(area_id) = obj.loc {
-                    if let Some(ao) = self.obj(area_id) {
-                        if ao.kind == Kind::Area && areas.insert(area_id) && pred(area_id, ao) {
-                            out.push(Value::Ref(area_id));
+                    if last_area != Some(area_id) {
+                        last_area = Some(area_id);
+                        if areas.insert(area_id) {
+                            if let Some(ao) = self.obj(area_id) {
+                                if ao.kind == Kind::Area && pred(area_id, ao) {
+                                    out.push(Value::Ref(area_id));
+                                }
+                            }
                         }
                     }
                 }
@@ -313,9 +420,7 @@ impl Vm {
                     if exclude_center && id == center {
                         continue;
                     }
-                    if self.ext.bound_locs.contains_key(&id)
-                        && !seen_multi.get_or_insert_with(Default::default).insert(id)
-                    {
+                    if self.ext.bound_locs.contains_key(&id) && !seen_multi.insert(id) {
                         continue;
                     }
                     if let Some(co) = self.obj(id) {
@@ -569,6 +674,7 @@ impl Vm {
     /// the query pixel rectangle `[center_px - rx*tw - tw/2 .. center_px + rx*tw + tw/2]`
     /// and were NOT already added when scanning their center turf.
     /// Zero allocations when no qualifying out-of-box/occluded-center oversized atoms exist.
+    #[allow(clippy::too_many_arguments)]
     fn append_oversized_spatial(
         &self,
         name: &str,
@@ -576,6 +682,7 @@ impl Vm {
         area: QueryBox,
         exclude_center: bool,
         existing_los: Option<&[bool]>,
+        scratch: &mut SpatialScratch,
         atoms: &mut Vec<Value>,
     ) {
         if self.ext.oversized_entries.is_empty()
@@ -643,8 +750,12 @@ impl Vm {
         };
 
         let width = 2 * rx + 1;
+        let has_bound_locs = !self.ext.bound_locs.is_empty();
         let mut computed_los: Option<std::rc::Rc<[bool]>> = None;
-        let mut existing: Option<crate::fast::HashSet<ObjId>> = None;
+        let SpatialScratch { seen_multi, oversized_seen_multi, oversized_existing, .. } = scratch;
+        oversized_seen_multi.clear();
+        oversized_existing.clear();
+        let mut existing_populated = false;
 
         let mut visit = |id: ObjId| {
             if exclude_center && id == center {
@@ -677,7 +788,8 @@ impl Vm {
                 return;
             }
             let Some(loc_id) = obj.loc else { return };
-            if !self.obj(loc_id).is_some_and(|l| l.kind == Kind::Turf && l.xyz.2 == cz) {
+            let Some(loc_obj) = self.obj(loc_id) else { return };
+            if loc_obj.kind != Kind::Turf || loc_obj.xyz.2 != cz {
                 return;
             }
             if is_hearers {
@@ -685,10 +797,10 @@ impl Vm {
                     return;
                 }
             } else if is_view && center_is_mob {
-                if !self.mob_can_see_atom(center, id, sight, see_invis) {
+                if !Self::mob_can_see_obj(center, id, obj, sight, see_invis) {
                     return;
                 }
-            } else if self.atom_invisibility(id) > 100.0 {
+            } else if Self::obj_invisibility(obj) > 100.0 {
                 return;
             }
 
@@ -739,13 +851,27 @@ impl Vm {
                 }
             }
 
-            let already_present = if atoms.len() <= 32 && existing.is_none() {
-                atoms.iter().any(|v| v.as_ref() == Some(id))
+            // O(1) dedup without scanning/hashing the entire `atoms` output:
+            // when `loc_obj.xyz` matches `entry`'s coords (non-stale), `id` was not
+            // visited on its anchor turf (skipped above), so it can only already be
+            // in `atoms` if it is a multi-tile `bound_locs` atom recorded in `seen_multi`.
+            let already_present = if loc_obj.xyz.0 == entry.x && loc_obj.xyz.1 == entry.y {
+                if has_bound_locs && self.ext.bound_locs.contains_key(&id) {
+                    !seen_multi.insert(id)
+                } else {
+                    false
+                }
             } else {
-                let set = existing.get_or_insert_with(|| atoms.iter().filter_map(Value::as_ref).collect());
-                !set.insert(id)
+                if !existing_populated {
+                    oversized_existing.extend(atoms.iter().filter_map(Value::as_ref));
+                    existing_populated = true;
+                }
+                !oversized_existing.insert(id)
             };
             if !already_present {
+                if existing_populated {
+                    oversized_existing.insert(id);
+                }
                 atoms.push(Value::Ref(id));
             }
         };
@@ -766,18 +892,15 @@ impl Vm {
             }
         } else {
             let multi_chunk_query = q_min_cx != q_max_cx || q_min_cy != q_max_cy;
-            let mut seen_multi: Option<crate::fast::HashSet<ObjId>> = None;
             for cy_chunk in q_min_cy..=q_max_cy {
                 for cx_chunk in q_min_cx..=q_max_cx {
                     let Some(bucket) = z_chunks.get(&(cx_chunk, cy_chunk)) else { continue };
                     for &id in bucket {
                         if multi_chunk_query
                             && self.ext.oversized_entries.get(&id).is_some_and(|e| e.spans_multiple_chunks())
+                            && !oversized_seen_multi.insert(id)
                         {
-                            let set = seen_multi.get_or_insert_with(crate::fast::HashSet::default);
-                            if !set.insert(id) {
-                                continue;
-                            }
+                            continue;
                         }
                         visit(id);
                     }
@@ -788,13 +911,13 @@ impl Vm {
 
     fn spatial_query(&self, name: &str, center: ObjId, area: QueryBox) -> Vec<Value> {
         let exclude_center = name.starts_with('o');
-        match name {
+        with_spatial_scratch(|scratch| match name {
             "range" | "orange" => {
                 let (mut atoms, _) = self.collect_spatial_values(
-                    center, area, false, exclude_center, false, true, true,
+                    center, area, false, exclude_center, false, true, true, scratch,
                     |_, obj| Self::obj_invisibility(obj) <= 100.0,
                 );
-                self.append_oversized_spatial(name, center, area, exclude_center, None, &mut atoms);
+                self.append_oversized_spatial(name, center, area, exclude_center, None, scratch, &mut atoms);
                 atoms
             }
             "view" | "oview" => {
@@ -807,17 +930,17 @@ impl Vm {
                     let bypass_los = (sight & SIGHT_SEE_THRU != 0)
                         || (sight & SIGHT_SEE_ALL_MATTER == SIGHT_SEE_ALL_MATTER);
                     let (mut atoms, los) = self.collect_spatial_values(
-                        center, area, false, exclude_center, !bypass_los, true, true,
+                        center, area, false, exclude_center, !bypass_los, true, true, scratch,
                         |id, obj| Self::mob_can_see_obj(center, id, obj, sight, see_invis),
                     );
-                    self.append_oversized_spatial(name, center, area, exclude_center, los.as_deref(), &mut atoms);
+                    self.append_oversized_spatial(name, center, area, exclude_center, los.as_deref(), scratch, &mut atoms);
                     atoms
                 } else {
                     let (mut atoms, los) = self.collect_spatial_values(
-                        center, area, false, exclude_center, true, true, true,
+                        center, area, false, exclude_center, true, true, true, scratch,
                         |_, obj| Self::obj_invisibility(obj) <= 100.0,
                     );
-                    self.append_oversized_spatial(name, center, area, exclude_center, los.as_deref(), &mut atoms);
+                    self.append_oversized_spatial(name, center, area, exclude_center, los.as_deref(), scratch, &mut atoms);
                     atoms
                 }
             }
@@ -826,10 +949,10 @@ impl Vm {
                     return Vec::new();
                 }
                 let (mut atoms, los) = self.collect_spatial_values(
-                    center, area, true, exclude_center, true, false, false,
+                    center, area, true, exclude_center, true, false, false, scratch,
                     |_, obj| obj.kind == Kind::Mob,
                 );
-                self.append_oversized_spatial(name, center, area, exclude_center, los.as_deref(), &mut atoms);
+                self.append_oversized_spatial(name, center, area, exclude_center, los.as_deref(), scratch, &mut atoms);
                 atoms
             }
             "viewers" | "oviewers" => {
@@ -837,6 +960,7 @@ impl Vm {
                     return Vec::new();
                 }
                 let Some(center_obj) = self.obj(center) else { return Vec::new() };
+                let center_sight_bit = Self::obj_sight_bit(center_obj.kind);
                 let (rx, ry) = (area.west, area.south);
                 let width = 2 * rx + 1;
                 let height = 2 * ry + 1;
@@ -850,7 +974,7 @@ impl Vm {
                     }
                 };
                 let (atoms, _) = self.collect_spatial_values(
-                    center, area, true, exclude_center, false, false, false,
+                    center, area, true, exclude_center, false, false, false, scratch,
                     |mob, mob_obj| {
                         if mob_obj.kind != Kind::Mob {
                             return false;
@@ -861,12 +985,18 @@ impl Vm {
                             return false;
                         }
                         if let Some((cx, cy, ref seen)) = origin_turf_los {
-                            if let Some((mx, my, _)) = self.coords(mob) {
+                            let mob_xy = mob_obj
+                                .loc
+                                .and_then(|loc_id| self.obj(loc_id))
+                                .filter(|loc| loc.kind == Kind::Turf)
+                                .map(|loc| (loc.xyz.0, loc.xyz.1))
+                                .or_else(|| self.coords(mob).map(|(mx, my, _)| (mx, my)));
+                            if let Some((mx, my)) = mob_xy {
                                 let dx = mx - cx + rx;
                                 let dy = my - cy + ry;
                                 let visible_los = dx >= 0 && dy >= 0 && dx < width && dy < height
                                     && seen[(dy * width + dx) as usize];
-                                if !visible_los && !self.sight_matches_kind(m_sight, center) {
+                                if !visible_los && (m_sight & center_sight_bit) == 0 {
                                     return false;
                                 }
                             }
@@ -877,7 +1007,7 @@ impl Vm {
                 atoms
             }
             _ => Vec::new(),
-        }
+        })
     }
 
     /// Steps every walk*() that is due (once per tick, in start order).
@@ -950,56 +1080,59 @@ impl Vm {
         // tie the shortest path), and bound search nodes so unreachable targets cannot flood
         // the entire Z-level every tick.
         const MAX_STEP_DIR_NODES: usize = 2048;
-        let mut dist: HashMap<C, i32> = HashMap::default();
-        let mut queue = std::collections::VecDeque::new();
-        let mut best_adj_dist: Option<i32> = None;
-        let is_valid_adj = |c: C| {
-            adjacent.iter().any(|(_, n, blocked)| *n == c && blocked.is_some_and(|b| !b || c == q))
-        };
-        for dx in -min..=min {
-            for dy in -min..=min {
-                let c = (q.0 + dx, q.1 + dy, q.2);
-                let Some(&t) = self.grid.get(&c) else { continue };
-                if c == q || !blocks(self, t) {
-                    dist.insert(c, 0);
-                    if is_valid_adj(c) {
-                        best_adj_dist = Some(0);
+        let best = with_path_scratch(|scratch| {
+            let dist = &mut scratch.dist;
+            let queue = &mut scratch.queue_dist;
+            dist.clear();
+            queue.clear();
+            let mut best_adj_dist: Option<i32> = None;
+            let is_valid_adj = |c: C| {
+                adjacent.iter().any(|(_, n, blocked)| *n == c && blocked.is_some_and(|b| !b || c == q))
+            };
+            for dx in -min..=min {
+                for dy in -min..=min {
+                    let c = (q.0 + dx, q.1 + dy, q.2);
+                    let Some(&t) = self.grid.get(&c) else { continue };
+                    if c == q || !blocks(self, t) {
+                        dist.insert(c, 0);
+                        if is_valid_adj(c) {
+                            best_adj_dist = Some(0);
+                        }
+                        queue.push_back((c, 0));
                     }
-                    queue.push_back(c);
                 }
             }
-        }
-        let limit = (cheb(p, q) + 24).min(64);
-        while let Some(c) = queue.pop_front() {
-            let d = dist[&c];
-            if let Some(bd) = best_adj_dist {
-                if d >= bd {
+            let limit = (cheb(p, q) + 24).min(64);
+            while let Some((c, d)) = queue.pop_front() {
+                if let Some(bd) = best_adj_dist {
+                    if d >= bd {
+                        break;
+                    }
+                }
+                if dist.len() >= MAX_STEP_DIR_NODES {
                     break;
                 }
-            }
-            if dist.len() >= MAX_STEP_DIR_NODES {
-                break;
-            }
-            for (_, n) in neighbors(c) {
-                if dist.contains_key(&n) || cheb(n, q) > limit || cheb(n, p) > limit {
-                    continue;
+                for (_, n) in neighbors(c) {
+                    if cheb(n, q) > limit || cheb(n, p) > limit || dist.contains_key(&n) {
+                        continue;
+                    }
+                    let Some(&t) = self.grid.get(&n) else { continue };
+                    if n != p && blocks(self, t) {
+                        continue;
+                    }
+                    let nd = d + 1;
+                    dist.insert(n, nd);
+                    if is_valid_adj(n) {
+                        best_adj_dist = Some(best_adj_dist.map_or(nd, |b| b.min(nd)));
+                    }
+                    queue.push_back((n, nd));
                 }
-                let Some(&t) = self.grid.get(&n) else { continue };
-                if n != p && blocks(self, t) {
-                    continue;
-                }
-                let nd = d + 1;
-                dist.insert(n, nd);
-                if is_valid_adj(n) {
-                    best_adj_dist = Some(best_adj_dist.map_or(nd, |b| b.min(nd)));
-                }
-                queue.push_back(n);
             }
-        }
-        let best = adjacent.into_iter()
-            .filter(|(_, n, blocked)| blocked.is_some_and(|blocked| !blocked || *n == q))
-            .filter_map(|(d, n, _)| dist.get(&n).map(|k| (*k, euclid(n), d)))
-            .min();
+            adjacent.into_iter()
+                .filter(|(_, n, blocked)| blocked.is_some_and(|blocked| !blocked || *n == q))
+                .filter_map(|(d, n, _)| dist.get(&n).map(|k| (*k, euclid(n), d)))
+                .min()
+        });
         match best {
             Some((_, _, d)) => Some(d),
             None => self.path_search(p, q, min, blocks, true).and_then(|d| d.first().copied()),
@@ -1015,49 +1148,56 @@ impl Vm {
         let near = |c: C| cheb(c, q) <= min;
         let max_nodes = if partial { 1024 } else { 20000 };
         let max_radius = if partial { 24 } else { 64 };
-        let mut prev: HashMap<C, (C, i32)> = HashMap::default();
-        let mut queue = std::collections::VecDeque::from([p]);
-        prev.insert(p, (p, 0));
-        let mut found = near(p).then_some(p);
-        let mut closest = (cheb(p, q), p);
-        'search: while let Some(c) = queue.pop_front() {
-            if found.is_some() || prev.len() >= max_nodes {
-                break;
+        with_path_scratch(|scratch| {
+            let prev = &mut scratch.prev;
+            let queue = &mut scratch.queue_pos;
+            prev.clear();
+            queue.clear();
+            queue.push_back(p);
+            prev.insert(p, (p, 0));
+            let mut found = near(p).then_some(p);
+            let mut closest = (cheb(p, q), p);
+            'search: while let Some(c) = queue.pop_front() {
+                if found.is_some() || prev.len() >= max_nodes {
+                    break;
+                }
+                for dir in [1, 2, 4, 8, 5, 6, 9, 10] {
+                    let (dx, dy) = crate::world::dir_offset(dir);
+                    let n = (c.0 + dx, c.1 + dy, c.2);
+                    if cheb(n, p) > max_radius || prev.contains_key(&n) {
+                        continue;
+                    }
+                    let Some(&t) = self.grid.get(&n) else { continue };
+                    if blocks(self, t) && n != q {
+                        continue;
+                    }
+                    prev.insert(n, (c, dir));
+                    if near(n) {
+                        found = Some(n);
+                        break 'search;
+                    }
+                    let cq = cheb(n, q);
+                    if cq < closest.0 {
+                        closest = (cq, n);
+                    }
+                    queue.push_back(n);
+                }
             }
-            for dir in [1, 2, 4, 8, 5, 6, 9, 10] {
-                let Some(t) = self.step_turf(c, dir) else { continue };
-                let Some(n) = self.coords(t) else { continue };
-                if prev.contains_key(&n) || cheb(n, p) > max_radius {
-                    continue;
-                }
-                if blocks(self, t) && n != q {
-                    continue;
-                }
-                prev.insert(n, (c, dir));
-                if near(n) {
-                    found = Some(n);
-                    break 'search;
-                }
-                if cheb(n, q) < closest.0 {
-                    closest = (cheb(n, q), n);
-                }
-                queue.push_back(n);
+            let end = match found {
+                Some(end) => end,
+                None if partial && closest.1 != p => closest.1,
+                None => return None,
+            };
+            let mut dirs = Vec::new();
+            let mut c = end;
+            while c != p {
+                let (back, dir) = prev[&c];
+                dirs.push(dir);
+                c = back;
             }
-        }
-        let end = match found {
-            Some(end) => end,
-            None if partial && closest.1 != p => closest.1,
-            None => return None,
-        };
-        let mut dirs = Vec::new();
-        let mut c = end;
-        while c != p {
-            let (back, dir) = prev[&c];
-            dirs.push(dir);
-            c = back;
-        }
-        dirs.reverse();
-        Some(dirs)
+            dirs.reverse();
+            Some(dirs)
+        })
     }
 
     /// An atom's bounding box in world pixels: (x0, y0, x1, y1, z), x1/y1
@@ -1074,11 +1214,8 @@ impl Vm {
         Some((px, py, px + bw, py + bh, z))
     }
 
-    /// An atom's bounding box in world pixels preserving fractional `step_x`/`step_y`
-    /// while truncating `bound_x`/`bound_y`/`bound_width`/`bound_height` as BYOND does.
-    pub fn pixel_box_f64(&self, id: ObjId) -> Option<PixelBoxF64> {
-        let (x, y, z) = self.coords(id)?;
-        let o = self.obj(id)?;
+    #[inline]
+    fn pixel_box_f64_with_coords(&self, o: &Obj, (x, y, z): (i32, i32, i32)) -> PixelBoxF64 {
         let (tw, th) = (f64::from(self.icon_size.0), f64::from(self.icon_size.1));
         let n_i32 = |k, d: f32| o.vars.get_sym(k).and_then(|v| v.as_num()).unwrap_or(d) as i32;
         let n_f64 = |k| o.vars.get_sym(k).and_then(|v| v.as_num()).map_or(0.0, f64::from);
@@ -1095,7 +1232,15 @@ impl Vm {
             (0.0, 0.0, tw, th)
         };
         let (px, py) = (f64::from(x - 1) * tw + sx + bx, f64::from(y - 1) * th + sy + by);
-        Some((px, py, px + bw, py + bh, z))
+        (px, py, px + bw, py + bh, z)
+    }
+
+    /// An atom's bounding box in world pixels preserving fractional `step_x`/`step_y`
+    /// while truncating `bound_x`/`bound_y`/`bound_width`/`bound_height` as BYOND does.
+    pub fn pixel_box_f64(&self, id: ObjId) -> Option<PixelBoxF64> {
+        let coords = self.coords(id)?;
+        let o = self.obj(id)?;
+        Some(self.pixel_box_f64_with_coords(o, coords))
     }
 
     /// Parse 0, 1, or 2 positional arguments to `range`/`view`/`viewers`/`hearers`
@@ -1316,12 +1461,23 @@ impl Vm {
                     _ => arg(a, 0).as_ref().and_then(|x| self.coords(x)).zip(arg(a, 1).as_ref().and_then(|x| self.coords(x))),
                 };
                 let Some((p, q)) = bounds else { return Ok(Some(Value::list(Vec::new()))) };
-                let mut out = Vec::new();
-                for z in p.2.min(q.2).max(1)..=p.2.max(q.2).min(self.maxz) {
-                    for y in p.1.min(q.1).max(1)..=p.1.max(q.1).min(self.maxy) {
-                        for x in p.0.min(q.0).max(1)..=p.0.max(q.0).min(self.maxx) {
-                            if let Some(t) = self.grid.get(&(x, y, z)) {
-                                out.push(Value::Ref(*t));
+                let (z0, z1) = (p.2.min(q.2).max(1), p.2.max(q.2).min(self.maxz));
+                let (y0, y1) = (p.1.min(q.1).max(1), p.1.max(q.1).min(self.maxy));
+                let (x0, x1) = (p.0.min(q.0).max(1), p.0.max(q.0).min(self.maxx));
+                if z0 > z1 || y0 > y1 || x0 > x1 {
+                    return Ok(Some(Value::list(Vec::new())));
+                }
+                let cap = ((z1 - z0 + 1) as usize)
+                    .saturating_mul((y1 - y0 + 1) as usize)
+                    .saturating_mul((x1 - x0 + 1) as usize)
+                    .min(65_536);
+                let mut out = Vec::with_capacity(cap);
+                for z in z0..=z1 {
+                    for y in y0..=y1 {
+                        let row = self.grid.row_slice(y, z);
+                        for x in x0..=x1 {
+                            if let Some(t) = self.grid.get_in_row(row, x, y, z) {
+                                out.push(Value::Ref(t));
                             }
                         }
                     }
@@ -1521,31 +1677,45 @@ impl Vm {
                 let (ty0, ty1) = bounds_tiles(y0, y1, self.icon_size.1, self.maxy);
                 let skip = center.filter(|_| name == "obounds");
                 let has_multi = !self.ext.bound_locs.is_empty();
-                let mut seen_multi: Option<crate::fast::HashSet<ObjId>> = None;
                 let cap = ((tx1 - tx0 + 1).max(0) as usize).saturating_mul((ty1 - ty0 + 1).max(0) as usize);
-                let mut out = Vec::with_capacity(cap);
-                for ty in ty0..=ty1.max(ty0) {
-                    for tx in tx0..=tx1.max(tx0) {
-                        let Some(&turf) = self.grid.get(&(tx, ty, z)) else { continue };
-                        if tx <= tx1 && ty <= ty1 && Some(turf) != skip {
-                            out.push(Value::Ref(turf));
-                        }
-                        for c in self.obj(turf).into_iter().flat_map(|o| o.contents.iter()) {
-                            if Some(c) == skip {
-                                continue;
+                let out = with_spatial_scratch(|scratch| {
+                    let seen_multi = &mut scratch.seen_multi;
+                    seen_multi.clear();
+                    let mut out = Vec::with_capacity(cap);
+                    for ty in ty0..=ty1.max(ty0) {
+                        let row = self.grid.row_slice(ty, z);
+                        for tx in tx0..=tx1.max(tx0) {
+                            let Some(turf) = self.grid.get_in_row(row, tx, ty, z) else { continue };
+                            if tx <= tx1 && ty <= ty1 && Some(turf) != skip {
+                                out.push(Value::Ref(turf));
                             }
-                            let Some(b) = self.pixel_box_f64(c) else { continue };
-                            let overlaps = b.0 < x1 && x0 < b.2 && b.1 < y1 && y0 < b.3;
-                            if overlaps
-                                && (!has_multi
-                                    || !self.ext.bound_locs.contains_key(&c)
-                                    || seen_multi.get_or_insert_with(Default::default).insert(c))
-                            {
-                                out.push(Value::Ref(c));
+                            let Some(turf_obj) = self.obj(turf) else { continue };
+                            for c in turf_obj.contents.iter() {
+                                if Some(c) == skip {
+                                    continue;
+                                }
+                                let Some(co) = self.obj(c) else { continue };
+                                let Some(coords) = (if co.loc == Some(turf) {
+                                    Some((tx, ty, z))
+                                } else {
+                                    self.coords(c)
+                                }) else {
+                                    continue;
+                                };
+                                let b = self.pixel_box_f64_with_coords(co, coords);
+                                let overlaps = b.0 < x1 && x0 < b.2 && b.1 < y1 && y0 < b.3;
+                                if overlaps
+                                    && (!has_multi
+                                        || !self.ext.bound_locs.contains_key(&c)
+                                        || seen_multi.insert(c))
+                                {
+                                    out.push(Value::Ref(c));
+                                }
                             }
                         }
                     }
-                }
+                    out
+                });
                 Value::list(out)
             }
             _ => return Ok(None),
@@ -2332,5 +2502,132 @@ mod tests {
         let all = list_refs(&call_global(&mut vm, "bounds", &[Value::Ref(corner), Value::Num(1e9)]));
         assert_eq!(all.iter().filter(|&&id| id == wide).count(), 1);
         assert_eq!(all.len(), 12 * 12 + 1);
+    }
+
+    #[test]
+    fn spatial_queries_preserve_exact_order_and_dedup_on_dense_stacks_many_areas_and_oversized() {
+        let root = tempfile::tempdir().unwrap();
+        let mut vm = setup_vm(
+            root.path(),
+            r#"
+/world
+    maxx = 15
+    maxy = 15
+    maxz = 1
+/area/a1
+/area/a2
+/area/a3
+/area/a4
+/area/a5
+/area/a6
+/area/a7
+/mob/viewer
+/mob/bystander
+/obj/stack_item
+/obj/wide_multi
+    bound_width = 64
+    bound_height = 64
+/obj/giant
+"#,
+        );
+
+        // Assign 7 distinct areas across tiles within range(3) of (7, 7) to exercise SmallObjSet -> TLS HashSet overflow.
+        let area_paths = ["/area/a1", "/area/a2", "/area/a3", "/area/a4", "/area/a5", "/area/a6", "/area/a7"];
+        let mut distinct_areas = Vec::new();
+        for (i, path) in area_paths.iter().enumerate() {
+            let area = vm.instantiate(vm.find_type(path).unwrap()).unwrap();
+            distinct_areas.push(area);
+            let turf = *vm.grid.get(&(5 + (i as i32 % 5), 5 + (i as i32 / 5), 1)).unwrap();
+            vm.relocate(turf, Some(area));
+        }
+
+        let center_turf = *vm.grid.get(&(7, 7, 1)).unwrap();
+        let viewer = vm.instantiate(vm.find_type("/mob/viewer").unwrap()).unwrap();
+        vm.relocate(viewer, Some(center_turf));
+
+        // Dense stack of 120 items on a single turf (7, 7), preserving insertion order.
+        let item_ty = vm.find_type("/obj/stack_item").unwrap();
+        let mut stacked_items = Vec::with_capacity(120);
+        for _ in 0..120 {
+            let item = vm.instantiate(item_ty).unwrap();
+            vm.relocate(item, Some(center_turf));
+            stacked_items.push(item);
+        }
+
+        // Multi-tile 64x64 object overlapping 4 turfs around (6, 6).
+        let wide = vm.instantiate(vm.find_type("/obj/wide_multi").unwrap()).unwrap();
+        vm.relocate(wide, Some(*vm.grid.get(&(6, 6, 1)).unwrap()));
+
+        // Oversized 4x giant centered at (11, 7) (outside range(2) grid scan, but reaches into (9, 7)).
+        let giant_out = vm.instantiate(vm.find_type("/obj/giant").unwrap()).unwrap();
+        vm.relocate(giant_out, Some(*vm.grid.get(&(11, 7, 1)).unwrap()));
+        let scale4 = vm.new_matrix([4.0, 0.0, 0.0, 0.0, 4.0, 0.0]).unwrap();
+        vm.set_var(&Value::Ref(giant_out), "transform", scale4.clone()).unwrap();
+
+        // Oversized 4x giant centered inside range(2) at (8, 7) (must NOT be duplicated).
+        let giant_in = vm.instantiate(vm.find_type("/obj/giant").unwrap()).unwrap();
+        vm.relocate(giant_in, Some(*vm.grid.get(&(8, 7, 1)).unwrap()));
+        vm.set_var(&Value::Ref(giant_in), "transform", scale4).unwrap();
+
+        // Bystander mobs at (6, 7) and (9, 7) for viewers/hearers checks.
+        let mob_ty = vm.find_type("/mob/bystander").unwrap();
+        let b1 = vm.instantiate(mob_ty).unwrap();
+        let b2 = vm.instantiate(mob_ty).unwrap();
+        vm.relocate(b1, Some(*vm.grid.get(&(6, 7, 1)).unwrap()));
+        vm.relocate(b2, Some(*vm.grid.get(&(9, 7, 1)).unwrap()));
+
+        // Run each spatial query multiple times in a row to prove TLS scratch resets cleanly with zero leakage or duplicates.
+        for name in ["range", "orange", "view", "oview"] {
+            let first = list_refs(&call_global(&mut vm, name, &[Value::Num(2.0), Value::Ref(viewer)]));
+            let second = list_refs(&call_global(&mut vm, name, &[Value::Num(2.0), Value::Ref(viewer)]));
+            assert_eq!(first, second, "{name} must be deterministic across repeated calls");
+
+            // Zero duplicates anywhere in the result!
+            let mut uniq = crate::fast::HashSet::default();
+            for &id in &first {
+                assert!(uniq.insert(id), "{name} produced duplicate ObjId {id:?}");
+            }
+
+            // All 120 stacked items appear in exact insertion order right after center turf.
+            let found_stack: Vec<ObjId> = first.iter().copied().filter(|id| stacked_items.contains(id)).collect();
+            assert_eq!(found_stack, stacked_items, "{name} must preserve exact dense stack order");
+
+            // Multi-tile and both oversized giants appear exactly once.
+            assert_eq!(first.iter().filter(|&&id| id == wide).count(), 1, "{name} wide dedup");
+            assert_eq!(first.iter().filter(|&&id| id == giant_in).count(), 1, "{name} in-grid giant dedup");
+            assert_eq!(first.iter().filter(|&&id| id == giant_out).count(), 1, "{name} out-of-grid giant included once");
+
+            // Viewer inclusion/exclusion matches range/view vs orange/oview.
+            let expected_self = usize::from(!name.starts_with('o'));
+            assert_eq!(first.iter().filter(|&&id| id == viewer).count(), expected_self, "{name} center self rule");
+        }
+
+        // Larger radius (3) covers all 7 distinct areas -> each appears once in deterministic order.
+        let r3_a = list_refs(&call_global(&mut vm, "range", &[Value::Num(3.0), Value::Ref(viewer)]));
+        let r3_b = list_refs(&call_global(&mut vm, "range", &[Value::Num(3.0), Value::Ref(viewer)]));
+        assert_eq!(r3_a, r3_b);
+        for &area in &distinct_areas {
+            assert_eq!(r3_a.iter().filter(|&&id| id == area).count(), 1, "area {area:?} must appear once");
+        }
+
+        // viewers/oviewers and hearers/ohearers maintain column order and zero duplicates.
+        for name in ["viewers", "oviewers", "hearers", "ohearers"] {
+            let res_a = list_refs(&call_global(&mut vm, name, &[Value::Num(2.0), Value::Ref(viewer)]));
+            let res_b = list_refs(&call_global(&mut vm, name, &[Value::Num(2.0), Value::Ref(viewer)]));
+            assert_eq!(res_a, res_b);
+            let expected = if name.starts_with('o') {
+                vec![b1, b2]
+            } else {
+                vec![b1, viewer, b2]
+            };
+            assert_eq!(res_a, expected, "{name} column order & exclusion mismatch");
+        }
+
+        // bounds/obounds across dense stack + multi-tile object stays deduplicated across repeated calls.
+        let b_a = list_refs(&call_global(&mut vm, "bounds", &[Value::Ref(viewer), Value::Num(64.0)]));
+        let b_b = list_refs(&call_global(&mut vm, "bounds", &[Value::Ref(viewer), Value::Num(64.0)]));
+        assert_eq!(b_a, b_b);
+        assert_eq!(b_a.iter().filter(|&&id| id == wide).count(), 1);
+        assert_eq!(b_a.iter().filter(|&&id| stacked_items.contains(&id)).count(), 120);
     }
 }

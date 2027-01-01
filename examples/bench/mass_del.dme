@@ -1,0 +1,72 @@
+// Clean-room benchmark: allocate, cross-link, and del() storm of thousands of datums with lists and refs.
+/datum/graph_node
+	var/id = 0
+	var/datum/graph_node/next
+	var/datum/graph_node/prev
+	var/list/links
+	New(n)
+		id = n
+		links = list()
+	Del()
+		links = null
+		next = null
+		prev = null
+		..()
+
+/datum/ephemeral_leaf
+	var/val = 0
+	var/list/bag
+	New(n)
+		val = n
+		bag = list(n, n + 1)
+
+/world/New()
+	..()
+	var/live_survivors = 0
+	var/deleted_total = 0
+	var/checksum = 0
+
+	for(var/wave = 1 to 10)
+		var/list/batch = list()
+		var/list/assoc_refs = list()
+		var/count = 400
+		for(var/i = 1 to count)
+			var/datum/graph_node/N = new(wave * 1000 + i)
+			batch += N
+			assoc_refs[N] = i
+			var/datum/ephemeral_leaf/E = new(i)
+			checksum = (checksum + E.val) % 99991
+			E = null
+		for(var/i = 1 to count)
+			var/datum/graph_node/cur = batch[i]
+			var/datum/graph_node/nxt = batch[(i % count) + 1]
+			var/datum/graph_node/prv = batch[((i + count - 2) % count) + 1]
+			cur.next = nxt
+			cur.prev = prv
+			cur.links += nxt
+			cur.links += prv
+			cur.links["self"] = cur
+		for(var/i = 1 to count)
+			if(i % 4 != 0)
+				var/datum/graph_node/victim = batch[i]
+				del(victim)
+				deleted_total++
+		var/alive = 0
+		for(var/i = 1 to count)
+			var/datum/graph_node/item = batch[i]
+			if(!isnull(item))
+				alive++
+				checksum = (checksum + (item.id % 97)) % 99991
+				if(!isnull(item.next) || !isnull(item.prev))
+					checksum = (checksum + 50000) % 99991
+		live_survivors += alive
+		for(var/i = 1 to count)
+			if(!isnull(batch[i]))
+				del(batch[i])
+				deleted_total++
+		batch = null
+		assoc_refs = null
+		sleep(1)
+
+	world.log << "RESULT=[checksum] deleted=[deleted_total] survivors=[live_survivors]"
+	del(world)

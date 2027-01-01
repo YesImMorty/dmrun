@@ -18,9 +18,27 @@ pub(crate) fn path_of(vm: &Vm, v: &Value) -> String {
 impl Vm {
     pub(crate) fn read_input_file(&self, value: &Value) -> std::io::Result<Vec<u8>> {
         match value {
-            Value::Resource(file) => self.read_resource(file),
+            Value::Resource(file) => {
+                if let ResourceFile::Filesystem(ref raw) = file {
+                    if !crate::ops_guards::read_path_allowed(raw.as_ref(), &self.rsc_root)
+                        && self.compiled_browser_resource(file).ok().flatten().is_none()
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "path traversal blocked in --ultrasafe mode",
+                        ));
+                    }
+                }
+                self.read_resource(file)
+            }
             other => {
                 let p = path_of(self, other);
+                if !crate::ops_guards::read_path_allowed(&p, &self.rsc_root) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "path traversal blocked in --ultrasafe mode",
+                    ));
+                }
                 let path = std::path::Path::new(&p);
                 crate::standby::opened(path);
                 if self.standby_mode && crate::standby::overlay_active() {
@@ -55,6 +73,9 @@ impl Vm {
             "fexists" => match a.first() {
                 Some(value @ (Value::Text(_) | Value::Resource(ResourceFile::Filesystem(_)))) => {
                     let p = path_of(self, value);
+                    if !crate::ops_guards::read_path_allowed(&p, &self.rsc_root) {
+                        return Ok(Some(Value::bool(false)));
+                    }
                     let resolved = self.resolve_prompt_fs_path(&p);
                     let path = resolved.as_path();
                     crate::standby::opened(path);
@@ -72,11 +93,20 @@ impl Vm {
                 _ => Value::Null,
             },
             "fdel" => {
+                if crate::ops_guards::security_mode() == crate::ops_guards::SecurityMode::Ultrasafe {
+                    self.warn_once("fdel-ultrasafe", "fdel() is blocked in --ultrasafe mode");
+                    return Ok(Some(Value::bool(false)));
+                }
                 let p = path_of(self, &arg(a, 0));
                 if crate::prompt_upload::is_prompt_traversal(&p) {
                     return Ok(Some(Value::bool(false)));
                 }
                 let resolved = self.resolve_prompt_fs_path(&p);
+                let check_path = resolved.to_string_lossy();
+                if !crate::ops_guards::write_path_allowed(&check_path, &self.rsc_root, false) {
+                    self.warn_once("fdel-safe-path", "fdel() blocked path outside world directory");
+                    return Ok(Some(Value::bool(false)));
+                }
                 if self.standby_mode && crate::standby::overlay_active() {
                     self.snapshot_file_icons(&p);
                     let removed = crate::standby::overlay_delete(resolved.as_path())
@@ -98,8 +128,16 @@ impl Vm {
                 Value::bool(removed)
             }
             "fcopy" => {
+                if crate::ops_guards::security_mode() == crate::ops_guards::SecurityMode::Ultrasafe {
+                    self.warn_once("fcopy-ultrasafe", "fcopy() is blocked in --ultrasafe mode");
+                    return Ok(Some(Value::bool(false)));
+                }
                 let source = self.icon_var_value(arg(a, 0));
                 let (from_raw, to) = (path_of(self, &source), path_of(self, &arg(a, 1)));
+                if !crate::ops_guards::write_path_allowed(&to, &self.rsc_root, true) {
+                    self.warn_once("fcopy-safe-path", "fcopy() blocked destination outside world directory");
+                    return Ok(Some(Value::bool(false)));
+                }
                 let from_resolved = self.resolve_prompt_fs_path(&from_raw);
                 let from = from_resolved.as_path();
                 if self.standby_mode && crate::standby::overlay_active() {
@@ -162,6 +200,9 @@ impl Vm {
                 };
                 let (dir, prefix) = path.rsplit_once('/').unwrap_or((".", &path));
                 let dir = if dir.is_empty() { "/" } else { dir };
+                if !crate::ops_guards::read_path_allowed(dir, &self.rsc_root) {
+                    return Ok(Some(Value::list(Vec::new())));
+                }
                 crate::standby::opened(std::path::Path::new(dir));
                 self.ext.sf.io_flush_dir(std::path::Path::new(dir));
                 // BYOND returns the native directory enumeration in that order.
@@ -188,7 +229,15 @@ impl Vm {
                 Err(_) => Value::Null,
             },
             "text2file" => {
+                if crate::ops_guards::security_mode() == crate::ops_guards::SecurityMode::Ultrasafe {
+                    self.warn_once("text2file-ultrasafe", "text2file() is blocked in --ultrasafe mode");
+                    return Ok(Some(Value::bool(false)));
+                }
                 let p = path_of(self, &arg(a, 1));
+                if !crate::ops_guards::write_path_allowed(&p, &self.rsc_root, true) {
+                    self.warn_once("text2file-safe-path", "text2file() blocked path outside world directory");
+                    return Ok(Some(Value::bool(false)));
+                }
                 let text = s(self, 0);
                 if self.standby_mode && crate::standby::overlay_active() {
                     let Some(staged) = crate::standby::overlay_write_path(std::path::Path::new(&p)) else {
@@ -213,6 +262,9 @@ impl Vm {
             }
             "ftime" => {
                 let p = path_of(self, &arg(a, 0));
+                if !crate::ops_guards::read_path_allowed(&p, &self.rsc_root) {
+                    return Ok(Some(Value::Null));
+                }
                 if crate::prompt_upload::is_prompt_traversal(&p) {
                     return Ok(Some(Value::Null));
                 }

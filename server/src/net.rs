@@ -17,6 +17,7 @@ use crate::byond_native::browser_resource::{Catalog, Event as ResourceEvent};
 
 pub(crate) mod admission;
 mod admin;
+pub(crate) mod diagnostics;
 #[cfg(test)]
 pub(crate) fn admin_serve_for_test(
     req: tiny_http::Request,

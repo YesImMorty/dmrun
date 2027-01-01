@@ -1,0 +1,24 @@
+// Clean-room benchmark: high-frequency global and datum proc calls across 30 chunks.
+/proc/step_mix(a, b)
+	return (a * 3 + b) % 99991
+
+/proc/step_pair(x, y)
+	return step_mix(x, y % 17)
+
+/datum/accum
+	var/val = 0
+
+/datum/accum/proc/fold(x)
+	val = step_pair(val, x)
+	return val
+
+/world/New()
+	..()
+	var/datum/accum/A = new
+	var/checksum = 0
+	for(var/c = 1 to 30)
+		for(var/i = 1 to 15000)
+			checksum = (checksum + A.fold(i + c)) % 99991
+		sleep(1)
+	world.log << "RESULT=[checksum] val=[A.val]"
+	del(world)

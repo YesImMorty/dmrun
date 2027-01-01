@@ -6,6 +6,24 @@ use super::state::Flick;
 
 pub(crate) const MAX_CLIENT_PROMPTS: usize = 8;
 
+const ICON_STATES_CACHE_MAX_ENTRIES: usize = 512;
+
+struct IconStatesCache {
+    epoch: u64,
+    entries: crate::fast::HashMap<String, Vec<Value>>,
+}
+
+impl Default for IconStatesCache {
+    fn default() -> Self {
+        Self { epoch: u64::MAX, entries: crate::fast::HashMap::default() }
+    }
+}
+
+thread_local! {
+    static ICON_STATES_CACHE: std::cell::RefCell<IconStatesCache> =
+        std::cell::RefCell::new(IconStatesCache::default());
+}
+
 pub(crate) fn input_prompt_kind(input_type: Option<dm::ast::InputType>) -> &'static str {
     use dm::ast::InputType;
     match input_type {
@@ -252,27 +270,43 @@ impl Vm {
     /// non-clients, disconnected mobs, or lists with no connected clients.
     pub(crate) fn resolve_win_clients(&self, target: &Value) -> RtResult<Vec<ObjId>> {
         let mut out = Vec::new();
-        let mut push_one = |value: &Value| {
-            let Some(id) = value.as_ref() else { return };
-            let Some(obj) = self.obj(id) else { return };
+        let mut seen: Option<crate::fast::HashSet<ObjId>> = None;
+        let resolve_one = |value: &Value| -> Option<ObjId> {
+            let id = value.as_ref()?;
+            let obj = self.obj(id)?;
             let client = match obj.kind {
                 Kind::Client => Some(id),
                 Kind::Mob => obj.vars.get_sym(sym::CLIENT).and_then(Value::as_ref),
                 _ => None,
             };
-            if let Some(cid) = client.filter(|c| self.clients.contains_key(c)) {
-                if !out.contains(&cid) {
-                    out.push(cid);
-                }
-            }
+            client.filter(|c| self.clients.contains_key(c))
         };
         match target {
             Value::List(list) => {
-                for item in &self.list_items_vec(list) {
-                    push_one(item);
+                let borrowed = list.borrow();
+                if borrowed.items.len() > 16 {
+                    seen = Some(crate::fast::HashSet::with_capacity_and_hasher(
+                        borrowed.items.len().min(self.clients.len().max(16)),
+                        Default::default(),
+                    ));
+                }
+                for item in &borrowed.items {
+                    if let Some(cid) = resolve_one(item) {
+                        let fresh = match seen.as_mut() {
+                            Some(set) => set.insert(cid),
+                            None => !out.contains(&cid),
+                        };
+                        if fresh {
+                            out.push(cid);
+                        }
+                    }
                 }
             }
-            other => push_one(other),
+            other => {
+                if let Some(cid) = resolve_one(other) {
+                    out.push(cid);
+                }
+            }
         }
         if out.is_empty() {
             err("bad client")
@@ -435,20 +469,34 @@ impl Vm {
         let msg = self.flat(&arg(args, 0)).to_string();
         let options = self.flat(&arg(args, 2)).to_string();
         let mut recipients = Vec::new();
-        match arg(args, 1) {
-            Value::List(list) => {
-                for item in &self.list_items_vec(&list) {
-                    let s = self.flat(item).to_string();
-                    if !s.is_empty() && !recipients.contains(&s) {
-                        recipients.push(s);
+        match args.get(1) {
+            Some(Value::List(list)) => {
+                let borrowed = list.borrow();
+                let mut seen: Option<crate::fast::HashSet<String>> = (borrowed.items.len() > 16)
+                    .then(|| crate::fast::HashSet::with_capacity_and_hasher(borrowed.items.len(), Default::default()));
+                for item in &borrowed.items {
+                    let s = self.flat(item);
+                    if s.is_empty() {
+                        continue;
+                    }
+                    let fresh = match seen.as_mut() {
+                        Some(set) => !set.contains(s.as_ref()),
+                        None => !recipients.iter().any(|r| r == s.as_ref()),
+                    };
+                    if fresh {
+                        let owned = s.to_string();
+                        if let Some(set) = seen.as_mut() {
+                            set.insert(owned.clone());
+                        }
+                        recipients.push(owned);
                     }
                 }
             }
-            Value::Null => {}
-            other => {
-                let s = self.flat(&other).to_string();
+            None | Some(Value::Null) => {}
+            Some(other) => {
+                let s = self.flat(other);
                 if !s.is_empty() {
-                    recipients.push(s);
+                    recipients.push(s.to_string());
                 }
             }
         }
@@ -563,13 +611,72 @@ impl Vm {
         self.native_icon(&ordered)
     }
 
+    /// Resolve a static filesystem `.dmi` resource key for `icon_states(...)` caching.
+    /// Mutable `/icon` instances and per-VM cached resources return `None` and bypass caching.
+    fn static_icon_states_disk_key(&self, v: &Value) -> Option<String> {
+        let res = match v {
+            Value::Resource(r) => r,
+            Value::Ref(id) if self.is_icon_obj(v).is_none() => {
+                match self.obj(*id)?.vars.get_sym(sym::ICON)? {
+                    Value::Resource(r) => r,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        match res.normalized() {
+            ResourceFile::Filesystem(rel) => {
+                Some(self.resolve_prompt_fs_path(rel.as_ref()).to_string_lossy().into_owned())
+            }
+            ResourceFile::Cached(_) => None,
+        }
+    }
+
     pub(crate) fn ext_ui(&mut self, f: &mut Frame, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
         let s = |vm: &Vm, i: usize| vm.flat(&arg(a, i));
         Ok(Some(match name {
-            "icon_states" => match self.icon_state_names(&arg(a, 0)) {
-                Some(names) => Value::list(names.iter().map(|n| Value::str(n)).collect()),
-                None => Value::list(Vec::new()),
-            },
+            "icon_states" => {
+                let target = a.first().unwrap_or(&Value::Null);
+                if let Some(disk_key) = self.static_icon_states_disk_key(target) {
+                    let epoch = crate::icons::icon_cache_epoch();
+                    let hit = ICON_STATES_CACHE.with(|cell| {
+                        let mut cache = cell.borrow_mut();
+                        if cache.epoch != epoch {
+                            cache.entries.clear();
+                            cache.epoch = epoch;
+                            return None;
+                        }
+                        cache.entries.get(&disk_key).cloned()
+                    });
+                    if let Some(values) = hit {
+                        Value::list(values)
+                    } else {
+                        let values: Vec<Value> = match self.icon_state_names(target) {
+                            Some(names) => names.iter().map(|n| Value::str(n)).collect(),
+                            None => Vec::new(),
+                        };
+                        if !values.is_empty() {
+                            ICON_STATES_CACHE.with(|cell| {
+                                let mut cache = cell.borrow_mut();
+                                if cache.epoch != epoch {
+                                    cache.entries.clear();
+                                    cache.epoch = epoch;
+                                }
+                                if cache.entries.len() >= ICON_STATES_CACHE_MAX_ENTRIES {
+                                    cache.entries.clear();
+                                }
+                                cache.entries.insert(disk_key, values.clone());
+                            });
+                        }
+                        Value::list(values)
+                    }
+                } else {
+                    match self.icon_state_names(target) {
+                        Some(names) => Value::list(names.iter().map(|n| Value::str(n)).collect()),
+                        None => Value::list(Vec::new()),
+                    }
+                }
+            }
             "alert" => {
                 // alert(target?, message, title, button1, button2, button3)
                 let (target, rest) = match a.first() {
@@ -629,10 +736,10 @@ impl Vm {
                     if let Some(id) = arg(a, 1).as_ref() {
                         let icon = match arg(a, 0) {
                             Value::Text(t) => {
-                                let state = t.flat().to_string();
-                                let icon_res = match self.obj(id).and_then(|o| o.vars.get_sym(sym::ICON)).cloned() {
-                                    Some(Value::Resource(path)) => Some(path),
-                                    Some(Value::Icon(ic)) | Some(Value::Ref(ic)) => match self.icon_resource(ic) {
+                                let state = t.flat();
+                                let icon_res = match self.obj(id).and_then(|o| o.vars.get_sym(sym::ICON)) {
+                                    Some(Value::Resource(path)) => Some(path.clone()),
+                                    Some(&Value::Icon(ic)) | Some(&Value::Ref(ic)) => match self.icon_resource(ic) {
                                         Value::Resource(path) => Some(path),
                                         _ => None,
                                     },
@@ -644,9 +751,9 @@ impl Vm {
                                 // so clients do not waste wire traffic or hide the sprite on a missing state.
                                 let missing = icon_res
                                     .as_ref()
-                                    .is_some_and(|res| self.dmi_has_state(res, &state) == Some(false));
+                                    .is_some_and(|res| self.dmi_has_state(res, state.as_ref()) == Some(false));
                                 (!missing).then(|| Flick::State {
-                                    state,
+                                    state: state.to_string(),
                                     icon: icon_res.map(|p| p.to_string()),
                                 })
                             }
@@ -1153,5 +1260,111 @@ window "panel_tpl"
             vm.tick();
             assert!(vm.prompts.is_empty());
         }
+    }
+
+    #[test]
+    fn icon_states_preserves_order_dedups_large_dmi_caches_and_invalidates() {
+        use crate::icons::{encode_dmi, Icon, Sprite};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut states = Vec::with_capacity(650);
+        let mut expected = Vec::with_capacity(600);
+        for i in 0..600 {
+            let name = format!("state_{i:04}");
+            expected.push(name.clone());
+            states.push((name.clone(), Sprite::empty(4, 4)));
+            // Interleave duplicate movement-state entries to verify first-seen order & O(1) dedup.
+            if i % 12 == 0 {
+                let mut mov = Sprite::empty(4, 4);
+                mov.movement = true;
+                states.push((name, mov));
+            }
+        }
+        let dmi = Icon { w: 4, h: 4, states };
+        let dmi_path = dir.path().join("many_states.dmi");
+        let dmi_str = dmi_path.to_string_lossy().into_owned();
+        std::fs::write(&dmi_path, encode_dmi(&dmi).unwrap()).unwrap();
+
+        let dme = dir.path().join("icon_states_test.dme");
+        std::fs::write(
+            &dme,
+            "/world\n    maxx = 1\n    maxy = 1\n    maxz = 1\n/obj/prop\n",
+        )
+        .unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+
+        let mut frame = Frame::new(Value::Null, Value::Null);
+        let read_names = |v: Value| -> Vec<String> {
+            let Value::List(list) = v else { panic!("icon_states must return a list") };
+            let out: Vec<String> = list.borrow().items.iter().map(|it| match it {
+                Value::Text(t) => t.as_str().to_owned(),
+                other => panic!("expected text state name, got {other:?}"),
+            }).collect();
+            out
+        };
+
+        // 1. Cold call populates ICON_STATES_CACHE and preserves exact order & dedup.
+        let res_val = Value::Resource(dmi_str.clone().into());
+        let first = vm.ext_ui(&mut frame, "icon_states", &[res_val.clone()]).unwrap().unwrap();
+        assert_eq!(read_names(first.clone()), expected);
+
+        // Mutating the returned DM list must NOT corrupt the cached entry!
+        if let Value::List(list) = &first {
+            list.borrow_mut().items.push(Value::str("mutated_extra"));
+        }
+
+        // 2. Warm cache hit via both Resource and atom.icon returns clean unmutated list.
+        let second = vm.ext_ui(&mut frame, "icon_states", &[res_val.clone()]).unwrap().unwrap();
+        assert_eq!(read_names(second), expected);
+        let prop = vm.instantiate(vm.find_type("/obj/prop").unwrap()).unwrap();
+        vm.gc_assign_own_sym(prop, sym::ICON, res_val.clone());
+        let via_atom = vm.ext_ui(&mut frame, "icon_states", &[Value::Ref(prop)]).unwrap().unwrap();
+        assert_eq!(read_names(via_atom), expected);
+
+        // 3. Mutable /icon object bypasses static cache and reflects in-place Insert immediately.
+        let icon_val = vm.native_icon(&[res_val.clone()]).unwrap();
+        let icon_id = icon_val.as_ref().unwrap();
+        let extra = vm.native_icon(&[Value::Resource(dmi_str.clone().into()), Value::str("state_0000")]).unwrap();
+        vm.icon_method(icon_id, "Insert", &[extra, Value::str("inserted_live")]).unwrap();
+        let mut expected_with_live = expected.clone();
+        expected_with_live.push("inserted_live".into());
+        let live_names = vm.ext_ui(&mut frame, "icon_states", &[icon_val]).unwrap().unwrap();
+        assert_eq!(read_names(live_names), expected_with_live);
+
+        // 4. Invalidating the file on disk bumps icon_cache_epoch and refreshes ICON_STATES_CACHE.
+        let updated = Icon {
+            w: 4,
+            h: 4,
+            states: vec![("alpha".into(), Sprite::empty(4, 4)), ("beta".into(), Sprite::empty(4, 4))],
+        };
+        std::fs::write(&dmi_path, encode_dmi(&updated).unwrap()).unwrap();
+        crate::icons::invalidate(&dmi_str);
+        let refreshed = vm.ext_ui(&mut frame, "icon_states", &[res_val]).unwrap().unwrap();
+        assert_eq!(read_names(refreshed), vec!["alpha".to_string(), "beta".to_string()]);
+    }
+
+    #[test]
+    fn resolve_win_clients_dedups_large_client_list_in_order() {
+        let (_dir, mut vm) = test_world();
+        let mut clients = Vec::new();
+        for i in 0..24 {
+            let (tx, _rx) = mpsc::channel();
+            let login = Login {
+                key: format!("Player{i}"),
+                locale: "en".into(),
+                address: "127.0.0.1".into(),
+                token: String::new(),
+                cid: String::new(),
+                view_delta: false,
+            };
+            clients.push(vm.connect(&login, WsOut::from_channel(tx)));
+        }
+        // Build a list with 48 entries (each client repeated twice out of order).
+        let mut list_vals: Vec<Value> = clients.iter().copied().map(Value::Ref).collect();
+        list_vals.extend(clients.iter().rev().copied().map(Value::Ref));
+        let resolved = vm.resolve_win_clients(&Value::list(list_vals)).unwrap();
+        assert_eq!(resolved, clients);
     }
 }

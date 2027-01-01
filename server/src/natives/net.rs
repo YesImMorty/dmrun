@@ -261,6 +261,11 @@ impl Vm {
         if !byond && !http {
             return Ok(Value::Null);
         }
+        if crate::ops_guards::export_net_blocked() {
+            let reason = crate::ops_guards::export_net_block_reason();
+            self.warn_once("export-net-blocked", reason);
+            return Ok(Value::Null);
+        }
         let (tx, rx) = channel();
         let mut is_head = false;
         if byond {

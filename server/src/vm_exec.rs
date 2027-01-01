@@ -69,6 +69,7 @@ enum IterState {
     Empty,
     List { items: Vec<Value>, idx: usize },
     Shared { items: Rc<[Value]>, idx: usize },
+    LiveList { list: crate::value::ListRef, detach: Rc<crate::value::LiveIterDetach>, idx: usize, len: usize },
     Kv(std::vec::IntoIter<(Value, Value)>),
     World(std::vec::IntoIter<ObjId>),
     Datums { ty: dm::objtree::NodeIndex, next: usize, clear_slot: Option<u16> },
@@ -735,6 +736,21 @@ impl Vm {
                     stack[sp] = out;
                     sp += 1;
                 }
+                Op::LoadSlotIndex(list_slot, idx_slot) => {
+                    if sp >= stack.len() { return None; }
+                    let base = pos.get(list_slot as usize).unwrap_or(&Value::Null);
+                    let idx = pos.get(idx_slot as usize).unwrap_or(&Value::Null);
+                    let Value::List(ref l) = base else { return None };
+                    if l.is_atom_view() { return None; }
+                    let b = l.try_borrow().ok()?;
+                    if b.has_index_hooks() || (b.alist && !b.is_clean_alist(self.obj_del_epoch)) {
+                        return None;
+                    }
+                    let out = self.list_get_plain(&b, idx).ok()?;
+                    drop(b);
+                    stack[sp] = out;
+                    sp += 1;
+                }
                 Op::Add | Op::AddNum | Op::Sub | Op::SubNum | Op::Mul | Op::MulNum | Op::Div | Op::DivNum
                 | Op::BitAnd | Op::BitAndNum | Op::BitOr | Op::BitOrNum | Op::BitXor | Op::BitXorNum => {
                     sp = sp.checked_sub(2)?;
@@ -1292,6 +1308,7 @@ impl Vm {
                             Value::Null => {
                                 self.write_slot(f, slot, Value::Num(rhs));
                             }
+                            Value::List(l) if !l.is_atom_view() && l.borrow_mut().try_push_plain(Value::Num(rhs)).is_ok() => {}
                             _ => {
                                 let value = self.vm_load_slot(&f.slot_locals[slot]);
                                 let place = Place::LocalSlot(s, cp.slot_syms[slot]);
@@ -1319,6 +1336,7 @@ impl Vm {
                             Value::Null => {
                                 self.write_slot(f, slot, Value::Num(rhs));
                             }
+                            Value::List(l) if !l.is_atom_view() && l.borrow_mut().try_push_plain(Value::Num(rhs)).is_ok() => {}
                             _ => {
                                 let value = self.vm_load_slot(&f.slot_locals[slot]);
                                 let place = Place::LocalSlot(s, cp.slot_syms[slot]);
@@ -1343,13 +1361,80 @@ impl Vm {
                             (Value::Null, Value::Num(b)) => {
                                 self.write_slot(f, slot, Value::Num(if add { *b } else { -*b }));
                             }
+                            (Value::List(_), _) if add => {
+                                if let Some(qop) = vtry!(self.vm_slot_add_list_slow(f, cp, s, rhs)) {
+                                    try_quicken!(qop);
+                                }
+                            }
                             _ => {
-                                let value = self.vm_load_slot(&f.slot_locals[slot]);
-                                let place = Place::LocalSlot(s, cp.slot_syms[slot]);
                                 let op = if add { AssignOp::AddAssign } else { AssignOp::SubAssign };
-                                vtry!(self.apply_compound_place(f, &place, op, value, rhs));
+                                vtry!(self.vm_slot_compound_slow(f, cp, s, op, rhs));
                             }
                         }
+                    }
+                    Op::SlotListPush(s) => {
+                        let slot = s as usize;
+                        let n = stack.len();
+                        if let Value::List(l) = &f.slot_locals[slot] {
+                            let rhs_ref = &stack[n - 1];
+                            if !matches!(rhs_ref, Value::List(_)) && !rhs_ref.is_gc() && !l.is_atom_view() {
+                                let mut lm = l.borrow_mut();
+                                if lm.is_plain() {
+                                    // SAFETY: `stack[n - 1]` is moved out and `set_len(n - 1)` forgets the slot.
+                                    let val = unsafe {
+                                        let v = std::ptr::read(stack.as_ptr().add(n - 1));
+                                        stack.set_len(n - 1);
+                                        v
+                                    };
+                                    let _ = lm.try_push_plain(val);
+                                    break 'step Ok(false);
+                                }
+                            }
+                        }
+                        deopt_op!(Op::SlotAddNum(s));
+                        let rhs = stack.pop().unwrap();
+                        vtry!(self.vm_slot_compound_slow(f, cp, s, AssignOp::AddAssign, rhs));
+                    }
+                    Op::SlotAddSlot(dst, src) => {
+                        if let Some(qop) = vtry!(self.vm_slot_add_slot(f, cp, dst, src)) {
+                            try_quicken!(qop);
+                        }
+                    }
+                    Op::SlotAddSlotNum(dst, src) => {
+                        let d = dst as usize;
+                        let s = src as usize;
+                        if let Value::Num(b) = f.slot_locals[s] {
+                            if let Value::Num(a) = &mut f.slot_locals[d] {
+                                if d >= f.arg_params || !f.args_used.get() {
+                                    *a += b;
+                                    break 'step Ok(false);
+                                }
+                            }
+                        }
+                        deopt_op!(Op::SlotAddSlot(dst, src));
+                        let rhs = self.vm_load_slot(&f.slot_locals[s]);
+                        vtry!(self.vm_slot_compound_slow(f, cp, dst, AssignOp::AddAssign, rhs));
+                    }
+                    Op::SlotListPushSlot(dst, src) => {
+                        let d = dst as usize;
+                        let s = src as usize;
+                        if d != s {
+                            let val_opt = match &f.slot_locals[s] {
+                                Value::Num(n) => Some(Value::Num(*n)),
+                                Value::Null => Some(Value::Null),
+                                Value::Path(p) => Some(Value::Path(*p)),
+                                Value::Text(t) => Some(Value::Text(t.clone())),
+                                _ => None,
+                            };
+                            if let (Some(val), Value::List(l)) = (val_opt, &f.slot_locals[d]) {
+                                if !l.is_atom_view() && l.borrow_mut().try_push_plain(val).is_ok() {
+                                    break 'step Ok(false);
+                                }
+                            }
+                        }
+                        deopt_op!(Op::SlotAddSlot(dst, src));
+                        let rhs = self.vm_load_slot(&f.slot_locals[s]);
+                        vtry!(self.vm_slot_compound_slow(f, cp, dst, AssignOp::AddAssign, rhs));
                     }
                     Op::SlotAddNumFast(s) | Op::SlotSubNumFast(s) => {
                         let slot = s as usize;
@@ -2197,6 +2282,32 @@ impl Vm {
                         };
                         stack.push(v);
                     }
+                    Op::LoadSlotIndex(list_slot, idx_slot) => {
+                        let l_s = list_slot as usize;
+                        let i_s = idx_slot as usize;
+                        if let (Value::List(l), Value::Num(n)) = (&f.slot_locals[l_s], &f.slot_locals[i_s]) {
+                            if !l.is_atom_view() && *n >= 1.0 {
+                                let b = l.borrow();
+                                let i = *n as usize;
+                                if b.is_plain() && i <= b.items.len() {
+                                    let v = match &b.items[i - 1] {
+                                        Value::Num(x) => Value::Num(*x),
+                                        Value::Null => Value::Null,
+                                        other => {
+                                            let c = other.clone();
+                                            drop(b);
+                                            stack.push(if c.is_gc() { self.live(c) } else { c });
+                                            break 'step Ok(false);
+                                        }
+                                    };
+                                    stack.push(v);
+                                    break 'step Ok(false);
+                                }
+                            }
+                        }
+                        let v = vtry!(self.vm_load_slot_index_slow(f, l_s, i_s));
+                        stack.push(v);
+                    }
                     Op::SetIndex => {
                         let idx = stack.pop().unwrap();
                         let base = stack.pop().unwrap();
@@ -2208,6 +2319,29 @@ impl Vm {
                         let base = stack.pop().unwrap();
                         let val = stack.pop().unwrap();
                         vtry!(self.vm_set_index(f, base, idx, val));
+                    }
+                    Op::SetSlotIndexPop(list_slot, idx_slot) => {
+                        let val = stack.pop().unwrap();
+                        let l_s = list_slot as usize;
+                        let i_s = idx_slot as usize;
+                        if !val.is_gc() {
+                            if let (Value::List(l), Value::Num(n)) = (&f.slot_locals[l_s], &f.slot_locals[i_s]) {
+                                if !l.is_atom_view() && *n >= 1.0 {
+                                    let mut b = l.borrow_mut();
+                                    let i = *n as usize;
+                                    if b.is_plain() && b.assoc.is_empty() && i <= b.items.len() {
+                                        let old = std::mem::replace(&mut b.items[i - 1], val);
+                                        drop(b);
+                                        if old.is_gc() {
+                                            let mode = self.gc_list_mode(l);
+                                            self.gc_release_in_mode(mode, &old);
+                                        }
+                                        break 'step Ok(false);
+                                    }
+                                }
+                            }
+                        }
+                        vtry!(self.vm_set_slot_index_slow(f, l_s, i_s, val));
                     }
                     Op::GetVarsIndex => {
                         let idx = stack.pop().unwrap();
@@ -2952,53 +3086,112 @@ impl Vm {
                                     let lr = backing.as_ref().unwrap_or(&l);
                                     self.prune_alist_dead_refs(lr);
                                     let unfiltered = spec.filter_ty.is_none() && spec.input_type.is_none();
-                                    let shared = if unfiltered {
-                                        if lr.iterated_once() {
-                                            let cached = {
-                                                let b = lr.borrow();
-                                                if !b.has_index_hooks() && b.items.len() >= 4 {
-                                                    Some(b.cached_iter_snap_ref().cloned())
-                                                } else {
-                                                    None
+                                    let live_state = if unfiltered {
+                                        let (is_plain, len, cached_snap) = {
+                                            let b = lr.borrow();
+                                            (b.is_plain(), b.items.len(), b.cached_iter_snap_ref().cloned())
+                                        };
+                                        if let Some((items, has_gc)) = cached_snap {
+                                            if has_gc {
+                                                for it in items.iter() {
+                                                    if it.is_gc() {
+                                                        self.gc_push_root(it.clone());
+                                                    }
                                                 }
+                                            }
+                                            Some(IterState::Shared { items, idx: 0 })
+                                        } else if is_plain && len >= 8 {
+                                            let (has_gc, has_list) = {
+                                                let b = lr.borrow();
+                                                let mut hg = false;
+                                                let mut hl = false;
+                                                for it in &b.items {
+                                                    if it.is_gc() {
+                                                        hg = true;
+                                                        if matches!(it, Value::List(_)) {
+                                                            hl = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                (hg, hl)
                                             };
-                                            match cached {
-                                                Some(Some(hit)) => Some(hit),
-                                                Some(None) => Some(lr.borrow_mut().cache_iter_snap()),
-                                                None => None,
+                                            if !has_list {
+                                                if has_gc {
+                                                    let b = lr.borrow();
+                                                    for it in &b.items {
+                                                        if it.is_gc() {
+                                                            self.gc_push_root(it.clone());
+                                                        }
+                                                    }
+                                                }
+                                                let detach = lr.borrow_mut().attach_live_iter();
+                                                Some(IterState::LiveList {
+                                                    list: lr.clone(),
+                                                    detach,
+                                                    idx: 0,
+                                                    len,
+                                                })
+                                            } else {
+                                                None
                                             }
                                         } else {
-                                            lr.mark_iterated_once();
                                             None
                                         }
                                     } else {
                                         None
                                     };
-                                    if let Some((items, has_gc)) = shared {
-                                        if has_gc {
-                                            for it in items.iter() {
+                                    if let Some(st) = live_state {
+                                        st
+                                    } else {
+                                        let shared = if unfiltered {
+                                            if lr.iterated_once() {
+                                                let cached = {
+                                                    let b = lr.borrow();
+                                                    if !b.has_index_hooks() && b.items.len() >= 4 {
+                                                        Some(b.cached_iter_snap_ref().cloned())
+                                                    } else {
+                                                        None
+                                                    }
+                                                };
+                                                match cached {
+                                                    Some(Some(hit)) => Some(hit),
+                                                    Some(None) => Some(lr.borrow_mut().cache_iter_snap()),
+                                                    None => None,
+                                                }
+                                            } else {
+                                                lr.mark_iterated_once();
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        };
+                                        if let Some((items, has_gc)) = shared {
+                                            if has_gc {
+                                                for it in items.iter() {
+                                                    if it.is_gc() {
+                                                        self.gc_push_root(it.clone());
+                                                    }
+                                                }
+                                            }
+                                            IterState::Shared { items, idx: 0 }
+                                        } else {
+                                            let len = lr.borrow().items.len();
+                                            let mut items = self.take_value_vec(len);
+                                            lr.borrow().iter_order_into(&mut items);
+                                            if !unfiltered {
+                                                items.retain(|it| {
+                                                    spec.filter_ty.is_none_or(|ty| self.istype(it, ty))
+                                                        && spec.input_type.is_none_or(|ty| self.matches_input_type(it, ty))
+                                                });
+                                            }
+                                            for it in &items {
                                                 if it.is_gc() {
                                                     self.gc_push_root(it.clone());
                                                 }
                                             }
+                                            IterState::List { items, idx: 0 }
                                         }
-                                        IterState::Shared { items, idx: 0 }
-                                    } else {
-                                        let len = lr.borrow().items.len();
-                                        let mut items = self.take_value_vec(len);
-                                        lr.borrow().iter_order_into(&mut items);
-                                        if !unfiltered {
-                                            items.retain(|it| {
-                                                spec.filter_ty.is_none_or(|ty| self.istype(it, ty))
-                                                    && spec.input_type.is_none_or(|ty| self.matches_input_type(it, ty))
-                                            });
-                                        }
-                                        for it in &items {
-                                            if it.is_gc() {
-                                                self.gc_push_root(it.clone());
-                                            }
-                                        }
-                                        IterState::List { items, idx: 0 }
                                     }
                                 }
                             }
@@ -3358,9 +3551,42 @@ impl Vm {
                                 Some(v)
                             }
                             IterState::Shared { items, idx } if *idx < items.len() => {
-                                let v = items[*idx].clone();
+                                let v = match &items[*idx] {
+                                    Value::Num(n) => Value::Num(*n),
+                                    Value::Null => Value::Null,
+                                    other => other.clone(),
+                                };
                                 *idx += 1;
                                 Some(v)
+                            }
+                            state @ IterState::LiveList { .. } => {
+                                let mut upgraded: Option<(Rc<[Value]>, usize, Value)> = None;
+                                let val = match state {
+                                    IterState::LiveList { list, detach, idx, len } if *idx < *len => {
+                                        let cur = *idx;
+                                        *idx = cur + 1;
+                                        if !detach.is_detached() {
+                                            let b = list.borrow();
+                                            Some(match &b.items[cur] {
+                                                Value::Num(n) => Value::Num(*n),
+                                                Value::Null => Value::Null,
+                                                other => other.clone(),
+                                            })
+                                        } else {
+                                            let snap = detach.take_snap().unwrap();
+                                            let v = snap[cur].clone();
+                                            upgraded = Some((snap, cur + 1, v));
+                                            None
+                                        }
+                                    }
+                                    _ => None,
+                                };
+                                if let Some((items, next_idx, v)) = upgraded {
+                                    *state = IterState::Shared { items, idx: next_idx };
+                                    Some(v)
+                                } else {
+                                    val
+                                }
                             }
                             IterState::Kv(pairs) => pairs.next().map(|(k, v)| { stack.push(k); v }),
                             IterState::SmallIds { buf, len, idx } if *idx < *len => {
@@ -3376,7 +3602,18 @@ impl Vm {
                             _ => None,
                         };
                         match (value, op) {
-                            (Some(v), Op::IterNextSlot(slot, _)) => self.write_slot(f, slot as usize, v),
+                            (Some(v), Op::IterNextSlot(slot, _)) => {
+                                let s = slot as usize;
+                                if !v.is_gc()
+                                    && !f.slot_locals[s].is_gc()
+                                    && (s >= f.arg_params || !f.args_used.get())
+                                {
+                                    f.slot_locals[s] = v;
+                                    f.set_slot_declared(s);
+                                } else {
+                                    self.write_slot(f, s, v);
+                                }
+                            }
                             (Some(v), _) => stack.push(v),
                             (None, _) => pc = exit_pc as usize,
                         }
@@ -3708,10 +3945,20 @@ impl Vm {
                         let list = cp.literal_lists[idx as usize].copy();
                         stack.push(Value::List(ListCell::new_rc(list)));
                     }
+                    Op::MakeListPos(0) => {
+                        stack.push(Value::List(ListCell::new_rc(DmList::default())));
+                    }
+                    Op::MakeListPos(1) => {
+                        let item = stack.pop().unwrap();
+                        let mut list = DmList::default();
+                        list.items.push(item);
+                        stack.push(Value::List(ListCell::new_rc(list)));
+                    }
                     Op::MakeListPos(n) => {
                         let base = stack.len() - n as usize;
-                        let items = stack.drain(base..).collect();
-                        stack.push(Value::list(items));
+                        let mut list = DmList::default();
+                        list.items.extend(stack.drain(base..));
+                        stack.push(Value::List(ListCell::new_rc(list)));
                     }
                     Op::MakeListSpec(idx) => {
                         let spec = &cp.list_specs[idx as usize];
@@ -3778,9 +4025,10 @@ impl Vm {
                                 if is_assoc {
                                     let k = drained.next().unwrap();
                                     let v = drained.next().unwrap();
-                                    let known = list.contains(&k);
-                                    list.assoc.insert(k.key(), v);
-                                    if !known {
+                                    let full_index = !matches!(k, Value::Pointer(_)) && list.fully_indexed();
+                                    if list.assoc.upsert_value(&k, v).is_none()
+                                        && (full_index || !list.items.iter().any(|item| item.list_eq(&k)))
+                                    {
                                         list.items.push(k);
                                     }
                                 } else {
@@ -4028,6 +4276,7 @@ impl Vm {
                         #[cfg(feature = "jit")]
                         if std::ptr::eq(blk, &cp.main)
                             && stack.is_empty()
+                            && (pc >= 64 || (cp.osr_rejected_mask.get() & (1u64 << pc)) == 0)
                             && jit_enabled()
                             && cp.heat.get() >= jit_threshold()
                             && lease.0.as_ref().is_none_or(|extra| {
@@ -4182,14 +4431,16 @@ impl Vm {
         match base {
             // Keep the interpreter as the fallback for owners and
             // keys whose GC retention can recursively traverse containers.
-            Value::List(l) if matches!(&idx, Value::Text(_) | Value::Ref(_) | Value::Path(_))
+            Value::List(l) if matches!(&idx, Value::Text(_) | Value::Ref(_) | Value::Path(_) | Value::Null)
                 && l.borrow().is_plain() =>
             {
                 self.gc_list_retain_item(&l, &val);
                 let old = l.borrow_mut().put_plain_assoc(&idx, val, || self.gc_list_retain_item(&l, &idx));
                 // A replaced value may alias the list. Release it after dropping RefMut.
                 if let Some(old) = old {
-                    self.gc_list_release_item(&l, &old);
+                    if old.is_gc() {
+                        self.gc_list_release_item(&l, &old);
+                    }
                 }
                 Ok(())
             }
@@ -4218,6 +4469,206 @@ impl Vm {
             }
             _ => err("cannot write to indexed value in this type of list"),
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn vm_slot_compound_slow(
+        &mut self,
+        f: &mut Frame,
+        cp: &CProc,
+        s: u16,
+        op: AssignOp,
+        rhs: Value,
+    ) -> RtResult<()> {
+        let slot = s as usize;
+        let value = self.vm_load_slot(&f.slot_locals[slot]);
+        let place = Place::LocalSlot(s, cp.slot_syms[slot]);
+        self.apply_compound_place(f, &place, op, value, rhs)?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn vm_slot_add_list_slow(
+        &mut self,
+        f: &mut Frame,
+        cp: &CProc,
+        s: u16,
+        rhs: Value,
+    ) -> RtResult<Option<Op>> {
+        let slot = s as usize;
+        let rhs = if let Value::List(l) = &f.slot_locals[slot] {
+            if !matches!(rhs, Value::List(_)) && !l.is_atom_view() {
+                if !rhs.is_gc() {
+                    let push_res = l.borrow_mut().try_push_plain(rhs);
+                    match push_res {
+                        Ok(()) => return Ok(Some(Op::SlotListPush(s))),
+                        Err(rhs) => rhs,
+                    }
+                } else if l.borrow().is_plain() {
+                    let mode = self.gc_list_mode(l);
+                    if mode != crate::gc::GcListMode::None {
+                        let l_ref = l.clone();
+                        self.gc_retain_in_mode(&l_ref, mode, &rhs);
+                        l_ref.borrow_mut().items.push(rhs);
+                    } else {
+                        l.borrow_mut().items.push(rhs);
+                    }
+                    return Ok(None);
+                } else {
+                    rhs
+                }
+            } else {
+                rhs
+            }
+        } else {
+            rhs
+        };
+        self.vm_slot_compound_slow(f, cp, s, AssignOp::AddAssign, rhs)?;
+        Ok(None)
+    }
+
+    #[inline(never)]
+    fn vm_slot_add_slot(
+        &mut self,
+        f: &mut Frame,
+        cp: &CProc,
+        dst: u16,
+        src: u16,
+    ) -> RtResult<Option<Op>> {
+        let d = dst as usize;
+        let s = src as usize;
+        match &f.slot_locals[s] {
+            Value::Num(b) => {
+                let b = *b;
+                match &mut f.slot_locals[d] {
+                    Value::Num(a) => {
+                        *a += b;
+                        if d < f.arg_params && f.args_used.get() {
+                            self.sync_arg_item(f, d, &f.slot_locals[d]);
+                            return Ok(None);
+                        }
+                        return Ok(Some(Op::SlotAddSlotNum(dst, src)));
+                    }
+                    Value::Null => {
+                        self.write_slot(f, d, Value::Num(b));
+                        return Ok(None);
+                    }
+                    Value::List(l) if !l.is_atom_view() => {
+                        if l.borrow_mut().try_push_plain(Value::Num(b)).is_ok() {
+                            return Ok(Some(Op::SlotListPushSlot(dst, src)));
+                        }
+                    }
+                    _ => {}
+                }
+                self.vm_slot_compound_slow(f, cp, dst, AssignOp::AddAssign, Value::Num(b))?;
+                Ok(None)
+            }
+            Value::Null => {
+                match &f.slot_locals[d] {
+                    Value::Num(_) | Value::Null => return Ok(None),
+                    Value::List(l)
+                        if !l.is_atom_view()
+                            && l.borrow_mut().try_push_plain(Value::Null).is_ok() =>
+                    {
+                        return Ok(Some(Op::SlotListPushSlot(dst, src)));
+                    }
+                    _ => {}
+                }
+                self.vm_slot_compound_slow(f, cp, dst, AssignOp::AddAssign, Value::Null)?;
+                Ok(None)
+            }
+            _ => {
+                let rhs = self.vm_load_slot(&f.slot_locals[s]);
+                let rhs = if let Value::List(l) = &f.slot_locals[d] {
+                    if !matches!(rhs, Value::List(_)) && !l.is_atom_view() {
+                        if !rhs.is_gc() {
+                            let push_res = l.borrow_mut().try_push_plain(rhs);
+                            match push_res {
+                                Ok(()) => return Ok(Some(Op::SlotListPushSlot(dst, src))),
+                                Err(rhs) => rhs,
+                            }
+                        } else if l.borrow().is_plain() {
+                            let mode = self.gc_list_mode(l);
+                            if mode != crate::gc::GcListMode::None {
+                                let l_ref = l.clone();
+                                self.gc_retain_in_mode(&l_ref, mode, &rhs);
+                                l_ref.borrow_mut().items.push(rhs);
+                            } else {
+                                l.borrow_mut().items.push(rhs);
+                            }
+                            return Ok(None);
+                        } else {
+                            rhs
+                        }
+                    } else {
+                        rhs
+                    }
+                } else {
+                    rhs
+                };
+                self.vm_slot_compound_slow(f, cp, dst, AssignOp::AddAssign, rhs)?;
+                Ok(None)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn vm_load_slot_index_slow(&mut self, f: &Frame, l_s: usize, i_s: usize) -> RtResult<Value> {
+        let fast = match (&f.slot_locals[l_s], &f.slot_locals[i_s]) {
+            (Value::List(l), Value::Num(_)) if !l.is_atom_view() => {
+                let b = l.borrow();
+                b.is_clean_alist(self.obj_del_epoch)
+                    .then(|| b.get_plain_assoc(&f.slot_locals[i_s]).cloned().unwrap_or(Value::Null))
+            }
+            (Value::List(l), idx @ (Value::Text(_) | Value::Path(_))) if !l.is_atom_view() => {
+                let b = l.borrow();
+                (b.is_plain() || b.is_clean_alist(self.obj_del_epoch))
+                    .then(|| b.get_plain_assoc(idx).cloned().unwrap_or(Value::Null))
+            }
+            (Value::List(l), idx @ Value::Ref(id)) if !l.is_atom_view() && self.obj(*id).is_some() => {
+                let b = l.borrow();
+                (b.is_plain() || b.is_clean_alist(self.obj_del_epoch))
+                    .then(|| b.get_plain_assoc(idx).cloned().unwrap_or(Value::Null))
+            }
+            _ => None,
+        };
+        match fast {
+            Some(v) => Ok(if v.is_gc() { self.live(v) } else { v }),
+            None => {
+                let base = self.vm_load_slot(&f.slot_locals[l_s]);
+                let idx = self.vm_load_slot(&f.slot_locals[i_s]);
+                self.index_value(&base, &idx)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn vm_set_slot_index_slow(
+        &mut self,
+        f: &mut Frame,
+        l_s: usize,
+        i_s: usize,
+        val: Value,
+    ) -> RtResult<()> {
+        if !val.is_gc() {
+            if let (Value::List(l), idx @ (Value::Text(_) | Value::Path(_) | Value::Null)) =
+                (&f.slot_locals[l_s], &f.slot_locals[i_s])
+            {
+                if !l.is_atom_view() && l.borrow().is_plain() {
+                    let old = l.borrow_mut().put_plain_assoc(idx, val, || {});
+                    if let Some(old) = old {
+                        if old.is_gc() {
+                            self.gc_list_release_item(l, &old);
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        let base = self.vm_load_slot(&f.slot_locals[l_s]);
+        let idx = self.vm_load_slot(&f.slot_locals[i_s]);
+        self.vm_set_index(f, base, idx, val)
     }
 
     #[inline(always)]

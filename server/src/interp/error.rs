@@ -69,10 +69,21 @@ impl Vm {
         }
         // The caller already excluded DM try/catch. Count once before world/Error
         // can consume the exception or emit a multi-line diagnostic.
+        // Engine-internal VM defects increment `vm_defects_total` separately
+        // from ordinary DM script `runtime_errors_total`.
+        let is_defect = e.is_vm_defect();
         if !self.standby_mode {
-            crate::metrics::global().inc_runtime_errors();
+            if is_defect {
+                crate::metrics::global().inc_vm_defects();
+            } else {
+                crate::metrics::global().inc_runtime_errors();
+            }
         } else if let Some(errors) = &self.shadow_boot_errors {
-            crate::metrics::global().inc_runtime_errors();
+            if is_defect {
+                crate::metrics::global().inc_vm_defects();
+            } else {
+                crate::metrics::global().inc_runtime_errors();
+            }
             if let Ok(mut list) = errors.lock() {
                 if list.len() < 5 {
                     list.push(e.msg.clone());
@@ -543,5 +554,56 @@ mod tests {
             let log = vm.log_sink.take().unwrap().into_inner();
             assert_eq!(log, ["error_new 42"], "vm={vm_enabled}");
         }
+    }
+
+    #[test]
+    fn vm_defect_increments_vm_defects_separately_from_runtime_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("defect_sep.dme");
+        std::fs::write(&dme, "/world/New()\n    return\n").unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.log_sink = Some(Default::default());
+        vm.boot(&[]).unwrap();
+
+        let root_ty = vm.tree.root().index();
+        let m = crate::metrics::global();
+
+        // Record an engine-internal VM defect (via err_vm_defect) and verify it
+        // increments vm_defects_total without touching runtime_errors_total.
+        let rt_before = m.runtime_errors();
+        let def_before = m.vm_defects();
+        let defect_err = err_vm_defect::<()>("simulated VM invariant failure").unwrap_err();
+        assert!(defect_err.is_vm_defect());
+        vm.runtime_error(&defect_err, root_ty, "probe", &Value::Null, &Value::Null);
+        assert_eq!(m.vm_defects(), def_before + 1);
+        assert_eq!(m.runtime_errors(), rt_before);
+
+        // Record an unsupported-engine-op error and verify it also routes to vm_defects_total.
+        let unsup_err = err::<()>("unsupported list assignment operator").unwrap_err();
+        assert!(unsup_err.is_vm_defect());
+        vm.runtime_error(&unsup_err, root_ty, "probe", &Value::Null, &Value::Null);
+        assert_eq!(m.vm_defects(), def_before + 2);
+        assert_eq!(m.runtime_errors(), rt_before);
+
+        // Record an ordinary DM script runtime error and verify it increments
+        // runtime_errors_total without touching vm_defects_total.
+        let script_err = err::<()>("Cannot read null.type").unwrap_err();
+        assert!(!script_err.is_vm_defect());
+        vm.runtime_error(&script_err, root_ty, "probe", &Value::Null, &Value::Null);
+        assert_eq!(m.vm_defects(), def_before + 2);
+        assert_eq!(m.runtime_errors(), rt_before + 1);
+
+        // User-thrown DM exceptions are never classified as VM defects even if
+        // their text resembles an engine message.
+        let thrown_err = Box::new(RtError {
+            msg: "unsupported list assignment operator".into(),
+            thrown: Some(Value::Num(1.0)),
+            ..RtError::default()
+        });
+        assert!(!thrown_err.is_vm_defect());
+        vm.runtime_error(&thrown_err, root_ty, "probe", &Value::Null, &Value::Null);
+        assert_eq!(m.vm_defects(), def_before + 2);
+        assert_eq!(m.runtime_errors(), rt_before + 2);
     }
 }

@@ -1,4 +1,8 @@
 //! Administrative HTTP requests use the socket peer, never the player address.
+use super::diagnostics::{
+    DEFAULT_MEMPROFILE_TOP, DEFAULT_REFSCAN_MAX_DEPTH, DEFAULT_REFSCAN_MAX_PATHS,
+    MAX_MEMPROFILE_TOP, MAX_REFSCAN_MAX_DEPTH, MAX_REFSCAN_MAX_PATHS,
+};
 use super::{admission, auth_response, http_asset, query_param, replays, NetEvent};
 use crate::hot_reload::{Action, Admin, HotReloadConfigPatch};
 use crate::profiler::{self, ExportFormat, ProfileConfig};
@@ -17,6 +21,7 @@ use subtle::ConstantTimeEq;
 use tiny_http::{Method, Request, Response};
 
 const MAPPING_TIMEOUT: Duration = Duration::from_secs(15);
+const DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(30);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_PATCH_BODY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -124,6 +129,61 @@ fn dispatch_mapping(
         return;
     }
     match rx.recv_timeout(timeout) {
+        Ok((status, body)) => auth_response(req, status, body),
+        Err(RecvTimeoutError::Timeout) => auth_response(
+            req,
+            503,
+            json!({"ok": false, "error": "mapping command timed out"}),
+        ),
+        Err(RecvTimeoutError::Disconnected) => {
+            auth_response(req, 503, json!({"ok": false, "error": "world stopped"}))
+        }
+    }
+}
+
+fn parse_bounded_usize_param(
+    query: &str,
+    name: &str,
+    default: usize,
+    max: usize,
+) -> Result<usize, String> {
+    let raw = query_param(query, name);
+    if raw.is_empty() {
+        return Ok(default);
+    }
+    match raw.parse::<usize>() {
+        Ok(v) if v >= 1 => Ok(v.min(max)),
+        _ => Err(format!("invalid {name} query param (must be integer >= 1)")),
+    }
+}
+
+fn dispatch_mapping_text(
+    req: Request,
+    mapping_tx: Option<Sender<NetEvent>>,
+    cmd: MappingCmd,
+    timeout: Duration,
+) {
+    let Some(mapping_tx) = mapping_tx else {
+        auth_response(
+            req,
+            503,
+            json!({"ok": false, "error": "mapping bridge unavailable"}),
+        );
+        return;
+    };
+    let (reply, rx) = channel();
+    if mapping_tx.send(NetEvent::Mapping { cmd, reply }).is_err() {
+        auth_response(req, 503, json!({"ok": false, "error": "world stopped"}));
+        return;
+    }
+    match rx.recv_timeout(timeout) {
+        Ok((200, body)) => {
+            if let Some(text) = body.get("text").and_then(serde_json::Value::as_str) {
+                text_response(req, 200, "text/plain; charset=utf-8", text.to_owned());
+            } else {
+                auth_response(req, 200, body);
+            }
+        }
         Ok((status, body)) => auth_response(req, status, body),
         Err(RecvTimeoutError::Timeout) => auth_response(
             req,
@@ -979,6 +1039,157 @@ pub(super) fn serve(
             dispatch_mapping(req, mapping_tx, MappingCmd::VvDelete { id }, MAPPING_TIMEOUT);
             return;
         }
+        "/admin/refscan" => {
+            if req.method() != &Method::Get {
+                auth_response(req, 405, json!({"ok":false,"error":"GET required"}));
+                return;
+            }
+            let Ok(id) = query_param(&query, "id").parse::<u32>() else {
+                auth_response(req, 400, json!({"ok":false,"error":"valid id query param required"}));
+                return;
+            };
+            let max_depth = match parse_bounded_usize_param(
+                &query,
+                "max_depth",
+                DEFAULT_REFSCAN_MAX_DEPTH,
+                MAX_REFSCAN_MAX_DEPTH,
+            ) {
+                Ok(v) => v,
+                Err(msg) => {
+                    auth_response(req, 400, json!({"ok":false,"error":msg}));
+                    return;
+                }
+            };
+            let max_paths = match parse_bounded_usize_param(
+                &query,
+                "max_paths",
+                DEFAULT_REFSCAN_MAX_PATHS,
+                MAX_REFSCAN_MAX_PATHS,
+            ) {
+                Ok(v) => v,
+                Err(msg) => {
+                    auth_response(req, 400, json!({"ok":false,"error":msg}));
+                    return;
+                }
+            };
+            dispatch_mapping(
+                req,
+                mapping_tx,
+                MappingCmd::RefScan {
+                    id,
+                    max_depth,
+                    max_paths,
+                },
+                DIAGNOSTICS_TIMEOUT,
+            );
+            return;
+        }
+        "/admin/memprofile" => {
+            if req.method() != &Method::Get {
+                auth_response(req, 405, json!({"ok":false,"error":"GET required"}));
+                return;
+            }
+            let top = match parse_bounded_usize_param(
+                &query,
+                "top",
+                DEFAULT_MEMPROFILE_TOP,
+                MAX_MEMPROFILE_TOP,
+            ) {
+                Ok(v) => v,
+                Err(msg) => {
+                    auth_response(req, 400, json!({"ok":false,"error":msg}));
+                    return;
+                }
+            };
+            let fmt = query_param(&query, "format");
+            let text = match fmt.as_str() {
+                "" | "json" => false,
+                "text" => true,
+                _ => {
+                    auth_response(
+                        req,
+                        400,
+                        json!({"ok":false,"error":"unsupported format; use json or text"}),
+                    );
+                    return;
+                }
+            };
+            let cmd = MappingCmd::MemProfile { top, text };
+            if text {
+                dispatch_mapping_text(req, mapping_tx, cmd, DIAGNOSTICS_TIMEOUT);
+            } else {
+                dispatch_mapping(req, mapping_tx, cmd, DIAGNOSTICS_TIMEOUT);
+            }
+            return;
+        }
+        "/admin/memprofile/snapshot" => {
+            if req.method() != &Method::Post {
+                auth_response(req, 405, json!({"ok":false,"error":"POST required"}));
+                return;
+            }
+            #[derive(serde::Deserialize, Default)]
+            #[serde(deny_unknown_fields)]
+            struct MemSnapBody {
+                label: Option<String>,
+            }
+            let Ok(body) = read_limited_body(&mut req, 16 * 1024) else {
+                auth_response(req, 413, json!({"ok":false,"error":"invalid request size"}));
+                return;
+            };
+            let parsed: MemSnapBody = if body.is_empty() {
+                MemSnapBody::default()
+            } else {
+                match serde_json::from_slice(&body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        auth_response(req, 400, json!({"ok":false,"error":e.to_string()}));
+                        return;
+                    }
+                }
+            };
+            let raw_label = query_param(&query, "label");
+            let label = if !raw_label.is_empty() {
+                Some(raw_label)
+            } else {
+                parsed.label
+            };
+            dispatch_mapping(
+                req,
+                mapping_tx,
+                MappingCmd::MemProfileSnapshot { label },
+                DIAGNOSTICS_TIMEOUT,
+            );
+            return;
+        }
+        "/admin/memprofile/diff" => {
+            if req.method() != &Method::Get {
+                auth_response(req, 405, json!({"ok":false,"error":"GET required"}));
+                return;
+            }
+            let top = match parse_bounded_usize_param(
+                &query,
+                "top",
+                DEFAULT_MEMPROFILE_TOP,
+                MAX_MEMPROFILE_TOP,
+            ) {
+                Ok(v) => v,
+                Err(msg) => {
+                    auth_response(req, 400, json!({"ok":false,"error":msg}));
+                    return;
+                }
+            };
+            let raw_from = query_param(&query, "from");
+            let raw_to = query_param(&query, "to");
+            let from = (!raw_from.is_empty()).then_some(raw_from);
+            let to = (!raw_to.is_empty()).then_some(raw_to);
+            dispatch_mapping(
+                req,
+                mapping_tx,
+                MappingCmd::MemProfileDiff { from, to, top },
+                DIAGNOSTICS_TIMEOUT,
+            );
+            return;
+        }
         _ => {}
     }
 
@@ -1257,6 +1468,42 @@ mod tests {
                             "resume": resume,
                         }),
                     ),
+                    MappingCmd::RefScan {
+                        id,
+                        max_depth,
+                        max_paths,
+                    } => (
+                        200,
+                        json!({
+                            "ok": true,
+                            "cmd": "refscan",
+                            "id": id,
+                            "max_depth": max_depth,
+                            "max_paths": max_paths,
+                        }),
+                    ),
+                    MappingCmd::MemProfile { top, text } => (
+                        200,
+                        if text {
+                            json!({"ok": true, "format": "text", "text": format!("profile top={top}")})
+                        } else {
+                            json!({"ok": true, "cmd": "memprofile", "top": top})
+                        },
+                    ),
+                    MappingCmd::MemProfileSnapshot { label } => (
+                        200,
+                        json!({"ok": true, "cmd": "memprofile_snapshot", "label": label}),
+                    ),
+                    MappingCmd::MemProfileDiff { from, to, top } => (
+                        200,
+                        json!({
+                            "ok": true,
+                            "cmd": "memprofile_diff",
+                            "from": from,
+                            "to": to,
+                            "top": top,
+                        }),
+                    ),
                 };
                 let _ = reply.send(resp);
             }
@@ -1422,5 +1669,214 @@ mod tests {
         worker.join().unwrap();
         drop(tx);
         vm_mock.join().unwrap();
+    }
+
+    #[test]
+    fn admin_diagnostics_routes_refscan_and_memprofile_work_end_to_end() {
+        const DIAG_HTTP_DM: &str = r##"
+/datum/probe
+    var/list/items
+
+/datum/probe/New()
+    ..()
+    items = list(1, 2, 3)
+
+var/global/datum/probe/root_probe
+var/global/list/extra_probes = list()
+
+/world/New()
+    ..()
+    root_probe = new /datum/probe()
+"##;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("admin_diag.dme");
+        std::fs::write(&dme, DIAG_HTTP_DM).unwrap();
+
+        let (tx, rx) = channel::<NetEvent>();
+        let (ready_tx, ready_rx) = channel::<u32>();
+        let tx_clone = tx.clone();
+        let dme_clone = dme.clone();
+        let dir_path = dir.path().to_path_buf();
+        let vm_worker = thread::spawn(move || {
+            let (ctx, tree, _) = crate::load(&dme_clone, false, None).unwrap();
+            let mut vm = crate::interp::Vm::new(ctx, tree, dir_path.clone(), Default::default());
+            vm.headless = true;
+            vm.boot(&[]).unwrap();
+            let probe_sym = vm.sym_opt("root_probe").unwrap();
+            let probe_id = vm
+                .globals
+                .get(&probe_sym)
+                .and_then(crate::value::Value::as_ref)
+                .unwrap()
+                .0;
+            let _ = ready_tx.send(probe_id);
+
+            let mut mapping = crate::world::mapping_mode::MappingState::default();
+            let mut conns = crate::fast::HashMap::default();
+            for ev in rx {
+                let NetEvent::Mapping { cmd, reply } = ev else {
+                    continue;
+                };
+                let mctx = crate::world::mapping_mode::MappingContext {
+                    dme_path: &dme_clone,
+                    dme_dir: &dir_path,
+                    maps: &[],
+                    defines: &[],
+                    world_fingerprint: [0u8; 32],
+                };
+                let resp = crate::world::mapping_mode::handle_mapping_cmd(
+                    &mut vm,
+                    &mut mapping,
+                    &mut conns,
+                    &mctx,
+                    cmd,
+                );
+                let _ = reply.send(resp);
+            }
+        });
+        let probe_id = ready_rx.recv().unwrap();
+
+        let listener = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = listener.server_addr().to_ip().unwrap();
+        let http_worker = thread::spawn(move || {
+            for req in listener.incoming_requests().take(14) {
+                serve(req, None, Some(tx_clone.clone()));
+            }
+        });
+
+        let bearer = crate::settings::env_var("DMRUN_ADMIN_TOKEN")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|t| format!("Bearer {t}"));
+        let call = |method: &str, path: &str, body: Option<&str>| {
+            let mut req = ureq::request(method, &format!("http://{addr}{path}"));
+            if let Some(auth) = bearer.as_deref() {
+                req = req.set("Authorization", auth);
+            }
+            let res = if let Some(b) = body {
+                req.set("Content-Type", "application/json").send_string(b)
+            } else {
+                req.call()
+            };
+            let resp = match res {
+                Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+                Err(e) => panic!("{e}"),
+            };
+            let status = resp.status();
+            let ctype = resp.header("Content-Type").unwrap_or("").to_owned();
+            let text = resp.into_string().unwrap();
+            (status, ctype, text)
+        };
+
+        // 1. Method guards & bad params.
+        let (st, _, _) = call("POST", "/admin/refscan?id=1", None);
+        assert_eq!(st, 405);
+        let (st, _, _) = call("GET", "/admin/refscan", None);
+        assert_eq!(st, 400);
+        let (st, _, _) = call("GET", "/admin/memprofile?format=xml", None);
+        assert_eq!(st, 400);
+        let (st, _, _) = call("GET", "/admin/memprofile/snapshot", None);
+        assert_eq!(st, 405);
+
+        // 2. Diff with no snapshots stored yet -> 404.
+        let (st, _, _) = call("GET", "/admin/memprofile/diff", None);
+        assert_eq!(st, 404);
+
+        // 3. GET /admin/refscan finds GLOB.root_probe -> /datum/probe#<id>.
+        let (st, ctype, body) = call(
+            "GET",
+            &format!("/admin/refscan?id={probe_id}&max_depth=6&max_paths=64"),
+            None,
+        );
+        assert_eq!(st, 200, "{body}");
+        assert!(ctype.contains("application/json"));
+        let rs: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(rs["ok"], true);
+        assert_eq!(rs["alive"], true);
+        assert_eq!(rs["type_path"], "/datum/probe");
+        assert!(rs["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["path"]
+                .as_str()
+                .unwrap()
+                .starts_with("GLOB.root_probe -> /datum/probe#")));
+
+        // 4. GET /admin/memprofile JSON.
+        let (st, ctype, body) = call("GET", "/admin/memprofile?top=20", None);
+        assert_eq!(st, 200, "{body}");
+        assert!(ctype.contains("application/json"));
+        let mp: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(mp["ok"], true);
+        assert!(mp["lists_by_owner"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["owner_key"] == "/datum/probe::items"));
+
+        // 5. GET /admin/memprofile?top=10&format=text returns text/plain.
+        let (st, ctype, body) = call("GET", "/admin/memprofile?top=10&format=text", None);
+        assert_eq!(st, 200, "{body}");
+        assert!(ctype.contains("text/plain"), "ctype={ctype}");
+        assert!(body.contains("/datum/probe::items"), "body={body}");
+
+        // 6. POST /admin/memprofile/snapshot with ?label=start.
+        let (st, _, body) = call("POST", "/admin/memprofile/snapshot?label=start", None);
+        assert_eq!(st, 200, "{body}");
+        let snap1: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(snap1["ok"], true);
+        assert_eq!(snap1["snapshot_id"], 1);
+        assert_eq!(snap1["label"], "start");
+
+        // 7. POST /admin/memprofile/snapshot with JSON body label.
+        let (st, _, body) = call(
+            "POST",
+            "/admin/memprofile/snapshot",
+            Some(r#"{"label":"second"}"#),
+        );
+        assert_eq!(st, 200, "{body}");
+        let snap2: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(snap2["snapshot_id"], 2);
+        assert_eq!(snap2["label"], "second");
+
+        // 8. GET /admin/memprofile/diff?from=1&to=2&top=20 and by label.
+        let (st, _, body) = call("GET", "/admin/memprofile/diff?from=1&to=2&top=20", None);
+        assert_eq!(st, 200, "{body}");
+        let diff12: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(diff12["ok"], true);
+        assert_eq!(diff12["from_snapshot_id"], 1);
+        assert_eq!(diff12["to_snapshot_id"], 2);
+        assert_eq!(diff12["delta_total_instances"], 0);
+
+        let (st, _, body) = call("GET", "/admin/memprofile/diff?from=start&to=second", None);
+        assert_eq!(st, 200, "{body}");
+        let diff_lbl: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(diff_lbl["from_label"], "start");
+        assert_eq!(diff_lbl["to_label"], "second");
+
+        // 9. GET /admin/memprofile/diff (default: latest stored vs live state).
+        let (st, _, body) = call("GET", "/admin/memprofile/diff?top=20", None);
+        assert_eq!(st, 200, "{body}");
+        let diff_live: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(diff_live["ok"], true);
+        assert_eq!(diff_live["from_snapshot_id"], 2);
+        assert!(diff_live["to_snapshot_id"].is_null());
+
+        // 10. Clamping max_depth/max_paths on /admin/refscan respects caps (16 / 512).
+        let (st, _, body) = call(
+            "GET",
+            &format!("/admin/refscan?id={probe_id}&max_depth=99&max_paths=9999"),
+            None,
+        );
+        assert_eq!(st, 200, "{body}");
+        let rs_cap: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(rs_cap["max_depth"], 16);
+        assert_eq!(rs_cap["max_paths"], 512);
+
+        http_worker.join().unwrap();
+        drop(tx);
+        vm_worker.join().unwrap();
     }
 }

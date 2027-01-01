@@ -265,7 +265,8 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
         auth::configure(&dme_dir.join("data"), &auth_mode, byond_native_port)?;
     }
     let dme_stem = dme.file_stem().and_then(|s| s.to_str()).unwrap_or("dmrun");
-    let mut hub_heartbeat_cfgs = if headless {
+    let explicit_hub_cli = args.iter().any(|a| a == "--hub" || a.starts_with("--hub="));
+    let mut hub_heartbeat_cfgs = if headless || (ops_guards::invisible_mode() && !explicit_hub_cli) {
         Vec::new()
     } else {
         let auth_cfg = auth::config(auth::http_service());
@@ -773,6 +774,38 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                     }
                     standby::request_reboot();
                 }
+                match ops_guards::check_memlimit_tick(Instant::now()) {
+                    ops_guards::MemlimitAction::Ok => {}
+                    ops_guards::MemlimitAction::Soft {
+                        rss_bytes,
+                        limit_bytes,
+                        soft_bytes,
+                    } => {
+                        eprintln!(
+                            "[dmrun] memlimit soft threshold reached: rss={} soft={} limit={}; purging allocator",
+                            ops_guards::format_bytes(rss_bytes),
+                            ops_guards::format_bytes(soft_bytes),
+                            ops_guards::format_bytes(limit_bytes),
+                        );
+                        if vm.has_runnable_gc() {
+                            let _ = vm.collect_garbage_budgeted(Duration::from_millis(10));
+                        }
+                        let _ = crate::purge_allocator();
+                    }
+                    ops_guards::MemlimitAction::Hard {
+                        rss_bytes,
+                        limit_bytes,
+                    } => {
+                        eprintln!(
+                            "[dmrun] memlimit exceeded: rss={} limit={}; flushing state and exiting cleanly",
+                            ops_guards::format_bytes(rss_bytes),
+                            ops_guards::format_bytes(limit_bytes),
+                        );
+                        metrics::global().inc_memlimit_breaches();
+                        MEMLIMIT_EXCEEDED.store(true, std::sync::atomic::Ordering::Release);
+                        break;
+                    }
+                }
                 if trace_ticks {
                     let end = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -1033,7 +1066,9 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
             }
             profiler::finish_env_session(&mut profile_out, &mut vm);
             net::admission::stop();
-            if let Some(plan) = drained {
+            if MEMLIMIT_EXCEEDED.load(std::sync::atomic::Ordering::Acquire) {
+                eprintln!("[dmrun] stopping world after memlimit breach");
+            } else if let Some(plan) = drained {
                 eprintln!("[dmrun] stopping drained world for plan {plan}");
             } else {
                 eprintln!("[dmrun] stopping world after shutdown signal");

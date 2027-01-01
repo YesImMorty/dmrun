@@ -9,6 +9,7 @@ description = "Independent Rust runtime for unmodified DM (BYOND) worlds with We
 
 [features]
 jemalloc = ["dep:tikv-jemallocator"]
+mimalloc = ["dep:mimalloc"]
 view-quic = ["dep:tokio", "dep:wtransport", "dep:tokio-tungstenite", "dep:futures-util"]
 jit = [
     "dep:cranelift-codegen",
@@ -74,3 +75,6 @@ cranelift-native = { version = "0.138", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tikv-jemallocator = { version = "0.7", optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+mimalloc = { version = "0.1", default-features = false, optional = true }

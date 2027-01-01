@@ -567,7 +567,7 @@ fn with_eye_anim(mut packet: String, eye: Eye, time: Option<f32>, edge_guard: &c
         packet.push_str(anim);
     }
     if !edge_guard.is_empty() {
-        let mut ids: Vec<_> = edge_guard.iter().map(|id| id.0).collect();
+        let mut ids: smallvec::SmallVec<[u32; 32]> = edge_guard.iter().map(|id| id.0).collect();
         ids.sort_unstable();
         packet.push_str(",\"edgeGuard\":[");
         for (i, id) in ids.into_iter().enumerate() {
@@ -1126,6 +1126,8 @@ struct LosCache {
     opacity_pass: bool,
     sampled_revision: Option<u64>,
     opaque_cells: OpacityGrid,
+    seen_visual: crate::fast::HashSet<(i32, i32, i32, i32, i32)>,
+    seen_ray: crate::fast::HashSet<parallel::RayKey>,
     #[cfg(test)]
     disable_opacity_reuse: bool,
 }
@@ -1349,6 +1351,7 @@ pub(crate) struct ViewPass {
     perim_chunks: HashMap<(i32, i32, i32, (u16, u16)), PerimChunkEntry>,
     perim_pass: u64,
     mob_dir_lights: HashMap<ObjId, smallvec::SmallVec<[ObjId; 2]>>,
+    ext2_lights: Vec<(f32, dmrun_protocol::binary_view::VisibleLight)>,
     syms: Option<ViewSyms>,
     phase_timings: ViewPhaseTimings,
 }
@@ -1725,8 +1728,45 @@ fn push_i32(out: &mut String, n: i32) {
     }
 }
 
+#[derive(Default)]
+struct ViewSpatialScratch {
+    seen_multi: crate::fast::HashSet<ObjId>,
+    areas: crate::fast::HashSet<ObjId>,
+}
+
 thread_local! {
     static LOS_CACHE: std::cell::RefCell<LosCache> = std::cell::RefCell::new(LosCache::default());
+    static VIEW_SPATIAL_SCRATCH: std::cell::RefCell<ViewSpatialScratch> =
+        std::cell::RefCell::new(ViewSpatialScratch::default());
+}
+
+#[inline]
+fn with_view_spatial_scratch<R>(f: impl FnOnce(&mut ViewSpatialScratch) -> R) -> R {
+    struct Guard<'a>(&'a mut ViewSpatialScratch);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            const MAX_CAP: usize = 4096;
+            if self.0.seen_multi.capacity() > MAX_CAP {
+                self.0.seen_multi = crate::fast::HashSet::default();
+            } else {
+                self.0.seen_multi.clear();
+            }
+            if self.0.areas.capacity() > MAX_CAP {
+                self.0.areas = crate::fast::HashSet::default();
+            } else {
+                self.0.areas.clear();
+            }
+        }
+    }
+    VIEW_SPATIAL_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let scoped = Guard(&mut guard);
+            f(scoped.0)
+        } else {
+            let mut local = ViewSpatialScratch::default();
+            f(&mut local)
+        }
+    })
 }
 
 // Browser wire value: zero is BYOND automatic glide speed; -1 disables tile interpolation.
@@ -1931,8 +1971,9 @@ impl Vm {
         snap: &mut ViewSnapshot,
         ty_default_light: &mut Vec<(usize, bool)>,
         mob_dir_lights: &mut HashMap<ObjId, smallvec::SmallVec<[ObjId; 2]>>,
+        lights: &mut Vec<(f32, dmrun_protocol::binary_view::VisibleLight)>,
     ) -> (Option<std::sync::Arc<dmrun_protocol::binary_view::ViewExtras>>, bool) {
-        use dmrun_protocol::binary_view::{BitMask, ViewExtras, VisibleLight};
+        use dmrun_protocol::binary_view::{BitMask, ViewExtras};
         let c = &self.clients[&client];
         if !c.out.ext2() {
             let changed = snap.ext2.is_some();
@@ -1995,55 +2036,8 @@ impl Vm {
             }
         }
 
-        // Reuse packed `sight_solid_opaque` BitMask across ticks whenever viewport & Z opacity
-        // are unchanged; otherwise pack directly from `snap.sight_turf_opaque` (already sampled
-        // during LOS for the exact same `(cx, cy, z, rx, ry)` viewport) or fast SoA row packing.
-        let sight_solid_opaque = if snap.ext2_opaque_key == Some(opaque_key) {
-            snap.ext2.as_ref().and_then(|e| e.sight_solid_opaque.clone())
-        } else {
-            None
-        }
-        .unwrap_or_else(|| {
-            let total = ((2 * h.rx + 1) * (2 * h.ry + 1)) as usize;
-            let nibbles = total.div_ceil(4) as u32;
-            let mut bytes = vec![0u8; (nibbles as usize).div_ceil(2)];
-            if let Some(turf_opaque) = snap
-                .sight_turf_opaque
-                .as_deref()
-                .filter(|m| {
-                    m.len() == total
-                        && self.grid.rect_opacity_synced(
-                            eye.z,
-                            h.cx - h.rx,
-                            h.cx + h.rx,
-                            h.cy - h.ry,
-                            h.cy + h.ry,
-                            self.opacity_rev,
-                        )
-                })
-            {
-                for (byte_idx, chunk) in turf_opaque.chunks(8).enumerate() {
-                    let mut b = 0u8;
-                    for (bit, &v) in chunk.iter().enumerate() {
-                        b |= u8::from(v) << bit;
-                    }
-                    bytes[byte_idx] = b;
-                }
-            } else {
-                self.grid.pack_turf_opaque_rect(
-                    eye.z,
-                    h.cx - h.rx,
-                    h.cx + h.rx,
-                    h.cy - h.ry,
-                    h.cy + h.ry,
-                    &mut bytes,
-                );
-            }
-            BitMask { nibbles, bytes }
-        });
-
         let icon_size = self.icon_size;
-        let mut lights: Vec<(f32, VisibleLight)> = Vec::new();
+        lights.clear();
         if light_candidates.is_some() {
             if let Some(pre) = cached_lights {
                 let has_hidden = !hidden.is_empty();
@@ -2141,11 +2135,76 @@ impl Vm {
         }
         lights.sort_by(|a, b| b.0.total_cmp(&a.0));
         lights.truncate(64);
+
+        // Zero-allocation unchanged fast path when viewport opacity key matches and
+        // resulting lights + ack/step metadata are identical to `snap.ext2`.
+        let opaque_unchanged = snap.ext2_opaque_key == Some(opaque_key);
+        if opaque_unchanged {
+            if let Some(prev) = snap.ext2.as_ref() {
+                if prev.ack_seq == ack_seq
+                    && prev.eye_step_frac == eye_step_frac
+                    && prev.sight_solid_opaque.is_some()
+                    && prev.visible_lights.len() == lights.len()
+                    && prev.visible_lights.iter().zip(lights.iter()).all(|(a, (_, b))| a == b)
+                {
+                    snap.ext2_lights_key = Some(lights_key);
+                    return (Some(std::sync::Arc::clone(prev)), false);
+                }
+            }
+        }
+
+        // Reuse packed `sight_solid_opaque` BitMask across ticks whenever viewport & Z opacity
+        // are unchanged; otherwise pack directly from `snap.sight_turf_opaque` (already sampled
+        // during LOS for the exact same `(cx, cy, z, rx, ry)` viewport) or fast SoA row packing.
+        let sight_solid_opaque = if opaque_unchanged {
+            snap.ext2.as_ref().and_then(|e| e.sight_solid_opaque.clone())
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
+            let total = ((2 * h.rx + 1) * (2 * h.ry + 1)) as usize;
+            let nibbles = total.div_ceil(4) as u32;
+            let mut bytes = vec![0u8; (nibbles as usize).div_ceil(2)];
+            if let Some(turf_opaque) = snap
+                .sight_turf_opaque
+                .as_deref()
+                .filter(|m| {
+                    m.len() == total
+                        && self.grid.rect_opacity_synced(
+                            eye.z,
+                            h.cx - h.rx,
+                            h.cx + h.rx,
+                            h.cy - h.ry,
+                            h.cy + h.ry,
+                            self.opacity_rev,
+                        )
+                })
+            {
+                for (byte_idx, chunk) in turf_opaque.chunks(8).enumerate() {
+                    let mut b = 0u8;
+                    for (bit, &v) in chunk.iter().enumerate() {
+                        b |= u8::from(v) << bit;
+                    }
+                    bytes[byte_idx] = b;
+                }
+            } else {
+                self.grid.pack_turf_opaque_rect(
+                    eye.z,
+                    h.cx - h.rx,
+                    h.cx + h.rx,
+                    h.cy - h.ry,
+                    h.cy + h.ry,
+                    &mut bytes,
+                );
+            }
+            BitMask { nibbles, bytes }
+        });
+
         let extra = ViewExtras {
             ack_seq,
             eye_step_frac,
             sight_solid_opaque: Some(sight_solid_opaque),
-            visible_lights: lights.into_iter().map(|(_, l)| l).collect(),
+            visible_lights: lights.drain(..).map(|(_, l)| l).collect(),
             ..Default::default()
         };
         snap.ext2_opaque_key = Some(opaque_key);
@@ -2251,38 +2310,43 @@ impl Vm {
     ) {
         out.clear();
         let Some((cx, cy, cz)) = self.coords(center) else { return };
+        let w = (max_dx - min_dx + 1).max(0) as usize;
+        let h = (max_dy - min_dy + 1).max(0) as usize;
+        let est = w.saturating_mul(h).min(4096);
+        if out.capacity() < est {
+            out.reserve(est - out.len());
+        }
         let has_multi = !self.ext.bound_locs.is_empty();
-        let mut seen_multi = if has_multi { Some(crate::fast::HashSet::default()) } else { None };
-        for y in cy + min_dy..=cy + max_dy {
-            let row = self.grid.row_slice(y, cz);
-            for x in cx + min_dx..=cx + max_dx {
-                if let Some(t) = self.grid.get_in_row(row, x, y, cz) {
-                    out.push((t, x, y, 0));
-                    if let Some(o) = self.obj(t) {
-                        for c in o.contents.iter() {
-                            let (ax, ay) = if let Some(seen) = seen_multi.as_mut() {
-                                if self.ext.bound_locs.contains_key(&c) {
-                                    if !seen.insert(c) {
+        with_view_spatial_scratch(|scratch| {
+            let seen_multi = &mut scratch.seen_multi;
+            seen_multi.clear();
+            for y in cy + min_dy..=cy + max_dy {
+                let row = self.grid.row_slice(y, cz);
+                for x in cx + min_dx..=cx + max_dx {
+                    if let Some(t) = self.grid.get_in_row(row, x, y, cz) {
+                        out.push((t, x, y, 0));
+                        if let Some(o) = self.obj(t) {
+                            for c in o.contents.iter() {
+                                let (ax, ay) = if has_multi && self.ext.bound_locs.contains_key(&c) {
+                                    if !seen_multi.insert(c) {
                                         continue;
                                     }
                                     self.coords(c).map_or((x, y), |(bx, by, _)| (bx, by))
                                 } else {
                                     (x, y)
-                                }
-                            } else {
-                                (x, y)
-                            };
-                            let rank = match self.obj(c).map(|co| co.kind) {
-                                Some(Kind::Turf) => 0,
-                                Some(Kind::Obj) => 1,
-                                _ => 2,
-                            };
-                            out.push((c, ax, ay, rank));
+                                };
+                                let rank = match self.obj(c).map(|co| co.kind) {
+                                    Some(Kind::Turf) => 0,
+                                    Some(Kind::Obj) => 1,
+                                    _ => 2,
+                                };
+                                out.push((c, ax, ay, rank));
+                            }
                         }
                     }
                 }
             }
-        }
+        });
     }
 
     /// DM view/range includes the center's immediate contents. If the center
@@ -2398,10 +2462,17 @@ impl Vm {
                     return (Rc::clone(&entry.seen), op);
                 }
             }
-            let opaque = need_opaque.then(|| -> Rc<[bool]> {
-                super::stock_visibility::clear_to_opaque(&cache.clear).into()
-            });
-            let seen: Rc<[bool]> = super::stock_visibility::visual_visibility(&cache.clear, rx, ry).into();
+            let (seen, opaque): (Rc<[bool]>, Option<Rc<[bool]>>) = if !super::grid::any_zero_u8(&cache.clear) {
+                (
+                    vec![true; cache.clear.len()].into(),
+                    need_opaque.then(|| vec![false; cache.clear.len()].into()),
+                )
+            } else {
+                (
+                    super::stock_visibility::visual_visibility(&cache.clear, rx, ry).into(),
+                    need_opaque.then(|| super::stock_visibility::clear_to_opaque(&cache.clear).into()),
+                )
+            };
 
             let clear_box: Box<[u8]> = cache.clear.as_slice().into();
             let turf_opaque_box: Box<[u8]> = cache.turf_opaque.as_slice().into();
@@ -2557,13 +2628,15 @@ impl Vm {
         let vm_id = self as *const Vm as usize;
         let pipeline = crate::appearance::render_pipeline();
         let mut jobs: Vec<parallel::LosJob> = Vec::new();
-        let mut seen_visual: crate::fast::HashSet<(i32, i32, i32, i32, i32)> = Default::default();
-        let mut seen_ray: crate::fast::HashSet<parallel::RayKey> = Default::default();
 
         LOS_CACHE.with(|cell| {
             let mut guard = cell.borrow_mut();
             let cache = &mut *guard;
             Self::sync_los_cache_header(cache, vm_id, self.opacity_rev);
+            let mut seen_visual = std::mem::take(&mut cache.seen_visual);
+            let mut seen_ray = std::mem::take(&mut cache.seen_ray);
+            seen_visual.clear();
+            seen_ray.clear();
             let mut enqueue_visual = |cache: &mut LosCache, jobs: &mut Vec<parallel::LosJob>, key: (i32, i32, i32, i32, i32)| {
                 let rev = self.grid.viewport_opacity_rev_hash(
                     key.2,
@@ -2744,6 +2817,10 @@ impl Vm {
                     enqueue_visual(cache, &mut jobs, (ox, oy, oz, los_rx, los_ry));
                 }
             }
+            seen_visual.clear();
+            seen_ray.clear();
+            cache.seen_visual = seen_visual;
+            cache.seen_ray = seen_ray;
         });
         jobs
     }
@@ -2963,6 +3040,27 @@ impl Vm {
                     return Rc::clone(&entry.seen);
                 }
             }
+            if !super::grid::any_zero_u8(&cache.clear) {
+                let out: Rc<[bool]> = if area.is_empty() {
+                    vec![false; n].into()
+                } else if area.west == area.east && area.south == area.north {
+                    vec![true; n].into()
+                } else {
+                    let mut mask = vec![false; n];
+                    for y in 0..h {
+                        if y - ry > area.north {
+                            continue;
+                        }
+                        let row = (y * w) as usize;
+                        let x_end = (area.east + rx + 1).min(w).max(0) as usize;
+                        mask[row..row + x_end].fill(true);
+                    }
+                    mask.into()
+                };
+                let clear_box: Box<[u8]> = cache.clear.as_slice().into();
+                cache.results.put(key, LosEntry { rev: vp_rev, clear: clear_box, seen: Rc::clone(&out) });
+                return out;
+            }
             cache.vis2.clear();
             cache.vis2.resize(n, 0);
             cache.vis.clear();
@@ -3086,52 +3184,64 @@ impl Vm {
         let seen = if los && !see_thru { Some(self.line_of_sight(cx, cy, cz, area)) } else { None };
         let in_sight = |x: i32, y: i32| seen.as_ref().is_none_or(|s| s[((y - cy + ry) * (2 * rx + 1) + (x - cx + rx)) as usize]);
         let has_multi = !self.ext.bound_locs.is_empty();
-        let mut seen_multi = crate::fast::HashSet::default();
-        let mut areas = crate::fast::HashSet::default();
-        let mut add_turf = |x: i32, y: i32| {
-            if !in_sight(x, y) {
-                // Out of sight: only what the mob's sight flags reveal.
-                if let Some(&turf) = self.grid.get(&(x, y, cz)).filter(|_| see_turfs || see_objs || see_mobs) {
-                    if see_turfs { out.push(turf); }
+        let tiles = area.clipped((cx, cy), self.maxx, self.maxy);
+        let w = (tiles.west + tiles.east + 1).max(0) as usize;
+        let h = (tiles.south + tiles.north + 1).max(0) as usize;
+        out.reserve((w.saturating_mul(h) + 16).min(4096));
+        with_view_spatial_scratch(|scratch| {
+            let ViewSpatialScratch { seen_multi, areas } = scratch;
+            seen_multi.clear();
+            areas.clear();
+            let mut last_area: Option<ObjId> = None;
+            let mut add_turf = |x: i32, y: i32| {
+                if !in_sight(x, y) {
+                    // Out of sight: only what the mob's sight flags reveal.
+                    if let Some(&turf) = self.grid.get(&(x, y, cz)).filter(|_| see_turfs || see_objs || see_mobs) {
+                        if see_turfs { out.push(turf); }
+                        if let Some(obj) = self.obj(turf) {
+                            if !has_multi {
+                                out.extend(obj.contents.iter().filter(|id| {
+                                    (!exclude_center || *id != center) && self.obj(*id).is_some_and(|o| (see_objs && o.kind == Kind::Obj) || (see_mobs && o.kind == Kind::Mob))
+                                }));
+                            } else {
+                                out.extend(obj.contents.iter().filter(|id| {
+                                    (!exclude_center || *id != center)
+                                        && (!self.ext.bound_locs.contains_key(id) || seen_multi.insert(*id))
+                                        && self.obj(*id).is_some_and(|o| (see_objs && o.kind == Kind::Obj) || (see_mobs && o.kind == Kind::Mob))
+                                }));
+                            }
+                        }
+                    }
+                    return;
+                }
+                if let Some(turf) = self.grid.get(&(x, y, cz)).copied() {
+                    if exclude_center && turf == center { return; }
+                    out.push(turf);
                     if let Some(obj) = self.obj(turf) {
+                        if let Some(area) = obj.loc {
+                            if last_area != Some(area) {
+                                last_area = Some(area);
+                                if areas.insert(area) && self.obj(area).is_some_and(|o| o.kind == Kind::Area) {
+                                    out.push(area);
+                                }
+                            }
+                        }
                         if !has_multi {
-                            out.extend(obj.contents.iter().filter(|id| {
-                                (!exclude_center || *id != center) && self.obj(*id).is_some_and(|o| (see_objs && o.kind == Kind::Obj) || (see_mobs && o.kind == Kind::Mob))
-                            }));
+                            out.extend(obj.contents.iter().filter(|id| !exclude_center || *id != center));
                         } else {
                             out.extend(obj.contents.iter().filter(|id| {
-                                (!exclude_center || *id != center)
-                                    && (!self.ext.bound_locs.contains_key(id) || seen_multi.insert(*id))
-                                    && self.obj(*id).is_some_and(|o| (see_objs && o.kind == Kind::Obj) || (see_mobs && o.kind == Kind::Mob))
+                                (!exclude_center || *id != center) && (!self.ext.bound_locs.contains_key(id) || seen_multi.insert(*id))
                             }));
                         }
                     }
                 }
-                return;
+            };
+            if by_column {
+                tiles.for_each_column(|x, y| add_turf(cx + x, cy + y));
+            } else {
+                tiles.for_each_ring(|x, y| add_turf(cx + x, cy + y));
             }
-            if let Some(turf) = self.grid.get(&(x, y, cz)).copied() {
-                if exclude_center && turf == center { return; }
-                if !exclude_center || turf != center { out.push(turf); }
-                if let Some(obj) = self.obj(turf) {
-                    if let Some(area) = obj.loc.filter(|id| self.obj(*id).is_some_and(|o| o.kind == Kind::Area)) {
-                        if areas.insert(area) { out.push(area); }
-                    }
-                    if !has_multi {
-                        out.extend(obj.contents.iter().filter(|id| !exclude_center || *id != center));
-                    } else {
-                        out.extend(obj.contents.iter().filter(|id| {
-                            (!exclude_center || *id != center) && (!self.ext.bound_locs.contains_key(id) || seen_multi.insert(*id))
-                        }));
-                    }
-                }
-            }
-        };
-        let tiles = area.clipped((cx, cy), self.maxx, self.maxy);
-        if by_column {
-            tiles.for_each_column(|x, y| add_turf(cx + x, cy + y));
-        } else {
-            tiles.for_each_ring(|x, y| add_turf(cx + x, cy + y));
-        }
+        });
         out
     }
 
@@ -4825,6 +4935,7 @@ impl Vm {
             pass.cameras.clear();
             pass.appearances.clear();
             pass.mob_dir_lights.clear();
+            pass.ext2_lights.clear();
             pass.scratch.clear();
             pass.builder.inputs.clear();
             if pass.builder.buf.capacity() > 1024 * 1024 { pass.builder.buf = String::new(); }
@@ -4844,21 +4955,30 @@ impl Vm {
         const MAX_WAIT: u8 = 8;
         let tick = Duration::from_secs_f32((self.tick_lag() * 0.1).max(0.001));
         let capacity = self.caches.native_pace.capacity(tick, self.tick_start.elapsed());
-        let shown: Vec<ObjId> = self.clients.iter()
-            .filter(|(_, c)| {
+        let shown_count = self
+            .clients
+            .values()
+            .filter(|c| {
                 c.native.as_ref().is_some_and(|n| n.has_view())
                     && c.out.queued_native_views() < MAX_UNSENT_VIEWS
             })
-            .map(|(&id, _)| id)
-            .collect();
-        if shown.len() <= capacity { return None; }
-        let mut queue: Vec<_> = shown.into_iter().map(|id| {
-            let center = self.view_window(id).map(|(_, _, center, _)| center);
-            let native = self.clients.get_mut(&id).and_then(|c| c.native.as_mut()).unwrap();
+            .count();
+        if shown_count <= capacity { return None; }
+        let mut queue: Vec<(std::cmp::Reverse<u8>, ObjId)> = Vec::with_capacity(shown_count);
+        for (&id, c) in &self.clients {
+            if c.native.as_ref().is_some_and(|n| n.has_view())
+                && c.out.queued_native_views() < MAX_UNSENT_VIEWS
+            {
+                queue.push((std::cmp::Reverse(0), id));
+            }
+        }
+        for (rank, id) in &mut queue {
+            let center = self.view_window(*id).map(|(_, _, center, _)| center);
+            let native = self.clients.get_mut(id).and_then(|c| c.native.as_mut()).unwrap();
             let waited = native.wait_turn();
             let weight = if native.acted() || native.left(center) { 3 } else if native.quiet() { 1 } else { 2 };
-            (std::cmp::Reverse(if waited >= MAX_WAIT { u8::MAX } else { waited * weight }), id)
-        }).collect();
+            *rank = std::cmp::Reverse(if waited >= MAX_WAIT { u8::MAX } else { waited * weight });
+        }
         queue.sort_unstable();
         let overdue = queue.iter().take_while(|(rank, _)| rank.0 == u8::MAX).count();
         queue.truncate(capacity.max(overdue));
@@ -5284,7 +5404,7 @@ impl Vm {
             mask[((y - cy + ly) * (2 * lx + 1) + x - cx + lx) as usize]
         };
         let mut revoked = Vec::new();
-        let mut origin_masks: Vec<((i32, i32), Rc<[bool]>)> = Vec::new();
+        let mut origin_masks: smallvec::SmallVec<[((i32, i32), Rc<[bool]>); 4]> = smallvec::SmallVec::new();
         snap.departing_ground.retain(|&(x, y), origin| {
             // A shift alone may change visibility. Recheck the original eye
             // position to tell that apart from a real change in obstruction.
@@ -7164,6 +7284,7 @@ impl Vm {
                 &mut snap,
                 &mut pass.ty_default_light,
                 &mut pass.mob_dir_lights,
+                &mut pass.ext2_lights,
             );
             (e, chg, n)
         } else {
@@ -7180,6 +7301,7 @@ impl Vm {
                 &mut snap,
                 &mut pass.ty_default_light,
                 &mut pass.mob_dir_lights,
+                &mut pass.ext2_lights,
             );
             (e, chg, n)
         };
@@ -7510,6 +7632,7 @@ impl Vm {
             &mut snap,
             &mut pass.ty_default_light,
             &mut pass.mob_dir_lights,
+            &mut pass.ext2_lights,
         );
         drop(atoms_rc);
         let c = self.clients.get_mut(&client).unwrap();
@@ -12920,4 +13043,117 @@ fn los_cache_results_validates_per_viewport_without_global_wipe() {
         Rc::ptr_eq(&seen_b2, &seen_b3),
         "no-op opacity toggle with identical clear grid must reuse cached LOS_CACHE.results via clear equality"
     );
+}
+
+#[test]
+fn los_all_clear_fast_path_matches_even_odd_and_empty_boxes_and_ext2_reuses_arc_on_unrelated_move() {
+    let src = r##"
+/world
+	maxx = 25
+	maxy = 25
+	maxz = 1
+	turf = /turf/floor
+	mob = /mob/watcher
+/atom
+	var/light_range = 0
+	var/light_power = 1
+	var/light_on = 1
+	var/light_system = 0
+	var/light_angle = 0
+	var/light_color = "#ffffff"
+/turf/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+	opacity = 0
+/mob/watcher
+	icon = 't.dmi'
+	icon_state = "mob"
+/obj/lamp
+	icon = 't.dmi'
+	icon_state = "lamp"
+	light_range = 4
+	light_power = 2
+	light_on = 1
+	light_color = "#ffeeaa"
+/obj/crate
+	icon = 't.dmi'
+	icon_state = "crate"
+"##;
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("view_fast_paths.dme");
+    std::fs::write(&dme, src).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+    vm.headless = true;
+    vm.boot(&[]).unwrap();
+
+    // 1. All-clear LOS fast path for odd symmetric, zero, empty, and asymmetric even QueryBoxes.
+    let sym4 = vm.line_of_sight(12, 12, 1, QueryBox::around(4, 4));
+    assert_eq!(sym4.len(), 9 * 9);
+    assert!(sym4.iter().all(|&v| v));
+
+    let zero = vm.line_of_sight(12, 12, 1, QueryBox::around(0, 0));
+    assert_eq!(&*zero, &[true]);
+
+    let empty = vm.line_of_sight(12, 12, 1, QueryBox::sized(0, 0));
+    assert_eq!(&*empty, &[false]);
+
+    // Even "2x2": west=1, east=0, south=1, north=0 -> 3x3 grid with only x in 0..=1, y in 0..=1 visible.
+    let even = vm.line_of_sight(12, 12, 1, QueryBox::sized(2, 2));
+    assert_eq!(
+        &*even,
+        &[
+            true, true, false,
+            true, true, false,
+            false, false, false,
+        ]
+    );
+
+    // 2. ext2 zero-alloc unchanged fast path: moving an unlit crate in view sets `same_atoms = false`,
+    // yet `snap.ext2` must keep the exact same `Arc` pointer without reallocating BitMask or lights.
+    let out = crate::net::WsOut::test_browser_ext2();
+    let client = vm.connect(
+        &crate::net::Login {
+            key: "Ext2Fast".into(),
+            locale: "en".into(),
+            address: "127.0.0.1".into(),
+            token: String::new(),
+            cid: String::new(),
+            view_delta: true,
+        },
+        out,
+    );
+    let mob = vm.client_mob(client).expect("mob");
+    vm.relocate(mob, Some(*vm.grid.get(&(12, 12, 1)).unwrap()));
+
+    let lamp = vm.create(vm.find_type("/obj/lamp").unwrap(), Vec::new(), Value::Null).unwrap();
+    vm.relocate(lamp, Some(*vm.grid.get(&(13, 12, 1)).unwrap()));
+    let crate_obj = vm.create(vm.find_type("/obj/crate").unwrap(), Vec::new(), Value::Null).unwrap();
+    vm.relocate(crate_obj, Some(*vm.grid.get(&(11, 12, 1)).unwrap()));
+
+    vm.tick_count = 1;
+    vm.clients[&client].out.clear_test_views();
+    vm.send_views();
+    let ext1 = vm.clients[&client].last_snapshot.as_ref().unwrap().ext2.clone().expect("ext2 built");
+    assert_eq!(ext1.visible_lights.len(), 1);
+
+    // Move unlit crate inside viewport -> `same_atoms == false`, but opacity & lights unchanged -> exact Arc reuse!
+    vm.relocate(crate_obj, Some(*vm.grid.get(&(10, 12, 1)).unwrap()));
+    vm.tick_count = 2;
+    vm.clients[&client].out.clear_test_views();
+    vm.send_views();
+    let ext2 = vm.clients[&client].last_snapshot.as_ref().unwrap().ext2.clone().expect("ext2 reused");
+    assert!(
+        std::sync::Arc::ptr_eq(&ext1, &ext2),
+        "moving an unlit atom must reuse snap.ext2 Arc without rebuilding BitMask or lights"
+    );
+
+    // Moving the lamp itself MUST rebuild ext2 with the new light position!
+    vm.relocate(lamp, Some(*vm.grid.get(&(14, 12, 1)).unwrap()));
+    vm.tick_count = 3;
+    vm.clients[&client].out.clear_test_views();
+    vm.send_views();
+    let ext3 = vm.clients[&client].last_snapshot.as_ref().unwrap().ext2.clone().expect("ext2 updated");
+    assert!(!std::sync::Arc::ptr_eq(&ext2, &ext3));
+    assert_ne!(ext2.visible_lights[0].x_px, ext3.visible_lights[0].x_px);
 }

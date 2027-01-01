@@ -100,6 +100,7 @@ mod icons;
 mod interp;
 mod natives;
 mod net;
+pub mod ops_guards;
 mod perf_census;
 pub mod profiler;
 mod prompt_upload;
@@ -665,6 +666,10 @@ thread_local! {
     static IN_PROCESS_EXIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static DEBUG_INFO_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TRUSTED_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn trusted_override() -> Option<bool> {
+    TRUSTED_OVERRIDE.with(|c| c.get())
 }
 
 struct InProcessGuard {
@@ -1401,6 +1406,14 @@ fn is_run_value_flag(flag: &str) -> bool {
             | "--timeout"
             | "--max-runtime-errors"
             | "--map"
+            | "--worldlog-rate"
+            | "-worldlog-rate"
+            | "--log"
+            | "-log"
+            | "--memlimit"
+            | "-memlimit"
+            | "--params"
+            | "-params"
     )
 }
 
@@ -1416,7 +1429,7 @@ fn validate_run_cli_flags(args: &[String]) -> anyhow::Result<()> {
             i += 1;
             continue;
         }
-        if arg.starts_with("--") {
+        if arg.starts_with('-') && arg.len() > 1 {
             let (name, has_eq) = match arg.split_once('=') {
                 Some((k, _)) => (k, true),
                 None => (arg, false),
@@ -1425,44 +1438,67 @@ fn validate_run_cli_flags(args: &[String]) -> anyhow::Result<()> {
                 i += if has_eq { 1 } else { 2 };
                 continue;
             }
-            let is_known_bool = matches!(
-                name,
-                "--headless"
-                    | "--fast"
-                    | "--fast-init"
-                    | "--no-fast-init"
-                    | "--lenient"
-                    | "--no-lenient"
-                    | "--hot-reload"
-                    | "--no-hot-reload"
-                    | "--hot-reload-reboot-on-new-vars"
-                    | "--no-hot-reload-reboot-on-new-vars"
-                    | "--allow-parse-errors"
-                    | "--allow-snapshot-fallback"
-                    | "--behind-proxy"
-                    | "--no-localhost-trust"
-                    | "--no-cache"
-                    | "--no-hub"
-                    | "--hub"
-                    | "--byond-hub-visible"
-                    | "--no-byond-hub"
-                    | "--trusted"
-                    | "--start-paused"
-                    | "--watch"
-                    | "--vm"
-                    | "--gc-verify"
-                    | "--dump-tasks"
-                    | "--quiet"
-                    | "--json"
-                    | "--exact"
-                    | "--replay-verify"
-                    | "--help"
-                    | "--version"
-            );
-            anyhow::ensure!(
-                is_known_bool,
-                "unrecognized flag '{name}' for `dmrun run` (run `dmrun run --help` for supported options)"
-            );
+            if arg.starts_with("--") {
+                let is_known_bool = matches!(
+                    name,
+                    "--headless"
+                        | "--fast"
+                        | "--fast-init"
+                        | "--no-fast-init"
+                        | "--lenient"
+                        | "--no-lenient"
+                        | "--hot-reload"
+                        | "--no-hot-reload"
+                        | "--hot-reload-reboot-on-new-vars"
+                        | "--no-hot-reload-reboot-on-new-vars"
+                        | "--allow-parse-errors"
+                        | "--allow-snapshot-fallback"
+                        | "--behind-proxy"
+                        | "--no-localhost-trust"
+                        | "--no-cache"
+                        | "--no-hub"
+                        | "--hub"
+                        | "--byond-hub-visible"
+                        | "--no-byond-hub"
+                        | "--ultrasafe"
+                        | "--safe"
+                        | "--trusted"
+                        | "--no-export-net"
+                        | "--once"
+                        | "--invisible"
+                        | "--start-paused"
+                        | "--watch"
+                        | "--vm"
+                        | "--gc-verify"
+                        | "--dump-tasks"
+                        | "--quiet"
+                        | "--json"
+                        | "--exact"
+                        | "--replay-verify"
+                        | "--help"
+                        | "--version"
+                );
+                anyhow::ensure!(
+                    is_known_bool,
+                    "unrecognized flag '{name}' for `dmrun run` (run `dmrun run --help` for supported options)"
+                );
+            } else {
+                let is_known_single = matches!(
+                    name,
+                    "-ultrasafe"
+                        | "-safe"
+                        | "-trusted"
+                        | "-no-export-net"
+                        | "-once"
+                        | "-invisible"
+                        | "-h"
+                        | "-V"
+                );
+                anyhow::ensure!(
+                    is_known_single,
+                    "unrecognized flag '{name}' for `dmrun run` (run `dmrun run --help` for supported options)"
+                );
+            }
         }
         i += 1;
     }
@@ -1739,7 +1775,7 @@ fn parse_cli_byond_hub_visibility(args: &[String]) -> anyhow::Result<Option<Byon
             found = Some(ByondHubVisibility::parse(val)?);
         } else if arg == "--byond-hub-visible" {
             found = Some(ByondHubVisibility::Visible);
-        } else if arg == "--no-byond-hub" {
+        } else if matches!(arg, "--no-byond-hub" | "--invisible" | "-invisible") {
             found = Some(ByondHubVisibility::Hidden);
         }
         i += 1;
@@ -2354,8 +2390,9 @@ fn shadow_boot(settings: ResolvedRunSettings, args: &[String]) -> anyhow::Result
         vm.boot(&maps)?;
         let check_errors = |errors: &Arc<std::sync::Mutex<Vec<String>>>| -> anyhow::Result<()> {
             let rt_errs = metrics::global().runtime_errors();
+            let vm_defects = metrics::global().vm_defects();
             let save_warns = metrics::global().binary_savefile_warnings();
-            if rt_errs > max_runtime_errors || save_warns > 0 {
+            if rt_errs > max_runtime_errors || vm_defects > 0 || save_warns > 0 {
                 let sample = errors
                     .lock()
                     .ok()
@@ -2367,7 +2404,7 @@ fn shadow_boot(settings: ResolvedRunSettings, args: &[String]) -> anyhow::Result
                     format!(": {sample}")
                 };
                 anyhow::bail!(
-                    "runtime_errors={rt_errs} save_warnings={save_warns}{detail}"
+                    "runtime_errors={rt_errs} vm_defects={vm_defects} save_warnings={save_warns}{detail}"
                 );
             }
             Ok(())
@@ -2428,44 +2465,45 @@ fn shadow_boot(settings: ResolvedRunSettings, args: &[String]) -> anyhow::Result
     natives::rust_g::reset_round();
 
     let rt_errs = metrics::global().runtime_errors();
+    let vm_defects = metrics::global().vm_defects();
     let save_warns = metrics::global().binary_savefile_warnings();
     match run_result {
         Ok(Ok(ticks)) => {
-            if rt_errs > max_runtime_errors || save_warns > 0 {
+            if rt_errs > max_runtime_errors || vm_defects > 0 || save_warns > 0 {
                 eprintln!(
-                    "[shadow-boot] FAIL runtime_errors={rt_errs} save_warnings={save_warns}"
+                    "[shadow-boot] FAIL runtime_errors={rt_errs} vm_defects={vm_defects} save_warnings={save_warns}"
                 );
                 return Ok(1);
             }
             eprintln!(
-                "[shadow-boot] PASS elapsed_ms={} ticks={ticks} runtime_errors={rt_errs} save_warnings={save_warns}",
+                "[shadow-boot] PASS elapsed_ms={} ticks={ticks} runtime_errors={rt_errs} vm_defects={vm_defects} save_warnings={save_warns}",
                 t0.elapsed().as_millis()
             );
             Ok(0)
         }
         Ok(Err(err)) => {
             eprintln!(
-                "[shadow-boot] FAIL runtime_errors={rt_errs} save_warnings={save_warns}: {err:#}"
+                "[shadow-boot] FAIL runtime_errors={rt_errs} vm_defects={vm_defects} save_warnings={save_warns}: {err:#}"
             );
             Ok(1)
         }
         Err(payload) => {
             if payload.is::<standby::WorldReboot>() {
                 if let Some(reason) = standby::take_last_abort_reason() {
-                    if rt_errs > max_runtime_errors || save_warns > 0 {
+                    if rt_errs > max_runtime_errors || vm_defects > 0 || save_warns > 0 {
                         eprintln!(
-                            "[shadow-boot] FAIL runtime_errors={rt_errs} save_warnings={save_warns} before sandbox_boundary={reason}"
+                            "[shadow-boot] FAIL runtime_errors={rt_errs} vm_defects={vm_defects} save_warnings={save_warns} before sandbox_boundary={reason}"
                         );
                         return Ok(1);
                     }
                     eprintln!(
-                        "[shadow-boot] SKIPPED sandbox_boundary={reason} elapsed_ms={} runtime_errors={rt_errs} save_warnings={save_warns}",
+                        "[shadow-boot] SKIPPED sandbox_boundary={reason} elapsed_ms={} runtime_errors={rt_errs} vm_defects={vm_defects} save_warnings={save_warns}",
                         t0.elapsed().as_millis()
                     );
                     return Ok(2);
                 }
                 eprintln!(
-                    "[shadow-boot] FAIL runtime_errors={rt_errs} save_warnings={save_warns}: world requested reboot during startup"
+                    "[shadow-boot] FAIL runtime_errors={rt_errs} vm_defects={vm_defects} save_warnings={save_warns}: world requested reboot during startup"
                 );
                 return Ok(1);
             }
@@ -2517,6 +2555,7 @@ use runtime::run;
 
 static START_EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 static DRAINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MEMLIMIT_EXCEEDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Canonical path of the binary that booted this process (for staged-upgrade detection).
 static BOOT_EXE_CANONICAL: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -2544,11 +2583,7 @@ pub fn advance_boot_time() -> u64 {
 
 /// `--trusted`: like DreamDaemon's -trusted, the game may run shell() and startup().
 pub fn trusted() -> bool {
-    if let Some(v) = TRUSTED_OVERRIDE.with(|c| c.get()) {
-        return v;
-    }
-    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *T.get_or_init(|| std::env::args().any(|a| a == "--trusted" || a == "-trusted"))
+    ops_guards::security_mode() == ops_guards::SecurityMode::Trusted
 }
 
 #[cfg(windows)]
@@ -2693,6 +2728,10 @@ pub fn reboot() -> ! {
         if shutdown::requested() {
             std::process::exit(0);
         }
+        if ops_guards::once_mode() {
+            eprintln!("[dmrun] world.Reboot(): --once set, exiting cleanly");
+            exit_world(0, None);
+        }
         eprintln!("[dmrun] world.Reboot(): restarting");
         if rollout::round_end_drain_armed()
             && metrics::global().binary_savefile_warnings() == 0
@@ -2803,6 +2842,7 @@ pub fn cli_main() -> anyhow::Result<()> {
             prewarm(resolve_run_settings(&args, &cwd, |k| crate::settings::env_var(k).ok())?)
         }
         (Some("shadow-boot"), _) => {
+            ops_guards::init_from_args(&args)?;
             let cwd = std::env::current_dir()?;
             let settings = resolve_run_settings(&args, &cwd, |k| crate::settings::env_var(k).ok())?;
             let code = shadow_boot(settings, &args)?;
@@ -2815,6 +2855,7 @@ pub fn cli_main() -> anyhow::Result<()> {
             #[cfg(unix)]
             byond_native::listener::handover::adopt_on_startup();
             validate_run_cli_flags(&args)?;
+            ops_guards::init_from_args(&args)?;
             if let Some(admin_tok) = parse_cli_flag_str(&args, "--admin-token")? {
                 std::env::set_var("DMRUN_ADMIN_TOKEN", admin_tok);
             }
@@ -2829,6 +2870,9 @@ pub fn cli_main() -> anyhow::Result<()> {
             let cwd = std::env::current_dir()?;
             let settings = resolve_run_settings(&args, &cwd, |k| crate::settings::env_var(k).ok())?;
             run(settings)?;
+            if MEMLIMIT_EXCEEDED.load(std::sync::atomic::Ordering::Acquire) {
+                std::process::exit(ops_guards::MEMLIMIT_EXIT_CODE);
+            }
             if DRAINED.load(std::sync::atomic::Ordering::Acquire) {
                 std::process::exit(dmrun_core::deployment::DRAINED);
             }
@@ -3113,7 +3157,7 @@ const USAGE: &[&str] = &[
     "dmrun atelier-index file.dme [--config <dmrun.toml>] [--lenient] [-D <define>]",
     "dmrun prewarm [file.dme] [--config <dmrun.toml>] [--lenient] [-D <define>]",
     "dmrun shadow-boot [file.dme] [--config <dmrun.toml>] [--lenient] [--allow-parse-errors] [-D <define>] [--timeout <secs>] [--ticks <n>] [--max-runtime-errors <n>]",
-    "dmrun run [file.dme] [--config <dmrun.toml>] [--http 8380] [--ws <legacy-port>] [--byond-topic <port>] [--byond-native <port>] [--byond-rsc <file>] [--byond-hub <hub>] [--byond-hub-visibility auto|visible|hidden] [--byond-hub-visible|--no-byond-hub] [--byond-hub-password-file <path>] [--byond-hub-address <host:port>] [--allow-parse-errors] [--no-cache] [--fast-init|--no-fast-init] [--hot-reload|--watch] [--hot-reload-interval MS] [--hot-reload-reboot-types PATH[,PATH...]] [--hot-reload-reboot-on-new-vars] [--hot-reload-post-proc PROC] [--hot-reload-rollback-window-ms MS] [--hot-reload-rollback-threshold N] [--hot-reload-rollback-burst-ms MS] [--auto-reboot-idle SECS] [--behind-proxy] [--auth-mode legacy|email|email-verify|pubkey] [--asset-cdn-url <https-url>] [--hub [url|auto]]... [--hub-token <secret>] [--hub-token-file <path>] [--server-id <id>] [--server-name <name>] [--public-url <url>] [--web-url <url>] [--max-players N] [--max-conns-per-ip N] [--prune-icons-days DAYS] [--warm-next-round auto|snapshot|live|round-end|off] [--replay-dir <dir>] [--replay-checkpoint-interval N] [--record-replay <file.dmreplay>] [--replay <file.dmreplay> [--replay-verify]] [--save-snapshot <file.dmsnap>] [--load-snapshot <file.dmsnap> [--allow-snapshot-fallback]] [--map <file.dmm>]... [--start-paused]",
+    "dmrun run [file.dme] [--config <dmrun.toml>] [--http 8380] [--ws <legacy-port>] [--byond-topic <port>] [--byond-native <port>] [--byond-rsc <file>] [--byond-hub <hub>] [--byond-hub-visibility auto|visible|hidden] [--byond-hub-visible|--no-byond-hub] [--byond-hub-password-file <path>] [--byond-hub-address <host:port>] [--ultrasafe|--safe|--trusted] [--no-export-net] [--worldlog-rate N] [--log <file>] [--memlimit <auto|NN%|SIZE|off>] [--once] [--invisible] [--params <str>] [--allow-parse-errors] [--no-cache] [--fast-init|--no-fast-init] [--hot-reload|--watch] [--hot-reload-interval MS] [--hot-reload-reboot-types PATH[,PATH...]] [--hot-reload-reboot-on-new-vars] [--hot-reload-post-proc PROC] [--hot-reload-rollback-window-ms MS] [--hot-reload-rollback-threshold N] [--hot-reload-rollback-burst-ms MS] [--auto-reboot-idle SECS] [--behind-proxy] [--auth-mode legacy|email|email-verify|pubkey] [--asset-cdn-url <https-url>] [--hub [url|auto]]... [--hub-token <secret>] [--hub-token-file <path>] [--server-id <id>] [--server-name <name>] [--public-url <url>] [--web-url <url>] [--max-players N] [--max-conns-per-ip N] [--prune-icons-days DAYS] [--warm-next-round auto|snapshot|live|round-end|off] [--replay-dir <dir>] [--replay-checkpoint-interval N] [--record-replay <file.dmreplay>] [--replay <file.dmreplay> [--replay-verify]] [--save-snapshot <file.dmsnap>] [--load-snapshot <file.dmsnap> [--allow-snapshot-fallback]] [--map <file.dmm>]... [--start-paused]",
     "dmrun --replay-inspect <file.dmreplay>",
     "dmrun --snapshot-inspect <file.dmsnap>",
     "dmrun batch-diff [--dir tests/diff] [--manifest <file>] [--vm both|on|off] [--gc-verify] [--jobs N] [--ticks 5000] [--json] [--quiet] [names...]",

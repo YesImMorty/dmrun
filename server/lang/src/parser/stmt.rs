@@ -499,32 +499,7 @@ impl Parser<'_> {
         } else if self.consume_ident("switch") {
             self.parse_switch(location)
         } else if self.consume_ident("try") {
-            let try_block = self.parse_block();
-            self.skip_separators();
-            let mut catch_params = Vec::new();
-            let catch_block = if self.consume_ident("catch") {
-                if self.consume_punct(Punctuation::LParen) {
-                    while !self.at_punct(Punctuation::RParen) && !matches!(self.token(), Token::Eof) {
-                        self.consume_ident("var");
-                        let mut path = Vec::new();
-                        if let Some((name, _)) = self.take_ident() { path.push(name); }
-                        while self.consume_punct(Punctuation::Slash) {
-                            match self.take_ident() {
-                                Some((name, _)) => path.push(name),
-                                None => { self.error("expected a catch parameter path component"); break; }
-                            }
-                        }
-                        if path.is_empty() { self.error("expected a catch variable"); break; }
-                        catch_params.push(path.into_boxed_slice());
-                        if !self.consume_punct(Punctuation::Comma) { break; }
-                    }
-                    self.expect_punct(Punctuation::RParen, "`)` after catch parameters");
-                }
-                self.parse_block()
-            } else {
-                Box::new([])
-            };
-            Statement::TryCatch { try_block, catch_params: catch_params.into_boxed_slice().into(), catch_block }
+            self.parse_try_catch()
         } else if self.consume_ident("spawn") {
             let delay = if self.consume_punct(Punctuation::LParen) {
                 let delay = if self.at_punct(Punctuation::RParen) { None } else { Some(self.parse_expression_inner()) };
@@ -649,6 +624,114 @@ impl Parser<'_> {
         let block = self.parse_block();
         self.inside_if_body = nested;
         block
+    }
+
+    fn parse_try_catch(&mut self) -> Statement {
+        let try_block = self.parse_block();
+        self.skip_separators();
+        let mut catch_params: Vec<TreePath> = Vec::new();
+        let mut catch_assigns: Vec<(Location, Expression, String)> = Vec::new();
+        let catch_block = if self.consume_ident("catch") {
+            if self.consume_punct(Punctuation::LParen) {
+                self.paren_depth += 1;
+                let mut bad_catch = false;
+                while !self.at_punct(Punctuation::RParen) && !matches!(self.token(), Token::Eof) {
+                    if self.consume_ident("var")
+                        || (matches!(self.token(), Token::Ident(_, _))
+                            && self.next_at_punct(Punctuation::Slash))
+                    {
+                        let mut path = Vec::new();
+                        if let Some((name, _)) = self.take_ident() {
+                            path.push(name);
+                        }
+                        while self.consume_punct(Punctuation::Slash) {
+                            while self.at_dot_slash_segment(self.pos) {
+                                self.advance();
+                                self.advance();
+                            }
+                            match self.take_ident() {
+                                Some((name, _)) => {
+                                    if name == "var" {
+                                        path.clear();
+                                    } else {
+                                        path.push(name);
+                                    }
+                                }
+                                None => {
+                                    self.error("expected a catch parameter path component");
+                                    bad_catch = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if bad_catch {
+                            break;
+                        }
+                        if path.is_empty() {
+                            self.error("expected a catch variable");
+                            bad_catch = true;
+                            break;
+                        }
+                        catch_params.push(path.into_boxed_slice());
+                    } else {
+                        let target_loc = self.location();
+                        match self.parse_assignable() {
+                            Some(target) => {
+                                let source_name = if let Some(existing) =
+                                    catch_params.first().and_then(|p| p.last())
+                                {
+                                    existing.clone()
+                                } else {
+                                    self.catch_counter += 1;
+                                    let synth = format!("__dmrun_catch_{}", self.catch_counter);
+                                    catch_params.push(Box::from([synth.clone()]));
+                                    synth
+                                };
+                                catch_assigns.push((target_loc, target, source_name));
+                            }
+                            None => {
+                                self.error("expected a catch variable");
+                                bad_catch = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !self.consume_punct(Punctuation::Comma) {
+                        break;
+                    }
+                }
+                self.paren_depth -= 1;
+                if bad_catch {
+                    self.skip_until_rparen(1);
+                } else if !self.consume_punct(Punctuation::RParen) {
+                    self.error("expected `)` after catch parameters");
+                    self.skip_until_rparen(1);
+                }
+            }
+            let body = self.parse_block();
+            if catch_assigns.is_empty() {
+                body
+            } else {
+                let mut statements = Vec::with_capacity(catch_assigns.len() + body.len());
+                for (assign_loc, target, source_name) in catch_assigns {
+                    let value = Term::Ident(self.names.intern(&source_name));
+                    let assign = assign_expression(target, value);
+                    statements.push(Spanned {
+                        location: assign_loc,
+                        elem: Statement::Expr(self.body.store(&mut self.names, assign)),
+                    });
+                }
+                statements.extend(body);
+                statements.into_boxed_slice()
+            }
+        } else {
+            Box::new([])
+        };
+        Statement::TryCatch {
+            try_block,
+            catch_params: catch_params.into_boxed_slice().into(),
+            catch_block,
+        }
     }
 
     fn checkpoint_for(&self) -> ForCheckpoint {

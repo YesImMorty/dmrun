@@ -339,6 +339,11 @@ impl Vm {
 
     /// Zero-allocation positional list method dispatch for VM IC and AST callers.
     pub(crate) fn call_list_method_pos(&mut self, l: &ListRef, sym: Sym, args: &[Value]) -> RtResult<Value> {
+        if sym == sym::ADD && args.len() == 1 && !matches!(args[0], Value::List(_)) && !args[0].is_gc() {
+            if l.borrow_mut().try_push_plain(args[0].clone()).is_ok() {
+                return Ok(Value::Null);
+            }
+        }
         if l.borrow().is_plain() {
             return match sym {
                 sym::ADD => {

@@ -475,7 +475,11 @@ impl Vm {
                 if a.is_empty() {
                     Value::bool(crate::trusted())
                 } else if !crate::trusted() {
-                    self.warn_once("shell", "shell() needs --trusted (DreamDaemon's -trusted)");
+                    if crate::ops_guards::security_mode() == crate::ops_guards::SecurityMode::Ultrasafe {
+                        self.warn_once("shell", "shell() is blocked in --ultrasafe mode");
+                    } else {
+                        self.warn_once("shell", "shell() needs --trusted (DreamDaemon's -trusted)");
+                    }
                     Value::Null
                 } else {
                     match shell_status(&s(self, 0)) {
@@ -491,7 +495,11 @@ impl Vm {
                     crate::standby::abort_standby("system:startup");
                 }
                 if !crate::trusted() {
-                    self.warn_once("startup", "startup() needs --trusted (DreamDaemon's -trusted)");
+                    if crate::ops_guards::security_mode() == crate::ops_guards::SecurityMode::Ultrasafe {
+                        self.warn_once("startup", "startup() is blocked in --ultrasafe mode");
+                    } else {
+                        self.warn_once("startup", "startup() needs --trusted (DreamDaemon's -trusted)");
+                    }
                     return Ok(Some(Value::Null));
                 }
                 let file = match arg(a, 0) {
@@ -509,7 +517,14 @@ impl Vm {
                 }
             }
             // load_ext(lib, func): a function reference for call_ext(ref)(args).
-            "load_ext" => self.load_ext(&s(self, 0), &s(self, 1))?,
+            "load_ext" => {
+                if crate::ops_guards::security_mode() == crate::ops_guards::SecurityMode::Ultrasafe {
+                    self.warn_once("load_ext-ultrasafe", "load_ext() is blocked in --ultrasafe mode");
+                    Value::Null
+                } else {
+                    self.load_ext(&s(self, 0), &s(self, 1))?
+                }
+            }
             _ => return Ok(None),
         }))
     }

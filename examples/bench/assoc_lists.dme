@@ -1,0 +1,44 @@
+// Clean-room benchmark: associative list insert, lookup, overwrite, and remove across string and ref keys.
+/datum/key_node
+	var/id = 0
+	New(n)
+		id = n
+
+/world/New()
+	..()
+	var/list/nodes = list()
+	for(var/i = 1 to 600)
+		nodes += new /datum/key_node(i)
+
+	var/list/smap = list()
+	var/list/rmap = list()
+	var/checksum = 0
+
+	for(var/round = 1 to 20)
+		for(var/i = 1 to 600)
+			var/k = "k_[i]"
+			var/datum/key_node/N = nodes[i]
+			smap[k] = (i * 7 + round) % 997
+			rmap[N] = (i * 11 + round) % 997
+		for(var/i = 1 to 600 step 2)
+			var/k = "k_[i]"
+			var/datum/key_node/N = nodes[i]
+			smap[k] = smap[k] + 3
+			rmap[N] = rmap[N] + 5
+		for(var/i = 1 to 600)
+			var/k = "k_[i]"
+			var/datum/key_node/N = nodes[i]
+			checksum = (checksum + smap[k] + rmap[N]) % 99991
+		for(var/i = 1 to 600 step 2)
+			var/k = "k_[i]"
+			var/datum/key_node/N = nodes[i]
+			smap -= k
+			rmap -= N
+		checksum = (checksum + smap.len + rmap.len) % 99991
+		sleep(1)
+
+	for(var/i = 2 to 600 step 2)
+		smap -= "k_[i]"
+		rmap -= nodes[i]
+	world.log << "RESULT=[checksum] slen=[smap.len] rlen=[rmap.len]"
+	del(world)

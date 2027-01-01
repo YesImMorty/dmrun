@@ -57,6 +57,9 @@ pub struct RtError {
     pub(crate) handled: bool,
     /// Prevents double-counting an error that already triggered rollback tracking.
     pub(crate) hot_reload_recorded: bool,
+    /// True when this error represents an engine-internal defect or unsupported
+    /// engine operation rather than an ordinary DM script runtime error.
+    pub(crate) vm_defect: bool,
     pub msg: String,
     pub loc: Option<Location>,
     pub trace: Vec<String>,
@@ -69,6 +72,43 @@ pub struct RtError {
 
 pub fn err<T>(msg: impl Into<String>) -> RtResult<T> {
     Err(Box::new(RtError { msg: msg.into(), ..RtError::default() }))
+}
+
+/// Construct an `RtError` classified as an engine-internal VM defect (counted
+/// under `dmrun_vm_defects_total` separately from `dmrun_runtime_errors_total`).
+#[allow(dead_code)]
+pub fn err_vm_defect<T>(msg: impl Into<String>) -> RtResult<T> {
+    Err(Box::new(RtError {
+        vm_defect: true,
+        msg: msg.into(),
+        ..RtError::default()
+    }))
+}
+
+impl RtError {
+    /// Returns `true` when this error reflects an engine-internal defect or
+    /// unsupported engine operation rather than an ordinary DM script error.
+    #[inline]
+    pub fn is_vm_defect(&self) -> bool {
+        if self.vm_defect {
+            return true;
+        }
+        if self.thrown.is_some() {
+            return false;
+        }
+        is_engine_defect_message(&self.msg)
+    }
+}
+
+fn is_engine_defect_message(msg: &str) -> bool {
+    msg.starts_with("unsupported list assignment operator")
+        || msg.starts_with("unsupported assignment ")
+        || msg.starts_with("unsupported proc reference on ")
+        || msg == "call() form not supported"
+        || msg.starts_with("no builtin type ")
+        || msg == "no /image type"
+        || msg.starts_with("VM internal error")
+        || msg.starts_with("internal VM ")
 }
 
 pub(crate) fn err_stack_overflow<T>() -> RtResult<T> {
@@ -3426,14 +3466,19 @@ pub(crate) struct CompiledProcEntry {
 
 #[inline]
 pub(crate) fn emit_world_log_sink(sink: &Option<std::cell::RefCell<Vec<String>>>, line: &str) {
-    if let Some(buf) = sink {
-        buf.borrow_mut().push(line.to_owned());
-    } else {
-        println!("[world.log] {line}");
-    }
+    crate::ops_guards::emit_world_log(sink, line);
 }
 
 impl Vm {
+    /// Emit a one-time warning for an unsupported engine stub and record it
+    /// under `dmrun_vm_defects_total` (once per unique key per VM).
+    #[allow(dead_code)]
+    pub(crate) fn warn_once_vm_defect(&mut self, key: &str, msg: &str) {
+        if self.warned.insert(key.to_string()) {
+            eprintln!("[dmrun] {msg}");
+            crate::metrics::global().inc_vm_defects();
+        }
+    }
     #[inline(always)]
     pub(crate) fn next_frame_id(&mut self) -> u64 {
         let id = self.frame_seq;

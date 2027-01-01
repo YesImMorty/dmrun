@@ -47,6 +47,9 @@ pub struct Metrics {
     byond_native_sessions_active: AtomicU64,
     http_requests_total: AtomicU64,
     runtime_errors_total: AtomicU64,
+    vm_defects_total: AtomicU64,
+    worldlog_suppressed_total: AtomicU64,
+    memlimit_breaches_total: AtomicU64,
     binary_savefile_warnings_total: AtomicU64,
 }
 
@@ -136,6 +139,9 @@ impl Metrics {
             byond_native_sessions_active: AtomicU64::new(0),
             http_requests_total: AtomicU64::new(0),
             runtime_errors_total: AtomicU64::new(0),
+            vm_defects_total: AtomicU64::new(0),
+            worldlog_suppressed_total: AtomicU64::new(0),
+            memlimit_breaches_total: AtomicU64::new(0),
             binary_savefile_warnings_total: AtomicU64::new(0),
         }
     }
@@ -175,6 +181,24 @@ impl Metrics {
         self.runtime_errors_total.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[inline]
+    pub fn inc_vm_defects(&self) {
+        self.vm_defects_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn inc_worldlog_suppressed(&self, count: u64) {
+        if count > 0 {
+            self.worldlog_suppressed_total
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn inc_memlimit_breaches(&self) {
+        self.memlimit_breaches_total.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn inc_binary_savefile_warnings(&self) {
         self.binary_savefile_warnings_total.fetch_add(1, Ordering::Relaxed);
     }
@@ -185,6 +209,18 @@ impl Metrics {
 
     pub fn runtime_errors(&self) -> u64 {
         self.runtime_errors_total.load(Ordering::Relaxed)
+    }
+
+    pub fn vm_defects(&self) -> u64 {
+        self.vm_defects_total.load(Ordering::Relaxed)
+    }
+
+    pub fn worldlog_suppressed(&self) -> u64 {
+        self.worldlog_suppressed_total.load(Ordering::Relaxed)
+    }
+
+    pub fn memlimit_breaches(&self) -> u64 {
+        self.memlimit_breaches_total.load(Ordering::Relaxed)
     }
 
     /// Compute `(max_ms, p95_ms)` over the recent tick ring buffer.
@@ -223,6 +259,9 @@ impl Metrics {
         let native_active = self.byond_native_sessions_active.load(Ordering::Relaxed);
         let http_requests = self.http_requests_total.load(Ordering::Relaxed);
         let runtime_errors = self.runtime_errors();
+        let vm_defects = self.vm_defects();
+        let worldlog_suppressed = self.worldlog_suppressed();
+        let memlimit_breaches = self.memlimit_breaches();
         let save_warnings = self.binary_savefile_warnings();
 
         let mut out = String::with_capacity(2048);
@@ -299,6 +338,18 @@ impl Metrics {
         let _ = writeln!(out, "# HELP dmrun_runtime_errors_total Uncaught DM proc errors since boot, including those routed to world/Error.");
         let _ = writeln!(out, "# TYPE dmrun_runtime_errors_total counter");
         let _ = writeln!(out, "dmrun_runtime_errors_total {runtime_errors}");
+
+        let _ = writeln!(out, "# HELP dmrun_vm_defects_total Engine-internal VM defects or unsupported engine operations since boot.");
+        let _ = writeln!(out, "# TYPE dmrun_vm_defects_total counter");
+        let _ = writeln!(out, "dmrun_vm_defects_total {vm_defects}");
+
+        let _ = writeln!(out, "# HELP dmrun_worldlog_suppressed_total Total world.log lines suppressed by the worldlog rate limiter since boot.");
+        let _ = writeln!(out, "# TYPE dmrun_worldlog_suppressed_total counter");
+        let _ = writeln!(out, "dmrun_worldlog_suppressed_total {worldlog_suppressed}");
+
+        let _ = writeln!(out, "# HELP dmrun_memlimit_breaches_total Total hard memory limit breaches detected by the memlimit guard since boot.");
+        let _ = writeln!(out, "# TYPE dmrun_memlimit_breaches_total counter");
+        let _ = writeln!(out, "dmrun_memlimit_breaches_total {memlimit_breaches}");
 
         let _ = writeln!(out, "# HELP dmrun_binary_savefile_warnings_total First in-memory mutation of each loaded binary savefile tree since boot.");
         let _ = writeln!(out, "# TYPE dmrun_binary_savefile_warnings_total counter");
@@ -696,5 +747,35 @@ mod tests {
         assert_eq!(status, 405);
 
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn ops_guard_and_vm_defect_counters_render_in_prometheus() {
+        let m = Metrics::new();
+        assert_eq!(m.vm_defects(), 0);
+        assert_eq!(m.worldlog_suppressed(), 0);
+        assert_eq!(m.memlimit_breaches(), 0);
+
+        m.inc_vm_defects();
+        m.inc_vm_defects();
+        m.inc_worldlog_suppressed(0);
+        m.inc_worldlog_suppressed(17);
+        m.inc_worldlog_suppressed(3);
+        m.inc_memlimit_breaches();
+
+        assert_eq!(m.vm_defects(), 2);
+        assert_eq!(m.worldlog_suppressed(), 20);
+        assert_eq!(m.memlimit_breaches(), 1);
+        assert_eq!(m.runtime_errors(), 0);
+
+        let text = m.render_prometheus_with_proc(ProcSample::default());
+        for expected in [
+            "# TYPE dmrun_vm_defects_total counter\ndmrun_vm_defects_total 2\n",
+            "# TYPE dmrun_worldlog_suppressed_total counter\ndmrun_worldlog_suppressed_total 20\n",
+            "# TYPE dmrun_memlimit_breaches_total counter\ndmrun_memlimit_breaches_total 1\n",
+            "# TYPE dmrun_runtime_errors_total counter\ndmrun_runtime_errors_total 0\n",
+        ] {
+            assert!(text.contains(expected), "missing expected snippet:\n{expected}\nin:\n{text}");
+        }
     }
 }
