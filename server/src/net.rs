@@ -28,6 +28,7 @@ pub(crate) fn admin_serve_for_test(
 mod deflate;
 mod http_asset;
 mod media_opt;
+pub(crate) mod ss14;
 mod tile_atlas;
 pub(crate) use http_asset::AssetCdn;
 mod outbound;
@@ -112,6 +113,11 @@ pub enum WsPayload {
     /// Takes one slot of the bounded socket queue however many frames it holds
     NativeBatch(Vec<(u16, Vec<u8>)>),
     BrowserResource(crate::byond_native::browser_resource::Event),
+    /// Outbound `browse_rsc` asset for an SS14/OpenDream client session.
+    Ss14BrowseResource {
+        filename: String,
+        data: Arc<[u8]>,
+    },
 }
 
 impl WsPayload {
@@ -137,6 +143,9 @@ impl WsPayload {
                 ResourceEvent::Request(bytes) | ResourceEvent::Ack(bytes) => bytes.len(),
                 ResourceEvent::InterfaceReady => 0,
             },
+            Self::Ss14BrowseResource { filename, data } => {
+                filename.len().saturating_add(data.len())
+            }
         }
     }
 }
@@ -346,6 +355,7 @@ impl NativeSender {
 pub struct WsOut {
     sink: OutSink,
     native_catalog: Option<Arc<std::sync::Mutex<Catalog>>>,
+    ss14: bool,
     auth_verified: bool,
     supports_sight_turf: bool,
     byond_hub_info: Option<Arc<crate::byond_auth::HubApprovedInfo>>,
@@ -489,6 +499,7 @@ impl WsOut {
         Self {
             sink: OutSink::Browser(Arc::new(out)),
             native_catalog: None,
+            ss14: false,
             auth_verified: false,
             supports_sight_turf: false,
             byond_hub_info: None,
@@ -524,6 +535,7 @@ impl WsOut {
         Self {
             sink: OutSink::Browser(Arc::new(out)),
             native_catalog: None,
+            ss14: false,
             auth_verified: false,
             supports_sight_turf: false,
             byond_hub_info: None,
@@ -539,6 +551,7 @@ impl WsOut {
         Self {
             sink: OutSink::Browser(Arc::new(out)),
             native_catalog: None,
+            ss14: false,
             auth_verified: false,
             supports_sight_turf: true,
             byond_hub_info: None,
@@ -658,11 +671,42 @@ impl WsOut {
         self.native_catalog.is_some()
     }
 
+    /// Whether this sink belongs to an SS14/OpenDream session.
+    #[inline]
+    pub fn is_ss14(&self) -> bool {
+        self.ss14
+    }
+
+    /// Queue a `browse_rsc` file for an SS14/OpenDream client session.
+    pub(crate) fn send_ss14_browse_resource(&self, filename: &str, data: Arc<[u8]>) {
+        if !self.ss14 {
+            return;
+        }
+        if let OutSink::Payload(tx) = &self.sink {
+            let _ = tx.send(WsPayload::Ss14BrowseResource {
+                filename: filename.to_owned(),
+                data,
+            });
+        }
+    }
+
+    /// Construct an outbound channel for an SS14/OpenDream client session.
+    pub(crate) fn from_ss14(tx: Sender<WsPayload>, auth_verified: bool) -> Self {
+        Self {
+            sink: OutSink::Payload(NativeSender::Local(tx)),
+            native_catalog: None,
+            ss14: true,
+            auth_verified,
+            supports_sight_turf: false,
+            byond_hub_info: None,
+        }
+    }
+
     /// Browser/test text channel. Kept synchronous so existing tests observe
     /// queued messages immediately after the VM sends them.
     #[cfg(test)]
     pub(crate) fn from_channel(tx: Sender<String>) -> Self {
-        Self { sink: OutSink::Text(tx), native_catalog: None, auth_verified: false, supports_sight_turf: false, byond_hub_info: None }
+        Self { sink: OutSink::Text(tx), native_catalog: None, ss14: false, auth_verified: false, supports_sight_turf: false, byond_hub_info: None }
     }
 
     /// Native channel: the transport thread reads bodies and writes RUNSUB
@@ -673,7 +717,7 @@ impl WsOut {
     }
 
     pub(crate) fn with_native_catalog(tx: impl Into<NativeSender>, catalog: Arc<std::sync::Mutex<Catalog>>) -> Self {
-        Self { sink: OutSink::Payload(tx.into()), native_catalog: Some(catalog), auth_verified: false, supports_sight_turf: false, byond_hub_info: None }
+        Self { sink: OutSink::Payload(tx.into()), native_catalog: Some(catalog), ss14: false, auth_verified: false, supports_sight_turf: false, byond_hub_info: None }
     }
 }
 

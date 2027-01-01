@@ -1,0 +1,153 @@
+# MIT License — Copyright (c) 2026 DMRun Contributors
+#
+# Patch 0002: Optional CJK StackedFont fallback across OpenDreamClient
+#
+# Adds DreamFontHelper.CreateFont(...) which checks whether
+# /Fonts/CJK-Fallback.ttf or /Fonts/CJK-Fallback.otf is bundled in
+# IResourceCache. When present, wraps the primary Latin VectorFont and CJK
+# VectorFont in a sandbox-allowed StackedFont; when absent, returns the plain
+# VectorFont so builds without --cjk-font behave identically to upstream.
+# Wires DreamStylesheet, MapTextRenderer, TagFont, MainMenuControl, and
+# ConnectingControl to use DreamFontHelper.CreateFont(...).
+#
+diff --git a/OpenDreamClient/Interface/DreamFontHelper.cs b/OpenDreamClient/Interface/DreamFontHelper.cs
+new file mode 100644
+index 00000000..b9f13257
+--- /dev/null
++++ b/OpenDreamClient/Interface/DreamFontHelper.cs
+@@ -0,0 +1,43 @@
++using Robust.Client.Graphics;
++using Robust.Client.ResourceManagement;
++using Robust.Shared.Utility;
++
++namespace OpenDreamClient.Interface;
++
++/// <summary>
++/// Creates fonts with an optional CJK fallback stacked underneath the primary Latin font
++/// when <c>/Fonts/CJK-Fallback.ttf</c> or <c>/Fonts/CJK-Fallback.otf</c> is bundled in resources.
++/// </summary>
++public static class DreamFontHelper {
++    private static readonly ResPath CjkFallbackTtf = new("/Fonts/CJK-Fallback.ttf");
++    private static readonly ResPath CjkFallbackOtf = new("/Fonts/CJK-Fallback.otf");
++
++    public static Font CreateFont(IResourceCache res, string primaryPath, int size) {
++        return CreateFont(res, new ResPath(primaryPath), size);
++    }
++
++    public static Font CreateFont(IResourceCache res, ResPath primaryPath, int size) {
++        var primary = res.GetResource<FontResource>(primaryPath);
++        return CreateFont(res, primary, size);
++    }
++
++    public static Font CreateFont(IResourceCache res, FontResource primary, int size) {
++        var primaryFont = new VectorFont(primary, size);
++        if (TryGetCjkFallback(res, out var cjkFont)) {
++            return new StackedFont(new Font[] { primaryFont, new VectorFont(cjkFont!, size) });
++        }
++
++        return primaryFont;
++    }
++
++    private static bool TryGetCjkFallback(IResourceCache res, out FontResource? cjkFont) {
++        if (res.ContentFileExists(CjkFallbackTtf) && res.TryGetResource(CjkFallbackTtf, out cjkFont))
++            return true;
++
++        if (res.ContentFileExists(CjkFallbackOtf) && res.TryGetResource(CjkFallbackOtf, out cjkFont))
++            return true;
++
++        cjkFont = null;
++        return false;
++    }
++}
+diff --git a/OpenDreamClient/Interface/DreamStylesheet.cs b/OpenDreamClient/Interface/DreamStylesheet.cs
+index dfc47c4f..c0df4995 100644
+--- a/OpenDreamClient/Interface/DreamStylesheet.cs
++++ b/OpenDreamClient/Interface/DreamStylesheet.cs
+@@ -17,10 +17,10 @@ public static class DreamStylesheet {
+         var textureCloseButton = res.GetResource<TextureResource>("/Textures/Interface/cross.svg.png").Texture;
+         var notoSansFont = res.GetResource<FontResource>("/Fonts/NotoSans-Regular.ttf");
+         var notoSansBoldFont = res.GetResource<FontResource>("/Fonts/NotoSans-Bold.ttf");
+-        var notoSansFont8 = new VectorFont(notoSansFont, 8);
+-        var notoSansFont10 = new VectorFont(notoSansFont, 10);
+-        var notoSansFont12 = new VectorFont(notoSansFont, 12);
+-        var notoSansBoldFont14 = new VectorFont(notoSansBoldFont, 14);
++        var notoSansFont8 = DreamFontHelper.CreateFont(res, notoSansFont, 8);
++        var notoSansFont10 = DreamFontHelper.CreateFont(res, notoSansFont, 10);
++        var notoSansFont12 = DreamFontHelper.CreateFont(res, notoSansFont, 12);
++        var notoSansBoldFont14 = DreamFontHelper.CreateFont(res, notoSansBoldFont, 14);
+ 
+         var scrollBarNormal = new StyleBoxFlat {
+             BackgroundColor = Color.Gray.WithAlpha(0.35f), ContentMarginLeftOverride = 10,
+diff --git a/OpenDreamClient/Interface/Html/Tags/TagFont.cs b/OpenDreamClient/Interface/Html/Tags/TagFont.cs
+index 81fafe16..33a4d134 100644
+--- a/OpenDreamClient/Interface/Html/Tags/TagFont.cs
++++ b/OpenDreamClient/Interface/Html/Tags/TagFont.cs
+@@ -61,7 +61,6 @@ public sealed partial class TagFont : IMarkupTagHandler {
+ 
+         // TODO: Support fonts other than the default
+         var prototype = prototypeManager.Index<FontPrototype>("Default");
+-        var fontResource = cache.GetResource<FontResource>(prototype.Path);
+-        return new VectorFont(fontResource, size * 2 + 8); // This gives a font size close enough to BYOND's
++        return DreamFontHelper.CreateFont(cache, prototype.Path, size * 2 + 8); // This gives a font size close enough to BYOND's
+     }
+ }
+diff --git a/OpenDreamClient/Rendering/MapTextRenderer.cs b/OpenDreamClient/Rendering/MapTextRenderer.cs
+index 59badd82..333faf56 100644
+--- a/OpenDreamClient/Rendering/MapTextRenderer.cs
++++ b/OpenDreamClient/Rendering/MapTextRenderer.cs
+@@ -1,5 +1,6 @@
+ using System.Diagnostics.Contracts;
+ using System.Text;
++using OpenDreamClient.Interface;
+ using OpenDreamClient.Interface.Html;
+ using OpenDreamShared.Dream;
+ using Robust.Client.Graphics;
+@@ -16,8 +17,8 @@ namespace OpenDreamClient.Rendering;
+ public sealed class MapTextRenderer(IResourceCache resourceCache, MarkupTagManager tagManager) {
+     private const float Scale = 1f;
+ 
+-    private readonly VectorFont _defaultFont =
+-        new(resourceCache.GetResource<FontResource>("/Fonts/NotoSans-Regular.ttf"), 8);
++    private readonly Font _defaultFont =
++        DreamFontHelper.CreateFont(resourceCache, "/Fonts/NotoSans-Regular.ttf", 8);
+ 
+     private readonly Color _defaultColor = Color.White;
+ 
+diff --git a/OpenDreamClient/States/Connecting/ConnectingControl.xaml.cs b/OpenDreamClient/States/Connecting/ConnectingControl.xaml.cs
+index f11ec9be..495bdcb3 100644
+--- a/OpenDreamClient/States/Connecting/ConnectingControl.xaml.cs
++++ b/OpenDreamClient/States/Connecting/ConnectingControl.xaml.cs
+@@ -1,3 +1,4 @@
++using OpenDreamClient.Interface;
+ using Robust.Client.AutoGenerated;
+ using Robust.Client.Graphics;
+ using Robust.Client.ResourceManagement;
+@@ -15,8 +16,8 @@ public sealed partial class ConnectingControl : Control {
+ 
+         Panel.PanelOverride = new StyleBoxFlat(Color.Black);
+ 
+-        ConnectingLabel.FontOverride = new VectorFont(resCache.GetResource<FontResource>("/Fonts/NotoSans-Regular.ttf"), 24);
+-        WIPLabel.FontOverride = new VectorFont(resCache.GetResource<FontResource>("/Fonts/NotoSans-Bold.ttf"), 32);
++        ConnectingLabel.FontOverride = DreamFontHelper.CreateFont(resCache, "/Fonts/NotoSans-Regular.ttf", 24);
++        WIPLabel.FontOverride = DreamFontHelper.CreateFont(resCache, "/Fonts/NotoSans-Bold.ttf", 32);
+ 
+         LayoutContainer.SetAnchorPreset(this, LayoutContainer.LayoutPreset.Wide);
+ 
+diff --git a/OpenDreamClient/States/MainMenu/MainMenuControl.xaml.cs b/OpenDreamClient/States/MainMenu/MainMenuControl.xaml.cs
+index 34f5594f..21046317 100644
+--- a/OpenDreamClient/States/MainMenu/MainMenuControl.xaml.cs
++++ b/OpenDreamClient/States/MainMenu/MainMenuControl.xaml.cs
+@@ -1,3 +1,4 @@
++using OpenDreamClient.Interface;
+ using Robust.Client.AutoGenerated;
+ using Robust.Client.Graphics;
+ using Robust.Client.ResourceManagement;
+@@ -20,7 +21,7 @@ public sealed partial class MainMenuControl : Control {
+         RobustXamlLoader.Load(this);
+ 
+         Panel.PanelOverride = new StyleBoxFlat(Color.Black);
+-        WIPLabel.FontOverride = new VectorFont(resCache.GetResource<FontResource>("/Fonts/NotoSans-Bold.ttf"), 32);
++        WIPLabel.FontOverride = DreamFontHelper.CreateFont(resCache, "/Fonts/NotoSans-Bold.ttf", 32);
+ 
+         LayoutContainer.SetAnchorPreset(this, LayoutContainer.LayoutPreset.Wide);
+ 

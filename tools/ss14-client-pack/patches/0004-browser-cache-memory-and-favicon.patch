@@ -1,0 +1,759 @@
+# MIT License — Copyright (c) 2026 DMRun Contributors
+#
+# Patch 0004: In-memory browser cache, thread-safe CEF resource wait, quiet probes/fonts,
+#             XHR Topic interception, complete MIME types, byondstorage shim, and anchored
+#             browser layout fixes
+#
+# - Adds a thread-safe ConcurrentDictionary<string, byte[]> in-memory cache to
+#   DreamResourceManager populated on CreateCacheFile / RxBrowseResourceResponse
+#   (and warmed on disk cache hits, invalidated on hash mismatch) while writing
+#   through to UserData for cross-session persistence.
+# - Fixes the upstream OpenDream threading bug in EnsureCacheFile where CEF's
+#   background IO thread called _netManager.ProcessPackets() (dispatching
+#   MsgOutput / MsgWinSet on a thread without IoCManager.Instance and throwing
+#   NullReferenceException). Replaces the spin-pump with per-request
+#   TaskCompletionSource<bool> waiters signaled by RxBrowseResourceResponse on
+#   the main thread and cleaned up on disconnect/error.
+# - Updates ControlBrowser.RequestHandler to intercept XMLHttpRequest Topic calls
+#   (http://127.0.0.1/<current-page|browse_*>?<query>, used by long TGUI
+#   Byond.call >= 2048 chars, asset_cache_preload_data, and title_browser),
+#   dispatching MsgTopic via _netManager.ClientSendMessage and returning 200 OK
+#   empty text/plain instead of re-serving HTML.
+# - Handles BYOND browser-options (+byondstorage / -byondstorage) in
+#   ControlBrowser.HandleEmbeddedWinset: injects a localStorage-backed (with
+#   in-memory fallback) window.hubStorage shim when absent and dispatches the
+#   document 'byondstorageupdated' event so TGUI storage.ts unblocks immediately
+#   when the external iframe storage CDN is unreachable, while stripping
+#   browser-options so it does not spam unknown-property errors to WinSet.
+# - Hardens ControlBrowser.BeforeBrowseHandler (handles byond:// even when
+#   _webView.Url is empty and guards _netManager.IsConnected) and
+#   HandleEmbeddedWinget (emits valid JSON null for empty forceJson results).
+# - Preserves full-anchored (pos=0,0; anchor1=0,0; anchor2=100,100) ControlBrowser
+#   fill layout against TGUI's Byond.winget('output_browser') -> Byond.winset(
+#   'browseroutput', { size }) IE/WebView2 resize workaround; fixes ControlWindow
+#   TryGetProperty("size") before layout (falls back to ControlDescriptor.Size
+#   instead of 0x0), fixes ControlWindow.UpdateAnchorPosition unit mismatch
+#   (_canvas logical size instead of _canvas.PixelSize under UIScale != 1), and
+#   fixes InterfaceControl.SetProperty("size") to resolve 0 dimensions against
+#   actual canvas size and update ControlDescriptor.Size before UpdateAnchorPosition.
+# - Expands ControlBrowser.FileExtensionMimeTypes (case-insensitive) with
+#   gif, woff2, woff, otf, webp, ico, ogg, wav, mp3, mjs, and wasm.
+# - Updates ControlBrowser.RequestHandler to serve cached assets directly from
+#   memory (MemoryStream(..., writable: false)) before falling back to disk,
+#   and returns 404 NotFound immediately for missing /favicon.ico without
+#   calling EnsureCacheFile.
+# - Downgrades missing /asset_data.json and CSS fallback font (.ttf/.otf/.woff/.woff2)
+#   probes in EnsureCacheFile from Error to Debug.
+#
+diff --git a/OpenDreamClient/Interface/Controls/ControlBrowser.cs b/OpenDreamClient/Interface/Controls/ControlBrowser.cs
+index d359156d..addc99c6 100644
+--- a/OpenDreamClient/Interface/Controls/ControlBrowser.cs
++++ b/OpenDreamClient/Interface/Controls/ControlBrowser.cs
+@@ -3,6 +3,7 @@ using System.Net;
+ using System.Text;
+ using System.Web;
+ using OpenDreamShared.Interface.Descriptors;
++using OpenDreamShared.Interface.DMF;
+ using OpenDreamClient.Resources;
+ using OpenDreamShared.Network.Messages;
+ using Robust.Client.Graphics;
+@@ -17,20 +18,48 @@ using Robust.Shared.Utility;
+ namespace OpenDreamClient.Interface.Controls;
+ 
+ internal sealed partial class ControlBrowser : InterfaceControl {
+-    private static readonly Dictionary<string, string> FileExtensionMimeTypes = new() {
++    private static readonly Dictionary<string, string> FileExtensionMimeTypes = new(StringComparer.OrdinalIgnoreCase) {
+         { "css", "text/css" },
+         { "html", "text/html" },
+         { "htm", "text/html" },
+         { "png", "image/png" },
++        { "gif", "image/gif" },
++        { "webp", "image/webp" },
++        { "ico", "image/x-icon" },
+         { "svg", "image/svg+xml" },
+         { "jpeg", "image/jpeg" },
+         { "jpg", "image/jpeg" },
+         { "js", "application/javascript" },
++        { "mjs", "application/javascript" },
+         { "json", "application/json" },
+         { "ttf", "font/ttf" },
++        { "otf", "font/otf" },
++        { "woff", "font/woff" },
++        { "woff2", "font/woff2" },
++        { "ogg", "audio/ogg" },
++        { "wav", "audio/wav" },
++        { "mp3", "audio/mpeg" },
++        { "wasm", "application/wasm" },
+         { "txt", "text/plain" }
+     };
+ 
++    private static readonly char[] BrowserOptionsSeparators = { ',', ' ', '\t' };
++
++    private const string ByondStorageShimJs =
++        "(function(){" +
++        "if(!window.hubStorage){" +
++        "var p='od_hub_',m=Object.create(null),ls=null;" +
++        "try{ls=window.localStorage;}catch(e){}" +
++        "window.hubStorage={" +
++        "getItem:function(k){var key=p+String(k);if(ls){try{var v=ls.getItem(key);if(v!==null)return v;}catch(e){}}return Object.prototype.hasOwnProperty.call(m,key)?m[key]:null;}," +
++        "setItem:function(k,v){var key=p+String(k),val=String(v);m[key]=val;if(ls){try{ls.setItem(key,val);}catch(e){}}}," +
++        "removeItem:function(k){var key=p+String(k);delete m[key];if(ls){try{ls.removeItem(key);}catch(e){}}}," +
++        "clear:function(){m=Object.create(null);if(ls){try{for(var i=ls.length-1;i>=0;i--){var rk=ls.key(i);if(rk&&rk.indexOf(p)===0)ls.removeItem(rk);}}catch(e){}}}" +
++        "};" +
++        "}" +
++        "document.dispatchEvent(new Event('byondstorageupdated'));" +
++        "})();";
++
+     [Dependency] private IResourceManager _resourceManager = default!;
+     [Dependency] private IClientNetManager _netManager = default!;
+     [Dependency] private IDreamResourceManager _dreamResource = default!;
+@@ -39,6 +68,7 @@ internal sealed partial class ControlBrowser : InterfaceControl {
+ 
+     private PanelContainer _panel = default!;
+     private WebViewControl _webView = default!;
++    private string? _currentPagePath;
+ 
+     public ControlBrowser(ControlDescriptor controlDescriptor, ControlWindow window)
+         : base(controlDescriptor, window) {
+@@ -76,6 +106,29 @@ internal sealed partial class ControlBrowser : InterfaceControl {
+         _panel.PanelOverride = new StyleBoxFlat(Color.White); // Always white background
+     }
+ 
++    public override void SetProperty(string property, string value, bool manualWinset = false) {
++        // TGUI panels (e.g. tgui-panel's browseroutput) issue a BYOND IE/WebView2 resize workaround:
++        // Byond.winget('output_browser').then(o => Byond.winset('browseroutput', { size: o.size })).
++        // For a browser control already full-anchored (pos=0,0; anchor1=0,0; anchor2=100,100) to fill
++        // its parent window, applying a stale/unlaid-out/scaled size winset desynchronizes Size vs
++        // AnchorPosition and causes permanent clipping or 0x0 collapse. Keep the anchored fill layout
++        // intact and re-sync anchors to the parent canvas instead.
++        if (manualWinset &&
++            property.Equals("size", StringComparison.OrdinalIgnoreCase) &&
++            Window != null &&
++            Pos == new DMFPropertyPos(0, 0) &&
++            Anchor1 == new DMFPropertyPos(0, 0) &&
++            Anchor2 == new DMFPropertyPos(100, 100)) {
++            var anchorRef = AnchorPosition == Vector2i.Zero ? Window.Size.Vector : AnchorPosition;
++            if (ControlDescriptor.Size.Vector == anchorRef) {
++                Window.UpdateAnchors();
++                return;
++            }
++        }
++
++        base.SetProperty(property, value, manualWinset);
++    }
++
+     public override void Output(string value, string? jsFunction) {
+         if (jsFunction == null) return;
+ 
+@@ -94,8 +147,15 @@ internal sealed partial class ControlBrowser : InterfaceControl {
+     public void SetFileSource(ResPath? filepath) {
+         if (filepath != null) {
+             // hostname must be the localhost IP for TGUI to work properly
+-            _webView.Url = "http://127.0.0.1/" + filepath;
++            var url = "http://127.0.0.1/" + filepath;
++            try {
++                _currentPagePath = new Uri(url).AbsolutePath;
++            } catch (Exception) {
++                _currentPagePath = null;
++            }
++            _webView.Url = url;
+         } else {
++            _currentPagePath = null;
+             _webView.Url = "about:blank";
+         }
+     }
+@@ -103,13 +163,14 @@ internal sealed partial class ControlBrowser : InterfaceControl {
+     private void BeforeBrowseHandler(IBeforeBrowseContext context) {
+         // An exception in here will freeze up / crash CEF, so catch any
+         try {
+-            if (string.IsNullOrEmpty(_webView.Url))
+-                return;
+-
+-            Uri oldUri = new Uri(_webView.Url);
+             Uri newUri = new Uri(context.Url);
++            bool isSamePageTopic = false;
++            if (newUri.Scheme != "byond" && !string.IsNullOrEmpty(_webView.Url)) {
++                Uri oldUri = new Uri(_webView.Url);
++                isSamePageTopic = newUri.AbsolutePath == oldUri.AbsolutePath && newUri.Query != string.Empty;
++            }
+ 
+-            if (newUri.Scheme == "byond" || (newUri.AbsolutePath == oldUri.AbsolutePath && newUri.Query != string.Empty)) {
++            if (newUri.Scheme == "byond" || isSamePageTopic) {
+                 context.DoCancel();
+ 
+                 switch (newUri.Host) {
+@@ -120,8 +181,10 @@ internal sealed partial class ControlBrowser : InterfaceControl {
+                         HandleEmbeddedWinget(newUri.Query);
+                         return;
+                     default: {
+-                        var msg = new MsgTopic { Query = newUri.Query };
+-                        _netManager.ClientSendMessage(msg);
++                        if (_netManager.IsConnected) {
++                            var msg = new MsgTopic { Query = newUri.Query };
++                            _netManager.ClientSendMessage(msg);
++                        }
+                         break;
+                     }
+                 }
+@@ -137,14 +200,44 @@ internal sealed partial class ControlBrowser : InterfaceControl {
+             Uri newUri = new Uri(context.Url);
+ 
+             if (newUri is {Scheme: "http", Host: "127.0.0.1"}) {
++                var resource = new ResPath(newUri.AbsolutePath);
++
++                // Long TGUI Byond.call (>= 2048 chars), asset_cache_preload_data, and title_browser
++                // send Topic calls via XMLHttpRequest GET to the current browser page with a query
++                // string, bypassing BeforeBrowseHandler (which only intercepts navigations).
++                if (!string.IsNullOrEmpty(newUri.Query)) {
++                    var currentPagePath = _currentPagePath;
++                    var isCurrentPage = currentPagePath != null &&
++                                        newUri.AbsolutePath.Equals(currentPagePath, StringComparison.Ordinal);
++                    var isBrowsePage = resource.Filename.StartsWith("browse_", StringComparison.OrdinalIgnoreCase);
++
++                    if (isCurrentPage || isBrowsePage) {
++                        if (_netManager.IsConnected) {
++                            var msg = new MsgTopic { Query = newUri.Query };
++                            _netManager.ClientSendMessage(msg);
++                        }
++
++                        context.DoRespondStream(Stream.Null, "text/plain", HttpStatusCode.OK);
++                        return;
++                    }
++                }
++
+                 Stream stream;
+                 HttpStatusCode status;
+-                var resource = new ResPath(newUri.AbsolutePath);
+                 var path = HttpUtility.UrlDecode(resource.CanonPath); // files are saved in decoded form
+ 
+-                if (!_dreamResource.EnsureCacheFile(path)) {
++                if (_dreamResource.TryReadCacheFile(path, out var cachedBytes)) {
++                    stream = new MemoryStream(cachedBytes, writable: false);
++                    status = HttpStatusCode.OK;
++                } else if (resource.Filename.Equals("favicon.ico", StringComparison.OrdinalIgnoreCase)) {
+                     stream = Stream.Null;
+                     status = HttpStatusCode.NotFound;
++                } else if (!_dreamResource.EnsureCacheFile(path)) {
++                    stream = Stream.Null;
++                    status = HttpStatusCode.NotFound;
++                } else if (_dreamResource.TryReadCacheFile(path, out cachedBytes)) {
++                    stream = new MemoryStream(cachedBytes, writable: false);
++                    status = HttpStatusCode.OK;
+                 } else {
+                     try {
+                         stream = _resourceManager.UserData.OpenRead(
+@@ -169,20 +262,88 @@ internal sealed partial class ControlBrowser : InterfaceControl {
+         }
+     }
+ 
++    private static bool IsBrowserOptionsKey(string? key) {
++        if (string.IsNullOrEmpty(key))
++            return false;
++
++        return key.Equals("browser-options", StringComparison.OrdinalIgnoreCase) ||
++               key.EndsWith(".browser-options", StringComparison.OrdinalIgnoreCase);
++    }
++
++    private static bool ShouldEnableByondStorage(string? value) {
++        if (string.IsNullOrWhiteSpace(value))
++            return false;
++
++        var enable = false;
++        var tokens = value.Split(BrowserOptionsSeparators, StringSplitOptions.RemoveEmptyEntries);
++        foreach (var rawToken in tokens) {
++            var token = rawToken.Trim();
++            if (token.Equals("-byondstorage", StringComparison.OrdinalIgnoreCase)) {
++                enable = false;
++            } else if (token.Contains("byondstorage", StringComparison.OrdinalIgnoreCase) &&
++                       !token.StartsWith('-')) {
++                enable = true;
++            }
++        }
++
++        return enable;
++    }
++
+     /// <summary>
+     /// Handles an embedded winset
+     /// <code>byond://winset?command=.quit</code>
+     /// </summary>
+     /// <param name="query">The query portion of the embedded winset</param>
+     private void HandleEmbeddedWinset(string query) {
++        if (string.IsNullOrEmpty(query))
++            return;
++
+         // Strip the question mark out before parsing
+         // Also replace ';' with '&' because they're both usable here
+-        var queryParams = HttpUtility.ParseQueryString(query.Substring(1).Replace(';', '&'));
++        var rawQuery = query.StartsWith('?') ? query.Substring(1) : query;
++        var queryParams = HttpUtility.ParseQueryString(rawQuery.Replace(';', '&'));
+ 
+         // We need to extract the control element (if one was included)
+         string? element = queryParams.Get("element");
+         queryParams.Remove("element");
+ 
++        // Handle BYOND browser-options (e.g. +byondstorage / -byondstorage from TGUI storage.ts).
++        // Remove all browser-options keys so they are not forwarded as unknown DMF properties.
++        List<string>? browserOptionsKeys = null;
++        var enableByondStorage = false;
++        foreach (var paramKey in queryParams.AllKeys) {
++            if (!IsBrowserOptionsKey(paramKey))
++                continue;
++
++            browserOptionsKeys ??= new List<string>();
++            browserOptionsKeys.Add(paramKey!);
++            if (ShouldEnableByondStorage(queryParams[paramKey]))
++                enableByondStorage = true;
++        }
++
++        if (browserOptionsKeys != null) {
++            foreach (var key in browserOptionsKeys) {
++                queryParams.Remove(key);
++            }
++        }
++
++        if (enableByondStorage) {
++            _webView.ExecuteJavaScript(ByondStorageShimJs);
++        }
++
++        // Skip WinSet if no actionable properties remain (e.g. only "id=" alongside browser-options).
++        var hasActionableParams = false;
++        foreach (var paramKey in queryParams.AllKeys) {
++            if (!string.IsNullOrEmpty(paramKey) &&
++                !paramKey.Equals("id", StringComparison.OrdinalIgnoreCase)) {
++                hasActionableParams = true;
++                break;
++            }
++        }
++
++        if (!hasActionableParams)
++            return;
++
+         // Wrap each parameter in quotes so the entire value is used
+         foreach (var paramKey in queryParams.AllKeys) {
+             var paramValue = queryParams[paramKey];
+@@ -208,9 +369,13 @@ internal sealed partial class ControlBrowser : InterfaceControl {
+     // Example: byond://winget?id=browseroutput&property=size&callback=JSFunction
+     // (Not in the XML comment because '&' breaks that apparently)
+     private void HandleEmbeddedWinget(string query) {
++        if (string.IsNullOrEmpty(query))
++            return;
++
+         // Strip the question mark out before parsing
+         // Also replace ';' with '&' because they're both usable here
+-        var queryParams = HttpUtility.ParseQueryString(query.Substring(1).Replace(';', '&'));
++        var rawQuery = query.StartsWith('?') ? query.Substring(1) : query;
++        var queryParams = HttpUtility.ParseQueryString(rawQuery.Replace(';', '&'));
+ 
+         var elementId = queryParams.Get("id");
+         var property = queryParams.Get("property");
+@@ -243,7 +408,7 @@ internal sealed partial class ControlBrowser : InterfaceControl {
+ 
+             var result = InterfaceManager.WinGet(elementId, wingetting, forceJson: forceJson);
+             if (forceJson) {
+-                jsonBuilder.Append(result);
++                jsonBuilder.Append(string.IsNullOrEmpty(result) ? "null" : result);
+             } else {
+                 jsonBuilder.Append('"');
+                 jsonBuilder.Append(HttpUtility.JavaScriptStringEncode(result));
+diff --git a/OpenDreamClient/Interface/Controls/ControlWindow.cs b/OpenDreamClient/Interface/Controls/ControlWindow.cs
+index 9ccf8ace..2d53a9af 100644
+--- a/OpenDreamClient/Interface/Controls/ControlWindow.cs
++++ b/OpenDreamClient/Interface/Controls/ControlWindow.cs
+@@ -25,6 +25,7 @@ public sealed partial class ControlWindow : InterfaceControl {
+     public InterfaceMacroSet? Macro => InterfaceManager.MacroSets.GetValueOrDefault(WindowDescriptor.Macro.AsRaw());
+ 
+     public WindowDescriptor WindowDescriptor => (WindowDescriptor)ElementDescriptor;
++    internal Vector2 CanvasSize => _canvas.Size;
+ 
+     private PanelContainer _menuContainer = default!;
+     private LayoutContainer _canvas = default!;
+@@ -168,14 +169,17 @@ public sealed partial class ControlWindow : InterfaceControl {
+     /// </summary>
+     /// <param name="control">The control triggering the anchor update</param>
+     public void UpdateAnchorPosition(InterfaceControl control) {
+-        control.AnchorPosition = _canvas.PixelSize;
++        // Use logical canvas coordinates (same unit space as _canvas.Width/_canvas.Height in UpdateAnchors
++        // and UIElement.Size/SetSize), rather than _canvas.PixelSize which breaks under UIScale != 1.
++        var canvasSize = new Vector2i((int)_canvas.Width, (int)_canvas.Height);
++        control.AnchorPosition = canvasSize;
+ 
+         // Also update the anchor position for anything with a size of 0
+         foreach (var child in ChildControls) {
+             if (child.UIElement.SetWidth == 0)
+-                child.AnchorPosition = child.AnchorPosition with {X = _canvas.PixelWidth + child.Size.X};
++                child.AnchorPosition = child.AnchorPosition with {X = canvasSize.X + child.Size.X};
+             if (child.UIElement.SetHeight == 0)
+-                child.AnchorPosition = child.AnchorPosition with {Y = _canvas.PixelHeight + child.Size.Y};
++                child.AnchorPosition = child.AnchorPosition with {Y = canvasSize.Y + child.Size.Y};
+         }
+ 
+         UpdateAnchors();
+@@ -297,7 +301,9 @@ public sealed partial class ControlWindow : InterfaceControl {
+     public override bool TryGetProperty(string property, [NotNullWhen(true)] out IDMFProperty? value) {
+         switch (property) {
+             case "size": // ControlWindow has its own getter for this because it doesn't use SetSize
+-                value = new DMFPropertySize(UIElement.Size);
++                value = UIElement.Size.X > 0 && UIElement.Size.Y > 0
++                    ? new DMFPropertySize(UIElement.Size)
++                    : ControlDescriptor.Size;
+                 return true;
+             case "inner-size":
+                 value = new DMFPropertySize((int)_canvas.Width, (int)_canvas.Height);
+diff --git a/OpenDreamClient/Interface/Controls/InterfaceControl.cs b/OpenDreamClient/Interface/Controls/InterfaceControl.cs
+index c584f193..e26e2f1f 100644
+--- a/OpenDreamClient/Interface/Controls/InterfaceControl.cs
++++ b/OpenDreamClient/Interface/Controls/InterfaceControl.cs
+@@ -94,14 +94,18 @@ public abstract class InterfaceControl : InterfaceElement {
+         switch (property) {
+             case "size":
+                 var size = new DMFPropertySize(value);
+-                ControlDescriptor.Size = size;
+ 
+-                // A size of 0 takes up the remaining space of the window as defined by the DMF
+-                if (size.X == 0 && Window != null)
+-                    size.X = Window.Size.X - ControlDescriptor.Pos.X;
+-                if (size.Y == 0 && Window != null)
+-                    size.Y = Window.Size.Y - ControlDescriptor.Pos.Y;
++                // A size of 0 takes up the remaining space of the window
++                if (size.X == 0 && Window != null) {
++                    var windowWidth = Window.CanvasSize.X > 0 ? (int)Window.CanvasSize.X : Window.Size.X;
++                    size.X = Math.Max(windowWidth - ControlDescriptor.Pos.X, 0);
++                }
++                if (size.Y == 0 && Window != null) {
++                    var windowHeight = Window.CanvasSize.Y > 0 ? (int)Window.CanvasSize.Y : Window.Size.Y;
++                    size.Y = Math.Max(windowHeight - ControlDescriptor.Pos.Y, 0);
++                }
+ 
++                ControlDescriptor.Size = size;
+                 value = size.AsRaw(); // May have been modified by the above
+                 UIElement.SetSize = size.Vector;
+ 
+diff --git a/OpenDreamClient/Resources/DreamResourceManager.cs b/OpenDreamClient/Resources/DreamResourceManager.cs
+index 91fc7578..f00fa67b 100644
+--- a/OpenDreamClient/Resources/DreamResourceManager.cs
++++ b/OpenDreamClient/Resources/DreamResourceManager.cs
+@@ -1,4 +1,8 @@
+-﻿using OpenDreamShared;
++﻿using System.Collections.Concurrent;
++using System.Diagnostics.CodeAnalysis;
++using System.Text;
++using System.Threading.Tasks;
++using OpenDreamShared;
+ using OpenDreamShared.Network.Messages;
+ using OpenDreamClient.Resources.ResourceTypes;
+ using Robust.Shared.Configuration;
+@@ -27,6 +31,7 @@ public interface IDreamResourceManager {
+     void LookupResourceAsync(string resourcePath, Action<int> onSuccess, Action onFailure);
+ 
+     ResPath GetCacheFilePath(string filename);
++    bool TryReadCacheFile(string filename, [NotNullWhen(true)] out byte[]? data);
+     public bool EnsureCacheFile(string filename, int timeoutSeconds = 5);
+ }
+ 
+@@ -45,7 +50,8 @@ internal sealed partial class DreamResourceManager : IDreamResourceManager {
+ 
+     private ISawmill _sawmill = default!;
+ 
+-    private readonly HashSet<string> _activeBrowseRscRequests = new();
++    private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _activeBrowseRscRequests = new();
++    private readonly ConcurrentDictionary<string, byte[]> _memoryCache = new();
+ 
+     public void Initialize() {
+         _sawmill = Logger.GetSawmill("opendream.res");
+@@ -57,6 +63,25 @@ internal sealed partial class DreamResourceManager : IDreamResourceManager {
+         _netManager.RegisterNetMessage<MsgLookupResourceResponse>(RxLookupResourceResponse);
+         _netManager.RegisterNetMessage<MsgResource>(RxResource);
+         _netManager.RegisterNetMessage<MsgNotifyResourceUpdate>(RxResourceUpdateNotification);
++        _netManager.Disconnect += OnDisconnect;
++    }
++
++    private void OnDisconnect(object? sender, NetDisconnectedArgs e) {
++        CancelAllActiveBrowseRscRequests();
++    }
++
++    private void CompleteActiveBrowseRscRequest(string filename, bool result) {
++        if (_activeBrowseRscRequests.TryRemove(filename, out var waiter)) {
++            waiter.TrySetResult(result);
++        }
++    }
++
++    private void CancelAllActiveBrowseRscRequests() {
++        foreach (var key in _activeBrowseRscRequests.Keys) {
++            if (_activeBrowseRscRequests.TryRemove(key, out var waiter)) {
++                waiter.TrySetResult(false);
++            }
++        }
+     }
+ 
+     private void EnsureCacheDirectory() {
+@@ -78,37 +103,74 @@ internal sealed partial class DreamResourceManager : IDreamResourceManager {
+ 
+     private void RxBrowseResource(MsgBrowseResource message) {
+         _sawmill.Verbose($"Received cache check for {message.Filename} hash: {BitConverter.ToString(message.DataHash)}");
+-        EnsureCacheDirectory();
+-        if(_resourceManager.UserData.Exists(GetCacheFilePath(message.Filename)) && GetFileHash(GetCacheFilePath(message.Filename)).SequenceEqual(message.DataHash)){
+-            _sawmill.Verbose($"Cache hit for {message.Filename}");
+-        } else {
+-            if (_activeBrowseRscRequests.Contains(message.Filename)) //we've already requested it, don't need to do it again
+-                return;
++        var serverChannel = _netManager.ServerChannel;
++        if (serverChannel == null) {
++            CompleteActiveBrowseRscRequest(message.Filename, false);
++            return;
++        }
+ 
+-            if (_resourceManager.UserData.Exists(GetCacheFilePath(message.Filename))) {
+-                _sawmill.Debug($"Cache hit for {message.Filename} but hashes did not match (hash: {BitConverter.ToString(GetFileHash(GetCacheFilePath(message.Filename)))}). Re-requesting!");
+-                _resourceManager.UserData.Delete(GetCacheFilePath(message.Filename));
++        try {
++            EnsureCacheDirectory();
++            var cachePath = GetCacheFilePath(message.Filename);
++            if (_resourceManager.UserData.Exists(cachePath)) {
++                var fileBytes = ReadFileBytes(cachePath);
++                var fileHash = CryptoGenericHashBlake2B.Hash(32, fileBytes, ReadOnlySpan<byte>.Empty);
++                if (fileHash.SequenceEqual(message.DataHash)) {
++                    StoreInMemoryCache(message.Filename, fileBytes);
++                    CompleteActiveBrowseRscRequest(message.Filename, true);
++                    _sawmill.Verbose($"Cache hit for {message.Filename}");
++                    return;
++                }
++
++                if (_activeBrowseRscRequests.ContainsKey(message.Filename)) //we've already requested it, don't need to do it again
++                    return;
++
++                _sawmill.Debug($"Cache hit for {message.Filename} but hashes did not match (hash: {BitConverter.ToString(fileHash)}). Re-requesting!");
++                _resourceManager.UserData.Delete(cachePath);
++                RemoveFromMemoryCache(message.Filename);
+             } else {
++                if (_activeBrowseRscRequests.ContainsKey(message.Filename)) //we've already requested it, don't need to do it again
++                    return;
++
+                 _sawmill.Debug($"Cache miss for {message.Filename}, requesting from server.");
++                RemoveFromMemoryCache(message.Filename);
+             }
+ 
+-            _activeBrowseRscRequests.Add(message.Filename);
+-            _netManager.ServerChannel?.SendMessage(new MsgBrowseResourceRequest { Filename = message.Filename });
++            var waiter = new TaskCompletionSource<bool>();
++            if (!_activeBrowseRscRequests.TryAdd(message.Filename, waiter))
++                return;
++
++            serverChannel = _netManager.ServerChannel;
++            if (serverChannel == null) {
++                CompleteActiveBrowseRscRequest(message.Filename, false);
++                return;
++            }
++
++            serverChannel.SendMessage(new MsgBrowseResourceRequest { Filename = message.Filename });
++        } catch {
++            CompleteActiveBrowseRscRequest(message.Filename, false);
++            throw;
+         }
+     }
+ 
+-    private byte[] GetFileHash(ResPath path) {
++    private byte[] ReadFileBytes(ResPath path) {
+         using var stream = _resourceManager.UserData.OpenRead(path);
+-        Span<byte> filebytes = new(new byte[stream.Length]);
+-        stream.ReadToEnd(filebytes);
+-        return CryptoGenericHashBlake2B.Hash(32, filebytes, ReadOnlySpan<byte>.Empty);
++        var fileBytes = new byte[stream.Length];
++        stream.ReadToEnd(fileBytes.AsSpan());
++        return fileBytes;
+     }
+ 
+     private void RxBrowseResourceResponse(MsgBrowseResourceResponse message) {
+-        if (_activeBrowseRscRequests.Contains(message.Filename)) {
+-            _activeBrowseRscRequests.Remove(message.Filename);
+-            EnsureCacheDirectory();
+-            CreateCacheFile(message.Filename, message.Data);
++        if (_activeBrowseRscRequests.TryGetValue(message.Filename, out var waiter)) {
++            var succeeded = false;
++            try {
++                EnsureCacheDirectory();
++                CreateCacheFile(message.Filename, message.Data);
++                succeeded = true;
++            } finally {
++                _activeBrowseRscRequests.TryRemove(message.Filename, out _);
++                waiter.TrySetResult(succeeded);
++            }
+         } else {
+             _sawmill.Error($"Received a browse_rsc response for a file we didn't ask for: {message.Filename}");
+         }
+@@ -225,12 +287,55 @@ internal sealed partial class DreamResourceManager : IDreamResourceManager {
+         return _cacheDirectory / new ResPath(filename).ToRelativePath();
+     }
+ 
++    private static string GetCacheFilenameKey(string filename) {
++        return new ResPath(filename).Filename;
++    }
++
++    private static string GetCacheRelativeKey(string filename) {
++        return new ResPath(filename).ToRelativePath().CanonPath;
++    }
++
++    private void StoreInMemoryCache(string filename, byte[] data) {
++        var fileKey = GetCacheFilenameKey(filename);
++        if (!string.IsNullOrEmpty(fileKey))
++            _memoryCache[fileKey] = data;
++
++        var relKey = GetCacheRelativeKey(filename);
++        if (!string.IsNullOrEmpty(relKey) && relKey != fileKey)
++            _memoryCache[relKey] = data;
++    }
++
++    private void RemoveFromMemoryCache(string filename) {
++        var fileKey = GetCacheFilenameKey(filename);
++        if (!string.IsNullOrEmpty(fileKey))
++            _memoryCache.TryRemove(fileKey, out _);
++
++        var relKey = GetCacheRelativeKey(filename);
++        if (!string.IsNullOrEmpty(relKey) && relKey != fileKey)
++            _memoryCache.TryRemove(relKey, out _);
++    }
++
++    public bool TryReadCacheFile(string filename, [NotNullWhen(true)] out byte[]? data) {
++        var relKey = GetCacheRelativeKey(filename);
++        if (!string.IsNullOrEmpty(relKey) && _memoryCache.TryGetValue(relKey, out data))
++            return true;
++
++        var fileKey = GetCacheFilenameKey(filename);
++        if (!string.IsNullOrEmpty(fileKey) && fileKey != relKey && _memoryCache.TryGetValue(fileKey, out data))
++            return true;
++
++        data = null;
++        return false;
++    }
++
+     public ResPath CreateCacheFile(string filename, string data) {
+         EnsureCacheDirectory();
+ 
+         // in BYOND when filename is a path everything except the filename at the end gets ignored - meaning all resource files end up directly in the cache folder
+         var path = _cacheDirectory / new ResPath(filename).Filename;
+-        _resourceManager.UserData.WriteAllText(path, data);
++        var bytes = Encoding.UTF8.GetBytes(data);
++        StoreInMemoryCache(filename, bytes);
++        _resourceManager.UserData.WriteAllBytes(path, bytes);
+         return new ResPath(filename);
+     }
+ 
+@@ -239,10 +344,51 @@ internal sealed partial class DreamResourceManager : IDreamResourceManager {
+ 
+         // in BYOND when filename is a path everything except the filename at the end gets ignored - meaning all resource files end up directly in the cache folder
+         var path = _cacheDirectory / new ResPath(filename).Filename;
++        StoreInMemoryCache(filename, data);
+         _resourceManager.UserData.WriteAllBytes(path, data);
+         return new ResPath(filename);
+     }
+ 
++    private static bool IsOptionalProbeOrFontFallback(ResPath path) {
++        if (path.Filename.Equals("asset_data.json", StringComparison.OrdinalIgnoreCase))
++            return true;
++
++        var ext = path.Extension;
++        return ext.Equals("ttf", StringComparison.OrdinalIgnoreCase) ||
++               ext.Equals("otf", StringComparison.OrdinalIgnoreCase) ||
++               ext.Equals("woff", StringComparison.OrdinalIgnoreCase) ||
++               ext.Equals("woff2", StringComparison.OrdinalIgnoreCase);
++    }
++
++    private bool TryGetActiveBrowseRscWaiter(
++        string filename,
++        ResPath actualPath,
++        string relKey,
++        [NotNullWhen(true)] out TaskCompletionSource<bool>? waiter) {
++        if (_activeBrowseRscRequests.TryGetValue(actualPath.Filename, out waiter))
++            return true;
++
++        if (!string.IsNullOrEmpty(relKey) && relKey != actualPath.Filename &&
++            _activeBrowseRscRequests.TryGetValue(relKey, out waiter))
++            return true;
++
++        if (_activeBrowseRscRequests.TryGetValue(filename, out waiter))
++            return true;
++
++        if (!_activeBrowseRscRequests.IsEmpty) {
++            foreach (var kv in _activeBrowseRscRequests) {
++                if (GetCacheFilenameKey(kv.Key) == actualPath.Filename ||
++                    (!string.IsNullOrEmpty(relKey) && GetCacheRelativeKey(kv.Key) == relKey)) {
++                    waiter = kv.Value;
++                    return true;
++                }
++            }
++        }
++
++        waiter = null;
++        return false;
++    }
++
+     /// <summary>
+     /// Blocking check for the existence of a cached file from `browse_rsc()`. Returns true when the file is ready, or returns false if the file is not ready within timeoutSeconds.
+     /// </summary>
+@@ -250,23 +396,55 @@ internal sealed partial class DreamResourceManager : IDreamResourceManager {
+     /// <param name="timeoutSeconds">how long to block for while waiting for the resource. Default 5 seconds.</param>
+     /// <returns></returns>
+     public bool EnsureCacheFile(string filename, int timeoutSeconds = 5) {
++        if (TryReadCacheFile(filename, out _)) {
++            return true;
++        }
++
+         var actualPath = GetCacheFilePath(filename);
+         if (_resourceManager.UserData.Exists(actualPath)) {
+             return true;
+-        } else {
+-            if (_activeBrowseRscRequests.Contains(actualPath.Filename)) {
+-                //block until the file arrives for like 5 seconds, then give up
+-                DateTime thresholdTime = DateTime.Now.AddSeconds(timeoutSeconds);
+-                while (!_resourceManager.UserData.Exists(actualPath) && DateTime.Now < thresholdTime) {
+-                    _netManager.ProcessPackets(); //todo this should be sleep
+-                }
++        }
+ 
+-                return _resourceManager.UserData.Exists(actualPath);
+-            } else {
+-                _sawmill.Error($"Cache was ensured for a file ({filename}) that does not exist in cache and is not requested. Probably somebody called browse() without browse_rsc() first.");
+-                return false;
++        var relKey = GetCacheRelativeKey(filename);
++        if (TryGetActiveBrowseRscWaiter(filename, actualPath, relKey, out var waiter)) {
++            // Wait for the main game loop to pump MsgBrowseResourceResponse and complete the waiter.
++            // Never call _netManager.ProcessPackets() here: CEF invokes RequestHandler on its IO
++            // thread where [ThreadStatic] IoCManager.Instance is null.
++            if (timeoutSeconds > 0) {
++                var deadline = DateTime.UtcNow.AddSeconds(timeoutSeconds);
++                while (!TryReadCacheFile(filename, out _) && !_resourceManager.UserData.Exists(actualPath)) {
++                    var remaining = deadline - DateTime.UtcNow;
++                    if (remaining <= TimeSpan.Zero)
++                        break;
++
++                    if (waiter.Task.Wait(remaining)) {
++                        if (TryReadCacheFile(filename, out _) || _resourceManager.UserData.Exists(actualPath))
++                            return true;
++
++                        if (!TryGetActiveBrowseRscWaiter(filename, actualPath, relKey, out var nextWaiter) ||
++                            ReferenceEquals(nextWaiter, waiter))
++                            break;
++
++                        waiter = nextWaiter;
++                    }
++                }
+             }
++
++            return TryReadCacheFile(filename, out _) || _resourceManager.UserData.Exists(actualPath);
++        }
++
++        // Re-check after missing _activeBrowseRscRequests in case RxBrowseResourceResponse
++        // populated the cache and removed the active waiter between our checks.
++        if (TryReadCacheFile(filename, out _) || _resourceManager.UserData.Exists(actualPath)) {
++            return true;
++        }
++
++        if (IsOptionalProbeOrFontFallback(actualPath)) {
++            _sawmill.Debug($"Cache was ensured for optional probe/font file ({filename}) that does not exist yet.");
++        } else {
++            _sawmill.Error($"Cache was ensured for a file ({filename}) that does not exist in cache and is not requested. Probably somebody called browse() without browse_rsc() first.");
+         }
++        return false;
+     }
+ 
+     private DreamResource? GetCachedResource(int resourceId) {

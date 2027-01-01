@@ -12,10 +12,10 @@ pub(crate) struct VerbSettings {
     pub desc: Option<String>,
     pub category: Option<String>,
     pub hidden: bool,
-    pub(super) invisibility: i16,
+    pub(crate) invisibility: i16,
     pub instant: bool,
     pub popup_menu: bool,
-    pub(super) source: Option<super::context_menu::Scope>,
+    pub(crate) source: Option<super::context_menu::Scope>,
 }
 
 impl Default for VerbSettings {

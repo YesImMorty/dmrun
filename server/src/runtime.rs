@@ -442,14 +442,16 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
     let input = if headless { None } else { Some(InputQueue::receive(rx)?) };
     let status: net::ServerStatus = Default::default();
     let mut hub_heartbeat: Option<net::HubHeartbeatHandle> = None;
+    let mut ss14_handle: Option<net::ss14::Ss14Handle> = None;
     if !headless && !shutdown::requested() {
-        listeners::start(
+        ss14_handle = listeners::start(
             &mut vm,
             &settings,
             bind_ip,
             &dme,
             &dme_dir,
             resources,
+            &declared_resources,
             skin_json.clone(),
             skin_fonts,
             skin_source,
@@ -722,6 +724,19 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                 {
                     let mut status_val = vm.server_status();
                     apply_pending_reboot_status(&mut status_val, staged_bin_pending, dm_needs_reboot);
+                    if let Some(ss14) = &ss14_handle {
+                        let name = status_val["name"].as_str().unwrap_or("");
+                        let players = status_val["players"].as_u64().unwrap_or(0) as u32;
+                        let map_name = world::mapping_mode::read_live_map_name(vm);
+                        let (round_id, run_level) = net::ss14::read_live_ss14_meta(vm);
+                        ss14.update_status(net::ss14::Ss14LiveStatus {
+                            name,
+                            players,
+                            map: map_name.as_deref(),
+                            round_id,
+                            run_level,
+                        });
+                    }
                     *status.lock().unwrap() = status_val.to_string();
                 }
                 // Run visual replay sampling inside the tick window before finalizing
@@ -1055,6 +1070,9 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
             }
 
             net::probe().set_shutting_down();
+            if let Some(mut ss14) = ss14_handle.take() {
+                ss14.shutdown();
+            }
             if let Some(mut hb) = hub_heartbeat.take() {
                 hb.shutdown();
             }

@@ -12,6 +12,7 @@ fn paused_out() -> (Arc<BrowserOut>, WsOut) {
     let out = WsOut {
         sink: OutSink::Browser(writer.clone()),
         native_catalog: None,
+        ss14: false,
         auth_verified: false,
         supports_sight_turf: false,
         byond_hub_info: None,

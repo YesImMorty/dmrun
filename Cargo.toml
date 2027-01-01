@@ -9,6 +9,7 @@ members = [
     "crates/dmrun-protocol",
     "crates/dmrun-ops",
     "crates/dmrun-media",
+    "crates/dmrun-ss14",
     "crates/dmrun-studio",
     "server/lang",
     "server",

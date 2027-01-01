@@ -1,0 +1,24 @@
+[package]
+name = "dmrun-ss14"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Clean-room pure-Rust SS14 / OpenDream wire protocol server for DMRun"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+blake2 = "0.10"
+chacha20poly1305 = "0.10"
+crypto_box = { version = "0.9", features = ["seal"] }
+flate2 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tiny_http = "0.12"
+ureq = "2.12"
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "4.6", default-features = false, features = ["deflate-flate2-zlib"] }
+zstd = "0.13"

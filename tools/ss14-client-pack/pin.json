@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "fork_id": "dmrun-opendream",
+  "engine_version": "299.2.2",
+  "opendream_repo": "https://github.com/OpenDreamProject/OpenDream.git",
+  "opendream_commit": "15761a85e0a32943d79dd54337500de99b1e6ccc",
+  "opendream_license": "MIT",
+  "robust_toolbox_repo": "https://github.com/space-wizards/RobustToolbox.git",
+  "robust_toolbox_commit": "3016c8cb6795caea943b9b5f6112e6452a2323a4",
+  "robust_toolbox_note": "Cloned ONLY at build time to compile OpenDreamClient against Robust.Shared/Robust.Client APIs and extract deterministic wire schemas. ZERO RobustToolbox engine binaries are bundled into the client content zip; SS14.Launcher downloads the official RobustToolbox runtime for engine_version from Space Wizards' CDN.",
+  "content_assemblies": [
+    "OpenDreamClient",
+    "OpenDreamShared"
+  ],
+  "assembly_prefix": "OpenDream",
+  "manifest_format": "Robust Content Manifest 1",
+  "manifest_hash": "blake2b-256",
+  "licenses": {
+    "scripts_and_tools": "MIT",
+    "opendream_client_content": "MIT",
+    "bundled_fonts": "Apache-2.0 (Noto Sans)"
+  }
+}

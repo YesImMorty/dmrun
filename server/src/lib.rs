@@ -1354,6 +1354,8 @@ struct ResolvedRunSettings {
     byond_topic_port: Option<u16>,
     byond_native_port: Option<u16>,
     byond_hub: ByondHubConfig,
+    ss14: Option<net::ss14::Ss14CliConfig>,
+    server_name: Option<String>,
     lenient: bool,
     extra_defines: Vec<String>,
     max_players: Option<u64>,
@@ -1375,6 +1377,16 @@ fn is_run_value_flag(flag: &str) -> bool {
             | "--byond-hub-visibility"
             | "--byond-hub-password-file"
             | "--byond-hub-address"
+            | "--ss14"
+            | "--ss14-port"
+            | "--ss14-client-pack"
+            | "--ss14-auth"
+            | "--ss14-auth-url"
+            | "--ss14-hub"
+            | "--ss14-public-address"
+            | "--ss14-data"
+            | "--ss14-tag"
+            | "--ss14-desc"
             | "--asset-cdn-url"
             | "--hot-reload-interval"
             | "--hot-reload-reboot-types"
@@ -1460,6 +1472,8 @@ fn validate_run_cli_flags(args: &[String]) -> anyhow::Result<()> {
                         | "--hub"
                         | "--byond-hub-visible"
                         | "--no-byond-hub"
+                        | "--ss14-preload-rsc"
+                        | "--no-ss14-preload-rsc"
                         | "--ultrasafe"
                         | "--safe"
                         | "--trusted"
@@ -1840,6 +1854,141 @@ fn resolve_byond_hub_config(
     })
 }
 
+fn resolve_ss14_config(
+    args: &[String],
+    cwd: &Path,
+    dme: &Path,
+    lookup_env: &mut impl FnMut(&str) -> Option<String>,
+) -> anyhow::Result<Option<net::ss14::Ss14CliConfig>> {
+    let clean = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let env_port = clean(lookup_env("DMRUN_SS14_PORT"))
+        .map(|raw| {
+            raw.parse::<u16>()
+                .with_context(|| format!("DMRUN_SS14_PORT requires a valid port number (got '{raw}')"))
+        })
+        .transpose()?
+        .filter(|&p| p != 0);
+    let cli_port = parse_cli_u16_flag(args, "--ss14-port")?
+        .or(parse_cli_u16_flag(args, "--ss14")?);
+    let Some(port) = cli_port.or(env_port) else {
+        return Ok(None);
+    };
+
+    let resolve_path = |raw: &str| -> PathBuf {
+        let p = Path::new(raw);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cwd.join(p)
+        }
+    };
+
+    let abs_dme = if dme.is_absolute() {
+        dme.to_path_buf()
+    } else {
+        cwd.join(dme)
+    };
+    let dme_dir = abs_dme
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(cwd);
+
+    let client_pack = clean(parse_cli_flag_str(args, "--ss14-client-pack")?)
+        .or_else(|| clean(lookup_env("DMRUN_SS14_CLIENT_PACK")))
+        .map(|raw| resolve_path(&raw))
+        .unwrap_or_else(|| {
+            let from_dme = net::ss14::default_client_pack_path(dme_dir);
+            if from_dme.exists() {
+                from_dme
+            } else {
+                let from_cwd = cwd.join("tools/ss14-client-pack/dist/Content.Client.zip");
+                if from_cwd.exists() {
+                    from_cwd
+                } else {
+                    from_dme
+                }
+            }
+        });
+
+    let auth_mode = match clean(parse_cli_flag_str(args, "--ss14-auth")?)
+        .or_else(|| clean(lookup_env("DMRUN_SS14_AUTH")))
+    {
+        Some(raw) => net::ss14::parse_auth_mode(&raw)?,
+        None => dmrun_ss14::http::AuthMode::Optional,
+    };
+
+    let auth_server_url = clean(parse_cli_flag_str(args, "--ss14-auth-url")?)
+        .or_else(|| clean(lookup_env("DMRUN_SS14_AUTH_URL")))
+        .unwrap_or_else(|| net::ss14::default_auth_url().to_string());
+
+    let mut hub_urls = parse_cli_flag_list(args, "--ss14-hub")?;
+    if hub_urls.is_empty() {
+        if let Some(env_hubs) = clean(lookup_env("DMRUN_SS14_HUB")) {
+            hub_urls.extend(
+                env_hubs
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+            );
+        }
+    }
+
+    let public_address = clean(parse_cli_flag_str(args, "--ss14-public-address")?)
+        .or_else(|| clean(lookup_env("DMRUN_SS14_PUBLIC_ADDRESS")));
+
+    let data_dir = clean(parse_cli_flag_str(args, "--ss14-data")?)
+        .or_else(|| clean(lookup_env("DMRUN_SS14_DATA")))
+        .map(|raw| resolve_path(&raw));
+
+    let mut preload_rsc: Option<bool> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--ss14-preload-rsc" => preload_rsc = Some(true),
+            "--no-ss14-preload-rsc" => preload_rsc = Some(false),
+            _ => {}
+        }
+    }
+    let preload_rsc = preload_rsc
+        .or_else(|| parse_env_bool(lookup_env("DMRUN_SS14_PRELOAD_RSC").as_deref()))
+        .unwrap_or(true);
+
+    let mut tags = Vec::new();
+    let cli_tags = parse_cli_flag_list(args, "--ss14-tag")?;
+    let raw_tags: Vec<String> = if !cli_tags.is_empty() {
+        cli_tags
+    } else if let Some(env_tags) = clean(lookup_env("DMRUN_SS14_TAGS")) {
+        vec![env_tags]
+    } else {
+        Vec::new()
+    };
+    for raw in raw_tags {
+        for part in raw.split(',') {
+            let tag = part.trim();
+            if !tag.is_empty() && !tags.iter().any(|existing: &String| existing == tag) {
+                tags.push(tag.to_owned());
+            }
+        }
+    }
+
+    let desc = clean(parse_cli_flag_str(args, "--ss14-desc")?)
+        .or_else(|| clean(lookup_env("DMRUN_SS14_DESC")))
+        .unwrap_or_default();
+
+    Ok(Some(net::ss14::Ss14CliConfig {
+        port,
+        client_pack,
+        auth_mode,
+        auth_server_url,
+        hub_urls,
+        public_address,
+        data_dir,
+        preload_rsc,
+        tags,
+        desc,
+    }))
+}
+
 fn resolve_run_settings(
     args: &[String],
     cwd: &Path,
@@ -1903,6 +2052,13 @@ fn resolve_run_settings(
 
     let byond_hub = resolve_byond_hub_config(args, cwd, &toml, &mut lookup_env)?;
 
+    let ss14 = resolve_ss14_config(args, cwd, &dme, &mut lookup_env)?;
+
+    let clean_name = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let server_name = clean_name(parse_cli_flag_str(args, "--server-name")?)
+        .or_else(|| clean_name(lookup_env("DMRUN_SERVER_NAME")))
+        .or_else(|| clean_name(toml.config.server.name.clone()));
+
     let lenient = if args.iter().any(|a| a == "--lenient") {
         true
     } else if args.iter().any(|a| a == "--no-lenient") {
@@ -1948,6 +2104,8 @@ fn resolve_run_settings(
         byond_topic_port,
         byond_native_port,
         byond_hub,
+        ss14,
+        server_name,
         lenient,
         extra_defines,
         max_players,
@@ -3157,7 +3315,7 @@ const USAGE: &[&str] = &[
     "dmrun atelier-index file.dme [--config <dmrun.toml>] [--lenient] [-D <define>]",
     "dmrun prewarm [file.dme] [--config <dmrun.toml>] [--lenient] [-D <define>]",
     "dmrun shadow-boot [file.dme] [--config <dmrun.toml>] [--lenient] [--allow-parse-errors] [-D <define>] [--timeout <secs>] [--ticks <n>] [--max-runtime-errors <n>]",
-    "dmrun run [file.dme] [--config <dmrun.toml>] [--http 8380] [--ws <legacy-port>] [--byond-topic <port>] [--byond-native <port>] [--byond-rsc <file>] [--byond-hub <hub>] [--byond-hub-visibility auto|visible|hidden] [--byond-hub-visible|--no-byond-hub] [--byond-hub-password-file <path>] [--byond-hub-address <host:port>] [--ultrasafe|--safe|--trusted] [--no-export-net] [--worldlog-rate N] [--log <file>] [--memlimit <auto|NN%|SIZE|off>] [--once] [--invisible] [--params <str>] [--allow-parse-errors] [--no-cache] [--fast-init|--no-fast-init] [--hot-reload|--watch] [--hot-reload-interval MS] [--hot-reload-reboot-types PATH[,PATH...]] [--hot-reload-reboot-on-new-vars] [--hot-reload-post-proc PROC] [--hot-reload-rollback-window-ms MS] [--hot-reload-rollback-threshold N] [--hot-reload-rollback-burst-ms MS] [--auto-reboot-idle SECS] [--behind-proxy] [--auth-mode legacy|email|email-verify|pubkey] [--asset-cdn-url <https-url>] [--hub [url|auto]]... [--hub-token <secret>] [--hub-token-file <path>] [--server-id <id>] [--server-name <name>] [--public-url <url>] [--web-url <url>] [--max-players N] [--max-conns-per-ip N] [--prune-icons-days DAYS] [--warm-next-round auto|snapshot|live|round-end|off] [--replay-dir <dir>] [--replay-checkpoint-interval N] [--record-replay <file.dmreplay>] [--replay <file.dmreplay> [--replay-verify]] [--save-snapshot <file.dmsnap>] [--load-snapshot <file.dmsnap> [--allow-snapshot-fallback]] [--map <file.dmm>]... [--start-paused]",
+    "dmrun run [file.dme] [--config <dmrun.toml>] [--http 8380] [--ws <legacy-port>] [--byond-topic <port>] [--byond-native <port>] [--byond-rsc <file>] [--byond-hub <hub>] [--byond-hub-visibility auto|visible|hidden] [--byond-hub-visible|--no-byond-hub] [--byond-hub-password-file <path>] [--byond-hub-address <host:port>] [--ss14 <port>|--ss14-port <port>] [--ss14-client-pack <path>] [--ss14-auth optional|required|disabled] [--ss14-auth-url <url>] [--ss14-hub <url>]... [--ss14-public-address <url>] [--ss14-data <dir>] [--ss14-tag <tag>]... [--ss14-desc <text>] [--ss14-preload-rsc|--no-ss14-preload-rsc] [--ultrasafe|--safe|--trusted] [--no-export-net] [--worldlog-rate N] [--log <file>] [--memlimit <auto|NN%|SIZE|off>] [--once] [--invisible] [--params <str>] [--allow-parse-errors] [--no-cache] [--fast-init|--no-fast-init] [--hot-reload|--watch] [--hot-reload-interval MS] [--hot-reload-reboot-types PATH[,PATH...]] [--hot-reload-reboot-on-new-vars] [--hot-reload-post-proc PROC] [--hot-reload-rollback-window-ms MS] [--hot-reload-rollback-threshold N] [--hot-reload-rollback-burst-ms MS] [--auto-reboot-idle SECS] [--behind-proxy] [--auth-mode legacy|email|email-verify|pubkey] [--asset-cdn-url <https-url>] [--hub [url|auto]]... [--hub-token <secret>] [--hub-token-file <path>] [--server-id <id>] [--server-name <name>] [--public-url <url>] [--web-url <url>] [--max-players N] [--max-conns-per-ip N] [--prune-icons-days DAYS] [--warm-next-round auto|snapshot|live|round-end|off] [--replay-dir <dir>] [--replay-checkpoint-interval N] [--record-replay <file.dmreplay>] [--replay <file.dmreplay> [--replay-verify]] [--save-snapshot <file.dmsnap>] [--load-snapshot <file.dmsnap> [--allow-snapshot-fallback]] [--map <file.dmm>]... [--start-paused]",
     "dmrun --replay-inspect <file.dmreplay>",
     "dmrun --snapshot-inspect <file.dmsnap>",
     "dmrun batch-diff [--dir tests/diff] [--manifest <file>] [--vm both|on|off] [--gc-verify] [--jobs N] [--ticks 5000] [--json] [--quiet] [names...]",
@@ -4229,5 +4387,98 @@ address = "toml.example.com:8382"
         assert_eq!(turn_pop_idx, Some(1), "NetEvent::Turn accept gate must pop before player lanes");
         assert_eq!(moves_served, 70, "all 70 player moves must be served without topic-storm starvation");
         assert!(topics_served > 0 && topics_served <= 16);
+    }
+
+    #[test]
+    fn ss14_cli_flags_default_off_and_resolve_all_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_path_buf();
+        let dme = cwd.join("world.dme");
+        std::fs::write(&dme, "").unwrap();
+        let args = |slice: &[&str]| slice.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+        // 1. Default OFF when no --ss14 / --ss14-port / DMRUN_SS14_PORT provided.
+        let bare = args(&["dmrun", "run", "world.dme"]);
+        validate_run_cli_flags(&bare).unwrap();
+        let resolved_off = resolve_run_settings(&bare, &cwd, |_| None).unwrap();
+        assert!(resolved_off.ss14.is_none());
+
+        // 2. Full CLI flags including repeatable --ss14-hub and --no-ss14-preload-rsc.
+        let full = args(&[
+            "dmrun",
+            "run",
+            "world.dme",
+            "--ss14",
+            "1212",
+            "--ss14-client-pack",
+            "pack/Content.Client.zip",
+            "--ss14-auth",
+            "required",
+            "--ss14-auth-url",
+            "https://auth.example.com/",
+            "--ss14-hub",
+            "https://hub1.example.com/",
+            "--ss14-hub",
+            "https://hub2.example.com/",
+            "--ss14-public-address",
+            "ss14://play.example.com:1212/",
+            "--ss14-data",
+            "ss14_state",
+            "--ss14-tag",
+            "lang:zh-Hans",
+            "--ss14-tag",
+            "rp:med",
+            "--ss14-desc",
+            "TianGuan13 Live SS14 Server",
+            "--server-name",
+            "TianGuan13 SS14 Live Test",
+            "--no-ss14-preload-rsc",
+        ]);
+        validate_run_cli_flags(&full).unwrap();
+        let resolved = resolve_run_settings(&full, &cwd, |_| None).unwrap();
+        assert_eq!(
+            resolved.server_name.as_deref(),
+            Some("TianGuan13 SS14 Live Test")
+        );
+        let cfg = resolved.ss14.expect("ss14 enabled");
+        assert_eq!(cfg.port, 1212);
+        assert_eq!(cfg.client_pack, cwd.join("pack/Content.Client.zip"));
+        assert_eq!(cfg.auth_mode, dmrun_ss14::http::AuthMode::Required);
+        assert_eq!(cfg.auth_server_url, "https://auth.example.com/");
+        assert_eq!(
+            cfg.hub_urls,
+            vec!["https://hub1.example.com/", "https://hub2.example.com/"]
+        );
+        assert_eq!(
+            cfg.public_address.as_deref(),
+            Some("ss14://play.example.com:1212/")
+        );
+        assert_eq!(cfg.data_dir, Some(cwd.join("ss14_state")));
+        assert_eq!(cfg.tags, vec!["lang:zh-Hans", "rp:med"]);
+        assert_eq!(cfg.desc, "TianGuan13 Live SS14 Server");
+        assert!(!cfg.preload_rsc);
+
+        // 3. Env var fallback + --ss14-preload-rsc override.
+        let env_args = args(&["dmrun", "run", "world.dme", "--ss14-preload-rsc"]);
+        validate_run_cli_flags(&env_args).unwrap();
+        let from_env = resolve_run_settings(&env_args, &cwd, |k| match k {
+            "DMRUN_SS14_PORT" => Some("1215".into()),
+            "DMRUN_SS14_AUTH" => Some("disabled".into()),
+            "DMRUN_SS14_HUB" => Some("https://h1.test/,https://h2.test/".into()),
+            "DMRUN_SS14_TAGS" => Some("lang:zh-Hans, rp:med, lang:zh-Hans".into()),
+            "DMRUN_SS14_DESC" => Some("Env SS14 description".into()),
+            "DMRUN_SS14_PRELOAD_RSC" => Some("0".into()),
+            "DMRUN_SERVER_NAME" => Some("Env SS14 Server".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(from_env.server_name.as_deref(), Some("Env SS14 Server"));
+        let env_cfg = from_env.ss14.expect("ss14 from env");
+        assert_eq!(env_cfg.port, 1215);
+        assert_eq!(env_cfg.auth_mode, dmrun_ss14::http::AuthMode::Disabled);
+        assert_eq!(env_cfg.hub_urls, vec!["https://h1.test/", "https://h2.test/"]);
+        assert_eq!(env_cfg.tags, vec!["lang:zh-Hans", "rp:med"]);
+        assert_eq!(env_cfg.desc, "Env SS14 description");
+        assert!(env_cfg.preload_rsc, "explicit CLI --ss14-preload-rsc overrides env");
     }
 }

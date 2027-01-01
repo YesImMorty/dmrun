@@ -195,6 +195,7 @@ fn ws_session<S: Read + Write>(mut ws: tungstenite::WebSocket<S>, query: String,
     let out = WsOut {
         sink: OutSink::Browser(outbound.clone()),
         native_catalog: None,
+        ss14: false,
         auth_verified,
         supports_sight_turf,
         byond_hub_info: None,

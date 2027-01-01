@@ -1,0 +1,339 @@
+# MIT License — Copyright (c) 2026 DMRun Contributors
+#
+# Patch 0003: WinGet "focus", dotted ID fallback, verb arg parsing, and UserData screenshots
+#
+# - Implements special WinGet query "focus" in DreamInterfaceManager by
+#   resolving the focused UI control / window (falling back to DefaultMap /
+#   "mapwindow.map") instead of logging an unimplemented error.
+# - Adds BYOND DreamSeeker-compatible suffix fallback in FindElementWithId
+#   when an exact "window.elem" lookup (such as legacy "info.info_child") fails.
+# - Updates RunCommand verb argument parsing to mask off DreamValueType.Null
+#   (e.g. "as text|null", "as num|null") and null-pad trailing omitted optional
+#   arguments while still rejecting excess arguments.
+# - Implements SaveScreenshot(openDialog: false) to write PNGs directly into
+#   sandbox-safe UserData (/Screenshots/screenshot_<timestamp>.png).
+# - Adds sandbox-safe console command `od_screenshot [filename] [final|map] [delay_secs]`
+#   using IClyde.Screenshot(ScreenshotType.Final, ...) with fallback to
+#   DefaultMap.Viewport.Screenshot(...), optional wall-clock FrameUpdate
+#   delay, writing exclusively via UserData and logging under `opendream.interface`.
+#
+diff --git a/OpenDreamClient/Interface/DreamInterfaceManager.cs b/OpenDreamClient/Interface/DreamInterfaceManager.cs
+index 83c8d580..06da78b1 100644
+--- a/OpenDreamClient/Interface/DreamInterfaceManager.cs
++++ b/OpenDreamClient/Interface/DreamInterfaceManager.cs
+@@ -14,6 +14,7 @@ using Robust.Client.Graphics;
+ using Robust.Client.Input;
+ using Robust.Client.UserInterface;
+ using Robust.Client.UserInterface.Controls;
++using Robust.Shared.Console;
+ using Robust.Shared.ContentPack;
+ using Robust.Shared.Network;
+ using Robust.Shared.Random;
+@@ -29,6 +30,8 @@ namespace OpenDreamClient.Interface;
+ 
+ internal sealed partial class DreamInterfaceManager : IDreamInterfaceManager {
+     private static readonly ResPath DefaultInterfaceFile = new("/OpenDream/DefaultInterface.dmf");
++    internal static readonly ResPath ScreenshotsDirectory = new("/Screenshots");
++    private readonly List<(DateTime FireAtUtc, Action Action)> _scheduledScreenshots = new();
+ 
+     [Dependency] private IClyde _clyde = default!;
+     [Dependency] private IBaseClient _client = default!;
+@@ -352,6 +355,21 @@ internal sealed partial class DreamInterfaceManager : IDreamInterfaceManager {
+     public void FrameUpdate(FrameEventArgs frameEventArgs) {
+         if (DefaultMap != null)
+             DefaultMap.Viewport.Eye = _eyeManager.CurrentEye;
++
++        if (_scheduledScreenshots.Count > 0) {
++            var now = DateTime.UtcNow;
++            for (var i = _scheduledScreenshots.Count - 1; i >= 0; i--) {
++                if (now >= _scheduledScreenshots[i].FireAtUtc) {
++                    var action = _scheduledScreenshots[i].Action;
++                    _scheduledScreenshots.RemoveAt(i);
++                    action();
++                }
++            }
++        }
++    }
++
++    public void ScheduleScreenshot(double delaySecs, Action captureAction) {
++        _scheduledScreenshots.Add((DateTime.UtcNow.AddSeconds(delaySecs), captureAction));
+     }
+ 
+     public InterfaceElement? FindElementWithId(string id) {
+@@ -377,6 +395,23 @@ internal sealed partial class DreamInterfaceManager : IDreamInterfaceManager {
+                     if (element.Id.Value == elementId) return element;
+                 }
+             }
++
++            // Match BYOND DreamSeeker fallback: if "window.elem" lookup fails
++            // (e.g. legacy TGStation "info.info_child"), search for a child control
++            // with the suffix name across all loaded windows.
++            foreach (ControlWindow candidateWindow in Windows.Values) {
++                foreach (InterfaceControl element in candidateWindow.ChildControls) {
++                    if (element.Id.Value == elementId) return element;
++                }
++            }
++        } else if (split.Length > 2) {
++            string elementId = split[^1];
++
++            foreach (ControlWindow candidateWindow in Windows.Values) {
++                foreach (InterfaceControl element in candidateWindow.ChildControls) {
++                    if (element.Id.Value == elementId) return element;
++                }
++            }
+         } else {
+             string elementId = split[0];
+ 
+@@ -424,7 +459,12 @@ internal sealed partial class DreamInterfaceManager : IDreamInterfaceManager {
+     public void SaveScreenshot(bool openDialog) {
+         // ReSharper disable once AsyncVoidLambda
+         DefaultMap?.Viewport.Screenshot(async img => {
+-            //TODO: Support automatically choosing a location if openDialog == false
++            if (!openDialog) {
++                var timestamp = DateTime.UtcNow.ToString("yyyyMMdd_HHmmss_fff", CultureInfo.InvariantCulture);
++                SaveImageToUserData(img, $"screenshot_{timestamp}.png");
++                return;
++            }
++
+             var filters = new FileDialogFilters(new FileDialogFilters.Group("png"));
+             var tuple = await _fileDialogManager.SaveFile(filters);
+             if (tuple == null)
+@@ -435,6 +475,44 @@ internal sealed partial class DreamInterfaceManager : IDreamInterfaceManager {
+         });
+     }
+ 
++    internal static string SanitizeScreenshotFileName(string rawName) {
++        var trimmed = rawName.Trim();
++        var sb = new StringBuilder(trimmed.Length + 4);
++        foreach (var ch in trimmed) {
++            if (char.IsLetterOrDigit(ch) || ch is '_' or '-' or '.')
++                sb.Append(ch);
++            else
++                sb.Append('_');
++        }
++
++        var sanitized = sb.ToString().Trim('.');
++        while (sanitized.Contains("..", StringComparison.Ordinal)) {
++            sanitized = sanitized.Replace("..", "_", StringComparison.Ordinal);
++        }
++
++        if (string.IsNullOrEmpty(sanitized))
++            sanitized = "latest";
++
++        if (!sanitized.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
++            sanitized += ".png";
++
++        return sanitized;
++    }
++
++    private void SaveImageToUserData(Image img, string fileName) {
++        var safeName = SanitizeScreenshotFileName(fileName);
++        var path = ScreenshotsDirectory / safeName;
++
++        try {
++            _resourceManager.UserData.CreateDir(ScreenshotsDirectory);
++            using var stream = _resourceManager.UserData.OpenWrite(path);
++            img.SaveAsPng(stream);
++            _sawmill.Info($"Saved screenshot to {path}");
++        } catch (Exception e) {
++            _sawmill.Error($"Failed to save screenshot to {path}: {e}");
++        }
++    }
++
+     public void Prompt(DreamValueType types, string title, string message, string defaultValue, Action<DreamValueType, object?>? onClose) {
+         PromptWindow? prompt = null;
+         bool canCancel = (types & DreamValueType.Null) == DreamValueType.Null;
+@@ -564,19 +642,21 @@ internal sealed partial class DreamInterfaceManager : IDreamInterfaceManager {
+                         }
+                     }
+ 
+-                    if (args.Count != verbInfo.Arguments.Length) {
++                    if (args.Count > verbInfo.Arguments.Length) {
+                         _sawmill.Error(
+-                            $"Attempted to call a verb with {verbInfo.Arguments.Length} argument(s) with only {args.Count}: {fullCommand}");
++                            $"Attempted to call a verb with {verbInfo.Arguments.Length} argument(s) with {args.Count}: {fullCommand}");
+                         return;
+                     }
+ 
++                    // Trailing omitted arguments remain null to match BYOND macro/verb call semantics.
+                     var arguments = new object?[verbInfo.Arguments.Length];
+-                    for (int i = 0; i < verbInfo.Arguments.Length; i++) {
++                    for (int i = 0; i < args.Count; i++) {
+                         DreamValueType argumentType = verbInfo.Arguments[i].Types;
++                        DreamValueType baseType = argumentType & ~DreamValueType.Null;
+ 
+-                        if (argumentType is DreamValueType.Text or DreamValueType.Message or DreamValueType.CommandText) {
++                        if (baseType is DreamValueType.Text or DreamValueType.Message or DreamValueType.CommandText or DreamValueType.Anything) {
+                             arguments[i] = args[i];
+-                        } else if (argumentType == DreamValueType.Num) {
++                        } else if (baseType == DreamValueType.Num) {
+                             if (!float.TryParse(args[i], out var numArg)) {
+                                 _sawmill.Error(
+                                     $"Invalid number argument \"{args[i]}\"; ignoring command ({fullCommand})");
+@@ -584,6 +664,10 @@ internal sealed partial class DreamInterfaceManager : IDreamInterfaceManager {
+                             }
+ 
+                             arguments[i] = numArg;
++                        } else if ((baseType & DreamValueType.Num) != 0 && float.TryParse(args[i], out var parsedNum)) {
++                            arguments[i] = parsedNum;
++                        } else if ((baseType & (DreamValueType.Text | DreamValueType.Message | DreamValueType.CommandText)) != 0) {
++                            arguments[i] = args[i];
+                         } else {
+                             _sawmill.Error($"Parsing verb args of type {argumentType} is unimplemented; ignoring command ({fullCommand})");
+                             return;
+@@ -659,8 +743,9 @@ internal sealed partial class DreamInterfaceManager : IDreamInterfaceManager {
+ 
+                 string? elementId = parsed.Element ?? elementOverride;
+ 
+-                if (elementId == null) {
+-                    _sawmill.Error($"Invalid global winset \"{winsetKey}={parsed.Value}\"");
++                if (string.IsNullOrEmpty(elementId)) {
++                    if (elementId == null)
++                        _sawmill.Error($"Invalid global winset \"{winsetKey}={parsed.Value}\"");
+                 } else {
+                     if(parsed.TrueStatements is not null) {
+                         InterfaceElement? conditionalElement = FindElementWithId(elementId);
+@@ -826,6 +911,7 @@ internal sealed partial class DreamInterfaceManager : IDreamInterfaceManager {
+                 "macros" => string.Join(';', MacroSets.Keys),
+                 "url" => _netManager.ServerChannel?.RemoteEndPoint.ToString() ?? string.Empty, // TODO: Port should be 0 "if connected to a local .dmb file"
+                 "dpi" => (_clyde.DefaultWindowScale.X.ToString(CultureInfo.InvariantCulture)),
++                "focus" => GetFocusedControlId(),
+                 _ => null
+             };
+ 
+@@ -1009,6 +1095,34 @@ internal sealed partial class DreamInterfaceManager : IDreamInterfaceManager {
+         }
+     }
+ 
++    private string GetFocusedControlId() {
++        var focusedControl = _uiManager.KeyboardFocused ?? _uiManager.ControlFocused;
++        for (var ctrl = focusedControl; ctrl != null; ctrl = ctrl.Parent) {
++            foreach (var window in Windows.Values) {
++                foreach (var child in window.ChildControls) {
++                    if (child.UIElement == ctrl)
++                        return $"{window.Id.Value}.{child.Id.Value}";
++                }
++            }
++        }
++
++        foreach (var window in Windows.Values) {
++            if (window != DefaultWindow && window.WindowDescriptor.Focus.Value)
++                return window.Id.Value;
++        }
++
++        if (DefaultMap != null) {
++            foreach (var window in Windows.Values) {
++                if (window.ChildControls.Contains(DefaultMap))
++                    return $"{window.Id.Value}.{DefaultMap.Id.Value}";
++            }
++
++            return DefaultMap.Id.Value;
++        }
++
++        return DefaultWindow?.Id.Value ?? "mapwindow.map";
++    }
++
+     private void OnPromptFinished(int promptId, DreamValueType responseType, object? response) {
+         var msg = new MsgPromptResponse {
+             PromptId = promptId,
+@@ -1062,6 +1176,7 @@ public interface IDreamInterfaceManager {
+     void FrameUpdate(FrameEventArgs frameEventArgs);
+     InterfaceElement? FindElementWithId(string id);
+     void SaveScreenshot(bool openDialog);
++    void ScheduleScreenshot(double delaySecs, Action captureAction) { }
+     void LoadInterfaceFromSource(string source);
+ 
+     public void OpenAlert(string title, string message, string button1, string? button2, string? button3, Action<DreamValueType, object?>? onClose);
+@@ -1071,3 +1186,92 @@ public interface IDreamInterfaceManager {
+     public void WinSet(string? controlId, string winsetParams);
+     public string WinGet(string controlId, string queryValue, bool forceJson = false, bool forceSnowflake = false);
+ }
++
++public sealed class OdScreenshotCommand : IConsoleCommand {
++    public string Command => "od_screenshot";
++    public string Description => "Captures a PNG screenshot into UserData /Screenshots/<filename>.png, optionally after a delay.";
++    public string Help => "Usage: od_screenshot [filename] [final|map] [delay_secs]";
++
++    public void Execute(IConsoleShell shell, string argStr, string[] args) {
++        var fileName = args.Length >= 1 && !string.IsNullOrWhiteSpace(args[0])
++            ? args[0]
++            : "latest.png";
++        var viewportOnly = args.Length >= 2 &&
++                           args[1].Equals("map", StringComparison.OrdinalIgnoreCase);
++
++        var delaySecs = 0d;
++        if (args.Length >= 3) {
++            if (!double.TryParse(args[2], NumberStyles.Float, CultureInfo.InvariantCulture, out delaySecs) ||
++                double.IsNaN(delaySecs) || double.IsInfinity(delaySecs) || delaySecs < 0 || delaySecs > 86400) {
++                shell.WriteError($"Invalid delay_secs \"{args[2]}\"; expected a non-negative number (<= 86400).");
++                return;
++            }
++        }
++
++        var clyde = IoCManager.Resolve<IClyde>();
++        var resourceManager = IoCManager.Resolve<IResourceManager>();
++        var interfaceManager = IoCManager.Resolve<IDreamInterfaceManager>();
++        var logManager = IoCManager.Resolve<ILogManager>();
++        var sawmill = logManager.GetSawmill("opendream.interface");
++
++        var safeName = DreamInterfaceManager.SanitizeScreenshotFileName(fileName);
++        var targetPath = DreamInterfaceManager.ScreenshotsDirectory / safeName;
++
++        void WritePng(Image img) {
++            try {
++                resourceManager.UserData.CreateDir(DreamInterfaceManager.ScreenshotsDirectory);
++                using var stream = resourceManager.UserData.OpenWrite(targetPath);
++                img.SaveAsPng(stream);
++                sawmill.Info($"Saved screenshot to {targetPath}");
++            } catch (Exception e) {
++                sawmill.Error($"Failed to save screenshot to {targetPath}: {e}");
++            }
++        }
++
++        void CaptureNow() {
++            if (!viewportOnly) {
++                try {
++                    clyde.Screenshot(ScreenshotType.Final, img => {
++                        using (img) {
++                            WritePng(img);
++                        }
++                    });
++                    return;
++                } catch (Exception e) {
++                    sawmill.Warning($"Full-window screenshot failed ({e.Message}); falling back to viewport screenshot.");
++                }
++            }
++
++            if (interfaceManager.DefaultMap == null) {
++                sawmill.Error($"Cannot take viewport screenshot ({targetPath}): DefaultMap is not initialized.");
++                return;
++            }
++
++            interfaceManager.DefaultMap.Viewport.Screenshot(img => {
++                WritePng(img);
++            });
++        }
++
++        if (delaySecs > 0) {
++            interfaceManager.ScheduleScreenshot(delaySecs, CaptureNow);
++            var mode = viewportOnly ? "viewport" : "full-window";
++            sawmill.Info($"Scheduled {mode} screenshot -> {targetPath} in {delaySecs.ToString(CultureInfo.InvariantCulture)}s");
++            shell.WriteLine($"Scheduled {mode} screenshot -> {targetPath} in {delaySecs.ToString(CultureInfo.InvariantCulture)}s");
++            return;
++        }
++
++        if (!viewportOnly) {
++            CaptureNow();
++            shell.WriteLine($"Queued full-window screenshot -> {targetPath}");
++            return;
++        }
++
++        if (interfaceManager.DefaultMap == null) {
++            shell.WriteError("Cannot take viewport screenshot: DefaultMap is not initialized.");
++            return;
++        }
++
++        CaptureNow();
++        shell.WriteLine($"Queued viewport screenshot -> {targetPath}");
++    }
++}

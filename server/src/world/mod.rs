@@ -1,6 +1,6 @@
 //! Map, movement, view and the client session layer.
 
-mod context_menu;
+pub(crate) mod context_menu;
 mod dirs;
 mod dmm;
 mod eval;

@@ -391,10 +391,11 @@ impl Vm {
                         return;
                     }
                     let Some(alias) = browse_option(options, "file").filter(|name| !name.is_empty()) else { return };
+                    let body_bytes: Arc<[u8]> = Arc::from(body.as_bytes());
                     let mut browsers = clients.iter().filter_map(|id| self.clients.get(id))
                         .filter(|client| !client.out.is_native()).map(|client| &client.cache_scope).peekable();
                     if browsers.peek().is_some() {
-                        self.cache_browser_resource(browsers, alias, CachedFile::from(Arc::from(body.as_bytes())), None, None);
+                        self.cache_browser_resource(browsers, alias, CachedFile::from(Arc::clone(&body_bytes)), None, None);
                     }
                     let hidden = browse_option(options, "display") == Some("0");
                     let mut browser_msg: Option<Arc<str>> = None;
@@ -407,13 +408,18 @@ impl Vm {
                                 crate::byond_ui::encode_browse_body(body, options).into()
                             });
                             cl.out.send_native_shared(crate::byond_ui::BROWSE, Arc::clone(bytes));
-                        } else if !hidden {
-                            let message = browser_msg.get_or_insert_with(|| {
-                                serde_json::json!({ "t": "browse", "options": options, "html": body })
-                                    .to_string()
-                                    .into()
-                            });
-                            cl.out.broadcast_event(message);
+                        } else {
+                            if cl.out.is_ss14() {
+                                cl.out.send_ss14_browse_resource(alias, Arc::clone(&body_bytes));
+                            }
+                            if !hidden {
+                                let message = browser_msg.get_or_insert_with(|| {
+                                    serde_json::json!({ "t": "browse", "options": options, "html": body })
+                                        .to_string()
+                                        .into()
+                                });
+                                cl.out.broadcast_event(message);
+                            }
                         }
                     }
                     return;
@@ -739,9 +745,16 @@ impl Vm {
 
         let mut browsers = Vec::new();
         let mut native = Vec::new();
+        let mut ss14 = Vec::new();
         for client in clients.iter().filter_map(|id| self.clients.get(id)) {
-            if client.out.is_native() { native.push(&client.out); }
-            else { browsers.push(&client.cache_scope); }
+            if client.out.is_native() {
+                native.push(&client.out);
+            } else {
+                browsers.push(&client.cache_scope);
+                if client.out.is_ss14() {
+                    ss14.push(&client.out);
+                }
+            }
         }
         if !native.is_empty() && !valid_alias(alias) {
             eprintln!("[browse_rsc] native alias is not a relative cache name");
@@ -797,6 +810,18 @@ impl Vm {
                         self.send(id, serde_json::json!({ "t": "font_resource", "file": alias, "name": name }));
                     }
                 }
+            }
+        }
+        if !ss14.is_empty() {
+            const MAX_SS14_BROWSE_RSC_BYTES: usize = 32 * 1024 * 1024;
+            match file.read_vec(MAX_SS14_BROWSE_RSC_BYTES) {
+                Ok(bytes) => {
+                    let shared: Arc<[u8]> = Arc::from(bytes);
+                    for out in ss14 {
+                        out.send_ss14_browse_resource(alias, Arc::clone(&shared));
+                    }
+                }
+                Err(e) => eprintln!("[browse_rsc] ss14 resource {:?} omitted: {e}", alias_for_log()),
             }
         }
         if native.is_empty() { return; }

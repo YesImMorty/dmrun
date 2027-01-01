@@ -23,7 +23,8 @@
   <a href="docs/architecture.md">Architecture</a> ·
   <a href="docs/extensions.md">Extensions</a> ·
   <a href="docs/deployment.md">Deployment</a> ·
-  <a href="docs/byond-compat.md">BYOND Interop</a>
+  <a href="docs/byond-compat.md">BYOND Interop</a> ·
+  <a href="docs/ss14-hub.md">SS14 Hub</a>
 </p>
 
 ---
@@ -45,6 +46,7 @@ DMRun runs unmodified DreamMaker (`.dme`) projects — including full-size Space
 - **Live hot-reload & fast round changes** — Update DM code, sprites, skins, and translations mid-round without kicking players; use pre-warmed memory standby and world snapshots to cut round restarts down to seconds.
 - **Web Operator Console (DMRun Studio)** — Manage servers, branches, PR test-merges, hot configs, live players, and round replays from one browser dashboard with role-based tokens.
 - **Works with BYOND 516** — Let browser, desktop, and classic `DreamSeeker` players play together on the same server, or bridge browsers to an existing `DreamDaemon` server.
+- **SS14 Launcher & Hub support** — Let official Space Station 14 Launcher players join your DMRun SS13 server directly and optionally list your server on SS14 Hubs ([SS14 Hub guide](docs/ss14-hub.md)).
 - **Community mirrors & federated hubs** — Communities can run their own hubs and regional download/directory mirrors with automatic failover.
 
 ### For Mappers & Developers

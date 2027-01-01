@@ -1164,6 +1164,7 @@ fn enqueue_outbound_payload(
                 write_plain_encrypted_into(batch_buf, *kind, body, key)?;
             }
         }
+        crate::net::WsPayload::Ss14BrowseResource { .. } => {}
     }
     Ok(true)
 }
@@ -1778,6 +1779,7 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
                         match reply {
                             crate::net::WsPayload::Native(..) | crate::net::WsPayload::NativeShared(..) | crate::net::WsPayload::NativeBatch(..) | crate::net::WsPayload::BrowserResource(..) => if reply_tx.send(reply).is_err() { break; },
                             crate::net::WsPayload::Json(text) => if input_events.send(NetEvent::Input { conn, text }).is_err() { break; },
+                            crate::net::WsPayload::Ss14BrowseResource { .. } => {}
                         }
                         continue;
                     }

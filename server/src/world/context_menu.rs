@@ -15,7 +15,7 @@ use serde_json::{json, Value as Json};
 pub(crate) const LOCALIZE_DISPLAY_NAME_PROC: &str = "dmrun_localize_display_name";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum Scope {
+pub(crate) enum Scope {
     Client,
     User,
     Inventory,
@@ -556,7 +556,7 @@ impl Vm {
         true
     }
 
-    pub(super) fn verb_parameters(&self, owner: NodeIndex, name: &str) -> Option<&'static [Parameter]> {
+    pub(crate) fn verb_parameters(&self, owner: NodeIndex, name: &str) -> Option<&'static [Parameter]> {
         let (ty, index) = self.find_proc(owner, name)?;
         Some(&self.active_proc_at(ty, index, name)?.parameters)
     }

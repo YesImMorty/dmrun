@@ -27,6 +27,7 @@ dmrun-dmi = { path = "../crates/dmrun-dmi" }
 dmrun-media = { path = "../crates/dmrun-media" }
 dmrun-ops = { path = "../crates/dmrun-ops" }
 dmrun-protocol = { path = "../crates/dmrun-protocol" }
+dmrun-ss14 = { path = "../crates/dmrun-ss14" }
 dmrun-studio = { path = "../crates/dmrun-studio" }
 bincode = "1.3"
 anyhow = "1"

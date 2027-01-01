@@ -1,0 +1,32 @@
+# MIT License — Copyright (c) 2026 DMRun Contributors
+#
+# Patch 0001: Fix NullReferenceException in InterfaceElement.PopulateElementDescriptor
+#
+# On RobustToolbox 299.2.2, calling static Logger.GetSawmill(...) inside
+# InterfaceElement.PopulateElementDescriptor's catch block can throw
+# NullReferenceException when a BYOND/TGStation DMF/winset property fails
+# deserialization. Inject ILogManager via [Dependency] and guard with
+# _logManager?.GetSawmill("opendream.interface").Warning(...) so unknown
+# winset properties never crash MsgWinSet handling.
+#
+diff --git a/OpenDreamClient/Interface/InterfaceElement.cs b/OpenDreamClient/Interface/InterfaceElement.cs
+index 2a1306e9..edfe7d2d 100644
+--- a/OpenDreamClient/Interface/InterfaceElement.cs
++++ b/OpenDreamClient/Interface/InterfaceElement.cs
+@@ -16,6 +16,7 @@ public partial class InterfaceElement {
+ 
+     [Dependency] protected IDreamInterfaceManager InterfaceManager = default!;
+     [Dependency] private ISerializationManager _serializationManager = default!;
++    [Dependency] private ILogManager _logManager = default!;
+ 
+     protected InterfaceElement(ElementDescriptor elementDescriptor) {
+         ElementDescriptor = elementDescriptor;
+@@ -47,7 +48,7 @@ public partial class InterfaceElement {
+             ElementDescriptor = (ElementDescriptor)descriptor;
+             UpdateElementDescriptor();
+         } catch (Exception e) {
+-            Logger.GetSawmill("opendream.interface").Error($"Error while populating values of \"{Id}\": {e}");
++            _logManager?.GetSawmill("opendream.interface").Warning($"Error while populating values of \"{Id}\": {e}");
+         }
+     }
+ 

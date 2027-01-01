@@ -9,6 +9,7 @@ pub(super) fn start(
     dme: &Path,
     dme_dir: &Path,
     resources: boot::Resources,
+    declared_resources: &[String],
     skin_json: Option<serde_json::Value>,
     skin_fonts: serde_json::Value,
     skin_source: Option<String>,
@@ -16,7 +17,7 @@ pub(super) fn start(
     status: &net::ServerStatus,
     tx: &std::sync::mpsc::Sender<net::NetEvent>,
     admin: Option<Arc<hot_reload::Admin>>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<net::ss14::Ss14Handle>> {
     let boot::Resources { icons, web_icons } = resources;
     let http_port = settings.http_port;
     let ws_port = settings.ws_port;
@@ -29,12 +30,15 @@ pub(super) fn start(
     crate::byond::hub::configure_address(
         vm.ext.byond_hub_address_override.clone().unwrap_or_default(),
     );
-    *status.lock().unwrap() = vm.server_status().to_string();
+    let initial_status = vm.server_status();
+    let initial_server_name = initial_status["name"].as_str().unwrap_or("").to_owned();
+    *status.lock().unwrap() = initial_status.to_string();
     let client_dir = net::client_dir();
     let skin = skin_json
         .map(|s| s.to_string())
         .unwrap_or_else(|| serde_json::json!({ "windows": {}, "fonts": skin_fonts }).to_string());
     let next_conn = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+    let ss14_dmf = skin_source.clone();
     if let Some(port) = byond_native_port {
         let args: Vec<_> = std::env::args_os().collect();
         let archive = args
@@ -82,6 +86,44 @@ pub(super) fn start(
         eprintln!("[net] BYOND native sessions on port {port}");
         *status.lock().unwrap() = vm.server_status().to_string();
     }
+    let ss14_handle = if let Some(ss14_cli) = settings.ss14.clone() {
+        let (iw, ih) = vm.world_icon_size();
+        let tick_rate = (10.0 / vm.tick_lag().max(0.05)).round().clamp(1.0, 120.0) as u16;
+        let max_players = settings
+            .max_players
+            .map(|n| n.min(usize::MAX as u64) as usize)
+            .unwrap_or(256);
+        let verb_catalog = net::ss14::extract_world_verbs(vm);
+        let initial_map = world::mapping_mode::read_live_map_name(vm);
+        let (initial_round_id, initial_run_level) = net::ss14::read_live_ss14_meta(vm);
+        let handle = net::ss14::spawn(
+            net::ss14::Ss14RuntimeConfig {
+                bind_ip,
+                cli: ss14_cli,
+                dme_dir: dme_dir.to_path_buf(),
+                rsc_root: vm.rsc_root.clone(),
+                server_name: initial_server_name,
+                explicit_server_name: settings.server_name.clone(),
+                initial_map,
+                initial_round_id,
+                initial_run_level,
+                max_players,
+                tick_rate,
+                icon_size: (i32::from(iw), i32::from(ih)),
+                default_view: vm.world_view_extent(),
+                dmf_source: ss14_dmf,
+                verb_catalog,
+                declared_resources: declared_resources.to_vec(),
+                rsc_cache: vm.ext.rsc_cache.clone(),
+            },
+            tx.clone(),
+            next_conn.clone(),
+        )?;
+        eprintln!("[net] SS14/OpenDream HTTP+UDP listening on {}", handle.local_addr());
+        Some(handle)
+    } else {
+        None
+    };
     net::spawn_http(
         (bind_ip, http_port).into(),
         client_dir,
@@ -98,5 +140,5 @@ pub(super) fn start(
     if ws_port != http_port {
         net::spawn_ws((bind_ip, ws_port).into(), tx.clone(), next_conn)?;
     }
-    Ok(())
+    Ok(ss14_handle)
 }

@@ -22,7 +22,8 @@
   <a href="https://marketplace.visualstudio.com/items?itemName=DMRun.vscode-dmrun">VS Code 插件</a> ·
   <a href="docs/architecture.md">架构说明</a> ·
   <a href="docs/deployment.md">生产部署</a> ·
-  <a href="docs/byond-compat.md">BYOND 互通</a>
+  <a href="docs/byond-compat.md">BYOND 互通</a> ·
+  <a href="docs/ss14-hub.md">SS14 大厅</a>
 </p>
 
 ---
@@ -44,6 +45,7 @@ DMRun 可以直接运行**未经修改的 DreamMaker（`.dme`）项目**（如 `
 - **不停服热更新 & 几秒换局** — 回合中直接热更 DM 代码、贴图、皮肤与翻译，不踢玩家；搭配后台内存预热与世界快照，把漫长的换局时间压缩到几秒。
 - **网页服主控制台（DMRun Studio）** — 在浏览器或桌面端一站式管理实例、分支部署、PR 测试合并、配置热更新、在线玩家与整局回放，并支持按角色分发独立 Token。
 - **兼容原版 BYOND 516** — 支持网页、桌面端与原版 `DreamSeeker` 进同一个服，也可以把现有的 `DreamDaemon` 服务器桥接到浏览器游玩。
+- **支持 SS14 启动器与大厅上架** — 玩家可直接使用官方 Space Station 14 启动器直连你的 DMRun SS13 服务器，并可将服务器同步上架到 SS14 大厅（[SS14 大厅指南](docs/ss14-hub.md)）。
 - **联邦大厅与区域镜像站** — 社区可自建独立大厅与区域下载镜像，自动故障切换，各地玩家高速直连。
 
 ### 给地图师与开发者
