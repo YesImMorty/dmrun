@@ -685,7 +685,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let icon_path = root.path().join("census_icon.dmi");
         crate::gags::write_test_icon(&icon_path);
-        let path_str = icon_path.to_string_lossy().into_owned();
+        let path_str = icon_path.to_string_lossy().replace('\\', "/");
 
         // Populate thread-local decoded icon cache with one miss and one strong hit.
         let loaded = crate::icons::load(&path_str).unwrap();

@@ -636,7 +636,8 @@ impl LoadedFile {
 
 #[cfg(test)]
 pub fn load(path: &str) -> Result<Rc<Icon>, String> {
-    FILES.with(|files| with_file(files, path, true, || dm::dmi::read_png(dm::fix_case(Path::new(path)).as_ref()),
+    let key = path.replace('\\', "/");
+    FILES.with(|files| with_file(files, &key, true, || dm::dmi::read_png(dm::fix_case(Path::new(&key)).as_ref()),
         |file, read, bytes| Ok(file.decoded(read, bytes)?.icon.clone()))).map_err(|e| e.to_string())
 }
 
