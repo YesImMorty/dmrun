@@ -638,7 +638,7 @@ impl Vm {
             }
             _ => None,
         };
-        let Some(pos) = slot else { return Ok(()) };
+        let Some(mut pos) = slot else { return Ok(()) };
         if matches!(value, Value::Null) {
             let old = target.borrow_mut().items.remove(pos);
             self.gc_list_release_item(target, &old);
@@ -652,7 +652,7 @@ impl Vm {
         let old_name = self.filter_name(&old_val);
         let new_name = self.filter_name(&copied);
         // Replacing a named filter with another filter of the exact same name
-        // preserves existing handles to that named filter (BYOND 516.1689).
+        // preserves existing handles to that named filter (BYOND 516).
         if let (Some(old_id), Some(on), Some(nn)) = (old_val.as_ref(), old_name.as_deref(), new_name.as_deref()) {
             if on == nn {
                 self.copy_filter_fields_into(copied_id, old_id)?;
@@ -665,6 +665,9 @@ impl Vm {
                     let dup = idx != pos && self.filter_name(&target.borrow().items[idx]).as_deref() == Some(nn);
                     if dup {
                         let removed = target.borrow_mut().items.remove(idx);
+                        if idx < pos {
+                            pos -= 1;
+                        }
                         released.push(removed);
                     } else {
                         idx += 1;
@@ -690,6 +693,9 @@ impl Vm {
                 let dup = idx != pos && self.filter_name(&target.borrow().items[idx]).as_ref() == Some(&new_name);
                 if dup {
                     let removed = target.borrow_mut().items.remove(idx);
+                    if idx < pos {
+                        pos -= 1;
+                    }
                     released.push(removed);
                 } else {
                     idx += 1;

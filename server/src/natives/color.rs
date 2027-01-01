@@ -350,7 +350,8 @@ impl Vm {
         let x = args.first().and_then(Value::as_num).unwrap_or(0.0);
         let y = args.get(1).and_then(Value::as_num).unwrap_or(0.0);
         let z = args.get(2).and_then(Value::as_num).unwrap_or(0.0);
-        let alpha = args.get(3).map(|v| v.as_num().unwrap_or(0.0));
+        // BYOND 516.1694: explicit `null` as the 4th argument omits alpha instead of treating it as 0.
+        let alpha = args.get(3).and_then(|v| (!matches!(v, Value::Null)).then(|| v.as_num().unwrap_or(0.0)));
         let space = args.get(4).and_then(Value::as_num).unwrap_or(0.0) as i32;
         eval_rgb(x, y, z, alpha, space)
     }
@@ -368,7 +369,7 @@ impl Vm {
                         filled |= 1 << slot;
                         match slot {
                             0..=2 => comp[slot as usize] = n,
-                            3 => alpha = Some(n.unwrap_or(0.0)),
+                            3 => alpha = (!matches!(value, Value::Null)).then(|| n.unwrap_or(0.0)),
                             4 => space = n,
                             _ => {}
                         }
@@ -418,7 +419,7 @@ impl Vm {
                     }
                     Some(b'a') => {
                         filled |= 1 << 3;
-                        alpha = n;
+                        alpha = (!matches!(value, Value::Null)).then_some(n).flatten();
                     }
                     _ => {}
                 },

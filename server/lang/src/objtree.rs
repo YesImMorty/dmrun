@@ -1806,7 +1806,7 @@ impl Folder<'_> {
                         };
                         match pos {
                             0..=2 => comp[pos] = n,
-                            3 => alpha = Some(n.unwrap_or(0.0)),
+                            3 => alpha = n,
                             4 => space = n,
                             _ => {}
                         }

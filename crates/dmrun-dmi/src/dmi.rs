@@ -81,6 +81,23 @@ fn fix_case(path: &Path) -> Cow<'_, Path> {
     }
 }
 
+/// Inspect a GIF87a/GIF89a header's logical screen `(width, height)` in pixels.
+fn inspect_gif_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 10 || !(data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) {
+        return None;
+    }
+    let width = u32::from(u16::from_le_bytes([data[6], data[7]]));
+    let height = u32::from(u16::from_le_bytes([data[8], data[9]]));
+    if width == 0
+        || height == 0
+        || width as usize > MAX_PNG_DIMENSION
+        || height as usize > MAX_PNG_DIMENSION
+    {
+        return None;
+    }
+    Some((width, height))
+}
+
 /// Read a PNG without allocating from an unchecked file size.
 pub fn read_png(path: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -311,6 +328,14 @@ impl Metadata {
 
     /// Inspect a sprite sheet layout for callers that load pixels lazily.
     pub fn inspect_layout(data: &[u8]) -> io::Result<Self> {
+        if let Some((w, h)) = inspect_gif_dimensions(data) {
+            return Ok(Self {
+                width: w,
+                height: h,
+                states: Vec::new(),
+                state_names: BTreeMap::new(),
+            });
+        }
         let (w, h, mut meta) = png::inspect(data, false).map_err(io::Error::other)?;
         meta.validate_layout(w, h)?;
         Ok(meta)

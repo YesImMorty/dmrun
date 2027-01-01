@@ -1746,6 +1746,56 @@ impl<'ctx> Preprocessor<'ctx> {
                 }
                 self.context.set_pragmas(self.pragma_state.clone());
             }
+            "optimize" => {
+                // Format: `#pragma optimize <operations> [on|off]`
+                // Operations can be comma-separated; currently `**` is supported and `on` is implied.
+                if tokens.len() < 2 {
+                    self.report(location, "#pragma optimize expects an operation");
+                    return;
+                }
+                let mut i = 1;
+                loop {
+                    match tokens.get(i).map(|t| &t.token) {
+                        Some(Token::Punct(Punctuation::Pow)) => {
+                            i += 1;
+                        }
+                        Some(_) => {
+                            self.report(tokens[i].location, "#pragma optimize expects a supported operation such as `**`");
+                            return;
+                        }
+                        None => {
+                            self.report(location, "#pragma optimize expects an operation after `,`");
+                            return;
+                        }
+                    }
+                    if tokens.get(i).is_some_and(|t| t.token == Token::Punct(Punctuation::Comma)) {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let enabled = match tokens.get(i).map(|t| &t.token) {
+                    None => true,
+                    Some(Token::Ident(mode, _)) if mode == "on" => {
+                        i += 1;
+                        true
+                    }
+                    Some(Token::Ident(mode, _)) if mode == "off" => {
+                        i += 1;
+                        false
+                    }
+                    Some(_) => {
+                        self.report(tokens[i].location, "#pragma optimize expects `on` or `off`");
+                        return;
+                    }
+                };
+                if let Some(extra) = tokens.get(i) {
+                    self.report(extra.location, "unexpected token in #pragma optimize");
+                    return;
+                }
+                self.pragma_state.optimize_pow = enabled;
+                self.context.set_pragmas(self.pragma_state.clone());
+            }
             "ignore" | "warn" | "error" => {
                 let level = match command.as_str() {
                     "ignore" => WarningLevel::Ignore,

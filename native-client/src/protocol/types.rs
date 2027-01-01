@@ -378,6 +378,13 @@ where
     Ok(de_opt_u32(deserializer)?.unwrap_or(0))
 }
 
+fn de_u8_clamped<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(de_opt_i32(deserializer)?.unwrap_or(0).clamp(0, 255) as u8)
+}
+
 fn de_i32<'de, D>(deserializer: D) -> Result<i32, D::Error>
 where
     D: Deserializer<'de>,
@@ -925,6 +932,8 @@ pub struct SoundCue {
     pub frequency: f32,
     #[serde(default, deserialize_with = "de_f32_or_zero")]
     pub pan: f32,
+    #[serde(default, deserialize_with = "de_u8_clamped")]
+    pub priority: u8,
     #[serde(default, deserialize_with = "de_u32")]
     pub status: u32,
     #[serde(default, deserialize_with = "de_f32_or_zero")]

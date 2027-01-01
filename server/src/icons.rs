@@ -563,6 +563,16 @@ fn a(args: &[Value], i: usize) -> Value {
     args.get(i).cloned().unwrap_or(Value::Null)
 }
 
+#[inline]
+fn has_icon_ext(path: &str) -> bool {
+    let Some((_, ext)) = path.rsplit_once('.') else {
+        return false;
+    };
+    ext.eq_ignore_ascii_case("dmi")
+        || ext.eq_ignore_ascii_case("png")
+        || ext.eq_ignore_ascii_case("gif")
+}
+
 fn n(args: &[Value], i: usize, d: f32) -> f32 {
     match args.get(i) {
         Some(Value::Num(x)) => *x,
@@ -589,7 +599,7 @@ impl Vm {
             Value::Resource(r) => Some(IconSrc::Lazy { file: r.normalized(), state: None, dir: None, frame: None }),
             Value::Text(t) => {
                 let f = t.flat().replace('\\', "/");
-                (f.ends_with(".dmi") || f.ends_with(".png")).then_some(IconSrc::Lazy { file: f.into(), state: None, dir: None, frame: None })
+                has_icon_ext(&f).then_some(IconSrc::Lazy { file: f.into(), state: None, dir: None, frame: None })
             }
             Value::Ref(id) => {
                 if self.is_icon_obj(v).is_some() {
@@ -771,7 +781,7 @@ impl Vm {
             }
             Value::Text(t) => {
                 let s = t.as_str();
-                if !s.ends_with(".dmi") && !s.ends_with(".png") {
+                if !has_icon_ext(s) {
                     return None;
                 }
                 let rf = if s.contains('\\') {
@@ -1003,7 +1013,7 @@ impl Vm {
             },
             Value::Text(t) => {
                 let s = t.as_str();
-                if !s.ends_with(".dmi") && !s.ends_with(".png") {
+                if !has_icon_ext(s) {
                     return None;
                 }
                 let normalized = if s.contains('\\') {
@@ -1303,13 +1313,20 @@ impl Vm {
             "Width" | "Height" if self.ext.icons.get(&id).is_some_and(|i| i.unresolved_size) => {
                 Value::Num(0.0)
             }
-            "Width" | "Height" => {
+            "Size" if self.ext.icons.get(&id).is_some_and(|i| i.unresolved_size) => {
+                self.new_vector([0.0, 0.0, 0.0], 2)?
+            }
+            "Width" | "Height" | "Size" => {
                 let size = match self.ext.icons.get(&id).map(|obj| &obj.src) {
                     Some(IconSrc::Data(icon)) => (icon.w, icon.h),
                     Some(IconSrc::Lazy { file, .. }) => self.with_icon_file(file, |entry, _, _| Ok(entry.size())).unwrap_or((32, 32)),
                     None => (32, 32),
                 };
-                Value::Num(if name == "Width" { size.0 } else { size.1 } as f32)
+                if name == "Size" {
+                    self.new_vector([size.0 as f32, size.1 as f32, 0.0], 2)?
+                } else {
+                    Value::Num(if name == "Width" { size.0 } else { size.1 } as f32)
+                }
             }
             "Blend" => {
                 let other = a(args, 0);

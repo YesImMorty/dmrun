@@ -4,6 +4,16 @@ use crate::savefile::savefile_key;
 use crate::vm_comp::fold_const_bits;
 use dm::bits;
 
+#[inline]
+fn is_safe_follow(f: &Follow) -> bool {
+    matches!(
+        f,
+        Follow::Field(PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon, _)
+            | Follow::Call(PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon, ..)
+            | Follow::Index(ListAccessKind::Safe, _)
+    )
+}
+
 // A successful DM/native call can resume after its caller's owner was
 // deleted. Unwind this expression to its statement boundary. A real throw
 // takes the ordinary error path first, including into a DM catch handler.
@@ -258,8 +268,10 @@ impl Vm {
     }
 
     pub(crate) fn call_overload(&mut self, v: &Value, name: &str, args: Vec<Value>) -> RtResult<Value> {
-        let result = self.outside_try(|vm| vm.call_proc(v.clone(), name, args.into_iter().map(|a| (None, a)).collect(), Value::Null));
-        self.callback_value(result)
+        // BYOND 516.1690+: operator overloads propagate thrown exceptions to the
+        // calling proc / enclosing try block (only `operator""` still suppresses them
+        // via `call_operator_text`).
+        self.call_proc(v.clone(), name, args.into_iter().map(|a| (None, a)).collect(), Value::Null)
     }
 
     /// BYOND never prints an error in here, not even outside of any `try`
@@ -776,12 +788,11 @@ impl Vm {
         let mut base = None;
         if !short_circuit {
             if let Expression::Base { term, follow } = lhs {
-                let safe = follow.iter().any(|x| matches!(x.elem,
-                    Follow::Field(PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon, _)
-                    | Follow::Index(ListAccessKind::Safe, _)));
+                let safe = follow.iter().any(|x| is_safe_follow(&x.elem));
                 if safe && !follow.is_empty() {
-                    let (receiver, _) = self.eval_base(f, &term.elem, &follow[..follow.len() - 1])?;
-                    if matches!(receiver, Value::Null) {
+                    let (receiver, _, nulled) = self.eval_base_checked(f, &term.elem, &follow[..follow.len() - 1])?;
+                    let last_safe = is_safe_follow(&follow[follow.len() - 1].elem);
+                    if nulled || (last_safe && matches!(receiver, Value::Null)) {
                         return Ok(Value::Null);
                     }
                     base = Some(receiver);
@@ -802,7 +813,7 @@ impl Vm {
         };
         let _roots = early_rhs.as_ref().filter(|v| v.is_gc()).map(|v| self.hold_values(&[v]));
         let place = if let (Some(base), Expression::Base { term, follow }) = (base, lhs) {
-            self.place_with_base(f, &term.elem, follow, base)?
+            self.place_with_base(f, &term.elem, follow, base, false)?
         } else {
             self.place_of(f, lhs)?
         };
@@ -862,7 +873,7 @@ impl Vm {
             return self.stored_compound_result(f, place, r);
         }
         // `a += b` on a datum: a.operator+=(b) defaults `.` to `src` and writes
-        // its return value back into `a` (except `<<=` / `>>=`, which keep `src`);
+        // its return value back into `a` (including `<<=` / `>>=` as of BYOND 516.1690);
         // without one, falls back to `a = a.operator+(b)` (binop below).
         if let Value::Ref(_) = &cur {
             let name = match op {
@@ -874,9 +885,6 @@ impl Vm {
             };
             if !name.is_empty() && self.overload(&cur, name) {
                 let res = self.call_overload(&cur, name, vec![r])?;
-                if matches!(op, AssignOp::LShiftAssign | AssignOp::RShiftAssign) {
-                    return Ok(cur);
-                }
                 self.write(f, place, res.clone())?;
                 return Ok(res);
             }
@@ -1284,7 +1292,10 @@ impl Vm {
         }
         // `*p = v`: the place the pointer names.
         if let Follow::Unary(UnaryOp::Dereference) = &follow[follow.len() - 1].elem {
-            let (target, _) = self.eval_base(f, &term.elem, &follow[..follow.len() - 1])?;
+            let (target, _, nulled) = self.eval_base_checked(f, &term.elem, &follow[..follow.len() - 1])?;
+            if nulled {
+                return Ok(Place::Void);
+            }
             return match target {
                 Value::Pointer(t) => Ok(Place::Deref(t)),
                 other => err(format!("cannot dereference {}", other.type_name())),
@@ -1314,11 +1325,8 @@ impl Vm {
                     if fname.as_str() == "vars"
                         && !(follow.len() == 2 && self.static_member(f, &term.elem, fname).is_some())
                     {
-                        let (base, _) = self.eval_base(f, &term.elem, &follow[..follow.len() - 2])?;
-                        let safe_chain = follow[..follow.len() - 2].iter().any(|x| {
-                            matches!(x.elem, Follow::Field(PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon, _) | Follow::Index(ListAccessKind::Safe, _))
-                        });
-                        if matches!(base, Value::Null) && (safe_chain || matches!(fkind, PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon)) {
+                        let (base, _, nulled) = self.eval_base_checked(f, &term.elem, &follow[..follow.len() - 2])?;
+                        if nulled || (matches!(base, Value::Null) && matches!(fkind, PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon)) {
                             return Ok(Place::Void);
                         }
                         if matches!(base, Value::Ref(_) | Value::Global) {
@@ -1330,7 +1338,7 @@ impl Vm {
                                 }
                             }
                             let vars = self.get_var_sym(&base, sym::VARS)?;
-                            if matches!(vars, Value::Null) && (safe_chain || matches!(ikind, ListAccessKind::Safe)) {
+                            if matches!(vars, Value::Null) && matches!(ikind, ListAccessKind::Safe) {
                                 return Ok(Place::Void);
                             }
                             return match vars {
@@ -1339,22 +1347,19 @@ impl Vm {
                             };
                         }
                         let vars = self.get_var_sym(&base, sym::VARS)?;
-                        return self.place_with_base(f, &term.elem, follow, vars);
+                        return self.place_with_base(f, &term.elem, follow, vars, false);
                     }
                 }
             }
         }
-        let (base, _) = self.eval_base(f, &term.elem, &follow[..follow.len() - 1])?;
-        self.place_with_base(f, &term.elem, follow, base)
+        let (base, _, nulled) = self.eval_base_checked(f, &term.elem, &follow[..follow.len() - 1])?;
+        self.place_with_base(f, &term.elem, follow, base, nulled)
     }
 
-    pub(super) fn place_with_base(&mut self, f: &mut Frame, _term: &'static Term, follow: &'static [Spanned<Follow>], base: Value) -> RtResult<Place> {
+    pub(super) fn place_with_base(&mut self, f: &mut Frame, _term: &'static Term, follow: &'static [Spanned<Follow>], base: Value, nulled: bool) -> RtResult<Place> {
         match &follow[follow.len() - 1].elem {
             Follow::Field(kind, name) => {
-                let safe_chain = follow.iter().any(|x| {
-                    matches!(x.elem, Follow::Field(PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon, _) | Follow::Index(ListAccessKind::Safe, _))
-                });
-                if matches!(base, Value::Null) && (safe_chain || matches!(kind, PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon)) {
+                if nulled || (matches!(base, Value::Null) && matches!(kind, PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon)) {
                     return Ok(Place::Void);
                 }
                 if let Value::List(l) = &base {
@@ -1365,6 +1370,9 @@ impl Vm {
                 Ok(Place::Var(base, self.intern(name.as_str())))
             }
             Follow::StaticField(name) => {
+                if nulled {
+                    return Ok(Place::Void);
+                }
                 // `/type::static_var = v`
                 let Some(t) = self.type_of_value(&base) else { return err("::assignment on a non-type") };
                 match self.static_owner(t, name) {
@@ -1373,9 +1381,7 @@ impl Vm {
                 }
             }
             Follow::Index(kind, idx) => {
-                if matches!(base, Value::Null) && (matches!(kind, ListAccessKind::Safe) || follow.iter().any(|x| {
-                    matches!(x.elem, Follow::Field(PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon, _) | Follow::Index(ListAccessKind::Safe, _))
-                })) {
+                if nulled || (matches!(base, Value::Null) && matches!(kind, ListAccessKind::Safe)) {
                     return Ok(Place::Void);
                 }
                 let i = self.eval_holding(f, &[&base], idx)?;
@@ -1383,6 +1389,15 @@ impl Vm {
                     Value::List(l) => Ok(Place::ListIdx(l, i)),
                     v if self.takes_index(&v) => Ok(Place::OverloadIdx(v, i)),
                     _ => err("cannot write to indexed value in this type of list"),
+                }
+            }
+            Follow::Unary(UnaryOp::Dereference) => {
+                if nulled {
+                    return Ok(Place::Void);
+                }
+                match base {
+                    Value::Pointer(t) => Ok(Place::Deref(t)),
+                    other => err(format!("cannot dereference {}", other.type_name())),
                 }
             }
             _ => err("invalid assignment target"),
@@ -1454,6 +1469,11 @@ impl Vm {
     }
 
     pub(crate) fn eval_base(&mut self, f: &mut Frame, term: &'static Term, follows: &'static [Spanned<Follow>]) -> RtResult<(Value, Option<Place>)> {
+        let (val, place, _) = self.eval_base_checked(f, term, follows)?;
+        Ok((val, place))
+    }
+
+    pub(crate) fn eval_base_checked(&mut self, f: &mut Frame, term: &'static Term, follows: &'static [Spanned<Follow>]) -> RtResult<(Value, Option<Place>, bool)> {
         let mut skip_first = false;
         let (mut val, mut place) = if matches!(term, Term::Ident(id) if id == "vars")
             && matches!(follows.first().map(|x| &x.elem), Some(Follow::Index(ListAccessKind::Normal, _)))
@@ -1642,7 +1662,7 @@ impl Vm {
                 }
             }
         }
-        Ok((val, place))
+        Ok((val, place, nulled))
     }
 
     /// `type.proc/name` or `type::name()`, resolved to the type that defines the proc.
@@ -3054,7 +3074,7 @@ var/GLOB_TARGET = null
     }
 
     #[test]
-    fn an_error_in_an_operator_does_not_reach_the_try_around_it() {
+    fn operator_overload_exceptions_propagate_except_text_operator() {
         let src = r#"
 /datum/op/proc/operator+(x)
     . = 1
@@ -3070,7 +3090,15 @@ var/GLOB_TARGET = null
 /world/New()
     var/datum/op/D = new
     try
-        world.log << "[D + 1] [isnull(D[1])] [D] [jointext(list(D), "")]"
+        world.log << "[D + 1]"
+    catch(var/exception/e)
+        world.log << "caught+ [e.name]"
+    try
+        world.log << "[isnull(D[1])]"
+    catch(var/e)
+        world.log << "caught_idx [e]"
+    try
+        world.log << "[D] [jointext(list(D), "")]"
         D.operator+(1)
         world.log << "not here"
     catch(var/exception/e)
@@ -3086,7 +3114,7 @@ var/GLOB_TARGET = null
             vm.log_sink = Some(Default::default());
             vm.boot(&[]).unwrap();
             let log = vm.log_sink.take().unwrap().into_inner();
-            assert_eq!(log, ["operator goes on", "1 1 text text", "caught bang"], "vm={vm_enabled}");
+            assert_eq!(log, ["caught+ bang", "caught_idx 5", "text text", "caught bang"], "vm={vm_enabled}");
         }
     }
 

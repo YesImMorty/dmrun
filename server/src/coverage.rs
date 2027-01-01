@@ -474,7 +474,7 @@ fn report(dme: &Path, st: &Stats, types: usize, user_types: usize, parse_time: s
     // savefile, matrix) and icons.rs (/icon).
     let methods: Vec<&str> = METHOD_NATIVES.iter().chain(&[
         "RemoveAll", "Find", "Replace", "Replace_char", "GetConfig", "SetConfig", "Profile", "Export", "Reboot", "OpenPort",
-        "IsBanned", "IsSubscribed", "IconStates", "Width", "Height", "Scale", "Turn", "Blend", "Translate", "Crop", "DrawBox",
+        "IsBanned", "IsSubscribed", "IconStates", "Width", "Height", "Size", "Scale", "Turn", "Blend", "Translate", "Crop", "DrawBox",
         "Shift", "MapColors", "GetPixel", "Flip", "SwapColor", "Multiply", "Interpolate", "SetIntensity", "ExportText",
         "Invert", "Subtract", "Splice", "Dot", "Cross", "Normalize", "Turn", "MeasureText", "Flush", "Lock", "Unlock",
         "IsByondMember", "CheckPassport", "GetScores", "SetScores", "GetMedal", "SetMedal", "ClearMedal", "Tick", "Uncross",

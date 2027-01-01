@@ -522,7 +522,7 @@ pub(crate) fn client_settings(resource_count: u32, perspective: u8, caps: Client
     push_string(&mut policy, package_url);
     push_string(&mut policy, "Commands");
     policy.push(255);
-    policy.extend(1689u32.to_le_bytes());
+    policy.extend(1694u32.to_le_bytes());
     policy.extend(516u32.to_le_bytes());
     policy
 }
@@ -2155,7 +2155,7 @@ var/entered = 0
         let hex = |s: &str| -> Vec<u8> {
             (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
         };
-        let tail = "0402ea01000000436f6d6d616e647300ff9906000004020000";
+        let tail = "0402ea01000000436f6d6d616e647300ff9e06000004020000";
         for (perspective, caps, head) in [
             (0, none, "00000101000100000100000000210000"),
             (0, ClientCapabilities { click: true, dbl_click: true, ..none }, "0101010100010000010000000c210000"),

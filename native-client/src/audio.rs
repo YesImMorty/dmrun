@@ -2128,7 +2128,8 @@ pub trait AudioEngine: Send {
 /// clips + streaming tracks), 4-bus mixing, live `SOUND_UPDATE` spatial DSP updates,
 /// `offset`/`wait` queueing, `SoundQuery`, pure-Rust ProTracker `.mod` playback, and 3A voxel
 const EPHEMERAL_CHANNEL_BASE: i32 = 10_000;
-const MAX_EPHEMERAL_VOICES: usize = 28;
+/// Maximum concurrent ephemeral channel-0 software voices (increased in BYOND 516.1690).
+const MAX_EPHEMERAL_VOICES: usize = 64;
 const EPHEMERAL_COALESCE_WINDOW: Duration = Duration::from_millis(35);
 
 /// Returns `true` when an ephemeral channel-0 cue is completely dry, centered, unoccluded,
@@ -3631,7 +3632,9 @@ impl AudioHost {
         let file_key = normalize_sound_path(&raw_file);
 
         // Ephemeral channel-0 burst coalescing (35 ms window at identical quantized position)
-        // + 28-voice polyphony cap (stealing quietest/oldest ephemeral voice).
+        // + 64-voice polyphony cap (BYOND 516.1690+: higher priority wins, stealing the
+        // lowest-priority, then quietest, then oldest ephemeral voice; lower-priority cues
+        // never steal from higher-priority active voices).
         // Explicit BYOND channels (`channel != 0`) are never coalesced or stolen.
         if cue.channel == 0 && !file_key.is_empty() {
             let now = Instant::now();
@@ -3665,15 +3668,22 @@ impl AudioHost {
                 .count()
                 >= MAX_EPHEMERAL_VOICES
             {
-                let Some(&victim) = self
+                let Some((&victim, victim_priority)) = self
                     .channels
                     .iter()
                     .filter(|&(&k, _)| k >= EPHEMERAL_CHANNEL_BASE)
-                    .min_by_key(|&(&k, ch)| ((ch.effective_gain * 20.0).round() as i32, k))
-                    .map(|(k, _)| k)
+                    .min_by_key(|&(&k, ch)| {
+                        (ch.cue.priority, (ch.effective_gain * 20.0).round() as i32, k)
+                    })
+                    .map(|(k, ch)| (k, ch.cue.priority))
                 else {
                     break;
                 };
+                // BYOND 516.1690: higher priority (0..=255) may steal from equal/lower priority,
+                // never the inverse.
+                if victim_priority > cue.priority {
+                    return acoustics;
+                }
                 self.channels.remove(&victim);
                 self.channel_seq.remove(&victim);
                 self.channel_queues.remove(&victim);
@@ -5231,23 +5241,35 @@ mod tests {
         host.handle_cue(&shot_far, &mixer);
         assert_eq!(host.active_channels(), 6);
 
-        // 3) Flood 40 distinct ephemeral SFX cues: ephemeral voices cap cleanly at 28,
-        //    quietest ephemeral voice gets stolen first, and ALL 4 explicit channels survive!
+        // 3) Flood 80 distinct ephemeral SFX cues: ephemeral voices cap cleanly at 64,
+        //    quietest/lowest-priority ephemeral voice gets stolen first, and ALL 4 explicit channels survive!
         host.handle_cue(
             &SoundCue {
                 file: Some("sound/sfx/whisper_victim.wav".into()),
                 channel: 0,
                 volume: 5.0,
+                priority: 0,
                 ..Default::default()
             },
             &mixer,
         );
-        for i in 0..40 {
+        host.handle_cue(
+            &SoundCue {
+                file: Some("sound/sfx/high_prio_siren.wav".into()),
+                channel: 0,
+                volume: 5.0,
+                priority: 200,
+                ..Default::default()
+            },
+            &mixer,
+        );
+        for i in 0..80 {
             host.handle_cue(
                 &SoundCue {
                     file: Some(format!("sound/sfx/boom_{i}.wav")),
                     channel: 0,
                     volume: 90.0,
+                    priority: 10,
                     ..Default::default()
                 },
                 &mixer,
@@ -5273,7 +5295,32 @@ mod tests {
                 .channels
                 .values()
                 .any(|c| c.file == "sound/sfx/whisper_victim.wav"),
-            "quietest ephemeral voice should be stolen first"
+            "lowest-priority/quietest ephemeral voice should be stolen first"
+        );
+        assert!(
+            host
+                .channels
+                .values()
+                .any(|c| c.file == "sound/sfx/high_prio_siren.wav"),
+            "higher-priority voice must never be stolen by lower-priority cues (BYOND 516.1690)"
+        );
+        // A strictly lower-priority cue (priority 5) must NOT steal any active priority-10/200 voice.
+        host.handle_cue(
+            &SoundCue {
+                file: Some("sound/sfx/low_prio_drop.wav".into()),
+                channel: 0,
+                volume: 100.0,
+                priority: 5,
+                ..Default::default()
+            },
+            &mixer,
+        );
+        assert!(
+            !host
+                .channels
+                .values()
+                .any(|c| c.file == "sound/sfx/low_prio_drop.wav"),
+            "lower-priority cue must not evict higher-priority active voices"
         );
     }
 

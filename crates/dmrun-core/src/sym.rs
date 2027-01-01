@@ -218,6 +218,7 @@ define_syms! {
     BOUND2 => "bound2",
     PIXEL_STEP_SIZE => "pixel_step_size",
     INACTIVITY => "inactivity",
+    PRIORITY => "priority",
 }
 
 // Names used through string lookups that do not need a compile-time symbol.

@@ -2479,8 +2479,10 @@ impl<'a> CompProc<'a> {
                         if matches!(&vars_fo.elem, Follow::Field(_, fname) if fname == "vars")
                             && !(receiver.is_empty() && self.may_have_static_member(bctx, &term.elem, &vars_fo.elem))
                         {
-                            self.emit_base(bctx, &term.elem, receiver)?;
-                            skip_jumps.push(bctx.emit(Op::JumpIfNullKeep(0)));
+                            self.emit_base_collecting(bctx, &term.elem, receiver, &mut skip_jumps, false)?;
+                            if matches!(vars_fo.elem, Follow::Field(PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon, _)) {
+                                skip_jumps.push(bctx.emit(Op::JumpIfNullKeep(0)));
+                            }
                             bctx.emit(Op::PrepareVarsPlace);
                             if matches!(ikind, ListAccessKind::Safe) {
                                 skip_jumps.push(bctx.emit(Op::JumpIfNullKeep(0)));
@@ -2490,8 +2492,14 @@ impl<'a> CompProc<'a> {
                         }
                     }
                     if safe_vars_key.is_none() {
-                        self.emit_base(bctx, &term.elem, prefix)?;
-                        skip_jumps.push(bctx.emit(Op::JumpIfNullKeep(0)));
+                        self.emit_base_collecting(bctx, &term.elem, prefix, &mut skip_jumps, false)?;
+                        if matches!(
+                            last.elem,
+                            Follow::Field(PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon, _)
+                                | Follow::Index(ListAccessKind::Safe, _)
+                        ) {
+                            skip_jumps.push(bctx.emit(Op::JumpIfNullKeep(0)));
+                        }
                         bctx.emit(Op::KeepExprRoot);
                     }
                 }

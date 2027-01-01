@@ -45,6 +45,7 @@ pub struct PragmaState {
     pub math: MathMode,
     pub for_syntax: SyntaxMode,
     pub switch_syntax: SyntaxMode,
+    pub optimize_pow: bool,
     pub warnings: HashMap<String, WarningLevel>,
 }
 
@@ -55,6 +56,7 @@ impl Default for PragmaState {
             math: MathMode::Accurate,
             for_syntax: SyntaxMode::Dm,
             switch_syntax: SyntaxMode::Dm,
+            optimize_pow: true,
             warnings: HashMap::new(),
         }
     }

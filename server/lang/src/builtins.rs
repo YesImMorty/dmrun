@@ -8,7 +8,7 @@ use crate::constants::{Constant, Pop};
 use crate::objtree::ObjectTreeBuilder;
 
 pub const DM_VERSION: i32 = 516;
-pub const DM_BUILD: i32 = 1689;
+pub const DM_BUILD: i32 = 1694;
 
 fn number(value: f32) -> Option<Constant> { Some(Constant::Float(value)) }
 fn string(value: &str) -> Option<Constant> { Some(Constant::String(StringLiteral::cooked(value))) }
@@ -540,6 +540,7 @@ fn register_datums(tree: &mut ObjectTreeBuilder) {
     proc_with(tree, "icon/proc/GetPixel", &["x", "y", "icon_state", "dir", "frame", "moving"]);
     proc(tree, "icon/proc/Width");
     proc(tree, "icon/proc/Height");
+    proc(tree, "icon/proc/Size");
     proc_with(tree, "icon/proc/IconStates", &["mode"]);
     proc_with(tree, "icon/proc/Insert", &["new_icon", "icon_state", "dir", "frame", "moving", "delay"]);
     proc_with(tree, "icon/proc/MapColors", &["..."]);

@@ -222,6 +222,9 @@ pub fn sound_to_json(pkt: &SoundPacket, file: Option<String>) -> Value {
     if pkt.pan != 0.0 {
         cue["pan"] = json!(pkt.pan);
     }
+    if pkt.priority != 0 {
+        cue["priority"] = json!(pkt.priority);
+    }
     if pkt.status != 0 {
         cue["status"] = json!(pkt.status);
     }
@@ -944,14 +947,17 @@ mod tests {
 
     #[test]
     fn browser_sound_preserves_environment_and_spatial_parameters() {
-        let pkt = SoundPacket { environment: 0, x: 2.0, z: -4.5, falloff: 2.0, ..SoundPacket::default() };
+        let pkt = SoundPacket { environment: 0, priority: 200, x: 2.0, z: -4.5, falloff: 2.0, ..SoundPacket::default() };
         let decoded = decode_sound(&encode_sound(&pkt)).unwrap();
         let msg = sound_to_json(&decoded, Some("session/sounds/probe.wav".into()));
         assert_eq!(msg["environment"], 0);
+        assert_eq!(msg["priority"], 200);
         assert_eq!(msg["x"], 2.0);
         assert_eq!(msg["z"], -4.5);
         assert_eq!(msg["falloff"], 2.0);
-        assert_eq!(sound_to_json(&SoundPacket::default(), None)["environment"], -1);
+        let def = sound_to_json(&SoundPacket::default(), None);
+        assert_eq!(def["environment"], -1);
+        assert!(def.get("priority").is_none());
     }
 
     #[test]

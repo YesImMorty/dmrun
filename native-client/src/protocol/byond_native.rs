@@ -27,10 +27,10 @@ pub const KIND_TOPIC: u16 = 0x0083;
 /// Native client disconnect packet.
 pub const KIND_QUIT: u16 = 0x0000;
 
-/// Stock DreamSeeker 516.1689 protocol constants.
+/// Stock DreamSeeker 516.1694 protocol constants.
 pub const PROTOCOL_VERSION: u32 = 516;
 pub const CLIENT_MINOR: u32 = 276;
-pub const CLIENT_BUILD: u16 = 1689;
+pub const CLIENT_BUILD: u16 = 1694;
 pub const HANDSHAKE_TAIL: u16 = 0x4100;
 
 /// Maximum permitted BYOND frame body size (16 MiB).

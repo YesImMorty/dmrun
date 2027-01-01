@@ -341,7 +341,7 @@ static bool copied(std::string const& s, char *buf, u4c *size) {
     memcpy(buf,s.c_str(),need);
     return true;
 }
-void Byond_GetVersion(u4c *v,u4c *b) { *v=516; *b=1689; }
+void Byond_GetVersion(u4c *v,u4c *b) { *v=516; *b=1694; }
 bool Byond_LastError(char *buf,u4c *n) { return copied(last_error,buf,n); }
 void Byond_SetLastError(char const *msg) { guard_void([&] { last_error = last_error_safe(msg); }); }
 void ByondValue_Clear(V *v) { *v = {}; }

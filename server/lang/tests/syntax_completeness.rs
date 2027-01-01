@@ -3366,5 +3366,46 @@ fn multiline_strings_collapsed_slashes_const_rgb_and_type_macros() {
     let Statement::Expr(e_al) = &code[9].elem else { panic!("expected AL[new()] = new()") };
     let Expression::AssignOp { rhs, .. } = &**e_al else { panic!("expected assign") };
     assert!(matches!(rhs.as_term(), Some(Term::NewPrefab { prefab, .. }) if prefab.path.as_ref() == [(PathOp::Slash, "alist".to_owned())]));
+}
 
+#[test]
+fn byond_516_1690_to_1694_pragma_optimize_const_rgb_null_icon_size_and_div() {
+    let source = r#"
+var/const/BUILD = DM_BUILD
+var/const/RGB_NULL_POS = rgb(10, 20, 30, null)
+var/const/RGB_NULL_NAMED = rgb(10, 20, 30, alpha = null)
+var/const/RGB_ZERO = rgb(10, 20, 30, 0)
+var/G = 50
+var/GLOBAL_DIV = G/10
+/proc/div_default(x = G/10)
+    return x
+
+#pragma push
+#pragma optimize ** off
+#pragma pop
+#pragma optimize ** off
+"#;
+    let (ctx, tree, _, _) = compile_files("byond_516_1694", &[("main.dme", source)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    assert_eq!(tree.root().get_value("BUILD").unwrap().constant, Some(Constant::Float(1694.0)));
+    assert_eq!(tree.root().get_value("RGB_NULL_POS").unwrap().constant, Some(Constant::String("#0a141e".into())));
+    assert_eq!(tree.root().get_value("RGB_NULL_NAMED").unwrap().constant, Some(Constant::String("#0a141e".into())));
+    assert_eq!(tree.root().get_value("RGB_ZERO").unwrap().constant, Some(Constant::String("#0a141e00".into())));
+    assert!(!tree.pragmas().optimize_pow, "final #pragma optimize ** off must persist");
+    assert!(tree.expect("/icon").get_proc("Size").is_some(), "/icon/proc/Size must be registered");
+
+    // `#pragma push` / `#pragma pop` restores optimize_pow back to true, and implied `on` works.
+    let restore_src = "#pragma push\n#pragma optimize ** off\n#pragma pop\n";
+    let (ctx2, tree2, _, _) = compile_files("pragma_opt_restore", &[("main.dme", restore_src)]);
+    assert_eq!(error_count(&ctx2), 0, "errors: {:?}", &*ctx2.errors());
+    assert!(tree2.pragmas().optimize_pow);
+
+    let implied_on_src = "#pragma optimize ** off\n#pragma optimize **\n";
+    let (ctx3, tree3, _, _) = compile_files("pragma_opt_on", &[("main.dme", implied_on_src)]);
+    assert_eq!(error_count(&ctx3), 0, "errors: {:?}", &*ctx3.errors());
+    assert!(tree3.pragmas().optimize_pow);
+
+    // Invalid `#pragma optimize` reports diagnostic errors cleanly.
+    let (ctx4, _, _, _) = compile_files("pragma_opt_bad", &[("main.dme", "#pragma optimize +\n")]);
+    assert!(error_count(&ctx4) > 0, "unsupported optimize op should error");
 }
