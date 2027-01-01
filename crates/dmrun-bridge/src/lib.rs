@@ -112,9 +112,12 @@ impl SessionCache {
         if let Some(digits) = alias.strip_prefix("[0xc").and_then(|s| s.strip_suffix(']')) {
             if digits.len() == 6 {
                 if let Ok(slot) = u32::from_str_radix(digits, 16) {
-                    let state = sources.state.lock().unwrap();
+                    let mut state = sources.state.lock().unwrap();
                     if let Some(path) = state.icons.as_ref().and_then(|icons| icons.local_path(slot)) {
                         return Ok(Some(BridgeCacheEntry::Icon(path)));
+                    }
+                    if let Some(icons) = state.icons.as_mut() {
+                        icons.prioritize_slots([slot]);
                     }
                 }
             }
@@ -401,6 +404,7 @@ pub fn run_session(
             return;
         }
     };
+    let static_cache = static_cache.map(|cache| cache.scope_for_server(&connect_addr).unwrap_or(cache));
     icons.set_static_cache(static_cache);
     let state = Arc::new(Mutex::new(NativeState {
         map_version,
@@ -1462,7 +1466,29 @@ fn read_loop(
     let mut certificate_sent = false;
     let mut pending_cert_key: Option<String> = None;
     while !preload.closing.load(Ordering::Acquire) {
-        let allow_media = !state.lock().unwrap().http_pending;
+        let (allow_media, pump_batches) = {
+            let mut session = state.lock().unwrap();
+            let batches = if session.downloading {
+                session
+                    .icons
+                    .as_mut()
+                    .map(|icons| icons.pump_declarations(Instant::now()))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            (!session.http_pending, batches)
+        };
+        let mut send_ok = true;
+        let pre_ready = !ready_sent.load(Ordering::Acquire);
+        for batch in pump_batches {
+            let body = batch.wire_body(pre_ready);
+            if !send_native(&writer, &out, |w| w.send(0x003c, &body)) {
+                send_ok = false;
+                break;
+            }
+        }
+        if !send_ok { break; }
         let (request, awaiting_files, waiting_for_ui) = {
             let mut files = cache.files.lock().unwrap();
             let request = ready_sent.load(Ordering::Acquire).then(|| files.next_request_with_media(allow_media)).flatten();
@@ -2063,7 +2089,17 @@ fn read_loop(
                 if let Some((slot, path)) = preloaded {
                     files.reuse_preloaded(slot, path);
                 } else if let (Some(slot), Some(sc)) = (slot_opt, static_cache.as_ref()) {
-                    files.restore_from_static_cache(slot, sc);
+                    if !files.restore_from_static_cache(slot, sc) && session.downloading {
+                        if let Some(icons) = session.icons.as_mut() {
+                            icons.prioritize_slots([slot]);
+                        }
+                    }
+                } else if let Some(slot) = slot_opt {
+                    if session.downloading {
+                        if let Some(icons) = session.icons.as_mut() {
+                            icons.prioritize_slots([slot]);
+                        }
+                    }
                 }
                 if let Err(error) = files.handle(frame.kind, &frame.body) {
                     notify(&out, &format!("invalid native browser resource alias: {error}"));
@@ -2193,15 +2229,16 @@ fn read_loop(
             0x009f => {
                 let step = {
                     let mut session = state.lock().unwrap();
-                    if !session.downloading {
+                    let can_accept = session.downloading
+                        || session
+                            .icons
+                            .as_ref()
+                            .is_some_and(|icons| icons.can_accept_pump_transfer());
+                    if !can_accept {
                         if trace_enabled() { eprintln!("[bridge-trace] 0x009f ignored (downloading=false, len={})", frame.body.len()); }
                         continue;
                     }
-                    let step = session.icons.as_mut().unwrap().receive_chunk(&frame.body);
-                    if matches!(step, Ok(ReceiveStep::ReadyToInstall(_))) {
-                        session.downloading = false;
-                    }
-                    step
+                    session.icons.as_mut().unwrap().receive_chunk(&frame.body)
                 };
                 match step {
                     Ok(ReceiveStep::Ack(bytes)) => {
@@ -2229,11 +2266,30 @@ fn read_loop(
                             notify(&out, &format!("invalid native resource transfer: {error}"));
                             break;
                         }
-                        let mut session = state.lock().unwrap();
-                        session.map.resources_changed();
-                        publish_map(&mut session, &out, &mut map_notices, &cache.files);
-                        drop(session);
-                        complete_resources_and_try_ready(&ready_gate, &writer, &ready_sent, &out);
+                        let (next_batches, done) = {
+                            let mut session = state.lock().unwrap();
+                            let icons = session.icons.as_mut().unwrap();
+                            let next_batches = icons.pump_declarations(Instant::now());
+                            let still_pending = icons.has_pending_preload();
+                            let was_downloading = session.downloading;
+                            session.downloading = still_pending;
+                            session.map.resources_changed();
+                            publish_map(&mut session, &out, &mut map_notices, &cache.files);
+                            (next_batches, was_downloading && !still_pending)
+                        };
+                        let pre_ready = !ready_sent.load(Ordering::Acquire);
+                        let mut pump_ok = true;
+                        for batch in next_batches {
+                            let body = batch.wire_body(pre_ready);
+                            if !send_native(&writer, &out, |w| w.send(0x003c, &body)) {
+                                pump_ok = false;
+                                break;
+                            }
+                        }
+                        if !pump_ok { break; }
+                        if done {
+                            complete_resources_and_try_ready(&ready_gate, &writer, &ready_sent, &out);
+                        }
                     }
                     Err(error) => {
                         notify(&out, &format!("invalid native resource transfer: {error}"));
@@ -2252,6 +2308,9 @@ fn read_loop(
                     if pkt.status & SOUND_UPDATE == 0 && session.icons.as_ref().is_some_and(|icons| {
                         icons.is_sound_slot(pkt.slot) && icons.sound_path(pkt.slot).is_none()
                     }) {
+                        if let Some(icons) = session.icons.as_mut() {
+                            icons.prioritize_slots([pkt.slot]);
+                        }
                         cache.files.lock().unwrap().queue_media(pkt.slot);
                     }
                     session.cues.push(Cue::Sound(pkt), Instant::now());
@@ -2364,15 +2423,15 @@ fn begin_preload(state: &Arc<Mutex<NativeState>>, writer: &Arc<Mutex<NativeWrite
             return false;
         }
     };
-    let request = {
+    let batches = {
         let mut state = state.lock().unwrap();
-        let body = state
+        let batches = state
             .icons
             .as_mut()
             .unwrap()
-            .commit_request_no_replay(outcome, demand_load);
-        state.downloading = body.is_some();
-        body
+            .commit_batched_request_no_replay(outcome, demand_load);
+        state.downloading = state.icons.as_ref().is_some_and(|i| i.has_pending_preload());
+        batches
     };
     if let Err(error) = drain_ready_recipes(state) {
         notify(out, &format!("cannot request native resources: {error}"));
@@ -2382,23 +2441,27 @@ fn begin_preload(state: &Arc<Mutex<NativeState>>, writer: &Arc<Mutex<NativeWrite
         let mut state = state.lock().unwrap();
         state.publish_completed_previews(files);
     }
-    match request {
-        Some(mut slots) => {
-            if trace_enabled() { eprintln!("[bridge-trace] begin_preload: requesting {} slots via 0x003c", slots.len() / 4); }
-            // Stock uses its individual-transfer handler for exactly one
-            // index. Repeat that index to retain the bulk preload handshake.
-            // The server deduplicates it when building the archive.
-            if slots.len() == 4 {
-                slots.extend_from_within(..);
+    if !batches.is_empty() {
+        for batch in batches {
+            let slots = batch.wire_body(true);
+            if trace_enabled() {
+                eprintln!(
+                    "[bridge-trace] begin_preload: requesting batch #{} ({} slots, urgent={}) via 0x003c",
+                    batch.seq,
+                    batch.slots.len(),
+                    batch.urgent
+                );
             }
-            send_native(writer, out, |w| w.send(0x003c, &slots))
+            if !send_native(writer, out, |w| w.send(0x003c, &slots)) {
+                return false;
+            }
         }
-        None => {
-            if trace_enabled() { eprintln!("[bridge-trace] begin_preload: no preload slots, signaling ReadyGate"); }
-            if let Some(url) = url { start_http_preload(url, state, writer, ready, out, files, preload); }
-            complete_resources_and_try_ready(ready_gate, writer, ready, out);
-            true
-        }
+        true
+    } else {
+        if trace_enabled() { eprintln!("[bridge-trace] begin_preload: no preload slots, signaling ReadyGate"); }
+        if let Some(url) = url { start_http_preload(url, state, writer, ready, out, files, preload); }
+        complete_resources_and_try_ready(ready_gate, writer, ready, out);
+        true
     }
 }
 
@@ -2633,6 +2696,7 @@ fn publish_map_inner(
         missing_icons.dedup();
         let mut files = files.lock().unwrap();
         let icons = session.icons.as_mut().unwrap();
+        icons.prioritize_slots(missing_icons.iter().copied());
         let mut rendered = false;
         for slot in missing_icons {
             if let Some((id, path)) = files.png_path(slot) {

@@ -81,6 +81,8 @@ pub struct WorkspaceState {
     pub active_stat_panel: usize,
     pub verbs: Vec<String>,
     pub verb_filter: String,
+    /// Display name of the atom/HUD currently hovered beneath the map pointer (updated on move and stationary-cursor re-pick).
+    pub hovered_name: Option<String>,
 
     // Active server prompt modal
     pub pending_prompt: Option<PromptMsg>,
@@ -150,6 +152,7 @@ impl WorkspaceState {
             active_stat_panel: 0,
             verbs: Vec::new(),
             verb_filter: String::new(),
+            hovered_name: None,
             pending_prompt: None,
             prompt_text_input: String::new(),
             server_tl: 1.0,
@@ -210,6 +213,7 @@ impl WorkspaceState {
         self.active_stat_panel = 0;
         self.stat_panels.clear();
         self.verbs.clear();
+        self.hovered_name = None;
         self.pending_prompt = None;
         self.server_tl = 1.0;
         self.held_macros.clear();

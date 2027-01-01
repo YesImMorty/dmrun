@@ -532,19 +532,28 @@ if (window.__dmrunOverlay) window.addEventListener('keydown', function (e) {
   }
   window.BYOND = {
     winset: function (id, props) {
-      var params = { id: id || '' };
-      for (var [name, value] of Object.entries(props)) params[wireProperty(name)] = value;
+      var targetId = typeof id === 'string' ? id : '';
+      var map = (id && typeof id === 'object' && props === undefined) ? id : props;
+      var params = { id: targetId };
+      if (map && typeof map === 'object') {
+        for (var [name, value] of Object.entries(map)) params[wireProperty(name)] = value;
+      }
       call('winset', params);
+      return Promise.resolve();
     },
     winget: function (id, props) {
-      var keys = (Array.isArray(props) ? props : [props]).map(wireProperty).join(',');
+      var list = Array.isArray(props) ? props : (props != null ? [props] : []);
+      var keys = list.map(wireProperty).join(',');
       var name = 'BYOND.winget:' + (++next);
       return new Promise(function (resolve) {
         waiting.set(name, resolve);
         call('winget', { id: id || '', property: keys, callback: name });
       });
     },
-    command: function (command) { call('winset', { command: command }); }
+    command: function (command) {
+      call('winset', { command: command });
+      return Promise.resolve();
+    }
   };
   window.addEventListener('message', function (e) {
     if (e.source !== parent || !e.data || e.data.generation !== window.__dmrunDocument) return;
@@ -1476,14 +1485,119 @@ window.addEventListener('unhandledrejection', function (e) {
 // initialize their dependencies first.
 var dmrunScripts = Promise.resolve();
 var dmrunDocumentReady;
+var dmrunEnqueueOrInvokeOutput;
+var dmrunFlushOutputQueue;
 (function () {
   var rewrite = ${REWRITE_NAVIGATION};
   var deferred = [];
   var deferredFlushed = false;
   var readyPending = false;
   var readySent = false;
+  var pendingScripts = 0;
+  var domReady = document.readyState === 'interactive' || document.readyState === 'complete';
+  var loadFired = document.readyState === 'complete';
+  var pageLoaded = loadFired;
+  var outputQueue = [];
+  var flushingOutput = false;
+  var MAX_OUTPUT_QUEUE = 512;
+
+  function isValidOutputPath(path) {
+    if (typeof path !== 'string' || !path) return false;
+    var parts = path.split('.');
+    for (var i = 0; i < parts.length; i++) {
+      var part = parts[i];
+      if (!part || part === '__proto__' || part === 'constructor' || part === 'prototype') return false;
+    }
+    return true;
+  }
+
+  function invokeOutput(o) {
+    var resolved = dmrunResolveOutput(window, o.func);
+    if (!resolved) return false;
+    if (o.func === 'update') {
+      var t = /%22type%22%3a%22([^%]+)%22/i.exec(o.text);
+      if (t) { var k = decodeURIComponent(t[1]); window.__dmrunSeen[k] = (window.__dmrunSeen[k] || 0) + 1;
+        if (window.__dmrunSeen[k] <= 2) console.log('update ' + k); }
+    }
+    var args = (o.single ? [String(o.text)] : String(o.text).split('&')).map(function (p) {
+      try { return decodeURIComponent(o.single ? p : p.replace(/\\+/g, ' ')); } catch (_) { return p; }
+    });
+    if (o.func === 'update') args[0] = dmrunNormalizeTguiChat(args[0]);
+    Reflect.apply(resolved.callback, resolved.receiver, args);
+    return true;
+  }
+
+  function pushOutput(o) {
+    if (outputQueue.length >= MAX_OUTPUT_QUEUE) {
+      outputQueue.shift();
+    }
+    outputQueue.push(o);
+  }
+
+  function isPageLoading() {
+    var rs = document.readyState;
+    if (rs === 'interactive' || rs === 'complete') domReady = true;
+    if (rs === 'complete') loadFired = true;
+    if (pendingScripts > 0) return true;
+    if (!deferredFlushed && deferred.length > 0) return true;
+    if (rs === 'loading' && !document.body) return true;
+    if (loadFired && deferredFlushed) pageLoaded = true;
+    return false;
+  }
+
+  dmrunFlushOutputQueue = function (finalFlush) {
+    if (flushingOutput || !outputQueue.length) return;
+    if (!finalFlush && isPageLoading()) return;
+    flushingOutput = true;
+    try {
+      while (outputQueue.length && (finalFlush || !isPageLoading())) {
+        var batch = outputQueue.splice(0);
+        var deferRest = false;
+        for (var i = 0; i < batch.length; i++) {
+          var item = batch[i];
+          if (deferRest) {
+            pushOutput(item);
+            continue;
+          }
+          var handled = false;
+          try {
+            handled = invokeOutput(item);
+          } catch (err) {
+            handled = true;
+            dmrunReportError(err && err.message || String(err), '', 0, 0, err);
+          }
+          if (!handled && !finalFlush && !pageLoaded && document.readyState !== undefined) {
+            deferRest = true;
+            pushOutput(item);
+          }
+        }
+        if (deferRest) break;
+      }
+    } finally {
+      flushingOutput = false;
+    }
+  };
+
+  dmrunEnqueueOrInvokeOutput = function (o) {
+    if (!o || !isValidOutputPath(o.func)) return;
+    if (flushingOutput || isPageLoading() || outputQueue.length > 0) {
+      pushOutput(o);
+      if (!flushingOutput && !isPageLoading()) dmrunFlushOutputQueue(pageLoaded);
+      return;
+    }
+    if (!invokeOutput(o) && !pageLoaded && document.readyState !== undefined) {
+      pushOutput(o);
+    }
+  };
+
   dmrunDocumentReady = function () {
-    if (readySent) return;
+    if (readySent) {
+      if (loadFired && pendingScripts === 0) {
+        pageLoaded = true;
+        dmrunFlushOutputQueue(true);
+      }
+      return;
+    }
     if (!deferredFlushed) {
       readyPending = true;
       return;
@@ -1491,15 +1605,22 @@ var dmrunDocumentReady;
     var current = dmrunScripts;
     current.then(function () {
       if (dmrunScripts !== current) return dmrunDocumentReady();
+      if (loadFired) pageLoaded = true;
+      dmrunFlushOutputQueue(pageLoaded);
       if (readySent) return;
       readySent = true;
       parent.postMessage({ dmrunDocumentLoaded: window.__dmrunDocument }, '*');
     });
   };
   window.__dmrunFlushDeferred = function () {
-    if (deferredFlushed) return;
-    deferredFlushed = true;
-    for (var load of deferred.splice(0)) load();
+    domReady = true;
+    if (!deferredFlushed) {
+      deferredFlushed = true;
+      for (var load of deferred.splice(0)) load();
+    }
+    if (pendingScripts === 0) {
+      dmrunFlushOutputQueue(pageLoaded);
+    }
     if (readyPending) {
       readyPending = false;
       dmrunDocumentReady();
@@ -1511,7 +1632,13 @@ var dmrunDocumentReady;
     document.addEventListener('DOMContentLoaded', window.__dmrunFlushDeferred, { once: true });
   }
   window.addEventListener('load', function () {
+    domReady = true;
+    loadFired = true;
     window.__dmrunFlushDeferred();
+    if (pendingScripts === 0) {
+      pageLoaded = true;
+      dmrunFlushOutputQueue(true);
+    }
     dmrunDocumentReady();
   }, { once: true });
   window.__dmrunLoadScript = function (src, charset, defer) {
@@ -1520,6 +1647,7 @@ var dmrunDocumentReady;
       deferred.push(function () { window.__dmrunLoadScript(url, charset); });
       return;
     }
+    pendingScripts++;
     dmrunScripts = dmrunScripts.then(async function () {
       var source;
       try {
@@ -1546,6 +1674,12 @@ var dmrunDocumentReady;
       }
     }).catch(function (error) {
       dmrunReportError(error.message || String(error), '', 0, 0, error, url);
+    }).then(function () {
+      pendingScripts = Math.max(0, pendingScripts - 1);
+      if (pendingScripts === 0) {
+        if (loadFired) pageLoaded = true;
+        dmrunFlushOutputQueue(pageLoaded);
+      }
     });
   };
 })();
@@ -1605,10 +1739,56 @@ window.__dmrunSeen = {};
   });
   window.hubStorage = {
     getItem: function (k) { return ask('get', k); },
-    setItem: function (k, v) { ask('set', k, String(v)); },
-    removeItem: function (k) { ask('remove', k); },
-    clear: function () { ask('clear'); },
+    setItem: function (k, v) { return ask('set', k, String(v)); },
+    removeItem: function (k) { return ask('remove', k); },
+    clear: function () { return ask('clear'); },
   };
+  // Session-scoped domainStorage fallback when the host/WebView does not
+  // provide one (e.g. opaque srcdoc frames), kept independent of hubStorage
+  // and localStorage so existing fallbacks keep working.
+  var hasDomainStorage = false;
+  try { hasDomainStorage = !!window.domainStorage; } catch (_) {}
+  if (!hasDomainStorage) {
+    var domainStore = new Map();
+    var domainStorageFallback = {
+      get length() { return domainStore.size; },
+      key: function (index) {
+        var i = Number(index);
+        if (!Number.isInteger(i) || i < 0 || i >= domainStore.size) return Promise.resolve(null);
+        var idx = 0;
+        for (var k of domainStore.keys()) {
+          if (idx++ === i) return Promise.resolve(k);
+        }
+        return Promise.resolve(null);
+      },
+      getItem: function (k) {
+        var key = String(k);
+        return Promise.resolve(domainStore.has(key) ? domainStore.get(key) : null);
+      },
+      setItem: function (k, v) {
+        domainStore.set(String(k), String(v));
+        return Promise.resolve();
+      },
+      removeItem: function (k) {
+        domainStore.delete(String(k));
+        return Promise.resolve();
+      },
+      clear: function () {
+        domainStore.clear();
+        return Promise.resolve();
+      },
+    };
+    try {
+      Object.defineProperty(window, 'domainStorage', {
+        configurable: true,
+        enumerable: true,
+        writable: true,
+        value: domainStorageFallback,
+      });
+    } catch (_) {
+      window.domainStorage = domainStorageFallback;
+    }
+  }
   // Bridge local /dmrun-storage-iframe requests straight to window.hubStorage so
   // modern TGUI's iframe storage initializes instantly without external CDNs or
   // the red "Chat storage problem" fallback warning.
@@ -2135,18 +2315,8 @@ document.addEventListener('click', function (e) {
 window.addEventListener('message', function (e) {
   if (e.source !== parent) return;
   var o = e.data && e.data.dmrunOutput;
-  var resolved = o && e.data.generation === window.__dmrunDocument && dmrunResolveOutput(window, o.func);
-  if (resolved) {
-    if (o.func === 'update') {
-      var t = /%22type%22%3a%22([^%]+)%22/i.exec(o.text);
-      if (t) { var k = decodeURIComponent(t[1]); window.__dmrunSeen[k] = (window.__dmrunSeen[k] || 0) + 1;
-        if (window.__dmrunSeen[k] <= 2) console.log('update ' + k); }
-    }
-    var args = (o.single ? [String(o.text)] : String(o.text).split('&')).map(function (p) {
-      try { return decodeURIComponent(o.single ? p : p.replace(/\\+/g, ' ')); } catch (_) { return p; }
-    });
-    if (o.func === 'update') args[0] = dmrunNormalizeTguiChat(args[0]);
-    Reflect.apply(resolved.callback, resolved.receiver, args);
+  if (o && e.data.generation === window.__dmrunDocument) {
+    dmrunEnqueueOrInvokeOutput(o);
   }
   // Debugging from the page's devtools: frame.contentWindow.postMessage({ dmrunEval: 'expr' }).
   if (e.data && typeof e.data.dmrunEval === 'string') {

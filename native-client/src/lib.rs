@@ -10,6 +10,7 @@ pub mod replay;
 pub mod render;
 pub mod scene;
 pub mod studio_bridge;
+pub mod tracker;
 pub mod ui;
 pub mod ui_bridge;
 pub mod updater;

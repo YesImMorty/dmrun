@@ -9,11 +9,12 @@
 //! disk budget. Validation holds one DMI (32 MiB max; sounds 64 MiB max), its
 //! compressed PNG pixels and a bounded batch of scanlines.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 fn trace_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -42,6 +43,184 @@ const MAX_ARCHIVE: usize = 1024 << 20;
 const MAX_PARTS: u32 = 1_048_576;
 const ACTION: &[u8] = b"\x0aresources\0##action=load_rsc\0\x01";
 
+/// Maximum number of resource slots declared in a single background `0x003c` frame.
+pub const MAX_PUMP_BATCH_SLOTS: usize = 32;
+/// Approximate byte target per `0x003c` declaration batch (~1 MiB).
+pub const TARGET_PUMP_BATCH_BYTES: usize = 1 << 20;
+/// Maximum number of slots packed into an urgent `0x003c` declaration batch so
+/// currently playing sounds, visible viewport icons, and UI assets suffer minimal tail latency.
+pub const MAX_URGENT_BATCH_SLOTS: usize = 4;
+/// Default number of pipelined `0x003c` batches kept in flight concurrently.
+pub const MAX_IN_FLIGHT_BATCHES: usize = 4;
+/// Default timeout before an unanswered `0x003c` batch is marked expired and its
+/// unsettled slots are re-queued (while keeping the expired batch in history).
+pub const DEFAULT_BATCH_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_EXPIRED_HISTORY: usize = 64;
+const MAX_SLOT_RETRIES: u8 = 3;
+
+fn estimated_resource_bytes(kind: u8) -> usize {
+    match kind {
+        SOUND => 128 * 1024,
+        ICON => 32 * 1024,
+        DYNAMIC_ICON => 16 * 1024,
+        _ => 64 * 1024,
+    }
+}
+
+/// One encoded `0x003c` resource declaration batch emitted by [`ResourceSession`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclarationBatch {
+    pub seq: u64,
+    pub slots: Vec<u32>,
+    pub body: Vec<u8>,
+    pub urgent: bool,
+}
+
+impl DeclarationBatch {
+    /// Wire body for `0x003c`. Pre-READY (`force_bulk_single = true`), stock
+    /// DreamDaemon gates single-slot individual transfers behind `0x0069`;
+    /// repeating a single slot preserves the bulk archive handshake while the
+    /// server deduplicates it.
+    pub fn wire_body(&self, force_bulk_single: bool) -> Vec<u8> {
+        if force_bulk_single && self.body.len() == 4 {
+            let mut doubled = Vec::with_capacity(8);
+            doubled.extend_from_slice(&self.body);
+            doubled.extend_from_slice(&self.body);
+            doubled
+        } else {
+            self.body.clone()
+        }
+    }
+}
+
+/// Sequence-history record for one pipelined `0x003c` batch. Expired batches
+/// remain in history so late DreamDaemon `0x009f` offers settle by content ID
+/// without shifting or desynchronizing subsequent batches.
+#[derive(Debug, Clone)]
+pub struct BatchRecord {
+    pub seq: u64,
+    pub slots: Vec<u32>,
+    pub expected: HashSet<IconKey>,
+    pub remaining: HashSet<IconKey>,
+    pub urgent: bool,
+    pub sent_at: Instant,
+    pub expired: bool,
+    pub offer_received: bool,
+    pub settled: bool,
+}
+
+struct ResourcePump {
+    enabled: bool,
+    urgent_queue: VecDeque<u32>,
+    urgent_set: HashSet<u32>,
+    background_queue: VecDeque<u32>,
+    background_set: HashSet<u32>,
+    size_hints: HashMap<u32, usize>,
+    batches: VecDeque<BatchRecord>,
+    in_flight_keys: HashMap<IconKey, u64>,
+    retry_counts: HashMap<IconKey, u8>,
+    next_seq: u64,
+    max_in_flight: usize,
+    batch_timeout: Duration,
+}
+
+impl Default for ResourcePump {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            urgent_queue: VecDeque::new(),
+            urgent_set: HashSet::new(),
+            background_queue: VecDeque::new(),
+            background_set: HashSet::new(),
+            size_hints: HashMap::new(),
+            batches: VecDeque::new(),
+            in_flight_keys: HashMap::new(),
+            retry_counts: HashMap::new(),
+            next_seq: 1,
+            max_in_flight: MAX_IN_FLIGHT_BATCHES,
+            batch_timeout: DEFAULT_BATCH_TIMEOUT,
+        }
+    }
+}
+
+impl ResourcePump {
+    fn active_in_flight_count(&self) -> usize {
+        self.batches
+            .iter()
+            .filter(|b| !b.expired && !b.settled)
+            .count()
+    }
+
+    fn has_unanswered_batches(&self) -> bool {
+        self.batches.iter().any(|b| !b.offer_received)
+    }
+
+    fn allowed_keys(&self) -> HashSet<IconKey> {
+        let mut allowed = HashSet::new();
+        for batch in &self.batches {
+            if !batch.offer_received {
+                allowed.extend(batch.expected.iter().copied());
+            }
+        }
+        allowed
+    }
+
+    fn candidate_batches(&self) -> Vec<HashSet<IconKey>> {
+        self.batches
+            .iter()
+            .filter(|b| !b.offer_received)
+            .map(|b| b.expected.clone())
+            .collect()
+    }
+
+    fn prune_history(&mut self) {
+        while let Some(front) = self.batches.front() {
+            if front.settled && front.offer_received {
+                self.batches.pop_front();
+            } else {
+                break;
+            }
+        }
+        let mut expired_or_done = self
+            .batches
+            .iter()
+            .filter(|b| b.expired || b.settled)
+            .count();
+        while expired_or_done > MAX_EXPIRED_HISTORY {
+            if let Some(pos) = self.batches.iter().position(|b| b.expired || b.settled) {
+                self.batches.remove(pos);
+                expired_or_done -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn settle_keys(&mut self, keys: &HashSet<IconKey>) {
+        for key in keys {
+            self.in_flight_keys.remove(key);
+            self.retry_counts.remove(key);
+        }
+        for batch in &mut self.batches {
+            for key in keys {
+                batch.remaining.remove(key);
+            }
+            if batch.remaining.is_empty() {
+                batch.settled = true;
+            }
+        }
+        self.prune_history();
+    }
+}
+
+struct ActiveTransfer {
+    transfer: Transfer,
+    direct: Option<(IconKey, bool, &'static str)>,
+    allowed: HashSet<IconKey>,
+    candidate_batches: Vec<HashSet<IconKey>>,
+    pump_mode: bool,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum TransferStep {
     Ack([u8; 13]),
@@ -63,6 +242,7 @@ pub(super) struct RequestPlan {
 pub(super) struct RequestOutcome {
     restored: HashMap<IconKey, String>,
     requested: HashSet<IconKey>,
+    missing_slots: Vec<(u32, IconKey)>,
     body: Vec<u8>,
 }
 
@@ -71,6 +251,7 @@ impl RequestPlan {
     /// holding `NativeState`'s lock.
     pub(super) fn execute(self) -> Result<RequestOutcome> {
         let mut requested = HashSet::new();
+        let mut missing_slots = Vec::new();
         let mut body = Vec::new();
         let mut restored = HashMap::new();
         let dir = self.session_dir.join("icons");
@@ -83,6 +264,7 @@ impl RequestPlan {
                 }
             }
             requested.insert(key);
+            missing_slots.push((slot, key));
             body.extend_from_slice(&slot.to_le_bytes());
         }
         if trace_enabled() && self.cache.is_some() {
@@ -95,6 +277,7 @@ impl RequestPlan {
         Ok(RequestOutcome {
             restored,
             requested,
+            missing_slots,
             body,
         })
     }
@@ -104,9 +287,12 @@ pub(super) struct PendingInstall {
     transfer: Transfer,
     direct: Option<(IconKey, bool, &'static str)>,
     requested: HashSet<IconKey>,
+    candidate_batches: Vec<HashSet<IconKey>>,
+    existing_keys: HashSet<IconKey>,
+    pump_mode: bool,
     session_dir: PathBuf,
     prefix: String,
-    folder: &'static str,
+    folder: String,
     cache: Option<StaticCache>,
 }
 
@@ -114,6 +300,9 @@ pub(super) struct InstalledPreload {
     paths: HashMap<IconKey, String>,
     recipes: HashMap<u32, PathBuf>,
     missing_dynamic: Vec<u32>,
+    observed_keys: HashSet<IconKey>,
+    direct_key: Option<IconKey>,
+    pump_mode: bool,
 }
 
 impl PendingInstall {
@@ -126,26 +315,33 @@ impl PendingInstall {
             .parent()
             .context("missing session root")?
             .to_owned();
-        let (mut paths, verified_for_cache) = if let Some((key, flagged, extension)) = self.direct {
-            install_direct_to(
-                &self.session_dir,
-                &self.prefix,
-                self.transfer,
-                key,
-                flagged,
-                extension,
-                self.cache.is_some(),
-            )?
-        } else {
-            install_archive_to(
-                &self.session_dir,
-                &self.prefix,
-                self.folder,
-                self.transfer,
-                &self.requested,
-                self.cache.is_some(),
-            )?
-        };
+        let direct_key = self.direct.map(|(k, _, _)| k);
+        let (mut paths, verified_for_cache, observed_keys) =
+            if let Some((key, flagged, extension)) = self.direct {
+                install_direct_to(
+                    &self.session_dir,
+                    &self.prefix,
+                    &self.folder,
+                    self.transfer,
+                    key,
+                    flagged,
+                    extension,
+                    self.cache.is_some(),
+                    self.existing_keys.contains(&key),
+                )?
+            } else {
+                install_archive_to(
+                    &self.session_dir,
+                    &self.prefix,
+                    &self.folder,
+                    self.transfer,
+                    &self.requested,
+                    &self.candidate_batches,
+                    &self.existing_keys,
+                    self.pump_mode,
+                    self.cache.is_some(),
+                )?
+            };
         let installed = paths.len();
         let mut recipes = HashMap::new();
         paths.retain(|&(kind, id), path| {
@@ -155,13 +351,16 @@ impl PendingInstall {
             recipes.insert(id, root.join(path));
             false
         });
-        let missing_dynamic: Vec<u32> = self
-            .requested
-            .iter()
-            .filter_map(|&(kind, id)| {
-                (kind == DYNAMIC_ICON && !recipes.contains_key(&id)).then_some(id)
-            })
-            .collect();
+        let missing_dynamic: Vec<u32> = if self.pump_mode {
+            Vec::new()
+        } else {
+            self.requested
+                .iter()
+                .filter_map(|&(kind, id)| {
+                    (kind == DYNAMIC_ICON && !recipes.contains_key(&id)).then_some(id)
+                })
+                .collect()
+        };
         if let Some(cache) = &self.cache {
             let mut stored = 0usize;
             for (&key, path) in &paths {
@@ -197,6 +396,9 @@ impl PendingInstall {
             paths,
             recipes,
             missing_dynamic,
+            observed_keys,
+            direct_key,
+            pump_mode: self.pump_mode,
         })
     }
 }
@@ -549,8 +751,9 @@ pub struct ResourceSession {
     slots: Vec<Option<IconKey>>,
     first_slot: HashMap<IconKey, u32>,
     requested: Option<HashSet<IconKey>>,
-    transfer: Option<Transfer>,
-    direct: Option<(IconKey, bool, &'static str)>,
+    transfers: HashMap<u32, ActiveTransfer>,
+    pump: ResourcePump,
+    next_batch_folder: u64,
     paths: HashMap<IconKey, String>,
     preload_installed: bool,
     generated_bytes: usize,
@@ -613,8 +816,9 @@ impl ResourceSession {
             slots: Vec::new(),
             first_slot: HashMap::new(),
             requested: None,
-            transfer: None,
-            direct: None,
+            transfers: HashMap::new(),
+            pump: ResourcePump::default(),
+            next_batch_folder: 1,
             paths: HashMap::new(),
             preload_installed: false,
             generated_bytes: 0,
@@ -1259,6 +1463,310 @@ impl ResourceSession {
         }
     }
 
+    /// Commit a preload plan into the batched pipelined resource pump and emit
+    /// the initial window of `0x003c` declaration batches (up to `MAX_IN_FLIGHT_BATCHES`).
+    pub(super) fn commit_batched_request_no_replay(
+        &mut self,
+        outcome: RequestOutcome,
+        demand_load: bool,
+    ) -> Vec<DeclarationBatch> {
+        for key in outcome.restored.keys() {
+            self.wake_queued(Dependency::Resource(*key));
+        }
+        self.paths.extend(outcome.restored);
+        self.pump.enabled = true;
+        if demand_load {
+            self.requested = Some(HashSet::new());
+            return Vec::new();
+        }
+        self.requested = Some(outcome.requested);
+        for (slot, key) in outcome.missing_slots {
+            if self.is_key_satisfied(key) {
+                continue;
+            }
+            if !self.pump.urgent_set.contains(&slot) && self.pump.background_set.insert(slot) {
+                self.pump.background_queue.push_back(slot);
+            }
+        }
+        let batches = self.pump_declarations(Instant::now());
+        if !self.has_pending_preload() {
+            self.preload_installed = true;
+        }
+        batches
+    }
+
+    /// Cold-cache batched preload convenience helper for tests and callers:
+    /// restores static cache hits and produces the initial pipelined `0x003c` batches.
+    pub fn request_batched(&mut self) -> Result<Vec<DeclarationBatch>> {
+        let plan = self.plan_request()?;
+        let outcome = plan.execute()?;
+        let batches = self.commit_batched_request_no_replay(outcome, false);
+        self.drain_recipes_sync()?;
+        Ok(batches)
+    }
+
+    /// Override pipeline depth and per-batch expiration timeout.
+    pub fn set_pump_config(&mut self, max_in_flight: usize, batch_timeout: Duration) {
+        self.pump.max_in_flight = max_in_flight.max(1);
+        self.pump.batch_timeout = batch_timeout;
+    }
+
+    /// Provide an exact byte-size hint for `slot` so background `0x003c` batching
+    /// targets ~1 MiB per frame accurately.
+    pub fn set_slot_size_hint(&mut self, slot: u32, bytes: usize) {
+        self.pump.size_hints.insert(slot, bytes);
+    }
+
+    fn is_key_satisfied(&self, key: IconKey) -> bool {
+        self.paths.contains_key(&key)
+            || (key.0 == DYNAMIC_ICON
+                && (self.recipes.contains_key(&key.1) || self.omitted.contains(&key.1)))
+    }
+
+    fn slot_key(&self, slot: u32) -> Option<IconKey> {
+        self.slots.get(slot as usize).copied().flatten()
+    }
+
+    /// Promote urgently needed resource slots (currently playing sound cues,
+    /// visible viewport icons, `browse_rsc` UI assets) ahead of background fills.
+    pub fn prioritize_slots(&mut self, slots: impl IntoIterator<Item = u32>) {
+        let mut promoted = Vec::new();
+        for slot in slots {
+            let Some(key) = self.slot_key(slot) else {
+                continue;
+            };
+            if self.is_key_satisfied(key) || self.pump.in_flight_keys.contains_key(&key) {
+                continue;
+            }
+            let canonical = self.first_slot.get(&key).copied().unwrap_or(slot);
+            self.pump.background_set.remove(&canonical);
+            self.pump.background_set.remove(&slot);
+            if self.pump.urgent_set.insert(canonical) {
+                promoted.push(canonical);
+            }
+        }
+        // Push in reverse so the caller's first urgent slot lands at the very front.
+        for slot in promoted.into_iter().rev() {
+            self.pump.urgent_queue.push_front(slot);
+        }
+    }
+
+    /// Promote urgently needed resources by content ID across announced slots.
+    pub fn prioritize_ids(&mut self, ids: impl IntoIterator<Item = u32>) {
+        let mut slots = Vec::new();
+        for id in ids {
+            for kind in [SOUND, ICON, PNG, DYNAMIC_ICON, 11, 13, 14] {
+                if let Some(&slot) = self.first_slot.get(&(kind, id)) {
+                    slots.push(slot);
+                }
+            }
+        }
+        self.prioritize_slots(slots);
+    }
+
+    /// Expire timed-out in-flight batches without removing them from sequence
+    /// history so late DreamDaemon `0x009f` offers settle by content ID instead
+    /// of shifting or desynchronizing subsequent batches.
+    pub fn expire_stale_batches(&mut self, now: Instant) -> Vec<u32> {
+        if !self.pump.enabled {
+            return Vec::new();
+        }
+        let mut requeued = Vec::new();
+        let timeout = self.pump.batch_timeout;
+        let mut to_requeue = Vec::new();
+        for batch in &mut self.pump.batches {
+            if batch.expired || batch.settled {
+                continue;
+            }
+            if now.saturating_duration_since(batch.sent_at) < timeout {
+                continue;
+            }
+            batch.expired = true;
+            for &slot in &batch.slots {
+                let Some(key) = self.slots.get(slot as usize).copied().flatten() else {
+                    continue;
+                };
+                if !batch.remaining.contains(&key) {
+                    continue;
+                }
+                if self.pump.in_flight_keys.get(&key) == Some(&batch.seq) {
+                    self.pump.in_flight_keys.remove(&key);
+                }
+                let retries = self.pump.retry_counts.entry(key).or_insert(0);
+                if *retries < MAX_SLOT_RETRIES {
+                    *retries += 1;
+                    to_requeue.push((slot, batch.urgent));
+                }
+            }
+        }
+        for (slot, urgent) in to_requeue {
+            if urgent {
+                self.pump.background_set.remove(&slot);
+                if self.pump.urgent_set.insert(slot) {
+                    self.pump.urgent_queue.push_back(slot);
+                    requeued.push(slot);
+                }
+            } else if !self.pump.urgent_set.contains(&slot)
+                && self.pump.background_set.insert(slot)
+            {
+                self.pump.background_queue.push_back(slot);
+                requeued.push(slot);
+            }
+        }
+        self.pump.prune_history();
+        requeued
+    }
+
+    /// Emit up to the available pipeline window of `0x003c` declaration batches.
+    /// Urgent slots are emitted first in small low-latency batches (`1..=4`);
+    /// background fills pack up to `MAX_PUMP_BATCH_SLOTS` (32) slots targeting
+    /// ~1 MiB per frame.
+    pub fn pump_declarations(&mut self, now: Instant) -> Vec<DeclarationBatch> {
+        if !self.pump.enabled {
+            return Vec::new();
+        }
+        let _ = self.expire_stale_batches(now);
+        let mut emitted = Vec::new();
+        while self.pump.active_in_flight_count() < self.pump.max_in_flight {
+            let Some(batch) = self.build_next_batch(now) else {
+                break;
+            };
+            emitted.push(batch);
+        }
+        emitted
+    }
+
+    fn build_next_batch(&mut self, now: Instant) -> Option<DeclarationBatch> {
+        let urgent = self.peek_eligible_urgent();
+        let max_slots = if urgent {
+            MAX_URGENT_BATCH_SLOTS
+        } else {
+            MAX_PUMP_BATCH_SLOTS
+        };
+        let mut slots = Vec::new();
+        let mut expected = HashSet::new();
+        let mut est_bytes = 0usize;
+
+        while slots.len() < max_slots {
+            let next_slot = if urgent {
+                let Some(s) = self.pump.urgent_queue.pop_front() else {
+                    break;
+                };
+                self.pump.urgent_set.remove(&s);
+                s
+            } else {
+                let Some(s) = self.pump.background_queue.pop_front() else {
+                    break;
+                };
+                if !self.pump.background_set.remove(&s) {
+                    continue;
+                }
+                s
+            };
+            let Some(key) = self.slot_key(next_slot) else {
+                continue;
+            };
+            if self.is_key_satisfied(key)
+                || self.pump.in_flight_keys.contains_key(&key)
+                || expected.contains(&key)
+            {
+                continue;
+            }
+            let item_bytes = self
+                .pump
+                .size_hints
+                .get(&next_slot)
+                .copied()
+                .unwrap_or_else(|| estimated_resource_bytes(key.0));
+            if !slots.is_empty() && est_bytes.saturating_add(item_bytes) > TARGET_PUMP_BATCH_BYTES {
+                // Re-insert at the front for the next batch so wire/priority order stays intact.
+                if urgent {
+                    self.pump.urgent_set.insert(next_slot);
+                    self.pump.urgent_queue.push_front(next_slot);
+                } else {
+                    self.pump.background_set.insert(next_slot);
+                    self.pump.background_queue.push_front(next_slot);
+                }
+                break;
+            }
+            est_bytes = est_bytes.saturating_add(item_bytes);
+            slots.push(next_slot);
+            expected.insert(key);
+        }
+
+        if slots.is_empty() {
+            return None;
+        }
+        let seq = self.pump.next_seq;
+        self.pump.next_seq += 1;
+        for &key in &expected {
+            self.pump.in_flight_keys.insert(key, seq);
+        }
+        let body: Vec<u8> = slots.iter().flat_map(|s| s.to_le_bytes()).collect();
+        self.pump.batches.push_back(BatchRecord {
+            seq,
+            slots: slots.clone(),
+            remaining: expected.clone(),
+            expected,
+            urgent,
+            sent_at: now,
+            expired: false,
+            offer_received: false,
+            settled: false,
+        });
+        Some(DeclarationBatch {
+            seq,
+            slots,
+            body,
+            urgent,
+        })
+    }
+
+    fn peek_eligible_urgent(&mut self) -> bool {
+        while let Some(&slot) = self.pump.urgent_queue.front() {
+            let eligible = self
+                .slot_key(slot)
+                .is_some_and(|key| !self.is_key_satisfied(key) && !self.pump.in_flight_keys.contains_key(&key));
+            if eligible {
+                return true;
+            }
+            self.pump.urgent_queue.pop_front();
+            self.pump.urgent_set.remove(&slot);
+        }
+        false
+    }
+
+    /// True while batched preload still has queued declarations, active
+    /// in-flight batches, or an open `0x009f` transfer.
+    pub fn has_pending_preload(&self) -> bool {
+        if self.pump.enabled {
+            let has_urgent = self.pump.urgent_queue.iter().any(|&slot| {
+                self.slot_key(slot).is_some_and(|key| !self.is_key_satisfied(key))
+            });
+            let has_bg = self.pump.background_queue.iter().any(|&slot| {
+                self.pump.background_set.contains(&slot)
+                    && self.slot_key(slot).is_some_and(|key| !self.is_key_satisfied(key))
+            });
+            has_urgent
+                || has_bg
+                || self.pump.active_in_flight_count() > 0
+                || !self.transfers.is_empty()
+        } else {
+            self.requested.as_ref().is_some_and(|r| !r.is_empty()) && !self.preload_installed
+        }
+    }
+
+    /// True while the pump can still legally accept an incoming `0x009f`
+    /// offer or chunk (including late offers for expired/retried batches).
+    pub(super) fn can_accept_pump_transfer(&self) -> bool {
+        !self.transfers.is_empty() || (self.pump.enabled && self.pump.has_unanswered_batches())
+    }
+
+    /// Read-only view of the pump's batch sequence history (active + expired).
+    pub fn pump_history(&self) -> &VecDeque<BatchRecord> {
+        &self.pump.batches
+    }
+
     /// Cold-cache request. A repeated resource ID needs only its first slot.
     /// None means that READY may proceed without a resource request.
     pub fn request(&mut self) -> Result<Option<Vec<u8>>> {
@@ -1325,53 +1833,133 @@ impl ResourceSession {
     /// DMI validation, disk writes, and `StaticCache` hard-linking run without
     /// holding `NativeState`'s lock.
     pub(super) fn receive_chunk(&mut self, body: &[u8]) -> Result<ReceiveStep> {
-        let requested = self
-            .requested
-            .as_ref()
-            .filter(|ids| !ids.is_empty())
-            .context("unsolicited resource transfer")?;
-        ensure!(!self.preload_installed, "resource transfer already published");
         let index = word(body, 8)?;
         if index == 0 {
-            ensure!(self.transfer.is_none(), "duplicate resource offer");
+            let transfer_id = word(body, 0)?;
+            if self.pump.enabled {
+                ensure!(!self.transfers.contains_key(&transfer_id), "duplicate resource offer");
+                ensure!(
+                    self.transfers.len() < self.pump.max_in_flight + 8,
+                    "too many concurrent resource transfers"
+                );
+                let allowed = self.pump.allowed_keys();
+                ensure!(!allowed.is_empty(), "unsolicited resource transfer");
+                let candidate_batches = self.pump.candidate_batches();
+                let (packed_len, limit, direct) =
+                    if body.get(21..21 + ACTION.len()) == Some(ACTION)
+                        && body.len() == 25 + ACTION.len()
+                    {
+                        (word(body, 21 + ACTION.len())? as usize, MAX_ARCHIVE, None)
+                    } else {
+                        let tag = *body.get(21).context("short resource offer")?;
+                        let kind = tag & 0x7f;
+                        let key = (kind, transfer_id);
+                        ensure!(
+                            allowed.contains(&key),
+                            "unsolicited individual resource offer"
+                        );
+                        let (len, flagged, extension) =
+                            super::browser_resources::direct_file_offer(body, kind, transfer_id)?;
+                        let limit = match kind {
+                            ICON | DYNAMIC_ICON => MAX_ICON,
+                            SOUND => MAX_SOUND,
+                            _ => MAX_BROWSER_MEDIA,
+                        };
+                        (len, limit, Some((key, flagged, extension)))
+                    };
+                let transfer = Transfer::start(body, packed_len, limit, self.dir.path())?;
+                let ack = transfer.ack();
+                self.transfers.insert(
+                    transfer_id,
+                    ActiveTransfer {
+                        transfer,
+                        direct,
+                        allowed,
+                        candidate_batches,
+                        pump_mode: true,
+                    },
+                );
+                return Ok(ReceiveStep::Ack(ack));
+            }
+
+            let requested = self
+                .requested
+                .as_ref()
+                .filter(|ids| !ids.is_empty())
+                .context("unsolicited resource transfer")?;
+            ensure!(!self.preload_installed, "resource transfer already published");
+            ensure!(self.transfers.is_empty(), "duplicate resource offer");
             let (packed_len, limit, direct) = if body.get(21..21 + ACTION.len()) == Some(ACTION)
                 && body.len() == 25 + ACTION.len()
             {
                 (word(body, 21 + ACTION.len())? as usize, MAX_ARCHIVE, None)
             } else {
-                ensure!(requested.len() == 1, "individual offer for a batch of native resources");
+                ensure!(
+                    requested.len() == 1,
+                    "individual offer for a batch of native resources"
+                );
                 let &(kind, id) = requested.iter().next().unwrap();
-                let (len, flagged, extension) = super::browser_resources::direct_file_offer(body, kind, id)?;
-                let limit = match kind { ICON | DYNAMIC_ICON => MAX_ICON, SOUND => MAX_SOUND, _ => MAX_BROWSER_MEDIA };
+                let (len, flagged, extension) =
+                    super::browser_resources::direct_file_offer(body, kind, id)?;
+                let limit = match kind {
+                    ICON | DYNAMIC_ICON => MAX_ICON,
+                    SOUND => MAX_SOUND,
+                    _ => MAX_BROWSER_MEDIA,
+                };
                 (len, limit, Some(((kind, id), flagged, extension)))
             };
             let transfer = Transfer::start(body, packed_len, limit, self.dir.path())?;
             let ack = transfer.ack();
-            self.direct = direct;
-            self.transfer = Some(transfer);
+            self.transfers.insert(
+                transfer_id,
+                ActiveTransfer {
+                    transfer,
+                    direct,
+                    allowed: requested.clone(),
+                    candidate_batches: vec![requested.clone()],
+                    pump_mode: false,
+                },
+            );
             return Ok(ReceiveStep::Ack(ack));
         }
 
-        let transfer = self
-            .transfer
-            .as_mut()
-            .context("resource chunk without offer")?;
-        let step = transfer.push(body)?;
+        ensure!(!self.transfers.is_empty(), "resource chunk without offer");
+        let transfer_id = word(body, 0)?;
+        let active = self
+            .transfers
+            .get_mut(&transfer_id)
+            .context("unexpected resource chunk")?;
+        let step = active.transfer.push(body)?;
         if let TransferStep::Ack(ack) = step {
             return Ok(ReceiveStep::Ack(ack));
         }
-        let transfer = self.transfer.take().unwrap();
-        let direct = self.direct.take();
-        let icons_prefix = format!("{}/icons/", self.prefix);
-        let folder = if self.paths.values().any(|path| path.starts_with(&icons_prefix)) {
-            "preload"
+        let active = self.transfers.remove(&transfer_id).unwrap();
+        let (folder, existing_keys) = if active.pump_mode {
+            let seq = self.next_batch_folder;
+            self.next_batch_folder += 1;
+            let mut existing: HashSet<IconKey> = self.paths.keys().copied().collect();
+            for &dyn_id in self.recipes.keys() {
+                existing.insert((DYNAMIC_ICON, dyn_id));
+            }
+            (format!("b{seq}"), existing)
         } else {
-            "icons"
+            let icons_prefix = format!("{}/icons/", self.prefix);
+            let name = if active.direct.is_some() {
+                "direct"
+            } else if self.paths.values().any(|path| path.starts_with(&icons_prefix)) {
+                "preload"
+            } else {
+                "icons"
+            };
+            (name.to_owned(), HashSet::new())
         };
         Ok(ReceiveStep::ReadyToInstall(PendingInstall {
-            transfer,
-            direct,
-            requested: requested.clone(),
+            transfer: active.transfer,
+            direct: active.direct,
+            requested: active.allowed,
+            candidate_batches: active.candidate_batches,
+            existing_keys,
+            pump_mode: active.pump_mode,
             session_dir: self.dir.path().to_owned(),
             prefix: self.prefix.clone(),
             folder,
@@ -1382,7 +1970,7 @@ impl ResourceSession {
     /// Commit the completed `PendingInstall` without replaying DDMI recipes yet.
     pub(super) fn commit_install_no_replay(&mut self, installed: InstalledPreload) -> Result<()> {
         for (id, path) in installed.recipes {
-            self.recipes.insert(id, Some(path));
+            self.recipes.entry(id).or_insert(Some(path));
         }
         for id in installed.missing_dynamic {
             let key = (DYNAMIC_ICON, id);
@@ -1391,10 +1979,40 @@ impl ResourceSession {
                 self.wake_queued(Dependency::Resource(key));
             }
         }
-        for key in installed.paths.keys() {
-            self.wake_queued(Dependency::Resource(*key));
+        for (key, path) in installed.paths {
+            if self.paths.entry(key).or_insert(path).is_empty() {
+                // Unreachable; keeps clippy happy while preserving existing paths.
+            }
+            self.wake_queued(Dependency::Resource(key));
         }
-        self.paths.extend(installed.paths);
+
+        if installed.pump_mode && self.pump.enabled {
+            let mut settled_keys = installed.observed_keys.clone();
+            let matched_idx = self.match_pump_batch(&installed.observed_keys, installed.direct_key);
+            if let Some(idx) = matched_idx {
+                let batch_expected = self.pump.batches[idx].expected.clone();
+                self.pump.batches[idx].offer_received = true;
+                for key @ (kind, id) in batch_expected {
+                    if kind == DYNAMIC_ICON
+                        && !installed.observed_keys.contains(&key)
+                        && !self.paths.contains_key(&key)
+                        && !self.recipes.contains_key(&id)
+                        && !self.pending.contains_key(&id)
+                    {
+                        self.omitted.insert(id);
+                        self.wake_queued(Dependency::Resource(key));
+                        settled_keys.insert(key);
+                    }
+                }
+            }
+            self.pump.settle_keys(&settled_keys);
+            if !self.has_pending_preload() {
+                self.preload_installed = true;
+            }
+        } else {
+            self.preload_installed = true;
+        }
+
         // Recipes are normally demand-loaded. An earlier live recipe may
         // already be waiting for one of the newly available archive members.
         let needed: Vec<_> = self
@@ -1412,8 +2030,54 @@ impl ResourceSession {
                 self.ready_recipes.push(id);
             }
         }
-        self.preload_installed = true;
         Ok(())
+    }
+
+    fn match_pump_batch(
+        &self,
+        observed_keys: &HashSet<IconKey>,
+        direct_key: Option<IconKey>,
+    ) -> Option<usize> {
+        if let Some(dk) = direct_key {
+            return self
+                .pump
+                .batches
+                .iter()
+                .position(|b| !b.offer_received && b.expected.len() == 1 && b.expected.contains(&dk))
+                .or_else(|| {
+                    self.pump
+                        .batches
+                        .iter()
+                        .position(|b| !b.offer_received && b.expected.contains(&dk))
+                });
+        }
+        if observed_keys.is_empty() {
+            return self.pump.batches.iter().position(|b| {
+                !b.offer_received
+                    && b.expected.iter().all(|&(kind, _)| kind == DYNAMIC_ICON)
+            });
+        }
+        // Prefer the oldest unanswered batch (expired OR active) whose expected set
+        // is a superset of observed keys AND whose static keys are completely covered.
+        if let Some(pos) = self.pump.batches.iter().position(|b| {
+            !b.offer_received
+                && observed_keys.iter().all(|k| b.expected.contains(k))
+                && b.expected
+                    .iter()
+                    .filter(|&&(kind, _)| kind != DYNAMIC_ICON)
+                    .all(|k| observed_keys.contains(k) || self.paths.contains_key(k))
+        }) {
+            return Some(pos);
+        }
+        self.pump
+            .batches
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| !b.offer_received)
+            .map(|(i, b)| (i, observed_keys.iter().filter(|k| b.expected.contains(k)).count()))
+            .filter(|&(_, overlap)| overlap > 0)
+            .max_by_key(|&(_, overlap)| overlap)
+            .map(|(i, _)| i)
     }
 
     pub fn receive(&mut self, body: &[u8]) -> Result<TransferStep> {
@@ -1429,16 +2093,30 @@ impl ResourceSession {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install_direct_to(
     session_dir: &Path,
     prefix: &str,
+    folder: &str,
     transfer: Transfer,
     (kind, id): IconKey,
     flagged: bool,
     extension: &str,
     check_content_id: bool,
-) -> Result<(HashMap<IconKey, String>, HashSet<IconKey>)> {
-    let dir = session_dir.join("direct");
+    already_installed: bool,
+) -> Result<(HashMap<IconKey, String>, HashSet<IconKey>, HashSet<IconKey>)> {
+    let observed = HashSet::from([(kind, id)]);
+    if already_installed {
+        super::browser_resources::copy_payload(
+            transfer.file,
+            transfer.raw_len,
+            id,
+            flagged,
+            &mut io::sink(),
+        )?;
+        return Ok((HashMap::new(), HashSet::new(), observed));
+    }
+    let dir = session_dir.join(folder);
     fs::create_dir_all(&dir)?;
     let mut file = NamedTempFile::new_in(&dir)?;
     super::browser_resources::copy_payload(transfer.file, transfer.raw_len, id, flagged, &mut file)?;
@@ -1473,24 +2151,30 @@ fn install_direct_to(
     };
     file.persist(dir.join(&name))?;
     Ok((
-        HashMap::from([((kind, id), format!("{prefix}/direct/{name}"))]),
+        HashMap::from([((kind, id), format!("{prefix}/{folder}/{name}"))]),
         verified,
+        observed,
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install_archive_to(
     session_dir: &Path,
     prefix: &str,
     folder: &str,
     transfer: Transfer,
     requested: &HashSet<IconKey>,
+    candidate_batches: &[HashSet<IconKey>],
+    existing_keys: &HashSet<IconKey>,
+    pump_mode: bool,
     check_content_id: bool,
-) -> Result<(HashMap<IconKey, String>, HashSet<IconKey>)> {
+) -> Result<(HashMap<IconKey, String>, HashSet<IconKey>, HashSet<IconKey>)> {
     let mut remaining = transfer.raw_len;
     let mut stream = BufReader::new(GzDecoder::new(BufReader::new(transfer.file)));
     let stage = Builder::new().rand_bytes(16).tempdir_in(session_dir)?;
     let mut paths = HashMap::new();
     let mut verified = HashSet::new();
+    let mut observed = HashSet::new();
     let mut bytes = Vec::new();
     let mut free_count = 0usize;
     let mut wrong_rtype_counts: HashMap<u8, usize> = HashMap::new();
@@ -1556,7 +2240,8 @@ fn install_archive_to(
             );
             continue;
         }
-        if paths.contains_key(&key) {
+        observed.insert(key);
+        if paths.contains_key(&key) || existing_keys.contains(&key) {
             dup_count += 1;
             let skip = (size - 22) as u64;
             ensure!(
@@ -1635,22 +2320,40 @@ fn install_archive_to(
     }
     // Stock DreamDaemon can GC ephemeral DYNAMIC_ICON (12) slots between 0x000e
     // and bulk archive construction; tolerate missing dynamic icons while still
-    // requiring every static resource to be present.
-    let missing_static = requested
-        .iter()
-        .filter(|&&(kind, _)| kind != DYNAMIC_ICON)
-        .filter(|key| !paths.contains_key(*key))
-        .count();
-    ensure!(
-        missing_static == 0,
-        "incomplete RSC archive (installed={}, requested={}, missing_static={missing_static})",
-        paths.len(),
-        requested.len()
-    );
-    let dest = session_dir.join(folder);
-    ensure!(!dest.exists(), "resource destination already exists: {}", dest.display());
-    fs::rename(stage.path(), &dest)?;
-    Ok((paths, verified))
+    // requiring every static resource of the matched batch to be present.
+    if pump_mode {
+        let matched = candidate_batches.iter().any(|batch| {
+            observed.iter().all(|k| batch.contains(k))
+                && batch
+                    .iter()
+                    .filter(|&&(kind, _)| kind != DYNAMIC_ICON)
+                    .all(|k| observed.contains(k) || existing_keys.contains(k))
+        });
+        ensure!(
+            matched,
+            "incomplete or unmatched batched RSC archive (observed={}, candidates={})",
+            observed.len(),
+            candidate_batches.len()
+        );
+    } else {
+        let missing_static = requested
+            .iter()
+            .filter(|&&(kind, _)| kind != DYNAMIC_ICON)
+            .filter(|key| !paths.contains_key(*key))
+            .count();
+        ensure!(
+            missing_static == 0,
+            "incomplete RSC archive (installed={}, requested={}, missing_static={missing_static})",
+            paths.len(),
+            requested.len()
+        );
+    }
+    if !paths.is_empty() || !pump_mode {
+        let dest = session_dir.join(folder);
+        ensure!(!dest.exists(), "resource destination already exists: {}", dest.display());
+        fs::rename(stage.path(), &dest)?;
+    }
+    Ok((paths, verified, observed))
 }
 
 pub(super) fn word(bytes: &[u8], offset: usize) -> Result<u32> {
@@ -2617,6 +3320,241 @@ mod tests {
             let path = root.path().join(session.icon_path(slot).unwrap());
             assert_eq!(fs::read(path).unwrap(), ROOM[0].2);
         }
+    }
+
+    #[test]
+    fn batched_pump_limits_32_slots_and_1_mib_byte_target_with_pipelining() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut session = ResourceSession::new(root.path(), "batched")?;
+        // Announce 70 unique ICON slots.
+        let mut table = Vec::with_capacity(70 * 5);
+        for i in 1..=70u32 {
+            table.extend_from_slice(&i.to_le_bytes());
+            table.push(ICON);
+        }
+        session.announce(&table)?;
+        // Default 32 KiB/icon estimate -> 32 icons per ~1 MiB batch, 70 icons => 3 batches (32, 32, 6).
+        let batches = session.request_batched()?;
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].slots.len(), 32);
+        assert_eq!(batches[1].slots.len(), 32);
+        assert_eq!(batches[2].slots.len(), 6);
+        assert!(!batches[0].urgent && !batches[1].urgent && !batches[2].urgent);
+        // Single-slot wire_body(true) doubles for pre-READY bulk handshake, while multi-slot stays exact.
+        assert_eq!(batches[0].wire_body(true).len(), 32 * 4);
+
+        // Now test explicit byte-targeting (~1 MiB) with large size hints (400 KiB each => 2 slots/batch).
+        let mut sized = ResourceSession::new(root.path(), "sized")?;
+        let mut small_table = Vec::new();
+        for i in 1..=6u32 {
+            small_table.extend_from_slice(&i.to_le_bytes());
+            small_table.push(SOUND);
+        }
+        sized.announce(&small_table)?;
+        for slot in 0..6u32 {
+            sized.set_slot_size_hint(slot, 400 * 1024);
+        }
+        sized.set_pump_config(2, DEFAULT_BATCH_TIMEOUT);
+        let first_window = sized.request_batched()?;
+        // Pipeline depth 2 -> 2 batches emitted initially, 2 slots (~800 KiB <= 1 MiB) each.
+        assert_eq!(first_window.len(), 2);
+        assert_eq!(first_window[0].slots, vec![0, 1]);
+        assert_eq!(first_window[1].slots, vec![2, 3]);
+        // Single-slot wire_body(true) test.
+        let single_batch = DeclarationBatch {
+            seq: 99,
+            slots: vec![5],
+            body: 5u32.to_le_bytes().to_vec(),
+            urgent: true,
+        };
+        assert_eq!(single_batch.wire_body(false), 5u32.to_le_bytes());
+        assert_eq!(single_batch.wire_body(true), [5, 0, 0, 0, 5, 0, 0, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn urgent_prioritization_jumps_ahead_of_background_queue() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut session = ResourceSession::new(root.path(), "prio")?;
+        // 50 background icons (slots 0..50) + 1 urgent sound at slot 50 + 1 urgent icon at slot 51.
+        let mut table = Vec::new();
+        for i in 1..=50u32 {
+            table.extend_from_slice(&i.to_le_bytes());
+            table.push(ICON);
+        }
+        table.extend_from_slice(&0xDEAD_0001u32.to_le_bytes());
+        table.push(SOUND);
+        table.extend_from_slice(&0xDEAD_0002u32.to_le_bytes());
+        table.push(ICON);
+        session.announce(&table)?;
+        session.set_pump_config(1, DEFAULT_BATCH_TIMEOUT);
+
+        // First batch drains background slots 0..32 (pipeline depth 1).
+        let initial = session.request_batched()?;
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].slots.len(), 32);
+        assert!(!initial[0].urgent);
+
+        // Promote urgent sound (by ID) and urgent viewport icon (by slot) while slots 32..50 wait.
+        session.prioritize_ids([0xDEAD_0001]);
+        session.prioritize_slots([51]);
+
+        // Settle batch 0 with a valid archive of slots 0..32 so pipeline opens up.
+        let mut raw = Vec::new();
+        for i in 1..=32u32 {
+            raw.extend(record(i, b"tile.dmi", ROOM[3].2));
+        }
+        assert_eq!(deliver(&mut session, &raw)?, TransferStep::Complete);
+
+        // Next emitted batch MUST be an urgent batch containing promoted slots [51, 50] ahead of 32..50!
+        let next = session.pump_declarations(Instant::now());
+        assert_eq!(next.len(), 1);
+        assert!(next[0].urgent);
+        assert_eq!(next[0].slots, vec![51, 50]);
+        Ok(())
+    }
+
+    #[test]
+    fn expired_batch_history_settles_late_offers_without_desyncing_subsequent_batches() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut session = ResourceSession::new(root.path(), "late-offer")?;
+        // 4 icons split into 2 batches of 2 slots via 450 KiB hints.
+        let mut table = Vec::new();
+        for &(_, id, _) in ROOM {
+            table.extend_from_slice(&id.to_le_bytes());
+            table.push(ICON);
+        }
+        session.announce(&table)?;
+        for slot in 0..4u32 {
+            session.set_slot_size_hint(slot, 450 * 1024);
+        }
+        let timeout = Duration::from_secs(5);
+        session.set_pump_config(2, timeout);
+
+        let t0 = Instant::now();
+        let plan = session.plan_request()?;
+        let outcome = plan.execute()?;
+        let _ = session.commit_batched_request_no_replay(outcome, false);
+        // Batch 1 = slots [0, 1], Batch 2 = slots [2, 3].
+        assert_eq!(session.pump_history().len(), 2);
+        assert_eq!(session.pump_history()[0].slots, vec![0, 1]);
+        assert_eq!(session.pump_history()[1].slots, vec![2, 3]);
+
+        // Advance time past timeout ONLY for Batch 1 by backdating batch 0's sent_at.
+        session.pump.batches[0].sent_at = t0 - Duration::from_secs(10);
+        session.pump.batches[1].sent_at = t0;
+        let retry_batches = session.pump_declarations(t0);
+        // Batch 1 is marked expired (AND KEPT in sequence history!), retry Batch 3 re-declares [0, 1].
+        assert_eq!(retry_batches.len(), 1);
+        assert_eq!(retry_batches[0].slots, vec![0, 1]);
+        assert!(session.pump_history()[0].expired);
+        assert_eq!(session.pump_history().len(), 3);
+
+        // Now DreamDaemon's LATE offer for expired Batch 1 arrives FIRST (containing ROOM[0] & ROOM[1])!
+        let batch1_raw = [
+            record(ROOM[0].1, ROOM[0].0.as_bytes(), ROOM[0].2),
+            record(ROOM[1].1, ROOM[1].0.as_bytes(), ROOM[1].2),
+        ]
+        .concat();
+        assert_eq!(deliver(&mut session, &batch1_raw)?, TransferStep::Complete);
+        assert!(session.icon_path(0).is_some());
+        assert!(session.icon_path(1).is_some());
+        // Batch 2 (slots [2, 3]) MUST still be intact and active — zero desync!
+        assert!(session.has_pending_preload());
+        assert!(session.icon_path(2).is_none());
+
+        // Now Batch 2's offer arrives (ROOM[2] & ROOM[3]) and settles cleanly!
+        let batch2_raw = [
+            record(ROOM[2].1, ROOM[2].0.as_bytes(), ROOM[2].2),
+            record(ROOM[3].1, ROOM[3].0.as_bytes(), ROOM[3].2),
+        ]
+        .concat();
+        assert_eq!(deliver(&mut session, &batch2_raw)?, TransferStep::Complete);
+        assert!(session.icon_path(2).is_some());
+        assert!(session.icon_path(3).is_some());
+        assert!(!session.has_pending_preload());
+
+        // Finally, DreamDaemon's duplicate response to retry Batch 3 arrives late — absorbed cleanly without error!
+        assert!(session.can_accept_pump_transfer());
+        assert_eq!(deliver(&mut session, &batch1_raw)?, TransferStep::Complete);
+        for (slot, &(_, _, bytes)) in ROOM.iter().enumerate() {
+            assert_eq!(fs::read(root.path().join(session.icon_path(slot as u32).unwrap()))?, bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interleaved_pipelined_transfers_settle_independently_by_content_id() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut session = ResourceSession::new(root.path(), "interleaved")?;
+        let mut table = Vec::new();
+        for &(_, id, _) in ROOM {
+            table.extend_from_slice(&id.to_le_bytes());
+            table.push(ICON);
+        }
+        session.announce(&table)?;
+        for slot in 0..4u32 {
+            session.set_slot_size_hint(slot, 450 * 1024);
+        }
+        let batches = session.request_batched()?;
+        assert_eq!(batches.len(), 2);
+
+        let raw_a = [
+            record(ROOM[0].1, ROOM[0].0.as_bytes(), ROOM[0].2),
+            record(ROOM[1].1, ROOM[1].0.as_bytes(), ROOM[1].2),
+        ]
+        .concat();
+        let raw_b = [
+            record(ROOM[2].1, ROOM[2].0.as_bytes(), ROOM[2].2),
+            record(ROOM[3].1, ROOM[3].0.as_bytes(), ROOM[3].2),
+        ]
+        .concat();
+        let gz_a = pack(&raw_a);
+        let gz_b = pack(&raw_b);
+
+        let make_offer = |tid: u32, raw_len: usize, packed_len: usize| {
+            let mut out: Vec<u8> = [tid, u32::MAX, 0, 2]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            out.push(1);
+            out.extend((raw_len as u32).to_le_bytes());
+            out.extend(ACTION);
+            out.extend((packed_len as u32).to_le_bytes());
+            out
+        };
+        let make_chunk = |tid: u32, data: &[u8]| {
+            let mut out: Vec<u8> = [tid, u32::MAX, 1, 2, 0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            out.extend(data);
+            out
+        };
+
+        // Offer B arrives BEFORE Offer A, then chunks interleave out of order!
+        assert!(matches!(
+            session.receive(&make_offer(0x2222_0002, raw_b.len(), gz_b.len()))?,
+            TransferStep::Ack(_)
+        ));
+        assert!(matches!(
+            session.receive(&make_offer(0x1111_0001, raw_a.len(), gz_a.len()))?,
+            TransferStep::Ack(_)
+        ));
+        assert_eq!(
+            session.receive(&make_chunk(0x1111_0001, &gz_a))?,
+            TransferStep::Complete
+        );
+        assert!(session.icon_path(0).is_some() && session.icon_path(1).is_some());
+        assert!(session.has_pending_preload());
+
+        assert_eq!(
+            session.receive(&make_chunk(0x2222_0002, &gz_b))?,
+            TransferStep::Complete
+        );
+        assert!(session.icon_path(2).is_some() && session.icon_path(3).is_some());
+        assert!(!session.has_pending_preload());
+        Ok(())
     }
 
     /// Offline corpus check against a trusted local DreamMaker archive.

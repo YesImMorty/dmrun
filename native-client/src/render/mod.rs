@@ -8,6 +8,7 @@ pub mod maptext;
 pub mod pipeline;
 pub mod radiance_cascades;
 pub mod render_graph;
+pub mod scene_pace;
 pub mod sprite_particles;
 
 pub use atlas::{
@@ -44,6 +45,11 @@ pub use render_graph::{
     CompiledRenderGraph, GraphResourceDesc, GraphResourceId, PassKind, PlaneSpec,
     RenderGraphBuilder, RenderGraphStats, RenderPassNode, ResourceKind, ResourceLifetime,
     TextureFormatDesc, TransientTexturePool,
+};
+pub use scene_pace::{
+    DEFAULT_IN_FLIGHT_SAFETY_TIMEOUT, DMI_FLIP_WAKE_MARGIN, ScenePace, ScenePaceAction,
+    dmi_state_next_change_ds, ds_delta_to_instant, next_anim_tracks_change_ds,
+    next_app_anim_change_ds, next_core_tracks_change_ds, next_view_scene_change_at,
 };
 pub use sprite_particles::{
     EmittedParticleQuad, FALLBACK_PARTICLE_DOT_KEY, LiveParticle, ParticleSpecParsed,

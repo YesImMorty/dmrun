@@ -10,11 +10,15 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
+#[cfg(feature = "loopback")]
+use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
 use flate2::bufread::GzDecoder;
 use serde_json::{json, Value};
 use tempfile::{NamedTempFile, TempDir};
+#[cfg(feature = "loopback")]
+use tokio::sync::Notify;
 
 use super::resources::{
     decode_record_bytes, is_browser_media, is_preloaded_kind, sound_extension, word, Transfer, TransferStep, DYNAMIC_ICON,
@@ -79,6 +83,20 @@ pub(super) enum PushStep {
     Complete(Option<Value>),
 }
 
+/// Wait policy for an unpublished `/cache/<scope>/<alias>` HTTP request.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitKind {
+    /// Return 404 immediately; this alias is not expected to land soon.
+    No,
+    /// The server explicitly announced this alias (`0x00fe` / `browse_rsc` /
+    /// `##action=browse_file`) and its bytes have not finished landing yet.
+    Announced,
+    /// The alias is not yet known, its extension is not a game-only icon/skin
+    /// (`.dmi` / `.dmf`), and unnamed/pending UI files are still in-flight.
+    PendingUnnamed,
+}
+
 pub struct BrowserResources {
     dir: TempDir,
     slots: Vec<Resource>,
@@ -103,6 +121,14 @@ pub struct BrowserResources {
     media_deferred: bool,
     pushed_files: HashMap<u32, PushedFile>,
     failed: bool,
+    #[cfg(feature = "loopback")]
+    notify: Arc<Notify>,
+}
+
+impl Drop for BrowserResources {
+    fn drop(&mut self) {
+        self.notify_waiters();
+    }
 }
 
 impl BrowserResources {
@@ -127,7 +153,20 @@ impl BrowserResources {
             media_deferred: false,
             pushed_files: HashMap::new(),
             failed: false,
+            #[cfg(feature = "loopback")]
+            notify: Arc::new(Notify::new()),
         })
+    }
+
+    #[cfg(feature = "loopback")]
+    pub(super) fn notify_handle(&self) -> Arc<Notify> {
+        Arc::clone(&self.notify)
+    }
+
+    #[inline]
+    fn notify_waiters(&self) {
+        #[cfg(feature = "loopback")]
+        self.notify.notify_waiters();
     }
 
     pub fn queue_media(&mut self, slot: u32) {
@@ -214,6 +253,7 @@ impl BrowserResources {
                 let path = self.dir.path().join(name);
                 self.files.insert(key, Some(path));
                 self.pending_media.remove(&key);
+                self.notify_waiters();
                 true
             }
             _ => false,
@@ -221,12 +261,110 @@ impl BrowserResources {
     }
 
     pub(super) fn publish_previews(&mut self, ids: Vec<u32>, icons: &super::resources::ResourceSession) {
+        let mut published = false;
         for id in ids {
             if let Some(path) = icons.rendered_preview(id) {
                 let key = Resource { kind: DYNAMIC_ICON, id };
                 self.files.insert(key, Some(path));
                 self.pending_media.remove(&key);
+                published = true;
             }
+        }
+        if published {
+            self.notify_waiters();
+        }
+    }
+
+    /// True while non-media UI files, browser-requested media, or server-pushed
+    /// browse/output files are still pending or in-flight. Background map-only
+    /// `media_queue` sprites do not count so late map icons never stall 404s
+    /// for unknown browser assets.
+    #[allow(dead_code)]
+    pub fn has_pending_unnamed_ui(&self) -> bool {
+        if self.failed {
+            return false;
+        }
+        if self.waiting_for_ui_files() || !self.pushed_files.is_empty() {
+            return true;
+        }
+        let has_queued_browser_media = self.browser_media_queue.iter().any(|&slot| {
+            let res = self.slots[slot as usize];
+            !self.files.contains_key(&res)
+        });
+        let active_browser_asset = self.active.as_ref().is_some_and(|d| {
+            d.resource.kind == 0
+                || is_browser_media(d.resource.kind)
+                || self.pending_media.contains(&d.resource)
+        });
+        has_queued_browser_media || active_browser_asset
+    }
+
+    #[cfg(feature = "loopback")]
+    pub(super) fn has_pending_slot(&self, slot: u32) -> bool {
+        if self.failed {
+            return false;
+        }
+        let Some(&key) = self.slots.get(slot as usize) else {
+            return false;
+        };
+        if self.files.contains_key(&key) {
+            return false;
+        }
+        self.active.as_ref().is_some_and(|d| d.resource == key)
+            || self
+                .finished_media
+                .as_ref()
+                .is_some_and(|m| m.kind == key.kind && m.id == key.id)
+            || self.ui_queue.iter().any(|&s| self.slots[s as usize] == key)
+            || self
+                .browser_media_queue
+                .iter()
+                .any(|&s| self.slots[s as usize] == key)
+            || self.media_queue.iter().any(|&s| self.slots[s as usize] == key)
+    }
+
+    /// Classify whether an HTTP request for an unpublished `alias` should wait
+    /// (and with which deadline/concurrency class) or return 404 immediately.
+    #[allow(dead_code)]
+    pub fn wait_kind(&self, alias: &str) -> WaitKind {
+        if self.failed {
+            return WaitKind::No;
+        }
+        if let Some(&key) = self.aliases.get(alias) {
+            return match self.files.get(&key) {
+                Some(Some(_)) => WaitKind::No,
+                Some(None) => {
+                    if self
+                        .finished_media
+                        .as_ref()
+                        .is_some_and(|m| m.kind == key.kind && m.id == key.id)
+                    {
+                        WaitKind::Announced
+                    } else {
+                        WaitKind::No
+                    }
+                }
+                None => WaitKind::Announced,
+            };
+        }
+        if self.pushed_files.values().any(|pf| {
+            matches!(
+                &pf.action,
+                FileAction::Browse {
+                    alias: pushed_alias,
+                    ..
+                } if pushed_alias == alias
+            )
+        }) {
+            return WaitKind::Announced;
+        }
+        if !valid_alias(alias) || is_game_only_extension(alias) {
+            return WaitKind::No;
+        }
+        if self.has_pending_unnamed_ui() {
+            WaitKind::PendingUnnamed
+        } else {
+            WaitKind::No
         }
     }
 
@@ -257,7 +395,10 @@ impl BrowserResources {
 
     pub(super) fn reuse_preloaded(&mut self, slot: u32, path: Option<PathBuf>) {
         if let Some(&key) = self.slots.get(slot as usize) {
-            self.files.entry(key).or_insert(path);
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.files.entry(key) {
+                entry.insert(path);
+                self.notify_waiters();
+            }
         }
     }
 
@@ -269,6 +410,7 @@ impl BrowserResources {
         let key = Resource { id, kind };
         self.files.insert(key, Some(path));
         self.pending_media.remove(&key);
+        self.notify_waiters();
     }
 
     /// Return the body of the next 0x003c, or None while awaiting an offer or
@@ -315,6 +457,7 @@ impl BrowserResources {
         if result.is_err() {
             self.failed = true;
             self.active = None;
+            self.notify_waiters();
         }
         result
     }
@@ -365,7 +508,11 @@ impl BrowserResources {
         let len = word(body, 17)? as usize;
         let transfer = Transfer::start(body, len, limit, self.dir.path())?;
         let ack = transfer.ack();
+        let is_browse = matches!(action, FileAction::Browse { .. });
         self.pushed_files.insert(id, PushedFile { transfer, action, tag });
+        if is_browse {
+            self.notify_waiters();
+        }
         Ok(Some(PushStep::Ack(ack)))
     }
 
@@ -378,6 +525,7 @@ impl BrowserResources {
             FileAction::Output(window) => {
                 let mut bytes = Vec::with_capacity(len);
                 copy_payload(transfer.file, len, id, flagged, &mut bytes)?;
+                self.notify_waiters();
                 Ok(Some(json!({
                     "t": "browse", "options": format!("window={window}"),
                     "html": String::from_utf8_lossy(&bytes),
@@ -406,6 +554,7 @@ impl BrowserResources {
                     self.stored += len;
                 }
                 self.bind_alias(&alias, key)?;
+                self.notify_waiters();
                 Ok(html.map(|html| json!({ "t": "browse", "options": options, "html": html })))
             }
         }
@@ -478,6 +627,7 @@ impl BrowserResources {
                         }
                     }
                 }
+                self.notify_waiters();
             }
             0x009f => return self.receive(body),
             _ => bail!("unexpected browser resource frame {kind}"),
@@ -566,8 +716,17 @@ impl BrowserResources {
         }
         self.stored += len;
         self.active = None;
+        self.notify_waiters();
         Ok(None)
     }
+}
+
+#[allow(dead_code)]
+fn is_game_only_extension(alias: &str) -> bool {
+    std::path::Path::new(alias)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dmi") || ext.eq_ignore_ascii_case("dmf"))
 }
 
 fn action_argument(bytes: &[u8]) -> Result<&str> {
@@ -1437,5 +1596,141 @@ mod tests {
         let mut out_png = Vec::new();
         cache.open("lobby.png").unwrap().unwrap().read_to_end(&mut out_png).unwrap();
         assert_eq!(out_png, png);
+    }
+
+    #[test]
+    fn wait_kind_classifies_announced_pending_unnamed_and_game_extensions() {
+        let mut cache = BrowserResources::new().unwrap();
+        // Idle session: never hold unknown assets.
+        assert_eq!(cache.wait_kind("style.css"), WaitKind::No);
+        assert_eq!(cache.wait_kind("app.js"), WaitKind::No);
+        assert_eq!(cache.wait_kind("turfs.dmi"), WaitKind::No);
+        assert_eq!(cache.wait_kind("skin.dmf"), WaitKind::No);
+
+        // Background map sprite in media_queue alone must NOT trigger PendingUnnamed.
+        let dmi = include_bytes!("../../../tests/native/equipment.dmi");
+        let dmi_id = dmrun_protocol::byond_resources::update_content_id(u32::MAX, dmi);
+        let js = b"window.ready = true;";
+        let js_id = dmrun_protocol::byond_resources::update_content_id(u32::MAX, js);
+        let mut table = Vec::new();
+        table.extend(dmi_id.to_le_bytes());
+        table.push(ICON);
+        table.extend(js_id.to_le_bytes());
+        table.push(0);
+        cache.handle(14, &table).unwrap();
+        cache.queue_media(0);
+        assert!(!cache.has_pending_unnamed_ui());
+        assert_eq!(cache.wait_kind("missing.css"), WaitKind::No);
+
+        // Announcing a kind-0 UI file via 0x00fe marks that alias Announced and
+        // non-game unknown extensions PendingUnnamed, while skipping .dmi/.dmf/invalid.
+        cache.handle(254, b"\x01\0\0\0app.js\0").unwrap();
+        assert!(cache.has_pending_unnamed_ui());
+        assert_eq!(cache.wait_kind("app.js"), WaitKind::Announced);
+        assert_eq!(cache.wait_kind("other.css"), WaitKind::PendingUnnamed);
+        assert_eq!(cache.wait_kind("turfs.dmi"), WaitKind::No);
+        assert_eq!(cache.wait_kind("TURFS.DMI"), WaitKind::No);
+        assert_eq!(cache.wait_kind("interface.dmf"), WaitKind::No);
+        assert_eq!(cache.wait_kind("../escape.css"), WaitKind::No);
+
+        // Download and land app.js -> Announced & PendingUnnamed both drop to No.
+        assert_eq!(cache.next_request(), Some(1u32.to_le_bytes()));
+        let mut offer: Vec<u8> = [js_id, u32::MAX, 0, 2]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        offer.push(1);
+        offer.extend((js.len() as u32).to_le_bytes());
+        offer.push(0);
+        offer.extend(b"app.js\0##action=load_rsc\0\0");
+        assert!(cache.handle(159, &offer).unwrap().is_some());
+        let mut part: Vec<u8> = [js_id, u32::MAX, 1, 2, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        part.extend(js);
+        assert!(cache.handle(159, &part).unwrap().is_none());
+        assert!(cache.open("app.js").unwrap().is_some());
+        assert_eq!(cache.wait_kind("app.js"), WaitKind::No);
+        assert_eq!(cache.wait_kind("other.css"), WaitKind::No);
+
+        // Server-pushed ##action=browse_file marks its target alias Announced until final chunk.
+        let png = b"\x89PNG\r\n\x1a\nbanner";
+        let png_id = dmrun_protocol::byond_resources::update_content_id(u32::MAX, png);
+        let mut push_offer: Vec<u8> = [png_id, u32::MAX, 0, 2]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        push_offer.push(1);
+        push_offer.extend((png.len() as u32).to_le_bytes());
+        push_offer.extend(b"\x06raw.png\0##action=browse_file;options=file%3dbanner.png%3bdisplay%3d0\0\0");
+        assert!(matches!(cache.receive_push(&push_offer).unwrap(), Some(PushStep::Ack(_))));
+        assert_eq!(cache.wait_kind("banner.png"), WaitKind::Announced);
+        assert_eq!(cache.wait_kind("late.css"), WaitKind::PendingUnnamed);
+        assert_eq!(cache.wait_kind("skin.dmf"), WaitKind::No);
+
+        let mut push_part: Vec<u8> = [png_id, u32::MAX, 1, 2, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        push_part.extend(png);
+        assert!(matches!(cache.receive_push(&push_part).unwrap(), Some(PushStep::Complete(None))));
+        assert!(cache.open("banner.png").unwrap().is_some());
+        assert_eq!(cache.wait_kind("banner.png"), WaitKind::No);
+        assert_eq!(cache.wait_kind("late.css"), WaitKind::No);
+    }
+
+    #[cfg(feature = "loopback")]
+    #[test]
+    fn notify_wakes_waiters_immediately_on_publish_and_drop() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut cache = BrowserResources::new().unwrap();
+            let notify = cache.notify_handle();
+            let bytes = b"body { color: #fff; }";
+            let id = dmrun_protocol::byond_resources::update_content_id(u32::MAX, bytes);
+            let mut row = id.to_le_bytes().to_vec();
+            row.push(0);
+            cache.handle(14, &row).unwrap();
+            cache.handle(254, b"\0\0\0\0theme.css\0").unwrap();
+            assert_eq!(cache.next_request(), Some(0u32.to_le_bytes()));
+
+            let mut offer: Vec<u8> = [id, u32::MAX, 0, 2]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            offer.push(1);
+            offer.extend((bytes.len() as u32).to_le_bytes());
+            offer.push(0);
+            offer.extend(b"theme.css\0##action=load_rsc\0\0");
+            assert!(cache.handle(159, &offer).unwrap().is_some());
+
+            // Enable notification before finishing the download, then verify immediate wakeup.
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let mut part: Vec<u8> = [id, u32::MAX, 1, 2, 0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            part.extend(bytes);
+            assert!(cache.handle(159, &part).unwrap().is_none());
+            tokio::time::timeout(std::time::Duration::from_millis(50), notified)
+                .await
+                .expect("publish must wake notify immediately");
+
+            // Dropping BrowserResources (session teardown) must also wake waiters immediately.
+            let drop_notified = notify.notified();
+            tokio::pin!(drop_notified);
+            drop_notified.as_mut().enable();
+            drop(cache);
+            tokio::time::timeout(std::time::Duration::from_millis(50), drop_notified)
+                .await
+                .expect("drop must wake notify immediately");
+        });
     }
 }

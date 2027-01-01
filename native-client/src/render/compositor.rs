@@ -34,6 +34,10 @@ use crate::render::render_graph::{
     CompiledRenderGraph, PassKind, PlaneSpec, RenderGraphBuilder, TextureFormatDesc,
     TransientTexturePool,
 };
+use crate::render::scene_pace::{
+    DMI_FLIP_WAKE_MARGIN, dmi_state_next_change_ds, ds_delta_to_instant, next_app_anim_change_ds,
+    next_core_tracks_change_ds,
+};
 use crate::render::sprite_particles::{
     EmittedParticleQuad, FALLBACK_PARTICLE_DOT_KEY, SpriteParticleManager,
     generate_fallback_particle_dot_rgba,
@@ -64,6 +68,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
+use std::time::Duration;
 
 /// Lightweight non-cryptographic Fx-style hasher for internal integer/pointer maps
 /// (zero extra dependencies, ~10× faster than SipHash on hot per-tick/per-frame tables).
@@ -727,6 +732,43 @@ impl PreparedDmiAnim {
             (y0 + self.icon_h as f32) / self.sheet_h,
         ];
         self.region.sub_uv(local)
+    }
+
+    #[inline]
+    fn next_frame_change_ds(&self, time_ds: f64, elapsed_ds: Option<f64>) -> Option<f64> {
+        if self.frames <= 1 || self.total_delay <= 0.0 || !self.total_delay.is_finite() {
+            return None;
+        }
+        let n = self.frames;
+        let seq_len = if self.rewind && n > 2 { 2 * n - 2 } else { n };
+        if self.loop_count > 0 {
+            let t = elapsed_ds.unwrap_or(time_ds).max(0.0);
+            let max_total = self.total_delay * f64::from(self.loop_count);
+            if t >= max_total {
+                return None;
+            }
+            let max_rem = max_total - t;
+            let mut rem = t % self.total_delay;
+            for i in 0..seq_len {
+                let frame_i = if i < n { i } else { 2 * n - 2 - i };
+                let d = f64::from(self.delays.get(frame_i).copied().unwrap_or(1.0).max(0.1));
+                if rem < d {
+                    return Some((d - rem).min(max_rem).max(0.0));
+                }
+                rem -= d;
+            }
+            return Some(max_rem.max(0.0));
+        }
+        let mut rem = time_ds.rem_euclid(self.total_delay);
+        for i in 0..seq_len {
+            let frame_i = if i < n { i } else { 2 * n - 2 - i };
+            let d = f64::from(self.delays.get(frame_i).copied().unwrap_or(1.0).max(0.1));
+            if rem < d {
+                return Some((d - rem).max(0.0));
+            }
+            rem -= d;
+        }
+        Some(0.0)
     }
 }
 
@@ -2823,6 +2865,310 @@ impl WgpuCompositor {
             now_ms,
             time_ds,
         ) == Some(self.last_dmi_frame_hash)
+    }
+
+    /// Returns `true` when deferred/incomplete compositor work is ready to make progress on an
+    /// immediate follow-up frame (e.g., newly arrived assets for unresolved static ops or pending
+    /// edge-aligned HUD icons, pending atlas evictions requiring re-bake, or dirty static tables).
+    pub fn has_incomplete_work(&self, assets: &AssetManager) -> bool {
+        self.prepared_static_dirty
+            || self.incoming_view_rev != self.cached_view_rev
+            || self.cached_flick_rev != self.anim.flick_rev()
+            || assets.revision() != self.last_assets_rev
+            || assets.invalidation_generation() != self.last_assets_invalidation_gen
+            || self.mega_atlas.evictions() != self.last_atlas_evictions
+            || (!self.pending_edge_screen_icons.is_empty()
+                && self
+                    .pending_edge_screen_icons
+                    .iter()
+                    .any(|p| assets.get_or_request(p).is_some() || assets.is_failed(p)))
+    }
+
+    /// Exact next wall-clock `Instant` when the live scene will visually change on its own,
+    /// without waiting for external network or user input:
+    /// - Continuous motion (active glides, `animate(client, ...)`, active continuous `animate()`
+    ///   tracks, live sprite/compute particles, volumetric dust, prediction reconciliation, or
+    ///   ready incomplete work) -> `Some(now)` (immediate next VSync/frame cadence).
+    /// - Discrete timed transitions (multi-frame DMI `delays`, discrete/future `animate()` steps,
+    ///   active `flick()` expirations, dormant particle emitter next spawn tick) -> exact future
+    ///   `Instant`.
+    /// - Truly static scenes -> `None` (caller sleeps cleanly until external input arrives).
+    #[allow(clippy::too_many_arguments)]
+    pub fn next_scene_change_at(
+        &self,
+        view: Option<&DecodedView>,
+        camera: &CameraFollow,
+        assets: &AssetManager,
+        extras: &SceneExtras,
+        now: Instant,
+        now_ms: f64,
+        time_ds: f64,
+        prediction_reconciling: bool,
+    ) -> Option<Instant> {
+        let wt = self.anim.world_time_at(now_ms, time_ds);
+        let now_sec = now_ms * 0.001;
+        if self.incoming_view_rev == 0
+            || self.has_incomplete_work(assets)
+            || prediction_reconciling
+            || self.animate_dust
+            || self
+                .particles
+                .as_ref()
+                .is_some_and(|p| p.active_particles() > 0)
+            || !extras.extra_planes.is_empty()
+            || !extras.extra_emitters.is_empty()
+            || !extras.extra_overlay_ops.is_empty()
+            || !extras.extra_lights.is_empty()
+            || !extras.extra_occluders.is_empty()
+            || camera.has_active_glides(now_ms)
+            || camera.has_active_client_anim(wt)
+        {
+            return Some(now);
+        }
+
+        let mut earliest: Option<Instant> = None;
+        let mut record = |cand: Instant| {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(cand),
+                None => cand,
+            });
+        };
+
+        // 1. BYOND sprite particle emitters (live particles -> immediate, dormant -> next 100 ms tick).
+        if let Some(delay_ms) = self.sprite_particles.next_change_delay_ms(now_ms) {
+            if delay_ms <= 0.0 {
+                return Some(now);
+            }
+            record(now + Duration::from_secs_f64(delay_ms * 0.001) + DMI_FLIP_WAKE_MARGIN);
+        }
+
+        // 2. Animated `PLANE_MASTER` tracks & filters (skipping invisible alpha == 0 planes with
+        //    no root alpha track that could make them visible).
+        for (plane_id, app) in &self.cached_anim_plane_masters {
+            let sampled = sample_app_at(app, wt);
+            let base_alpha_255 = self
+                .cached_base_plane_masters
+                .get(plane_id)
+                .map_or(255.0, |m| m.alpha * 255.0);
+            let eff_alpha_u8 = sampled
+                .as_ref()
+                .and_then(|s| s.alpha)
+                .unwrap_or(base_alpha_255)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            if eff_alpha_u8 == 0 && !app_has_root_alpha_tracks(app) {
+                continue;
+            }
+            if let Some(d) = next_app_anim_change_ds(app, wt) {
+                if d <= 0.0 {
+                    return Some(now);
+                }
+                record(ds_delta_to_instant(now, d));
+            }
+        }
+
+        // 3. Dynamic atoms (active `flick()`s, `animate()` tracks, standalone tracks, `loc_app`
+        //    alpha tracks, and any animated DMI icons hosted on dynamic atoms).
+        let mut saw_active_flick = false;
+        for entry in &self.cached_dynamic_atoms {
+            let atom_id = entry.atom.id;
+            if let Some(flick) = self.anim.active_flick(atom_id, now_sec) {
+                saw_active_flick = true;
+                if flick.pending_asset {
+                    if let Some(path) = flick.pending_icon_path.as_deref() {
+                        if assets.get_or_request(path).is_some() || assets.is_failed(path) {
+                            return Some(now);
+                        }
+                    }
+                    let rem_s = (flick.queued_sec
+                        + crate::scene::animate_state::PENDING_FLICK_TIMEOUT_SEC
+                        - now_sec)
+                        .max(0.0)
+                        .min(3600.0);
+                    record(now + Duration::from_secs_f64(rem_s) + DMI_FLIP_WAKE_MARGIN);
+                } else {
+                    let expire_s = (flick.started_sec + flick.duration_sec - now_sec).max(0.0);
+                    if expire_s <= 0.0 {
+                        return Some(now);
+                    }
+                    record(now + Duration::from_secs_f64(expire_s.min(3600.0)) + DMI_FLIP_WAKE_MARGIN);
+                    let flick_icon = flick.icon.as_deref().or(entry.atom.app.i.as_deref());
+                    if let Some(path) = flick_icon.filter(|p| !p.is_empty()) {
+                        let st_name = if flick.is_icon_flick {
+                            ""
+                        } else {
+                            flick.state.as_str()
+                        };
+                        let meta_opt = self
+                            .icon_to_sheet
+                            .get(path)
+                            .map(|&idx| &self.resolved_sheets[idx].meta);
+                        if let Some(meta) = meta_opt {
+                            if let Some(st) = lookup_state(meta, st_name, false) {
+                                let elapsed = flick.elapsed_ds(now_sec);
+                                if let Some(d) = dmi_state_next_change_ds(st, elapsed, Some(elapsed))
+                                {
+                                    if d <= 0.0 {
+                                        return Some(now);
+                                    }
+                                    record(ds_delta_to_instant(now, d));
+                                }
+                            }
+                        } else if let Some(sheet) = assets.get_or_request(path) {
+                            if let Some(st) = lookup_state(&sheet.meta, st_name, false) {
+                                let elapsed = flick.elapsed_ds(now_sec);
+                                if let Some(d) = dmi_state_next_change_ds(st, elapsed, Some(elapsed))
+                                {
+                                    if d <= 0.0 {
+                                        return Some(now);
+                                    }
+                                    record(ds_delta_to_instant(now, d));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(loc_app) = entry.loc_app.as_deref() {
+                if let Some(d) = next_app_anim_change_ds(loc_app, wt) {
+                    if d <= 0.0 {
+                        return Some(now);
+                    }
+                    record(ds_delta_to_instant(now, d));
+                }
+                if let Some(lid) = entry.atom.loc {
+                    if let Some(tracks) = self.anim.standalone_tracks(lid) {
+                        if let Some(d) = next_core_tracks_change_ds(tracks, wt) {
+                            if d <= 0.0 {
+                                return Some(now);
+                            }
+                            record(ds_delta_to_instant(now, d));
+                        }
+                    }
+                }
+            }
+            if let Some(tracks) = self.anim.standalone_tracks(atom_id) {
+                if let Some(d) = next_core_tracks_change_ds(tracks, wt) {
+                    if d <= 0.0 {
+                        return Some(now);
+                    }
+                    record(ds_delta_to_instant(now, d));
+                }
+            }
+            if let Some(d) = next_app_anim_change_ds(&entry.atom.app, wt) {
+                if d <= 0.0 {
+                    return Some(now);
+                }
+                record(ds_delta_to_instant(now, d));
+            }
+            if let Some(d) = next_dynamic_app_dmi_change_ds(
+                &entry.atom.app,
+                None,
+                atom_id,
+                entry.abs.is_none(),
+                &self.icon_to_sheet,
+                &self.resolved_sheets,
+                &self.dmi_timelines,
+                camera,
+                now_ms,
+                time_ds,
+                0,
+            ) {
+                if d <= 0.0 {
+                    return Some(now);
+                }
+                record(ds_delta_to_instant(now, d));
+            }
+        }
+
+        if self.anim.has_any_flicks() && !saw_active_flick {
+            // Check view if any active flick wasn't partitioned yet, or trigger immediate prune.
+            let mut found_in_view = false;
+            if let Some(v) = view {
+                for id in v
+                    .atoms
+                    .iter()
+                    .map(|a| a.id)
+                    .chain(v.screen.iter().map(|s| s.id))
+                {
+                    if let Some(flick) = self.anim.active_flick(id, now_sec) {
+                        found_in_view = true;
+                        let expire_s = (flick.started_sec + flick.duration_sec - now_sec).max(0.0);
+                        if expire_s <= 0.0 {
+                            return Some(now);
+                        }
+                        record(
+                            now + Duration::from_secs_f64(expire_s.min(3600.0))
+                                + DMI_FLIP_WAKE_MARGIN,
+                        );
+                    }
+                }
+            }
+            if !found_in_view {
+                return Some(now);
+            }
+        }
+
+        // 4. Prepared static multi-frame DMI sprites (O(animated sprites) only!).
+        for &idx in &self.prepared_dmi_anim_indices {
+            let PreparedStaticKind::Sprite {
+                id,
+                icon,
+                state,
+                abs,
+                dmi_anim,
+                has_movement_state,
+                has_finite_loop,
+                oversized_sheet,
+                ..
+            } = &self.prepared_static_ops[idx].kind
+            else {
+                continue;
+            };
+            let elapsed = if *has_finite_loop {
+                match self.dmi_timelines.peek_elapsed_ds(*id, icon, state, time_ds) {
+                    Some(e) => Some(e),
+                    None => return Some(now),
+                }
+            } else {
+                None
+            };
+            let moving = *has_movement_state && abs.is_none() && camera.is_atom_moving(*id, now_ms);
+            let delta_ds = if !*oversized_sheet && !moving {
+                if let Some(anim) = dmi_anim {
+                    anim.next_frame_change_ds(time_ds, elapsed)
+                } else if *has_movement_state || *has_finite_loop {
+                    self.icon_to_sheet
+                        .get(icon.as_ref())
+                        .and_then(|&sheet_idx| {
+                            lookup_state(&self.resolved_sheets[sheet_idx].meta, state, false)
+                        })
+                        .and_then(|st| dmi_state_next_change_ds(st, time_ds, elapsed))
+                } else {
+                    None
+                }
+            } else {
+                self.icon_to_sheet
+                    .get(icon.as_ref())
+                    .and_then(|&sheet_idx| {
+                        let meta = &self.resolved_sheets[sheet_idx].meta;
+                        if meta.states.is_empty() {
+                            None
+                        } else {
+                            lookup_state(meta, state, moving)
+                                .and_then(|st| dmi_state_next_change_ds(st, time_ds, elapsed))
+                        }
+                    })
+            };
+            if let Some(d) = delta_ds {
+                if d <= 0.0 {
+                    return Some(now);
+                }
+                record(ds_delta_to_instant(now, d));
+            }
+        }
+
+        earliest
     }
 
     /// Full 3A render path with optional synthetic planes, emitters, and Radiance Cascades lights.
@@ -12861,6 +13207,103 @@ fn hash_dynamic_anim_state_impl(
     Some(h)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn next_dynamic_app_dmi_change_ds(
+    app: &App,
+    inherited_icon: Option<&str>,
+    atom_id: u64,
+    is_world: bool,
+    icon_to_sheet: &HashMap<String, usize>,
+    resolved_sheets: &[ResolvedSheet],
+    dmi_timelines: &DmiTimelineTracker,
+    camera: &CameraFollow,
+    now_ms: f64,
+    time_ds: f64,
+    depth: u8,
+) -> Option<f64> {
+    let mut earliest: Option<f64> = None;
+    let mut record = |d: f64| {
+        earliest = Some(match earliest {
+            Some(cur) => cur.min(d),
+            None => d,
+        });
+    };
+    let eff_icon = app.i.as_deref().or(inherited_icon);
+    if let Some(icon_path) = eff_icon.filter(|p| !p.is_empty()) {
+        if let Some(&sheet_idx) = icon_to_sheet.get(icon_path) {
+            let entry = &resolved_sheets[sheet_idx];
+            let state_name = app.s.as_deref().unwrap_or("");
+            let moving = entry.has_movement_states && is_world && camera.is_atom_moving(atom_id, now_ms);
+            if let Some(st) = lookup_state(&entry.meta, state_name, moving) {
+                if st.frames > 1 {
+                    let elapsed = if st.loop_count > 0 {
+                        match dmi_timelines.peek_elapsed_ds(atom_id, icon_path, state_name, time_ds) {
+                            Some(e) => Some(e),
+                            None => return Some(0.0),
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(d) = dmi_state_next_change_ds(st, time_ds, elapsed) {
+                        if d <= 0.0 {
+                            return Some(0.0);
+                        }
+                        record(d);
+                    }
+                }
+            }
+        }
+    }
+    if depth >= 8 {
+        return earliest;
+    }
+    if let Some(underlays) = app.u.as_deref() {
+        for child in underlays {
+            if let Some(d) = next_dynamic_app_dmi_change_ds(
+                child,
+                eff_icon,
+                atom_id,
+                is_world,
+                icon_to_sheet,
+                resolved_sheets,
+                dmi_timelines,
+                camera,
+                now_ms,
+                time_ds,
+                depth + 1,
+            ) {
+                if d <= 0.0 {
+                    return Some(0.0);
+                }
+                record(d);
+            }
+        }
+    }
+    if let Some(overlays) = app.o.as_deref() {
+        for child in overlays {
+            if let Some(d) = next_dynamic_app_dmi_change_ds(
+                child,
+                eff_icon,
+                atom_id,
+                is_world,
+                icon_to_sheet,
+                resolved_sheets,
+                dmi_timelines,
+                camera,
+                now_ms,
+                time_ds,
+                depth + 1,
+            ) {
+                if d <= 0.0 {
+                    return Some(0.0);
+                }
+                record(d);
+            }
+        }
+    }
+    earliest
+}
+
 /// Side-effect-free DMI frame hash matching [`hash_prepared_dmi_frames`] bit-for-bit.
 /// Uses [`DmiTimelineTracker::peek_elapsed_ds`] for finite-loop (`loop > 0`) DMI sprites,
 /// returning `None` only before a finite-loop sprite's start time has been recorded so
@@ -20930,6 +21373,195 @@ mod tests {
             "steady-topology view_rev ticks must reuse compiled plane DAG (hits {} -> {})",
             hits_before,
             comp.mp_scratch.dag_cache_hits
+        );
+    }
+
+    #[test]
+    fn compositor_next_scene_change_at_covers_static_dmi_delay_and_continuous_motion() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let assets = AssetManager::new(16);
+        // 1. Static single-frame floor sheet.
+        let mut static_states = HashMap::new();
+        static_states.insert(
+            "floor".to_string(),
+            crate::scene::DmiState {
+                name: "floor".into(),
+                dirs: 1,
+                frames: 1,
+                delays: vec![1.0],
+                rewind: false,
+                movement: false,
+                loop_count: 0,
+                first_frame: 0,
+            },
+        );
+        assets.insert_sheet(crate::scene::DecodedSpriteSheet {
+            path: "static_floor.dmi".into(),
+            width: 32,
+            height: 32,
+            rgba: vec![255u8; 32 * 32 * 4],
+            meta: crate::scene::DmiMetadata {
+                version: "4.0".into(),
+                width: 32,
+                height: 32,
+                states: static_states,
+                total_frames: 1,
+            },
+        });
+
+        // 2. Animated 2-frame DMI with delays = [4.0, 8.0] ds (400 ms, 800 ms).
+        let mut anim_states = HashMap::new();
+        anim_states.insert(
+            "blink".to_string(),
+            crate::scene::DmiState {
+                name: "blink".into(),
+                dirs: 1,
+                frames: 2,
+                delays: vec![4.0, 8.0],
+                rewind: false,
+                movement: false,
+                loop_count: 0,
+                first_frame: 0,
+            },
+        );
+        assets.insert_sheet(crate::scene::DecodedSpriteSheet {
+            path: "anim_blink.dmi".into(),
+            width: 64,
+            height: 32,
+            rgba: vec![255u8; 64 * 32 * 4],
+            meta: crate::scene::DmiMetadata {
+                version: "4.0".into(),
+                width: 32,
+                height: 32,
+                states: anim_states,
+                total_frames: 2,
+            },
+        });
+
+        let mut comp = WgpuCompositor::new_for_gpu(&gpu, 96, 96);
+        let mut settings = RenderSettings::default();
+        settings.fog_of_war = false;
+        settings.radiance_cascades = false;
+        let extras = SceneExtras::default();
+        let mut cam = CameraFollow::new(true);
+
+        // Render purely static room -> next_scene_change_at MUST be None!
+        let static_view = make_3x3_view(vec![AtomRow {
+            id: 1,
+            x: 1,
+            y: 1,
+            rank: 0,
+            name: "floor".into(),
+            app: Arc::new(App {
+                i: Some("static_floor.dmi".into()),
+                s: Some("floor".into()),
+                p: Some(0),
+                l: Some(2.0),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+            pose: None,
+        }]);
+        let _ = render_and_readback_rgba(
+            &gpu,
+            &mut comp,
+            &static_view,
+            1,
+            &mut cam,
+            &assets,
+            &settings,
+            100.0,
+            1.0,
+        );
+        let t0 = Instant::now();
+        assert_eq!(
+            comp.next_scene_change_at(
+                Some(&static_view),
+                &cam,
+                &assets,
+                &extras,
+                t0,
+                100.0,
+                1.0,
+                false,
+            ),
+            None,
+            "purely static compositor scene must return None"
+        );
+
+        // Render scene with discrete animated DMI (`delay = 4.0, 8.0` ds) at `time_ds = 1.5`:
+        // frame 0 has `2.5 ds` = `250 ms` remaining.
+        let mut anim_view = static_view.clone();
+        anim_view.atoms.push(AtomRow {
+            id: 2,
+            x: 1,
+            y: 1,
+            rank: 1,
+            name: "blinker".into(),
+            app: Arc::new(App {
+                i: Some("anim_blink.dmi".into()),
+                s: Some("blink".into()),
+                p: Some(0),
+                l: Some(3.0),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+            pose: None,
+        });
+        let _ = render_and_readback_rgba(
+            &gpu,
+            &mut comp,
+            &anim_view,
+            2,
+            &mut cam,
+            &assets,
+            &settings,
+            150.0,
+            1.5,
+        );
+        let flip_at = comp
+            .next_scene_change_at(
+                Some(&anim_view),
+                &cam,
+                &assets,
+                &extras,
+                t0,
+                150.0,
+                1.5,
+                false,
+            )
+            .expect("animated DMI must return exact future flip Instant");
+        let rem = flip_at.saturating_duration_since(t0);
+        assert!(
+            rem >= Duration::from_millis(250) && rem <= Duration::from_millis(252),
+            "expected ~250ms until DMI flip, got {rem:?}"
+        );
+
+        // Prediction reconciliation or active glide -> immediate `Some(t0)`.
+        assert_eq!(
+            comp.next_scene_change_at(
+                Some(&anim_view),
+                &cam,
+                &assets,
+                &extras,
+                t0,
+                150.0,
+                1.5,
+                true,
+            ),
+            Some(t0)
         );
     }
 }

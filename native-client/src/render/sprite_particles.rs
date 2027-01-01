@@ -948,6 +948,32 @@ impl SpriteParticleManager {
         })
     }
 
+    /// Exact milliseconds until the next visual change across all active sprite particle emitters:
+    /// - `Some(0.0)` when any emitter currently has live moving/fading particles or is already due
+    ///   for its next 100 ms spawn tick.
+    /// - `Some(delay_ms)` (> 0) when all live particles have expired but an emitter with non-zero
+    ///   `count` and `spawning` is awaiting its next 100 ms spawn tick.
+    /// - `None` when no emitters are active or spawning.
+    pub fn next_change_delay_ms(&self, now_ms: f64) -> Option<f64> {
+        let mut earliest: Option<f64> = None;
+        for e in self.emitters.values() {
+            if !e.particles.is_empty() {
+                return Some(0.0);
+            }
+            if e.effective_count() > 0 && e.effective_spawning() > 0.0 {
+                let rem = (e.last_tick_ms + 100.0 - now_ms).max(0.0);
+                if rem <= 0.0 {
+                    return Some(0.0);
+                }
+                earliest = Some(match earliest {
+                    Some(cur) => cur.min(rem),
+                    None => rem,
+                });
+            }
+        }
+        earliest
+    }
+
     pub fn active_particle_count(&self) -> u32 {
         self.emitters
             .values()

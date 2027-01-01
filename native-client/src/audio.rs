@@ -1885,6 +1885,102 @@ impl rodio::Source for ProTrackerSource {
     }
 }
 
+/// Unified real-time pure-Rust tracker synthesizer supporting ProTracker (`.mod`),
+/// Scream Tracker 3 (`.s3m`), and FastTracker 2 (`.xm`) modules.
+#[derive(Debug, Clone)]
+pub enum TrackerSource {
+    Mod(ProTrackerSource),
+    S3m(crate::tracker::S3mSource),
+    Xm(crate::tracker::XmSource),
+}
+
+impl TrackerSource {
+    pub fn parse(file_key: &str, bytes: &[u8], repeating: bool) -> Result<Self, String> {
+        let ext = sound_extension(file_key);
+        if crate::tracker::is_xm_bytes(bytes) || ext == "xm" {
+            let module = crate::tracker::XmModule::parse(bytes)?;
+            return Ok(Self::Xm(crate::tracker::XmSource::new(
+                Arc::new(module),
+                repeating,
+            )));
+        }
+        if crate::tracker::is_s3m_bytes(bytes) || ext == "s3m" {
+            let module = crate::tracker::S3mModule::parse(bytes)?;
+            return Ok(Self::S3m(crate::tracker::S3mSource::new(
+                Arc::new(module),
+                repeating,
+            )));
+        }
+        let module = ProTrackerModule::parse(bytes)?;
+        Ok(Self::Mod(ProTrackerSource::new(Arc::new(module), repeating)))
+    }
+
+    pub fn total_duration_secs(&self) -> f64 {
+        match self {
+            Self::Mod(s) => s.total_duration_secs(),
+            Self::S3m(s) => s.total_duration_secs(),
+            Self::Xm(s) => s.total_duration_secs(),
+        }
+    }
+
+    pub fn seek_seconds(&mut self, seconds: f64) {
+        match self {
+            Self::Mod(s) => s.seek_seconds(seconds),
+            Self::S3m(s) => s.seek_seconds(seconds),
+            Self::Xm(s) => s.seek_seconds(seconds),
+        }
+    }
+
+    pub fn next_stereo_frame(&mut self) -> Option<(f32, f32)> {
+        match self {
+            Self::Mod(s) => s.next_stereo_frame(),
+            Self::S3m(s) => s.next_stereo_frame(),
+            Self::Xm(s) => s.next_stereo_frame(),
+        }
+    }
+
+    pub fn render_stereo_frames(&mut self, frames: usize) -> Vec<f32> {
+        match self {
+            Self::Mod(s) => s.render_stereo_frames(frames),
+            Self::S3m(s) => s.render_stereo_frames(frames),
+            Self::Xm(s) => s.render_stereo_frames(frames),
+        }
+    }
+}
+
+#[cfg(feature = "audio")]
+impl Iterator for TrackerSource {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Mod(s) => s.next(),
+            Self::S3m(s) => s.next(),
+            Self::Xm(s) => s.next(),
+        }
+    }
+}
+
+#[cfg(feature = "audio")]
+impl rodio::Source for TrackerSource {
+    fn current_frame_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> u16 {
+        2
+    }
+
+    fn sample_rate(&self) -> u32 {
+        MOD_SAMPLE_RATE
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        let dur = self.total_duration_secs();
+        (dur > 0.0).then(|| Duration::from_secs_f64(dur))
+    }
+}
+
 // ── Active Channel & AudioHost ───────────────────────────────────────────────
 
 /// Active logical sound channel tracked by `AudioHost`.
@@ -2050,7 +2146,7 @@ struct PreparedRodioStream {
 #[cfg(feature = "audio")]
 enum PreparedAudio {
     Stream(PreparedRodioStream),
-    Tracker(Box<ProTrackerSource>, f64),
+    Tracker(Box<TrackerSource>, f64),
     Pcm(Arc<DecodedPcmClip>),
 }
 #[cfg(feature = "audio")]
@@ -2073,7 +2169,7 @@ fn prepare_fetched_entry(key: &str, bytes: Vec<u8>) -> Result<CachedSoundEntry, 
         return Ok(CachedSoundEntry::Raw(arc));
     }
     #[cfg(feature = "audio")]
-    if !is_protracker_mod(key) && arc.len() <= MAX_PCM_COMPRESSED_BYTES {
+    if !is_supported_tracker_module(key, arc.as_ref()) && arc.len() <= MAX_PCM_COMPRESSED_BYTES {
         match decode_pcm_clip_if_short(Arc::clone(&arc)) {
             Ok(Some(clip)) => return Ok(CachedSoundEntry::Pcm(Arc::new(clip))),
             Ok(None) => return Ok(CachedSoundEntry::Raw(arc)),
@@ -2102,12 +2198,14 @@ fn sound_extension(path: &str) -> String {
         .unwrap_or_default()
 }
 
-fn is_protracker_mod(path: &str) -> bool {
-    sound_extension(path) == "mod"
+fn is_supported_tracker_module(path: &str, bytes: &[u8]) -> bool {
+    matches!(sound_extension(path).as_str(), "mod" | "xm" | "s3m")
+        || crate::tracker::is_xm_bytes(bytes)
+        || crate::tracker::is_s3m_bytes(bytes)
 }
 
 fn is_unsupported_tracker_module(path: &str) -> bool {
-    matches!(sound_extension(path).as_str(), "xm" | "s3m" | "it" | "oxm")
+    matches!(sound_extension(path).as_str(), "it" | "oxm")
 }
 
 /// Cross-platform audio engine trait (`rodio` + `symphonia` when compiled with `--features audio`,
@@ -2854,7 +2952,7 @@ impl AudioHost {
                             if dur > 0. {
                                 self.register_known_duration(&ready.file_key, dur, MOD_SAMPLE_RATE);
                             }
-                            self.play_protracker_module(&pending, *source, offset, mixer);
+                            self.play_tracker_module(&pending, *source, offset, mixer);
                         }
                         PreparedAudio::Pcm(clip) => {
                             self.attach_pcm_clip(&pending, clip, mixer);
@@ -3101,20 +3199,20 @@ impl AudioHost {
         let file_name = pending.cue.file.as_deref().unwrap_or("");
         let file_key = normalize_sound_path(file_name);
 
-        // Pure-Rust ProTracker `.mod` & Standard MIDI `.mid`/`.midi` paths work unconditionally
-        // for duration probing & audio playback.
+        // Pure-Rust tracker (`.mod`/`.xm`/`.s3m`) & Standard MIDI `.mid`/`.midi` paths work
+        // unconditionally for duration probing & audio playback.
         #[cfg(not(feature = "audio"))]
-        if is_protracker_mod(&file_key) {
-            match ProTrackerModule::parse(bytes.as_ref()) {
-                Ok(module) => {
-                    let dur = module.estimated_duration_secs();
+        if is_supported_tracker_module(&file_key, bytes.as_ref()) {
+            match TrackerSource::parse(&file_key, bytes.as_ref(), pending.cue.repeat != 0) {
+                Ok(tracker) => {
+                    let dur = tracker.total_duration_secs();
                     if dur > 0.0 {
                         self.register_known_duration(&file_key, dur, MOD_SAMPLE_RATE);
                     }
                     return;
                 }
                 Err(e) => {
-                    tracing::warn!("Failed parsing ProTracker MOD '{file_name}': {e}");
+                    tracing::warn!("Failed parsing tracker module '{file_name}': {e}");
                     return;
                 }
             }
@@ -3153,10 +3251,9 @@ impl AudioHost {
             let work = move || {
                 use rodio::Source;
                 let is_ogg = is_ogg_audio(&key_owned, bytes.as_ref());
-                let result = if is_protracker_mod(&key_owned) {
-                    ProTrackerModule::parse(&bytes).map(|module| {
-                        let repeat = pending_owned.cue.repeat != 0;
-                        let mut tracker = ProTrackerSource::new(Arc::new(module), repeat);
+                let result = if is_supported_tracker_module(&key_owned, bytes.as_ref()) {
+                    let repeat = pending_owned.cue.repeat != 0;
+                    TrackerSource::parse(&key_owned, &bytes, repeat).map(|mut tracker| {
                         let duration = tracker.total_duration_secs();
                         let mut offset = finite_nonneg_offset(pending_owned.cue.offset);
                         if repeat && duration > 0. {
@@ -3330,10 +3427,10 @@ impl AudioHost {
     }
 
     #[cfg(feature = "audio")]
-    fn play_protracker_module(
+    fn play_tracker_module(
         &mut self,
         pending: &PendingSoundCue,
-        tracker: ProTrackerSource,
+        tracker: TrackerSource,
         effective_offset: f64,
         mixer: &AudioMixerConfig,
     ) {
@@ -3758,7 +3855,7 @@ impl AudioHost {
                 let ext = sound_extension(&file_key);
                 tracing::warn!(
                     "Tracker module '{raw_file}' uses unsupported format '.{ext}'; \
-                     native pure-Rust decoder supports ProTracker '.mod' — skipping audio synthesis"
+                     native pure-Rust decoder supports '.mod', '.xm', and '.s3m' — skipping audio synthesis"
                 );
             }
         } else if !file_key.is_empty() {
@@ -3831,7 +3928,7 @@ impl AudioHost {
             .unwrap_or_else(|| Arc::new(LiveSpatialControl::new(acoustics)));
 
         let file_key = normalize_sound_path(cue.file.as_deref().unwrap_or(""));
-        if is_protracker_mod(&file_key) {
+        if is_supported_tracker_module(&file_key, &bytes) {
             let pending = PendingSoundCue {
                 chan_id,
                 seq: *self.channel_seq.get(&chan_id).unwrap_or(&0),
@@ -4011,13 +4108,13 @@ impl AudioEngine for AudioHost {
         #[cfg(feature = "audio")]
         {
             if self.output.ready() {
-                return "Rodio + Symphonia + ProTracker MOD (3A Spatial DSP)";
+                return "Rodio + Symphonia + Tracker MOD/XM/S3M (3A Spatial DSP)";
             }
         }
         if cfg!(feature = "audio") {
             "Audio output unavailable (retry pending)"
         } else {
-            "Software Spatial DSP Mixer + ProTracker MOD (audio feature off)"
+            "Software Spatial DSP Mixer + Tracker MOD/XM/S3M (audio feature off)"
         }
     }
 
@@ -4382,6 +4479,66 @@ mod tests {
         let mut src2 = ProTrackerSource::new(module, true);
         src2.seek_seconds(0.5);
         assert!(src2.next_stereo_frame().is_some());
+    }
+
+    #[test]
+    fn audio_host_supports_xm_and_s3m_tracker_modules_end_to_end() {
+        let s3m_bytes = crate::tracker::tests::build_minimal_s3m();
+        let xm_bytes = crate::tracker::tests::build_minimal_xm(true, true);
+
+        assert!(!is_unsupported_tracker_module("sound/music/lobby.s3m"));
+        assert!(!is_unsupported_tracker_module("sound/music/lobby.xm"));
+        assert!(is_unsupported_tracker_module("sound/music/lobby.it"));
+        assert!(is_supported_tracker_module("sound/music/lobby.s3m", &[]));
+        assert!(is_supported_tracker_module("sound/music/lobby.xm", &[]));
+        assert!(is_supported_tracker_module("cache/opaque", &s3m_bytes));
+        assert!(is_supported_tracker_module("cache/opaque", &xm_bytes));
+
+        // Both `.s3m` and `.xm` decode via unified TrackerSource and synthesize audible stereo PCM.
+        for (path, bytes) in [
+            ("sound/music/title.s3m", s3m_bytes.as_slice()),
+            ("sound/music/title.xm", xm_bytes.as_slice()),
+        ] {
+            let mut src = TrackerSource::parse(path, bytes, false).expect("tracker parses");
+            assert!(src.total_duration_secs() > 1.0);
+            let pcm = src.render_stereo_frames(1024);
+            assert_eq!(pcm.len(), 2048);
+            assert!(pcm.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+            let peak = pcm.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+            assert!(peak > 0.05, "expected audible tracker PCM for {path}, peak={peak}");
+        }
+
+        // Malformed `.xm`/`.s3m` fail gracefully with Err without panicking.
+        assert!(TrackerSource::parse("sound/music/broken.xm", b"bad", false).is_err());
+        assert!(TrackerSource::parse("sound/music/broken.s3m", b"bad", false).is_err());
+
+        // End-to-end AudioHost dispatch registers known durations for SoundQuery.
+        let mut host = AudioHost::with_disk_cache_dir(None, 0);
+        let mixer = AudioMixerConfig::default();
+        for (chan, path, bytes) in [
+            (21, "sound/music/lobby.s3m", s3m_bytes),
+            (22, "sound/music/lobby.xm", xm_bytes),
+        ] {
+            let cue = SoundCue {
+                file: Some(path.into()),
+                channel: chan,
+                volume: 80.0,
+                ..Default::default()
+            };
+            host.handle_cue(&cue, &mixer);
+            let entry = prepare_fetched_entry(path, bytes).expect("tracker entry prepares");
+            let pending = PendingSoundCue {
+                chan_id: chan,
+                seq: host.channel_seq[&chan],
+                cue,
+                bus: AudioBus::Music,
+                dsp_control: Arc::clone(&host.channels[&chan].dsp_control),
+            };
+            host.dispatch_cached_entry(&pending, entry, &mixer);
+        }
+        let queried = host.query_active_channels();
+        assert_eq!(queried.len(), 2);
+        assert!(queried.iter().all(|q| q.len > 1.0));
     }
 
     #[test]

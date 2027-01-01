@@ -36,7 +36,8 @@ use crate::render::pipeline::GpuMemoryTier;
 use crate::render::{
     DISCRETE_GPU_MAX_OUTPUT_DIM, GpuBackendInfo, GpuContext, GpuRecoveryAction, GpuRecoveryState,
     GraphicsPreset, IGPU_MAX_OUTPUT_DIM, MegaAtlasStats, OccluderRect2D, ParticleEmitterDesc,
-    PlaneSpec, PointLight2D, RenderGraphStats, RenderTelemetry, SceneExtras, WgpuCompositor,
+    PlaneSpec, PointLight2D, RenderGraphStats, RenderTelemetry, SceneExtras, ScenePace,
+    ScenePaceAction, WgpuCompositor,
 };
 use crate::scene::assets::{DEFAULT_ASSET_RAM_BYTES, LOW_VRAM_ASSET_RAM_BYTES};
 use crate::scene::camera::HitTestCache;
@@ -1093,41 +1094,6 @@ fn build_drag_ghost_ops_for_hit(
     order_grouped_ops(ops)
 }
 
-fn app_has_animated_dmi(app: &App, assets: &AssetManager, depth: u8) -> bool {
-    if let Some(icon) = app.i.as_deref().filter(|s| !s.is_empty()) {
-        if let Some(sheet) = assets.get_or_request(icon) {
-            let state_name = app.s.as_deref().unwrap_or("");
-            if crate::scene::dmi::lookup_state(&sheet.meta, state_name, false)
-                .is_some_and(|st| st.frames > 1)
-            {
-                return true;
-            }
-        }
-    }
-    if depth >= 8 {
-        return false;
-    }
-    app.o
-        .as_deref()
-        .is_some_and(|list| list.iter().any(|c| app_has_animated_dmi(c, assets, depth + 1)))
-        || app
-            .u
-            .as_deref()
-            .is_some_and(|list| list.iter().any(|c| app_has_animated_dmi(c, assets, depth + 1)))
-}
-
-/// Returns `true` if any sprite in `view` references a loaded multi-frame DMI icon state.
-/// Callers cache this per `(view_rev, assets.revision())` so static-skip pacing stays O(1).
-pub(crate) fn view_has_animated_dmi_sprites(view: &DecodedView, assets: &AssetManager) -> bool {
-    view.atoms
-        .iter()
-        .any(|a| app_has_animated_dmi(&a.app, assets, 0))
-        || view
-            .screen
-            .iter()
-            .any(|s| app_has_animated_dmi(&s.app, assets, 0))
-}
-
 mod cli;
 pub use cli::{
     CliCommand, DEFAULT_HEADLESS_FPS, LaunchOptions, advance_headless_frame_deadline,
@@ -1218,6 +1184,10 @@ impl BenchmarkDriver {
 }
 
 mod stage_input;
+pub use stage_input::{
+    HoverCursorSample, HoverOutcome, HoverPick, MAP_HOVER_COALESCE_INTERVAL, MAP_HOVER_COALESCE_MS,
+    MapHover,
+};
 use stage_input::{ActiveStageButton, StagePointerState, StageRectInfo};
 
 /// Ensure a DMRun Studio URL carries `embed=1` in its query string while preserving `#hash`.
@@ -2451,7 +2421,6 @@ pub struct DmrunApp {
     pending_webview_move: Option<(f32, f32, WebViewModifierKeys)>,
     last_webview_move_flushed_at: Option<Instant>,
     pending_webview_focus: bool,
-    cached_view_animated_dmi: Option<(u64, u64, bool)>,
     pending_ime_action: Option<PendingImeAction>,
     pending_surface_resize: Option<(u32, u32)>,
     live_window_phys_size: Option<(u32, u32)>,
@@ -2498,6 +2467,8 @@ pub struct DmrunApp {
     frame_deadline: Option<Instant>,
     last_rendered_at: Option<Instant>,
     frame_time_tracker: FrameTimeTracker,
+    scene_pace: ScenePace,
+    last_seen_assets_rev: u64,
     window_maximized: bool,
     window_fullscreen: bool,
     was_maximized_before_fullscreen: bool,
@@ -2790,7 +2761,6 @@ impl DmrunApp {
             pending_webview_move: None,
             last_webview_move_flushed_at: None,
             pending_webview_focus: false,
-            cached_view_animated_dmi: None,
             pending_ime_action: None,
             pending_surface_resize: None,
             live_window_phys_size: None,
@@ -2837,6 +2807,8 @@ impl DmrunApp {
             frame_deadline: None,
             last_rendered_at: None,
             frame_time_tracker: FrameTimeTracker::new(),
+            scene_pace: ScenePace::new(),
+            last_seen_assets_rev: 0,
             window_maximized: false,
             window_fullscreen: false,
             was_maximized_before_fullscreen: false,
@@ -4779,6 +4751,7 @@ impl DmrunApp {
                 match self.recover_gpu_device(detached, rebuild_dcomp) {
                     Ok(new_state) => {
                         self.gpu_recovery.mark_recovery_succeeded();
+                        self.scene_pace.reset();
                         new_state.window.request_redraw();
                         self.gpu_state = Some(new_state);
                         self.next_redraw_at = Some(Instant::now());
@@ -5800,6 +5773,8 @@ impl DmrunApp {
         self.pending_flicks.clear();
         self.pending_animates.clear();
         self.stage_pointer = StagePointerState::default();
+        self.workspace.hovered_name = None;
+        self.scene_pace.bump_inputs();
         self.has_custom_map_cursor = false;
         self.workspace.set_has_custom_map_cursor(false);
         self.last_view_meta = None;
@@ -5873,6 +5848,7 @@ impl DmrunApp {
         self.static_present_count = 0;
         self.egui_needs_repaint = true;
         self.next_redraw_at = None;
+        self.scene_pace.reset();
         if let Some(state) = self.gpu_state.as_mut() {
             if let Some(comp) = state.compositor.as_mut() {
                 comp.release_transient_caches(&state.gpu.device);
@@ -6462,6 +6438,7 @@ impl DmrunApp {
             return;
         }
         self.egui_needs_repaint = true;
+        self.scene_pace.bump_inputs();
         let last_view_idx = events
             .iter()
             .rposition(|(_, ev)| matches!(ev, SessionEvent::View(_)));
@@ -6578,29 +6555,22 @@ impl DmrunApp {
                     {
                         self.stage_pointer.drag_ghost = None;
                     }
-                    if self.stage_pointer.hover_id != 0
+                    self.stage_pointer
+                        .hover
+                        .sync_external_hover_id(self.stage_pointer.hover_id);
+                    if self.stage_pointer.hover.cursor().is_some() {
+                        self.stage_pointer.hover.mark_scene_dirty();
+                    }
+                    if self.stage_pointer.hover.hovered_id() != 0
                         && self.stage_pointer.active_button.is_none()
-                        && !Self::view_contains_hover_id(&view, self.stage_pointer.hover_id)
+                        && !Self::view_contains_hover_id(&view, self.stage_pointer.hover.hovered_id())
                     {
-                        let prev = self.stage_pointer.hover_id;
-                        self.stage_pointer.hover_id = 0;
                         self.stage_pointer.last_move_sent = None;
                         self.stage_pointer.pending_move = None;
-                        if let Some(ws) = self.ws.as_ref() {
-                            ws.send(ClientPacket::MouseExited {
-                                id: prev,
-                                ix: 16,
-                                iy: 16,
-                                vx: None,
-                                vy: None,
-                                button: "left",
-                                shift: false,
-                                ctrl: false,
-                                alt: false,
-                                sl: String::new(),
-                                control: None,
-                            });
-                        }
+                        let outcome = self.stage_pointer.hover.on_target_vanished();
+                        let mut hover_acts = Vec::new();
+                        self.apply_hover_outcome(outcome, &mut hover_acts);
+                        self.dispatch_workspace_packet_actions(hover_acts);
                     }
                     if let Some(wt) = view.wt {
                         self.server_wt = wt;
@@ -7663,6 +7633,8 @@ impl DmrunApp {
                     self.swapchain_dirty = true;
                     self.static_present_count = 0;
                     self.next_redraw_at = None;
+                    self.scene_pace.bump_inputs();
+                    self.stage_pointer.hover.mark_scene_dirty();
                     if let Some(comp) = compositor.as_deref_mut() {
                         comp.set_stage_viewport(
                             phys_x.max(0) as u32,
@@ -8307,8 +8279,7 @@ impl DmrunApp {
         self.workspace.tick_held_movement(now_ms, &mut ws_actions);
 
         // Flush any throttled trailing-edge MouseMove once its pacing window elapses.
-        self.stage_pointer
-            .flush_pending_mouse_move(now_ms, &mut ws_actions);
+        self.flush_due_hover_moves(now_ms, &mut ws_actions);
 
         // Forward any `.winset` and `.output` mutations emitted by local `.dmf` key macros.
         self.flush_workspace_macro_side_effects();
@@ -8337,7 +8308,201 @@ impl DmrunApp {
                 self.connect(ep, player, token, title);
             }
         }
+        if visual_dirty {
+            self.scene_pace.bump_inputs();
+        }
         visual_dirty
+    }
+
+    fn resolve_hover_target_name(view: Option<&DecodedView>, id: u64) -> Option<String> {
+        if id == 0 {
+            return None;
+        }
+        let view = view?;
+        if let Some(s) = view.screen.iter().find(|s| s.id == id) {
+            if !s.name.trim().is_empty() {
+                return Some(s.name.to_string());
+            }
+        }
+        if let Some(a) = view.atoms.iter().find(|a| a.id == id) {
+            if !a.name.trim().is_empty() {
+                return Some(a.name.to_string());
+            }
+        }
+        None
+    }
+
+    fn apply_hover_outcome(
+        &mut self,
+        outcome: HoverOutcome,
+        actions: &mut Vec<WorkspaceAction>,
+    ) {
+        self.stage_pointer.hover_id = self.stage_pointer.hover.hovered_id();
+        for pkt in outcome.packets {
+            actions.push(WorkspaceAction::SendPacket(pkt));
+        }
+        if let Some(name_opt) = outcome.status_name_update {
+            self.workspace.hovered_name = name_opt.clone();
+            if let Some(bridge) = self.ui_bridge.as_ref() {
+                bridge.send_json(&serde_json::json!({
+                    "t": "hover_target",
+                    "name": name_opt,
+                }));
+            } else {
+                self.egui_needs_repaint = true;
+            }
+        }
+    }
+
+    fn dispatch_workspace_packet_actions(&mut self, actions: Vec<WorkspaceAction>) {
+        for act in actions {
+            if let WorkspaceAction::SendPacket(pkt) = act {
+                if let Some(ws) = self.ws.as_ref() {
+                    ws.send(pkt);
+                }
+            }
+        }
+    }
+
+    fn flush_due_hover_moves(&mut self, now_ms: f64, actions: &mut Vec<WorkspaceAction>) {
+        let allow_move = self.stage_pointer.active_button.is_none();
+        let outcome = self
+            .stage_pointer
+            .hover
+            .flush_pending_move(now_ms, allow_move);
+        self.apply_hover_outcome(outcome, actions);
+        self.stage_pointer
+            .flush_pending_mouse_move(now_ms, actions);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_hover_pick_at(
+        &mut self,
+        cfg: ViewportConfig,
+        anim: &crate::scene::AnimationState,
+        cursor: HoverCursorSample,
+        now_ms: f64,
+        now_s: f64,
+        time_ds: f64,
+    ) -> HoverPick {
+        let stage = self.stage_rect.unwrap_or(StageRectInfo {
+            x: 0.0,
+            y: 0.0,
+            w: 960.0,
+            h: 640.0,
+            dpr: 1.0,
+            vw: 0.0,
+            vh: 0.0,
+            phys_x: 0,
+            phys_y: 0,
+            phys_w: 960,
+            phys_h: 640,
+        });
+        let size = self.camera.logical_view_size();
+        let lw = size.x.get().max(1.0);
+        let lh = size.y.get().max(1.0);
+        let [px, py, pw, ph] = compute_stage_present_rect(
+            [0, 0, stage.phys_w.max(1), stage.phys_h.max(1)],
+            [lw, lh],
+            &cfg,
+        );
+        let phys_cursor_x = (cursor.x * stage.dpr) as f32;
+        let phys_cursor_y = (cursor.y * stage.dpr) as f32;
+        let rel_x = (phys_cursor_x - px as f32) / (pw.max(1) as f32);
+        let rel_y = ((py + ph) as f32 - phys_cursor_y) / (ph.max(1) as f32);
+        let inside = (0.0..=1.0).contains(&rel_x) && (0.0..=1.0).contains(&rel_y);
+        let point = LogicalVec2::new(rel_x.clamp(0.0, 1.0) * lw, rel_y.clamp(0.0, 1.0) * lh);
+        let sl = format_click_screen_loc(point.x.get(), point.y.get());
+        let anim_wt = self.current_view.as_ref().map_or(time_ds, |v| {
+            if v.wt.is_some() {
+                anim.world_time()
+            } else {
+                time_ds
+            }
+        });
+        let hit = if inside {
+            self.current_view.as_deref().and_then(|view| {
+                self.hit_test_cache.hit_test_with_sheet(
+                    view,
+                    self.view_rev,
+                    anim,
+                    anim_wt,
+                    now_s,
+                    &self.camera,
+                    point,
+                    now_ms,
+                    time_ds,
+                    |p| self.assets.get_hit_sheet_or_request(p),
+                )
+            })
+        } else {
+            None
+        };
+        let (id, ix, iy, vx, vy, is_hud) =
+            hit.as_ref()
+                .map_or((0, 16, 16, None, None, false), |h| {
+                    (
+                        h.id,
+                        h.ix + 1,
+                        h.iy + 1,
+                        h.vx.map(|v| v + 1),
+                        h.vy.map(|v| v + 1),
+                        h.screen,
+                    )
+                });
+        let name = Self::resolve_hover_target_name(self.current_view.as_deref(), id);
+        HoverPick {
+            id,
+            name,
+            ix,
+            iy,
+            vx,
+            vy,
+            is_hud,
+            sl,
+            shift: cursor.shift,
+            ctrl: cursor.ctrl,
+            alt: cursor.alt,
+        }
+    }
+
+    /// Re-pick the hovered atom beneath a **stationary** cursor when a newly rendered frame
+    /// arrives or atoms/camera glide underneath the pointer, emitting `MouseExited`/`MouseEntered`
+    /// and status-bar `hover_target` updates without requiring mouse movement.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn repick_stationary_hover_with_anim(
+        &mut self,
+        cfg: ViewportConfig,
+        anim: &crate::scene::AnimationState,
+        frame_changed: bool,
+        now_ms: f64,
+        now_s: f64,
+        time_ds: f64,
+        actions: &mut Vec<WorkspaceAction>,
+    ) -> bool {
+        self.stage_pointer
+            .hover
+            .sync_external_hover_id(self.stage_pointer.hover_id);
+        if self.stage_pointer.active_button.is_some() || self.current_view.is_none() {
+            return false;
+        }
+        if !self
+            .stage_pointer
+            .hover
+            .should_repick_on_frame(self.view_rev, frame_changed, now_ms)
+        {
+            return false;
+        }
+        let Some(cursor) = self.stage_pointer.hover.cursor() else {
+            return false;
+        };
+        let pick = self.build_hover_pick_at(cfg, anim, cursor, now_ms, now_s, time_ds);
+        let outcome = self
+            .stage_pointer
+            .hover
+            .apply_stationary_repick(pick, self.view_rev, now_ms);
+        self.apply_hover_outcome(outcome, actions);
+        true
     }
 
     /// Forward any `.winset` and `.output` mutations emitted by local `.dmf` key macros
@@ -8470,25 +8635,19 @@ impl DmrunApp {
             "leave" => {
                 self.stage_pointer.last_move_sent = None;
                 self.stage_pointer.pending_move = None;
-                if self.stage_pointer.hover_id != 0 {
-                    let prev = self.stage_pointer.hover_id;
-                    self.stage_pointer.hover_id = 0;
-                    actions.push(WorkspaceAction::SendPacket(ClientPacket::MouseExited {
-                        id: prev,
-                        ix: 16,
-                        iy: 16,
-                        vx: None,
-                        vy: None,
-                        button: "left",
-                        shift,
-                        ctrl,
-                        alt,
-                        sl,
-                        control: None,
-                    }));
-                }
+                self.stage_pointer
+                    .hover
+                    .sync_external_hover_id(self.stage_pointer.hover_id);
+                let outcome = self
+                    .stage_pointer
+                    .hover
+                    .on_pointer_leave(shift, ctrl, alt, sl);
+                self.apply_hover_outcome(outcome, actions);
             }
             "enter" | "move" => {
+                self.stage_pointer
+                    .hover
+                    .sync_external_hover_id(self.stage_pointer.hover_id);
                 if self.stage_pointer.is_active_button_stale(buttons) {
                     let had_ghost = self.stage_pointer.drag_ghost.is_some();
                     self.stage_pointer.cancel_active_button(actions);
@@ -8567,70 +8726,43 @@ impl DmrunApp {
                     }
                     drag.last_target = (id, ix, iy, sl.clone());
                 }
-                if !is_dragging {
-                    if id != self.stage_pointer.hover_id {
-                        let prev = self.stage_pointer.hover_id;
-                        self.stage_pointer.hover_id = id;
-                        self.stage_pointer.last_move_sent = None;
-                        self.stage_pointer.pending_move = None;
-                        if prev != 0 {
-                            actions.push(WorkspaceAction::SendPacket(ClientPacket::MouseExited {
-                                id: prev,
-                                ix,
-                                iy,
-                                vx,
-                                vy,
-                                button: "left",
-                                shift,
-                                ctrl,
-                                alt,
-                                sl: sl.clone(),
-                                control: None,
-                            }));
-                        }
-                        if id != 0 {
-                            actions.push(WorkspaceAction::SendPacket(ClientPacket::MouseEntered {
-                                id,
-                                ix,
-                                iy,
-                                vx,
-                                vy,
-                                button: "left",
-                                shift,
-                                ctrl,
-                                alt,
-                                sl: sl.clone(),
-                                control: None,
-                            }));
-                        }
-                    }
-                    if self.stage_pointer.active_button.is_none() {
-                        self.stage_pointer.queue_or_send_mouse_move(
-                            id,
-                            vx.unwrap_or(ix),
-                            vy.unwrap_or(iy),
-                            is_hud,
-                            now_ms,
-                            ClientPacket::MouseMove {
-                                id,
-                                ix,
-                                iy,
-                                vx,
-                                vy,
-                                button: "left",
-                                shift,
-                                ctrl,
-                                alt,
-                                sl,
-                                control: None,
-                            },
-                            actions,
-                        );
-                    }
+                if is_dragging {
+                    self.stage_pointer.hover.clear_pending_move();
+                } else {
+                    let cursor = HoverCursorSample {
+                        x,
+                        y,
+                        shift,
+                        ctrl,
+                        alt,
+                    };
+                    let pick = HoverPick {
+                        id,
+                        name: Self::resolve_hover_target_name(self.current_view.as_deref(), id),
+                        ix,
+                        iy,
+                        vx,
+                        vy,
+                        is_hud,
+                        sl,
+                        shift,
+                        ctrl,
+                        alt,
+                    };
+                    let allow_move = self.stage_pointer.active_button.is_none();
+                    let outcome = self.stage_pointer.hover.on_pointer_move(
+                        cursor,
+                        pick,
+                        now_ms,
+                        self.view_rev,
+                        allow_move,
+                    );
+                    self.apply_hover_outcome(outcome, actions);
                 }
             }
             "down" => {
                 self.stage_pointer.pending_move = None;
+                self.stage_pointer.hover.clear_pending_move();
                 if !(0..=2).contains(&button) {
                     return;
                 }
@@ -8811,6 +8943,7 @@ impl DmrunApp {
                     now_ms,
                     actions,
                 );
+                self.stage_pointer.hover.mark_scene_dirty();
             }
             "cancel" => {
                 self.stage_pointer.popup_press = false;
@@ -9560,25 +9693,39 @@ impl DmrunApp {
         self.high_res_timer.set_active(want_high_res);
         let eff_max_fps = effective_max_fps(self.config.render.max_fps, is_software_gpu);
         let effective_vsync = effective_swapchain_vsync(self.config.render.vsync, eff_max_fps);
-        // Non-blocking GPU backpressure: drive completed work callbacks and skip encoding/present
-        // if the GPU already has `max_in_flight` frames queued so the Win32 main thread NEVER blocks
-        // inside `get_current_texture()`/`present()`.
+        let pacing_now = Instant::now();
+        let target_frame_interval = compute_target_frame_interval(
+            eff_max_fps,
+            effective_vsync,
+            is_low_vram,
+            self.window_focused,
+        );
+        let is_uncapped_mode = !effective_vsync
+            && target_frame_interval.is_none()
+            && self.window_focused
+            && self.bench.is_none();
+        // Non-blocking presentation backpressure: drive completed work callbacks and enforce
+        // single-frame `ScenePace` backpressure under VSync/capped gameplay (preventing 70-player
+        // frame-queue pileup while a bounded safety timeout guarantees it can never wedge),
+        // preserving hardware pipelining for explicit uncapped FPS rendering.
         if state.pending_gpu_frames.load(Ordering::Acquire) > 0 && !state.gpu.is_device_lost() {
             state.gpu.device.poll(wgpu::Maintain::Poll);
         }
+        let pending_gpu_now = state.pending_gpu_frames.load(Ordering::Acquire);
+        self.scene_pace
+            .sync_in_flight(pending_gpu_now, false, pacing_now);
         let max_in_flight: u32 = max_in_flight_frames_for_gpu(is_software_gpu);
-        if self.launch_opts.benchmark_frames.is_none()
-            && state.pending_gpu_frames.load(Ordering::Acquire) >= max_in_flight
-        {
+        let backpressure_hold = if self.launch_opts.benchmark_frames.is_some() {
+            false
+        } else if is_uncapped_mode {
+            pending_gpu_now >= max_in_flight
+        } else {
+            self.scene_pace.in_flight() || pending_gpu_now >= max_in_flight
+        };
+        if backpressure_hold {
             self.maybe_reveal_initial_window(state);
-            let pacing = compute_target_frame_interval(
-                eff_max_fps,
-                effective_vsync,
-                state.gpu.info.is_low_vram(),
-                self.window_focused,
-            );
             let retry_delay = compute_backpressure_retry_delay(
-                pacing,
+                target_frame_interval,
                 effective_vsync,
                 self.window_focused,
                 self.camera.has_active_glides(now_ms),
@@ -9588,12 +9735,8 @@ impl DmrunApp {
         }
 
         let frame_start = Instant::now();
-        let target_frame_interval = compute_target_frame_interval(
-            eff_max_fps,
-            effective_vsync,
-            is_low_vram,
-            self.window_focused,
-        );
+        let prep_gen = self.scene_pace.begin_prepare();
+        self.last_seen_assets_rev = self.assets.revision();
         // Enforce user FPS limit / background throttle BEFORE advancing simulation or encoding
         // GPU work, even when high-rate mouse or WebSocket events wake the event loop early.
         // Importantly, early returns NEVER touch `self.last_sim_at` so animations, movement
@@ -9921,8 +10064,9 @@ impl DmrunApp {
                 self.telemetry_stream_enabled || self.workspace.show_perf_hud,
             );
             let client_anim_active = self.camera.has_active_client_anim(comp.anim().world_time());
-            // When the SS13 scene is completely static (including unchanged 10 Hz DMI frames)
-            // and both swapchain buffers already hold this frame, skip swapchain acquire/present.
+            // When the SS13 scene is completely static (including unchanged DMI frames), skip
+            // redundant swapchain acquire/present and sleep cleanly until the exact `next_change_at`
+            // computed from the live compositor scene (waking immediately on any external event).
             if comp.can_skip_present(
                 &self.camera,
                 &self.assets,
@@ -9933,35 +10077,32 @@ impl DmrunApp {
                 DpiScale::new(self.cached_scale_factor as f32),
             ) && !client_anim_active
                 && !self.swapchain_dirty
-                && self.static_present_count >= 2
+                && self.static_present_count >= 1
             {
-                let has_time_driven_anim = self.assets.in_flight_count() > 0
-                    || self.current_view.as_deref().is_some_and(|view| {
-                        let wt = comp.anim().world_time_at(now_ms, time_ds);
-                        comp.anim().has_active_animations_at(view, wt, Some(now_s))
-                            || {
-                                let ar = self.assets.revision();
-                                if let Some((vr, cached_ar, has_anim)) =
-                                    self.cached_view_animated_dmi
-                                {
-                                    if vr == self.view_rev && cached_ar == ar {
-                                        has_anim
-                                    } else {
-                                        let has_anim =
-                                            view_has_animated_dmi_sprites(view, &self.assets);
-                                        self.cached_view_animated_dmi =
-                                            Some((self.view_rev, ar, has_anim));
-                                        has_anim
-                                    }
-                                } else {
-                                    let has_anim =
-                                        view_has_animated_dmi_sprites(view, &self.assets);
-                                    self.cached_view_animated_dmi =
-                                        Some((self.view_rev, ar, has_anim));
-                                    has_anim
-                                }
-                            }
-                    });
+                let mut hover_acts = Vec::new();
+                if self.repick_stationary_hover_with_anim(
+                    comp.viewport_config(),
+                    comp.anim(),
+                    false,
+                    now_ms,
+                    now_s,
+                    time_ds,
+                    &mut hover_acts,
+                ) {
+                    self.dispatch_workspace_packet_actions(hover_acts);
+                }
+                let next_change = comp.next_scene_change_at(
+                    self.current_view.as_deref(),
+                    &self.camera,
+                    &self.assets,
+                    &live_extras,
+                    frame_start,
+                    now_ms,
+                    time_ds,
+                    false,
+                );
+                let incomplete = comp.has_incomplete_work(&self.assets);
+                self.scene_pace.prepared(prep_gen, next_change, incomplete);
                 self.maybe_reveal_initial_window(state);
 
                 if state.pending_gpu_frames.load(Ordering::Acquire) > 0
@@ -9969,6 +10110,11 @@ impl DmrunApp {
                 {
                     state.gpu.device.poll(wgpu::Maintain::Poll);
                 }
+                self.scene_pace.sync_in_flight(
+                    state.pending_gpu_frames.load(Ordering::Acquire),
+                    false,
+                    Instant::now(),
+                );
                 self.last_rendered_at = Some(frame_start);
                 if let Some(sample_ms) = self.frame_time_tracker.on_static_skip(
                     frame_start,
@@ -9978,25 +10124,16 @@ impl DmrunApp {
                 ) {
                     self.record_frame_sample(sample_ms);
                 }
-                // Enforce >= 16 ms static-skip sleep even when `max_fps` is 144/240 (and >= 50 ms
-                // when the scene has zero animated DMIs, animate tracks, or in-flight fetches),
-                // avoiding 144-240 Hz idle spin while waking immediately on new views or edits.
-                let static_floor = if !has_time_driven_anim {
-                    Duration::from_millis(50)
-                } else if is_software_gpu {
-                    Duration::from_millis(33)
+                self.next_redraw_at = if incomplete {
+                    Some(Instant::now())
                 } else {
-                    Duration::from_millis(16)
+                    match (next_change, scheduled_next_deadline) {
+                        (Some(ch), Some(dl)) if ch <= frame_start => Some(dl),
+                        (Some(ch), Some(dl)) => Some(ch.max(dl)),
+                        (Some(ch), None) => Some(ch),
+                        (None, _) => None,
+                    }
                 };
-                let static_interval = target_frame_interval
-                    .unwrap_or(static_floor)
-                    .max(static_floor);
-                let next_due = scheduled_next_deadline
-                    .map_or(frame_start + static_interval, |d| {
-                        d.max(frame_start + static_interval)
-                    })
-                    .max(Instant::now() + Duration::from_millis(4));
-                self.next_redraw_at = Some(next_due);
                 return;
             }
             if state.gpu.is_device_lost() {
@@ -10087,6 +10224,19 @@ impl DmrunApp {
                 Some(&live_extras),
             );
             let cache_hit = comp.telemetry.frame_cache_hit;
+            // Re-pick hovered atom underneath a stationary cursor against the newly rendered frame.
+            let mut hover_acts = Vec::new();
+            if self.repick_stationary_hover_with_anim(
+                comp.viewport_config(),
+                comp.anim(),
+                !cache_hit,
+                render_now_ms,
+                render_now_ms * 0.001,
+                render_time_ds,
+                &mut hover_acts,
+            ) {
+                self.dispatch_workspace_packet_actions(hover_acts);
+            }
             let swapchain_view = surface_texture
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
@@ -10107,6 +10257,7 @@ impl DmrunApp {
             );
             let visible_before_present = self.pending_initial_reveal.is_none();
             surface_texture.present();
+            let after_present = Instant::now();
             let work_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
             if let Some(sample_ms) = self.frame_time_tracker.on_frame_presented(
                 frame_start,
@@ -10117,28 +10268,54 @@ impl DmrunApp {
             ) {
                 self.record_frame_sample(sample_ms);
             }
-            self.gpu_recovery.record_present_success(Instant::now());
+            self.gpu_recovery.record_present_success(after_present);
             self.mark_dark_frame_presented(visible_before_present);
             state.gpu.device.poll(wgpu::Maintain::Poll);
+            let next_change = comp.next_scene_change_at(
+                self.current_view.as_deref(),
+                &self.camera,
+                &self.assets,
+                &live_extras,
+                after_present,
+                render_now_ms,
+                render_time_ds,
+                false,
+            );
+            let incomplete = comp.has_incomplete_work(&self.assets);
+            self.scene_pace.prepared(prep_gen, next_change, incomplete);
+            self.scene_pace.mark_presented(after_present);
+            self.scene_pace.sync_in_flight(
+                state.pending_gpu_frames.load(Ordering::Acquire),
+                false,
+                after_present,
+            );
             self.swapchain_dirty = false;
             self.last_rendered_at = Some(frame_start);
             if cache_hit {
                 self.static_present_count = self.static_present_count.saturating_add(1);
             } else {
-                self.static_present_count = 0;
+                self.static_present_count = 1;
             }
             if self.maybe_reveal_initial_window(state) {
                 return;
             }
-            if let Some(next_due) = scheduled_next_deadline {
-                self.next_redraw_at = Some(next_due);
-            } else if let Some(interval) = target_frame_interval {
-                self.next_redraw_at = Some(frame_start + interval);
-            } else if !effective_vsync {
-                self.next_redraw_at = Some(Instant::now());
-                state.window.request_redraw();
+            let continuous_now = incomplete
+                || self.scene_pace.has_pending_inputs()
+                || next_change.is_some_and(|t| t <= after_present);
+            if continuous_now {
+                if let Some(next_due) = scheduled_next_deadline {
+                    self.next_redraw_at = Some(next_due);
+                } else if let Some(interval) = target_frame_interval {
+                    self.next_redraw_at = Some(frame_start + interval);
+                } else if !effective_vsync && !self.scene_pace.in_flight() {
+                    self.next_redraw_at = Some(after_present);
+                    state.window.request_redraw();
+                } else {
+                    self.next_redraw_at = Some(after_present);
+                }
             } else {
-                self.next_redraw_at = Some(Instant::now());
+                // Static or discrete future transition: sleep cleanly until `next_change` (no spin!).
+                self.next_redraw_at = next_change;
             }
             return;
         }
@@ -10191,22 +10368,39 @@ impl DmrunApp {
                 ) {
                     self.record_frame_sample(sample_ms);
                 }
-                let idle_sleep = if matches!(self.screen, AppScreen::Launcher) {
-                    self.launcher_idle_interval()
-                } else if is_software_gpu {
-                    target_frame_interval
-                        .unwrap_or(Duration::from_millis(33))
-                        .max(Duration::from_millis(33))
+                let next_change = if matches!(self.screen, AppScreen::Workspace) {
+                    state.compositor.as_ref().and_then(|comp| {
+                        comp.next_scene_change_at(
+                            self.current_view.as_deref(),
+                            &self.camera,
+                            &self.assets,
+                            &live_extras,
+                            frame_start,
+                            now_ms,
+                            time_ds,
+                            false,
+                        )
+                    })
                 } else {
-                    target_frame_interval
-                        .unwrap_or(Duration::from_millis(16))
-                        .min(Duration::from_millis(16))
+                    Some(frame_start + self.launcher_idle_interval())
                 };
-                self.next_redraw_at = Some(
-                    scheduled_next_deadline
-                        .unwrap_or(frame_start + idle_sleep)
-                        .max(Instant::now() + Duration::from_millis(8)),
+                let incomplete = state
+                    .compositor
+                    .as_ref()
+                    .is_some_and(|c| c.has_incomplete_work(&self.assets));
+                self.scene_pace.prepared(prep_gen, next_change, incomplete);
+                self.scene_pace.sync_in_flight(
+                    state.pending_gpu_frames.load(Ordering::Acquire),
+                    false,
+                    Instant::now(),
                 );
+                self.next_redraw_at = if incomplete {
+                    Some(Instant::now())
+                } else if matches!(self.screen, AppScreen::Launcher) {
+                    Some(frame_start + self.launcher_idle_interval())
+                } else {
+                    next_change
+                };
                 return;
             }
         }
@@ -10552,7 +10746,8 @@ impl DmrunApp {
         );
         let visible_before_present = self.pending_initial_reveal.is_none();
         surface_texture.present();
-        self.gpu_recovery.record_present_success(Instant::now());
+        let after_present = Instant::now();
+        self.gpu_recovery.record_present_success(after_present);
         self.mark_dark_frame_presented(visible_before_present);
         let just_revealed = self.maybe_reveal_initial_window(state);
         self.swapchain_dirty = false;
@@ -10573,23 +10768,62 @@ impl DmrunApp {
             self.static_present_count = 0;
         }
         state.gpu.device.poll(wgpu::Maintain::Poll);
+        let egui_next_change = if self.egui_needs_repaint || defer_egui_compositor {
+            Some(after_present)
+        } else if matches!(self.screen, AppScreen::Workspace) {
+            state.compositor.as_ref().and_then(|comp| {
+                comp.next_scene_change_at(
+                    self.current_view.as_deref(),
+                    &self.camera,
+                    &self.assets,
+                    &live_extras,
+                    after_present,
+                    render_now_ms,
+                    render_time_ds,
+                    false,
+                )
+            })
+        } else {
+            Some(after_present + self.launcher_idle_interval())
+        };
+        let egui_incomplete = self.egui_needs_repaint
+            || defer_egui_compositor
+            || state
+                .compositor
+                .as_ref()
+                .is_some_and(|c| c.has_incomplete_work(&self.assets));
+        self.scene_pace
+            .prepared(prep_gen, egui_next_change, egui_incomplete);
+        self.scene_pace.mark_presented(after_present);
+        self.scene_pace.sync_in_flight(
+            state.pending_gpu_frames.load(Ordering::Acquire),
+            false,
+            after_present,
+        );
+        let egui_continuous = egui_incomplete
+            || self.scene_pace.has_pending_inputs()
+            || egui_next_change.is_some_and(|t| t <= after_present);
         if just_revealed {
             // `maybe_reveal_initial_window` already cleared `next_redraw_at` and requested redraw.
         } else if defer_egui_compositor
             && self.revealed_frame_presented
             && self.current_view.is_some()
         {
-            self.next_redraw_at = Some(Instant::now());
+            self.next_redraw_at = Some(after_present);
             state.window.request_redraw();
-        } else if let Some(next_due) = scheduled_next_deadline {
-            self.next_redraw_at = Some(next_due);
-        } else if let Some(interval) = target_frame_interval {
-            self.next_redraw_at = Some(frame_start + interval);
-        } else if !effective_vsync && !is_low_vram {
-            self.next_redraw_at = Some(Instant::now());
-            state.window.request_redraw();
+        } else if egui_continuous {
+            if let Some(next_due) = scheduled_next_deadline {
+                self.next_redraw_at = Some(next_due);
+            } else if let Some(interval) = target_frame_interval {
+                self.next_redraw_at = Some(frame_start + interval);
+            } else if !effective_vsync && !is_low_vram && !self.scene_pace.in_flight() {
+                self.next_redraw_at = Some(after_present);
+                state.window.request_redraw();
+            } else {
+                self.next_redraw_at = Some(after_present);
+            }
         } else {
-            self.next_redraw_at = Some(Instant::now());
+            self.next_redraw_at = egui_next_change;
         }
 
         // 3. Dispatch UI actions after rendering.
@@ -11181,13 +11415,17 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                 }
                 if should_wake_render {
                     self.next_redraw_at = None;
+                    self.scene_pace.bump_inputs();
                 }
             }
             AppWakeup::SessionView => {
                 self.session_wake_queued.store(false, Ordering::Release);
-                // Respect active frame-pacing deadlines while actively rendering; only wake
-                // immediately when idle-skipping (`static_present_count > 0`) or unscheduled.
-                if self.next_redraw_at.is_none() || self.static_present_count > 0 {
+                self.scene_pace.bump_inputs();
+                // Respect active frame-pacing deadlines while actively rendering; wake immediately
+                // when parked/static-skipping or unscheduled (unless single-frame in_flight holds).
+                if (self.next_redraw_at.is_none() || self.static_present_count > 0)
+                    && !self.scene_pace.in_flight()
+                {
                     self.next_redraw_at = None;
                     if let Some(state) = self.gpu_state.as_ref() {
                         state.window.request_redraw();
@@ -11200,6 +11438,7 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                 // `HubLaunchReady`, `AuthDone`, `ServerProbe`, etc.) without waiting for the
                 // 250–500 ms idle parking timer to expire.
                 self.poll_web_launcher_bg();
+                self.scene_pace.bump_inputs();
                 if self.next_redraw_at.is_none() || self.static_present_count > 0 {
                     self.next_redraw_at = None;
                     if let Some(state) = self.gpu_state.as_ref() {
@@ -11218,6 +11457,7 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                     let installed = self.poll_background_compositor_init(&mut state, now_s, time_ds);
                     if installed {
                         self.next_redraw_at = None;
+                        self.scene_pace.bump_inputs();
                         state.window.request_redraw();
                     }
                     self.gpu_state = Some(state);
@@ -11658,6 +11898,7 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                     if response.repaint {
                         self.egui_needs_repaint = true;
                         self.static_present_count = 0;
+                        self.scene_pace.bump_inputs();
                         state.window.request_redraw();
                     }
                 }
@@ -11817,6 +12058,8 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                     self.swapchain_dirty = true;
                     self.static_present_count = 0;
                     self.next_redraw_at = None;
+                    self.scene_pace.bump_inputs();
+                    self.stage_pointer.hover.mark_scene_dirty();
                     self.last_rendered_at = None;
                     self.frame_time_tracker.on_idle_or_occlusion(Instant::now());
                 }
@@ -11891,6 +12134,8 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                 self.swapchain_dirty = true;
                 self.static_present_count = 0;
                 self.next_redraw_at = None;
+                self.scene_pace.bump_inputs();
+                self.stage_pointer.hover.mark_scene_dirty();
                 let mut need_gpu_recovery = false;
                 let mut need_dcomp_recovery = false;
                 if let Some(state) = self.gpu_state.as_mut() {
@@ -11946,6 +12191,7 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                 self.swapchain_dirty = true;
                 self.static_present_count = 0;
                 self.next_redraw_at = None;
+                self.scene_pace.bump_inputs();
                 let effective_mode = self.launch_opts.theme.unwrap_or(self.config.theme_mode);
                 let dark = effective_mode.is_dark(theme != winit::window::Theme::Light);
                 if let Some(mut state) = self.gpu_state.take() {
@@ -11966,6 +12212,8 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                 self.swapchain_dirty = true;
                 self.static_present_count = 0;
                 self.next_redraw_at = None;
+                self.scene_pace.bump_inputs();
+                self.stage_pointer.hover.mark_scene_dirty();
                 let mut resized_window_state = None;
                 if let Some(state) = self.gpu_state.as_ref() {
                     #[cfg(all(target_os = "windows", feature = "webview"))]
@@ -12010,6 +12258,7 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                     self.static_present_count = 0;
                     self.egui_needs_repaint = true;
                     self.next_redraw_at = None;
+                    self.scene_pace.bump_inputs();
                 }
                 self.sync_launcher_webview_suspension();
                 self.sync_high_res_timer();
@@ -12035,6 +12284,46 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
             }
             return;
         }
+        // Poll completed GPU submissions non-blockingly so single-frame `ScenePace` backpressure
+        // releases as soon as the presented frame completes without issuing redundant redraws.
+        if let Some(state) = self.gpu_state.as_ref() {
+            let pending_gpu = state.pending_gpu_frames.load(Ordering::Acquire);
+            if pending_gpu > 0 && !state.gpu.is_device_lost() {
+                state.gpu.device.poll(wgpu::Maintain::Poll);
+            }
+            self.scene_pace.sync_in_flight(
+                state.pending_gpu_frames.load(Ordering::Acquire),
+                false,
+                now,
+            );
+        }
+        // Wake scene pacing immediately whenever background HTTP asset downloads finish.
+        let assets_rev = self.assets.revision();
+        if assets_rev != self.last_seen_assets_rev {
+            self.last_seen_assets_rev = assets_rev;
+            self.scene_pace.bump_inputs();
+            self.next_redraw_at = None;
+        }
+        // Flush any coalesced trailing-edge `MapHover` move even while GPU rendering is parked.
+        let now_ms = now
+            .saturating_duration_since(self.start_instant)
+            .as_secs_f64()
+            * 1000.0;
+        let mut hover_acts = Vec::new();
+        self.flush_due_hover_moves(now_ms, &mut hover_acts);
+        if self.workspace.has_held_keys() {
+            self.workspace.tick_held_movement(now_ms, &mut hover_acts);
+            self.flush_workspace_macro_side_effects();
+        }
+        if !hover_acts.is_empty() {
+            self.dispatch_workspace_packet_actions(hover_acts);
+        }
+        let hover_flush_due = self.stage_pointer.hover.next_flush_at(now, now_ms);
+        let held_move_due = self
+            .workspace
+            .has_held_keys()
+            .then(|| now + Duration::from_millis(25));
+
         // While the Win11 DComp window is still hidden awaiting its first dark wgpu present +
         // WebView2 ready/navigation completion, Win32 suppresses WM_PAINT/RedrawRequested. Drive
         // the frame loop directly from about_to_wait so the window reveals promptly (~100-300ms).
@@ -12045,10 +12334,146 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                 if let Some(move_due) = pending_move_due {
                     wait_until = wait_until.min(move_due);
                 }
+                if let Some(h_due) = hover_flush_due {
+                    wait_until = wait_until.min(h_due);
+                }
                 event_loop.set_control_flow(ControlFlow::WaitUntil(wait_until));
             }
             return;
         }
+
+        let launcher_idle = self
+            .gpu_state
+            .as_ref()
+            .is_some_and(|s| self.is_launcher_gpu_idle(s));
+        let in_gpu_recovery = self.gpu_recovery_detached.is_some()
+            || self.gpu_recovery.is_recovery_pending();
+        let workspace_paced = matches!(self.screen, AppScreen::Workspace)
+            && self.current_view.is_some()
+            && !launcher_idle
+            && !in_gpu_recovery
+            && !self.swapchain_dirty
+            && self.pending_surface_resize.is_none()
+            && !self.swapchain_resize_debouncer.is_pending();
+
+        if workspace_paced {
+            let is_software_gpu = self.cached_gpu_info.is_software();
+            let low_vram = self.cached_gpu_info.is_low_vram();
+            let eff_max_fps = effective_max_fps(self.config.render.max_fps, is_software_gpu);
+            let effective_vsync = effective_swapchain_vsync(self.config.render.vsync, eff_max_fps);
+            let target_interval = compute_target_frame_interval(
+                eff_max_fps,
+                effective_vsync,
+                low_vram,
+                self.window_focused,
+            );
+            let uncapped_bench = self.bench.is_some();
+            match self.scene_pace.poll_action(now, uncapped_bench) {
+                ScenePaceAction::WaitUntil(deadline) if self.scene_pace.in_flight() => {
+                    // Single-frame presentation backpressure: wait briefly to poll GPU completion
+                    // without queueing redundant `request_redraw()` calls.
+                    let retry = compute_backpressure_retry_delay(
+                        target_interval,
+                        effective_vsync,
+                        self.window_focused,
+                        self.camera.has_active_glides(now_ms),
+                    );
+                    let mut wait_until = (now + retry).min(deadline);
+                    if let Some(move_due) = pending_move_due {
+                        wait_until = wait_until.min(move_due);
+                    }
+                    if let Some(h_due) = hover_flush_due {
+                        wait_until = wait_until.min(h_due);
+                    }
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(wait_until));
+                    return;
+                }
+                ScenePaceAction::WaitUntil(next_change) => {
+                    // Scene is static until exact `next_change`: do NOT request a redraw!
+                    self.poll_audio();
+                    if self.ui_bridge.is_some() {
+                        let gpu_info = self.cached_gpu_info.clone();
+                        self.push_status_telemetry(&gpu_info, 0.016);
+                    }
+                    let mut wait_until = next_change;
+                    if let Some(move_due) = pending_move_due {
+                        wait_until = wait_until.min(move_due);
+                    }
+                    if let Some(h_due) = hover_flush_due {
+                        wait_until = wait_until.min(h_due);
+                    }
+                    if let Some(m_due) = held_move_due {
+                        wait_until = wait_until.min(m_due);
+                    }
+                    if let Some(retry) = self.retry_at {
+                        wait_until = wait_until.min(retry);
+                    }
+                    if self.assets.in_flight_count() > 0 {
+                        wait_until = wait_until.min(now + Duration::from_millis(32));
+                    }
+                    if self.ws.is_some() && self.ui_bridge.is_some() {
+                        let status_iv = if !self.window_focused {
+                            Duration::from_millis(2000)
+                        } else if self.workspace.show_perf_hud || self.telemetry_stream_enabled {
+                            Duration::from_millis(500)
+                        } else {
+                            Duration::from_millis(1000)
+                        };
+                        wait_until = wait_until.min(self.last_status_push + status_iv);
+                    }
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(wait_until));
+                    return;
+                }
+                ScenePaceAction::Park => {
+                    // Scene is completely static and settled: park without GPU redraws, waking
+                    // immediately on network, input, WebView, or housekeeping telemetry timers.
+                    self.poll_audio();
+                    if self.ui_bridge.is_some() {
+                        let gpu_info = self.cached_gpu_info.clone();
+                        self.push_status_telemetry(&gpu_info, 0.016);
+                    }
+                    let mut wait_until: Option<Instant> = None;
+                    let mut clamp = |t: Instant| {
+                        wait_until = Some(match wait_until {
+                            Some(cur) => cur.min(t),
+                            None => t,
+                        });
+                    };
+                    if let Some(move_due) = pending_move_due {
+                        clamp(move_due);
+                    }
+                    if let Some(h_due) = hover_flush_due {
+                        clamp(h_due);
+                    }
+                    if let Some(m_due) = held_move_due {
+                        clamp(m_due);
+                    }
+                    if let Some(retry) = self.retry_at {
+                        clamp(retry);
+                    }
+                    if self.assets.in_flight_count() > 0 {
+                        clamp(now + Duration::from_millis(32));
+                    }
+                    if self.ws.is_some() && self.ui_bridge.is_some() {
+                        let status_iv = if !self.window_focused {
+                            Duration::from_millis(2000)
+                        } else if self.workspace.show_perf_hud || self.telemetry_stream_enabled {
+                            Duration::from_millis(500)
+                        } else {
+                            Duration::from_millis(1000)
+                        };
+                        clamp(self.last_status_push + status_iv);
+                    }
+                    match wait_until {
+                        Some(w) => event_loop.set_control_flow(ControlFlow::WaitUntil(w)),
+                        None => event_loop.set_control_flow(ControlFlow::Wait),
+                    }
+                    return;
+                }
+                ScenePaceAction::RenderNow => {}
+            }
+        }
+
         let mut due = self.next_redraw_at.unwrap_or(now);
         if let Some(rem) = self.swapchain_resize_debouncer.remaining(now) {
             let settle_due = now + rem;
@@ -12062,13 +12487,7 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
             } else if let Some(detached) = self.gpu_recovery_detached.as_ref() {
                 detached.window.request_redraw();
             }
-            let launcher_idle = self
-                .gpu_state
-                .as_ref()
-                .is_some_and(|s| self.is_launcher_gpu_idle(s));
-            let wakeup = if self.gpu_recovery_detached.is_some()
-                || self.gpu_recovery.is_recovery_pending()
-            {
+            let wakeup = if in_gpu_recovery {
                 Duration::from_millis(100)
             } else if launcher_idle {
                 self.launcher_idle_interval()
@@ -12082,7 +12501,9 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                     is_software_gpu,
                     self.window_focused,
                 ) {
-                    Some(interval) => (interval / 2).clamp(Duration::from_millis(1), Duration::from_millis(8)),
+                    Some(interval) => {
+                        (interval / 2).clamp(Duration::from_millis(1), Duration::from_millis(8))
+                    }
                     None => Duration::from_millis(2),
                 }
             } else {
@@ -12092,11 +12513,17 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
             if let Some(move_due) = pending_move_due {
                 wait_until = wait_until.min(move_due);
             }
+            if let Some(h_due) = hover_flush_due {
+                wait_until = wait_until.min(h_due);
+            }
             event_loop.set_control_flow(ControlFlow::WaitUntil(wait_until));
         } else {
             let mut wait_until = due;
             if let Some(move_due) = pending_move_due {
                 wait_until = wait_until.min(move_due);
+            }
+            if let Some(h_due) = hover_flush_due {
+                wait_until = wait_until.min(h_due);
             }
             event_loop.set_control_flow(ControlFlow::WaitUntil(wait_until));
         }
@@ -19149,5 +19576,158 @@ mod tests {
         assert!(!app.cache_size_scanning);
 
         let _ = std::fs::remove_dir_all(&tmp_base);
+    }
+
+    #[test]
+    fn stage_pointer_map_hover_coalesces_1_64s_and_repicks_stationary_cursor_on_new_frame() {
+        let mut app = DmrunApp::new(LaunchOptions {
+            headless_gpu: true,
+            ..Default::default()
+        })
+        .expect("init app");
+        app.screen = AppScreen::Workspace;
+        app.stage_rect = Some(StageRectInfo {
+            x: 0.0,
+            y: 0.0,
+            w: 480.0,
+            h: 480.0,
+            dpr: 1.0,
+            vw: 480.0,
+            vh: 480.0,
+            phys_x: 0,
+            phys_y: 0,
+            phys_w: 480,
+            phys_h: 480,
+        });
+        let mk_atom = |id: u64, x: i32, y: i32, rank: u8, name: &str| AtomRow {
+            id,
+            x,
+            y,
+            rank,
+            name: name.into(),
+            app: Arc::new(App {
+                m: Some(2),
+                l: Some(if rank == 0 { 2.0 } else { 4.0 }),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+            pose: None,
+        };
+        let mk_view = |atoms: Vec<AtomRow>| DecodedView {
+            is_delta: false,
+            mob_id: Some(1),
+            eye_id: Some(1),
+            eye_step: None,
+            eye_pixel: [0.0, 0.0],
+            client_anim: None,
+            eye_glide: None,
+            eye_mount: None,
+            sight_shade: None,
+            sight_opaque: None,
+            ack_seq: None,
+            eye_step_frac: None,
+            sight_solid_opaque: None,
+            visible_lights: None,
+            sight_turf_opaque: None,
+            sight_flags: 0,
+            cx: 8,
+            cy: 8,
+            cz: Some(1),
+            rx: 7,
+            ry: 7,
+            wt: Some(10.0),
+            tl: 0.5,
+            pipeline: true,
+            atoms,
+            screen: Vec::new(),
+        };
+
+        // Center tile (8, 8) maps to CSS (240, 240) in a 15x15 480x480 stage.
+        let view1 = mk_view(vec![mk_atom(10, 8, 8, 0, "steel floor")]);
+        app.camera.on_view(&view1, 0.0);
+        app.current_view = Some(Arc::new(view1));
+        app.view_rev = 1;
+        let vcfg = ViewportConfig::default();
+        let anim = crate::scene::AnimationState::default();
+        let mut actions = Vec::new();
+
+        // 1. Move cursor onto floor tile (8, 8) -> immediate MouseEntered(10) + status-bar name.
+        app.handle_stage_pointer_with_anim(
+            vcfg, &anim, "move", 240.0, 240.0, 0, 0, 0.0, 0.0, false, false, false, 100.0, 0.1,
+            1.0, &mut actions,
+        );
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            WorkspaceAction::SendPacket(ClientPacket::MouseEntered { id: 10, .. })
+        )));
+        assert_eq!(app.workspace.hovered_name.as_deref(), Some("steel floor"));
+        actions.clear();
+
+        // 2. Rapid 1000 Hz pointer sweep across 10 pixels on the same tile within 10 ms coalesces
+        //    with zero MouseMove flood until the 1/64 s (15.625 ms) window elapses.
+        for i in 1..=10 {
+            app.handle_stage_pointer_with_anim(
+                vcfg,
+                &anim,
+                "move",
+                240.0 + f64::from(i),
+                240.0,
+                0,
+                0,
+                0.0,
+                0.0,
+                false,
+                false,
+                false,
+                100.0 + f64::from(i),
+                (100.0 + f64::from(i)) * 0.001,
+                1.0,
+                &mut actions,
+            );
+        }
+        assert!(
+            actions.is_empty(),
+            "1000 Hz sweep inside 1/64 s must not flood MouseMove packets, got {actions:?}"
+        );
+        app.flush_due_hover_moves(100.0 + MAP_HOVER_COALESCE_MS, &mut actions);
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(
+            actions[0],
+            WorkspaceAction::SendPacket(ClientPacket::MouseMove { id: 10, .. })
+        ));
+        actions.clear();
+
+        // 3. New frame arrives where a mob (id=77, "Assistant") walks onto tile (8, 8) underneath
+        //    the **stationary** cursor -> stationary re-pick emits MouseExited(10) + MouseEntered(77)
+        //    and updates the hovered status-bar name without any mouse movement!
+        let view2 = mk_view(vec![
+            mk_atom(10, 8, 8, 0, "steel floor"),
+            mk_atom(77, 8, 8, 2, "Assistant"),
+        ]);
+        app.camera.on_view(&view2, 150.0);
+        app.current_view = Some(Arc::new(view2));
+        app.view_rev = 2;
+        app.stage_pointer.hover.mark_scene_dirty();
+
+        let repicked = app.repick_stationary_hover_with_anim(
+            vcfg, &anim, true, 150.0, 0.15, 1.5, &mut actions,
+        );
+        assert!(repicked);
+        assert_eq!(actions.len(), 2, "expected MouseExited + MouseEntered, got {actions:?}");
+        assert!(matches!(
+            actions[0],
+            WorkspaceAction::SendPacket(ClientPacket::MouseExited { id: 10, .. })
+        ));
+        assert!(matches!(
+            actions[1],
+            WorkspaceAction::SendPacket(ClientPacket::MouseEntered { id: 77, .. })
+        ));
+        assert_eq!(app.stage_pointer.hover_id, 77);
+        assert_eq!(app.workspace.hovered_name.as_deref(), Some("Assistant"));
     }
 }

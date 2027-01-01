@@ -343,7 +343,8 @@ fn wayland_render_thread_main(
     let mut local_cmds: Vec<WaylandCompositorCmd> = Vec::with_capacity(16);
     let mut cached_drag_ghost_ops: Option<Vec<DrawOp>> = None;
     let mut cached_bench_extras: Option<SceneExtras> = None;
-    let mut cached_view_animated_dmi: Option<(u64, u64, bool)> = None;
+    let mut scene_pace = ScenePace::new();
+    let mut last_seen_assets_rev: u64 = assets.revision();
     let mut next_poll_timeout = Duration::ZERO;
 
     let memory_tier = gpu.info.memory_tier();
@@ -359,6 +360,7 @@ fn wayland_render_thread_main(
         let from_vsync = poll_res.frame_done;
         if from_vsync {
             saw_vsync = true;
+            scene_pace.on_present_complete();
         }
         let now = Instant::now();
         let step_dt = now
@@ -423,6 +425,14 @@ fn wayland_render_thread_main(
             )
         };
 
+        let cur_assets_rev = assets.revision();
+        if cur_assets_rev != last_seen_assets_rev {
+            last_seen_assets_rev = cur_assets_rev;
+            scene_pace.bump_inputs();
+        }
+        if !local_cmds.is_empty() || surface_dirty {
+            scene_pace.bump_inputs();
+        }
         for cmd in local_cmds.drain(..) {
             match cmd {
                 WaylandCompositorCmd::ResetRound => {
@@ -690,11 +700,20 @@ fn wayland_render_thread_main(
             is_low_vram,
             window_focused,
         );
-        let gpu_busy = pending_gpu_frames.load(Ordering::Acquire) >= max_in_flight;
+        let pending_gpu_now = pending_gpu_frames.load(Ordering::Acquire);
+        let callback_pending = clock.is_frame_callback_pending();
+        scene_pace.sync_in_flight(pending_gpu_now, callback_pending, now);
+        let is_uncapped_wayland =
+            !effective_vsync && target_interval.is_none() && window_focused;
+        let gpu_busy = if is_uncapped_wayland {
+            pending_gpu_now >= max_in_flight
+        } else {
+            pending_gpu_now > 0 && (scene_pace.in_flight() || pending_gpu_now >= max_in_flight)
+        };
+        let present_backpressure = !is_uncapped_wayland && scene_pace.in_flight();
         if gpu_busy {
             busy_count = busy_count.saturating_add(1);
         }
-        let callback_pending = clock.is_frame_callback_pending();
         let skip_occluded = should_skip_occluded_wayland_render(
             saw_vsync || revealed,
             from_vsync,
@@ -709,6 +728,7 @@ fn wayland_render_thread_main(
         let should_draw = !skip_occluded
             && current_view.is_some()
             && !gpu_busy
+            && !present_backpressure
             && match target_interval {
                 None => {
                     next_present_at = None;
@@ -741,8 +761,10 @@ fn wayland_render_thread_main(
         let mut acquire_retry_needed = false;
         let mut static_skip_hit = false;
         let mut static_skip_has_anim = false;
+        let mut scene_next_change: Option<Instant> = None;
 
         if should_draw {
+            let prep_gen = scene_pace.begin_prepare();
             let render_dt = now
                 .saturating_duration_since(last_render)
                 .as_secs_f32()
@@ -800,35 +822,29 @@ fn wayland_render_thread_main(
                     DpiScale::new(effective_scale as f32),
                 )
             {
-                let has_time_driven_anim = assets.in_flight_count() > 0
-                    || current_view.as_deref().is_some_and(|view| {
-                        let wt = compositor.anim().world_time_at(now_ms, preflight_ds);
-                        compositor.anim().has_active_animations_at(view, wt, Some(now_s))
-                            || {
-                                let ar = assets.revision();
-                                match cached_view_animated_dmi {
-                                    Some((vr, cached_ar, cached))
-                                        if vr == view_rev && cached_ar == ar =>
-                                    {
-                                        cached
-                                    }
-                                    _ => {
-                                        let has_anim =
-                                            view_has_animated_dmi_sprites(view, &assets);
-                                        cached_view_animated_dmi = Some((view_rev, ar, has_anim));
-                                        has_anim
-                                    }
-                                }
-                            }
-                    });
-                // Only request a bare Wayland frame callback when animated DMIs/tracks or
-                // streaming assets actually need VBlank-paced checks; completely static scenes
-                // sleep in `ppoll` and wake instantaneously via `wake_fd` on new view/UI mail.
-                if has_time_driven_anim && effective_vsync {
+                let next_change = compositor.next_scene_change_at(
+                    current_view.as_deref(),
+                    &camera,
+                    &assets,
+                    &live_extras,
+                    now,
+                    now_ms,
+                    preflight_ds,
+                    false,
+                );
+                let incomplete = compositor.has_incomplete_work(&assets);
+                scene_pace.prepared(prep_gen, next_change, incomplete);
+                scene_next_change = next_change;
+                let immediate_change = incomplete
+                    || next_change.is_some_and(|due| due <= now + Duration::from_millis(16));
+                // Only request a bare Wayland frame callback when continuous animation or an
+                // imminent (< 16 ms) change needs VBlank-paced checking; static or slow-DMI scenes
+                // sleep in `ppoll` until exact `next_change` and wake instantly via `wake_fd`.
+                if immediate_change && effective_vsync {
                     clock.commit_bare_frame_callback();
                 }
                 static_skip_hit = true;
-                static_skip_has_anim = has_time_driven_anim;
+                static_skip_has_anim = immediate_change || assets.in_flight_count() > 0;
                 skip_count = skip_count.saturating_add(1);
                 if from_vsync {
                     vsync_count = vsync_count.saturating_add(1);
@@ -919,6 +935,26 @@ fn wayland_render_thread_main(
                         }
                         frame.present();
                         clock.flush();
+                        let after_present = Instant::now();
+                        let next_change = compositor.next_scene_change_at(
+                            current_view.as_deref(),
+                            &camera,
+                            &assets,
+                            &live_extras,
+                            after_present,
+                            render_now_ms,
+                            render_ds,
+                            false,
+                        );
+                        let incomplete = compositor.has_incomplete_work(&assets);
+                        scene_pace.prepared(prep_gen, next_change, incomplete);
+                        scene_pace.mark_presented(after_present);
+                        scene_pace.sync_in_flight(
+                            pending_gpu_frames.load(Ordering::Acquire),
+                            clock.is_frame_callback_pending(),
+                            after_present,
+                        );
+                        scene_next_change = next_change;
                         let work_ms = frame_work_start.elapsed().as_secs_f32() * 1000.0;
                         if let Some(t0) = t_vk {
                             sum_vk_present_us =
@@ -1093,13 +1129,29 @@ fn wayland_render_thread_main(
             resize_debouncer.remaining(now_after),
             now_after,
         );
-        if static_skip_hit && static_skip_has_anim && !effective_vsync {
-            let anim_poll = if is_software || !window_focused {
-                Duration::from_millis(33)
-            } else {
-                Duration::from_millis(16)
-            };
-            next_poll_timeout = next_poll_timeout.min(anim_poll);
+        if let Some(deadline) = scene_pace.in_flight_deadline(now_after) {
+            if !gpu_busy {
+                next_poll_timeout = next_poll_timeout.min(deadline.saturating_duration_since(now_after));
+            }
+        }
+        if static_skip_hit {
+            if let Some(due) = scene_next_change {
+                let wait_for_change = due.saturating_duration_since(now_after);
+                next_poll_timeout = if assets.in_flight_count() > 0 {
+                    wait_for_change.min(Duration::from_millis(32))
+                } else {
+                    wait_for_change
+                };
+            } else if assets.in_flight_count() > 0 {
+                next_poll_timeout = Duration::from_millis(32);
+            } else if static_skip_has_anim && !effective_vsync {
+                let anim_poll = if is_software || !window_focused {
+                    Duration::from_millis(33)
+                } else {
+                    Duration::from_millis(16)
+                };
+                next_poll_timeout = next_poll_timeout.min(anim_poll);
+            }
             if let Some(deb) = resize_debouncer.remaining(now_after) {
                 next_poll_timeout = next_poll_timeout.min(deb);
             }

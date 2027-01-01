@@ -1257,6 +1257,21 @@ impl DmrunApp {
                             });
                         }
 
+                        let mut hover_acts = Vec::new();
+                        let glides_active = app.camera.has_active_glides(now_ms)
+                            || app.camera.has_active_client_anim(local_anim.world_time());
+                        if app.repick_stationary_hover_with_anim(
+                            app.effective_viewport_config(),
+                            local_anim,
+                            glides_active || state_changed,
+                            now_ms,
+                            now_s,
+                            time_ds,
+                            &mut hover_acts,
+                        ) {
+                            app.dispatch_workspace_packet_actions(hover_acts);
+                        }
+
                         app.push_status_telemetry(&gpu_info, dt);
                         app.push_telemetry_if_enabled(&gpu_info, Some(last_telemetry));
                     }
@@ -1499,6 +1514,19 @@ impl DmrunApp {
 
                                 let need_present = !compositor.telemetry.frame_cache_hit
                                     || !size_and_stage_unchanged;
+
+                                let mut hover_acts = Vec::new();
+                                if app.repick_stationary_hover_with_anim(
+                                    compositor.viewport_config(),
+                                    compositor.anim(),
+                                    !compositor.telemetry.frame_cache_hit,
+                                    sample_ms,
+                                    sample_ms * 0.001,
+                                    sample_ds,
+                                    &mut hover_acts,
+                                ) {
+                                    app.dispatch_workspace_packet_actions(hover_acts);
+                                }
 
                                 if need_present {
                                     compositor.present_gtk(

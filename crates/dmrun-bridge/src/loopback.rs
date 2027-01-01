@@ -36,11 +36,12 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::WebSocketStream;
 
 use crate::ad_gate::{AdCooldownTracker, AdPolicy};
+use crate::browser_resources::WaitKind;
 use crate::http_preload::Packages;
 use crate::profiles::{Credentials, Lease};
 use crate::static_cache::StaticCache;
 use crate::transport::{BridgeCacheEntry, BridgeOut, BridgeSink, BridgeWireCaps, CLOSE};
-use crate::{run_session, CacheSessions, InputCmd, SessionCache, SessionOptions, EMPTY_SKIN};
+use crate::{run_session, CacheSessions, InputCmd, SessionOptions, EMPTY_SKIN};
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const AUTH_COOKIE_NAME: &str = "dmrun_bridge_token";
@@ -59,6 +60,181 @@ const WS_BATCH_MAX_FRAMES: usize = 32;
 const WS_BATCH_MAX_BYTES: usize = 128 * 1024;
 const WS_BULK_SLICE_MSGS: usize = 16;
 const WS_BULK_SLICE_BYTES: usize = 64 * 1024;
+const MAX_HELD_TOTAL: usize = 4;
+const MAX_HELD_UNNAMED: usize = 2;
+const DEFAULT_ANNOUNCED_HOLD_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_UNNAMED_HOLD_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug)]
+struct HoldConfig {
+    announced_timeout: Duration,
+    unnamed_timeout: Duration,
+}
+
+impl Default for HoldConfig {
+    fn default() -> Self {
+        Self {
+            announced_timeout: DEFAULT_ANNOUNCED_HOLD_TIMEOUT,
+            unnamed_timeout: DEFAULT_UNNAMED_HOLD_TIMEOUT,
+        }
+    }
+}
+
+impl HoldConfig {
+    fn timeout_for(self, kind: WaitKind) -> Duration {
+        match kind {
+            WaitKind::Announced => self.announced_timeout,
+            WaitKind::PendingUnnamed => self.unnamed_timeout,
+            WaitKind::No => Duration::ZERO,
+        }
+    }
+}
+
+struct UnnamedHoldEntry {
+    id: u64,
+    evicted: Arc<AtomicBool>,
+    wake: Arc<Notify>,
+}
+
+#[derive(Default)]
+struct HoldState {
+    next_id: u64,
+    announced: usize,
+    unnamed: VecDeque<UnnamedHoldEntry>,
+}
+
+/// Strict concurrency limiter for held `/cache/` HTTP requests.
+///
+/// Caps concurrent held requests at [`MAX_HELD_TOTAL`] (4) and unnamed/unknown
+/// holds at [`MAX_HELD_UNNAMED`] (2) so Chromium/WebView's 6-connection-per-host
+/// pool always retains free slots for ready assets and WebSocket traffic.
+/// Explicitly announced assets take precedence over speculative unnamed holds.
+#[derive(Default)]
+struct HoldLimiter {
+    state: Mutex<HoldState>,
+}
+
+enum HoldSlot {
+    Announced,
+    Unnamed {
+        id: u64,
+        evicted: Arc<AtomicBool>,
+        wake: Arc<Notify>,
+    },
+}
+
+struct HoldGuard {
+    limiter: Arc<HoldLimiter>,
+    slot: HoldSlot,
+}
+
+impl HoldLimiter {
+    fn try_acquire(self: &Arc<Self>, kind: WaitKind) -> Option<HoldGuard> {
+        match kind {
+            WaitKind::No => None,
+            WaitKind::PendingUnnamed => {
+                let mut state = self.state.lock().unwrap();
+                if state.unnamed.len() >= MAX_HELD_UNNAMED
+                    || state.announced + state.unnamed.len() >= MAX_HELD_TOTAL
+                {
+                    return None;
+                }
+                state.next_id = state.next_id.wrapping_add(1);
+                let id = state.next_id;
+                let evicted = Arc::new(AtomicBool::new(false));
+                let wake = Arc::new(Notify::new());
+                state.unnamed.push_back(UnnamedHoldEntry {
+                    id,
+                    evicted: Arc::clone(&evicted),
+                    wake: Arc::clone(&wake),
+                });
+                Some(HoldGuard {
+                    limiter: Arc::clone(self),
+                    slot: HoldSlot::Unnamed { id, evicted, wake },
+                })
+            }
+            WaitKind::Announced => {
+                let evicted_wake = {
+                    let mut state = self.state.lock().unwrap();
+                    if state.announced + state.unnamed.len() < MAX_HELD_TOTAL {
+                        state.announced += 1;
+                        None
+                    } else if let Some(victim) = state.unnamed.pop_front() {
+                        victim.evicted.store(true, Ordering::Release);
+                        state.announced += 1;
+                        Some(victim.wake)
+                    } else {
+                        return None;
+                    }
+                };
+                if let Some(wake) = evicted_wake {
+                    wake.notify_waiters();
+                }
+                Some(HoldGuard {
+                    limiter: Arc::clone(self),
+                    slot: HoldSlot::Announced,
+                })
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn counts(&self) -> (usize, usize) {
+        let state = self.state.lock().unwrap();
+        (state.announced, state.unnamed.len())
+    }
+}
+
+impl HoldGuard {
+    fn is_evicted(&self) -> bool {
+        match &self.slot {
+            HoldSlot::Announced => false,
+            HoldSlot::Unnamed { evicted, .. } => evicted.load(Ordering::Acquire),
+        }
+    }
+
+    fn eviction_notify(&self) -> Option<Arc<Notify>> {
+        match &self.slot {
+            HoldSlot::Announced => None,
+            HoldSlot::Unnamed { wake, .. } => Some(Arc::clone(wake)),
+        }
+    }
+
+    fn upgrade_to_announced(&mut self) -> bool {
+        match &self.slot {
+            HoldSlot::Announced => true,
+            HoldSlot::Unnamed { id, evicted, .. } => {
+                let mut state = self.limiter.state.lock().unwrap();
+                if evicted.load(Ordering::Acquire) {
+                    return false;
+                }
+                let Some(pos) = state.unnamed.iter().position(|e| e.id == *id) else {
+                    return false;
+                };
+                state.unnamed.remove(pos);
+                state.announced += 1;
+                self.slot = HoldSlot::Announced;
+                true
+            }
+        }
+    }
+}
+
+impl Drop for HoldGuard {
+    fn drop(&mut self) {
+        let mut state = self.limiter.state.lock().unwrap();
+        match &self.slot {
+            HoldSlot::Announced => {
+                state.announced = state.announced.saturating_sub(1);
+            }
+            HoldSlot::Unnamed { id, .. } => {
+                if let Some(pos) = state.unnamed.iter().position(|e| e.id == *id) {
+                    state.unnamed.remove(pos);
+                }
+            }
+        }
+    }
+}
 
 /// In-memory BYOND credentials for [`LoopbackBridge`].
 ///
@@ -245,6 +421,8 @@ struct SharedState {
     resource_root: PathBuf,
     caches: CacheSessions,
     cache_notify: Arc<Notify>,
+    hold_limiter: Arc<HoldLimiter>,
+    hold_config: HoldConfig,
     frame_cache: Arc<Mutex<FrameCache>>,
     shutdown: Arc<AtomicBool>,
     _resource_tempdir: tempfile::TempDir,
@@ -255,6 +433,7 @@ pub struct LoopbackBridge {
     addr: SocketAddr,
     auth_token: String,
     ad_active: Arc<AtomicBool>,
+    cache_notify: Arc<Notify>,
     shutdown: Arc<AtomicBool>,
     shutdown_tx: Option<watch::Sender<bool>>,
     join: Option<std::thread::JoinHandle<()>>,
@@ -288,6 +467,7 @@ impl LoopbackBridge {
 
         let ad_active = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let cache_notify = Arc::new(Notify::new());
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let shared = Arc::new(SharedState {
@@ -304,7 +484,9 @@ impl LoopbackBridge {
             static_cache,
             resource_root,
             caches: CacheSessions::default(),
-            cache_notify: Arc::new(Notify::new()),
+            cache_notify: Arc::clone(&cache_notify),
+            hold_limiter: Arc::new(HoldLimiter::default()),
+            hold_config: HoldConfig::default(),
             frame_cache: Arc::new(Mutex::new(FrameCache::new())),
             shutdown: Arc::clone(&shutdown),
             _resource_tempdir: resource_tempdir,
@@ -367,6 +549,7 @@ impl LoopbackBridge {
             addr,
             auth_token,
             ad_active,
+            cache_notify,
             shutdown,
             shutdown_tx: Some(shutdown_tx),
             join: Some(join),
@@ -413,6 +596,7 @@ impl LoopbackBridge {
     pub fn shutdown(&mut self) {
         self.shutdown.store(true, Ordering::Release);
         self.ad_active.store(false, Ordering::Release);
+        self.cache_notify.notify_waiters();
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
         }
@@ -964,21 +1148,253 @@ fn content_type_for_path(path: &str) -> &'static str {
         Some("gif") => "image/gif",
         Some("bmp") => "image/bmp",
         Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
         Some("svg") => "image/svg+xml",
         Some("ogg") => "audio/ogg",
         Some("wav") => "audio/wav",
         Some("mp3") => "audio/mpeg",
         Some("flac") => "audio/flac",
         Some("mid" | "midi") => "audio/midi",
+        Some("mp4") => "video/mp4",
+        Some("webm") => "video/webm",
         Some("js" | "mjs") => "text/javascript; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
         Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("txt") => "text/plain; charset=utf-8",
         Some("json") => "application/json",
+        Some("xml") => "application/xml",
+        Some("wasm") => "application/wasm",
         Some("ttf") => "font/ttf",
         Some("otf") => "font/otf",
         Some("woff") => "font/woff",
         Some("woff2") => "font/woff2",
+        Some("eot") => "application/vnd.ms-fontobject",
         _ => "application/octet-stream",
+    }
+}
+
+/// Choose an extension-appropriate MIME type and response body for `404 Not Found`
+/// responses on `/cache/...` and `/rsc/...` assets so stylesheets, scripts, fonts,
+/// and images are never fed `text/html` or `text/plain` error bodies.
+fn not_found_asset_response(path: &str) -> (&'static str, &'static [u8]) {
+    let leaf = path.rsplit('/').next().unwrap_or(path);
+    if parse_icon_slot_alias(leaf).is_some() {
+        return ("image/png", b"");
+    }
+    let ext = Path::new(leaf)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("css") => ("text/css; charset=utf-8", b""),
+        Some("js" | "mjs") => ("application/javascript; charset=utf-8", b""),
+        Some("json") => ("application/json", b""),
+        Some("dmi" | "png") => ("image/png", b""),
+        Some("jpg" | "jpeg") => ("image/jpeg", b""),
+        Some("gif") => ("image/gif", b""),
+        Some("bmp") => ("image/bmp", b""),
+        Some("webp") => ("image/webp", b""),
+        Some("ico") => ("image/x-icon", b""),
+        Some("svg") => ("image/svg+xml", b""),
+        Some("woff2") => ("font/woff2", b""),
+        Some("woff") => ("font/woff", b""),
+        Some("ttf") => ("font/ttf", b""),
+        Some("otf") => ("font/otf", b""),
+        Some("eot") => ("application/vnd.ms-fontobject", b""),
+        Some("ogg") => ("audio/ogg", b""),
+        Some("wav") => ("audio/wav", b""),
+        Some("mp3") => ("audio/mpeg", b""),
+        Some("flac") => ("audio/flac", b""),
+        Some("mid" | "midi") => ("audio/midi", b""),
+        Some("mp4") => ("video/mp4", b""),
+        Some("webm") => ("video/webm", b""),
+        Some("wasm") => ("application/wasm", b""),
+        Some("xml") => ("application/xml", b""),
+        Some("html" | "htm") => ("text/html; charset=utf-8", b"not found"),
+        Some("txt") => ("text/plain; charset=utf-8", b"not found"),
+        _ => ("application/octet-stream", b""),
+    }
+}
+
+fn parse_icon_slot_alias(alias: &str) -> Option<u32> {
+    let digits = alias.strip_prefix("[0xc")?.strip_suffix(']')?;
+    if digits.len() != 6 {
+        return None;
+    }
+    u32::from_str_radix(digits, 16).ok()
+}
+
+enum CacheProbe {
+    Ready(BridgeCacheEntry),
+    Wait {
+        kind: WaitKind,
+        session_notify: Arc<Notify>,
+    },
+    Missing,
+}
+
+enum CacheResolve {
+    Ready(BridgeCacheEntry),
+    NotFound,
+    Disconnected,
+}
+
+fn probe_cache_session(caches: &CacheSessions, decoded_rest: &str) -> std::io::Result<CacheProbe> {
+    let Some((scope, alias)) = decoded_rest.split_once('/') else {
+        return Ok(CacheProbe::Missing);
+    };
+    let Some(sources) = caches.lock().unwrap().get(scope).cloned() else {
+        return Ok(CacheProbe::Missing);
+    };
+    let (wait_kind, session_notify, icon_slot) = {
+        let mut files = sources.files.lock().unwrap();
+        if let Some(file) = files.open(alias)? {
+            return Ok(CacheProbe::Ready(BridgeCacheEntry::File(file)));
+        }
+        files.prioritize_alias(alias);
+        let kind = files.wait_kind(alias);
+        let notify = files.notify_handle();
+        let icon_slot = parse_icon_slot_alias(alias).map(|slot| (slot, files.has_pending_slot(slot)));
+        (kind, notify, icon_slot)
+    };
+
+    if let Some((slot, pending_slot)) = icon_slot {
+        let state = sources.state.lock().unwrap();
+        if let Some(path) = state.icons.as_ref().and_then(|icons| icons.local_path(slot)) {
+            return Ok(CacheProbe::Ready(BridgeCacheEntry::Icon(path)));
+        }
+        if wait_kind == WaitKind::No {
+            let icon_pending = state.icons.as_ref().is_some_and(|icons| {
+                icons.is_icon_slot(slot) && (state.downloading || state.http_pending || pending_slot)
+            });
+            if icon_pending {
+                return Ok(CacheProbe::Wait {
+                    kind: WaitKind::Announced,
+                    session_notify,
+                });
+            }
+        }
+    }
+
+    match wait_kind {
+        WaitKind::No => Ok(CacheProbe::Missing),
+        kind => Ok(CacheProbe::Wait {
+            kind,
+            session_notify,
+        }),
+    }
+}
+
+async fn resolve_cache_entry(
+    stream: &mut TcpStream,
+    state: &SharedState,
+    decoded_rest: &str,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> std::io::Result<CacheResolve> {
+    let (mut active_kind, mut session_notify) = match probe_cache_session(&state.caches, decoded_rest)? {
+        CacheProbe::Ready(entry) => return Ok(CacheResolve::Ready(entry)),
+        CacheProbe::Missing => return Ok(CacheResolve::NotFound),
+        CacheProbe::Wait {
+            kind,
+            session_notify,
+        } => (kind, session_notify),
+    };
+
+    if state.shutdown.load(Ordering::Acquire) || *shutdown_rx.borrow() {
+        return Ok(CacheResolve::NotFound);
+    }
+
+    let Some(mut guard) = state.hold_limiter.try_acquire(active_kind) else {
+        return Ok(CacheResolve::NotFound);
+    };
+
+    let started = Instant::now();
+    let mut deadline = started + state.hold_config.timeout_for(active_kind);
+    let mut monitor_disconnect = true;
+
+    loop {
+        // Enable all Notify futures BEFORE re-probing so no publication or
+        // session-close wakeup can race with the check.
+        let current_session_notify = Arc::clone(&session_notify);
+        let session_notified = current_session_notify.notified();
+        tokio::pin!(session_notified);
+        session_notified.as_mut().enable();
+
+        let cache_notified = state.cache_notify.notified();
+        tokio::pin!(cache_notified);
+        cache_notified.as_mut().enable();
+
+        let evict_notify = guard.eviction_notify();
+        let evict_notified = evict_notify.as_ref().map(|n| n.notified());
+        tokio::pin!(evict_notified);
+        if let Some(fut) = evict_notified.as_mut().as_pin_mut() {
+            fut.enable();
+        }
+
+        if guard.is_evicted() || state.shutdown.load(Ordering::Acquire) || *shutdown_rx.borrow() {
+            return Ok(CacheResolve::NotFound);
+        }
+
+        match probe_cache_session(&state.caches, decoded_rest)? {
+            CacheProbe::Ready(entry) => return Ok(CacheResolve::Ready(entry)),
+            CacheProbe::Missing => return Ok(CacheResolve::NotFound),
+            CacheProbe::Wait {
+                kind: next_kind,
+                session_notify: next_notify,
+            } => {
+                if !Arc::ptr_eq(&session_notify, &next_notify) {
+                    session_notify = next_notify;
+                    continue;
+                }
+                if active_kind == WaitKind::PendingUnnamed && next_kind == WaitKind::Announced {
+                    if !guard.upgrade_to_announced() {
+                        return Ok(CacheResolve::NotFound);
+                    }
+                    active_kind = WaitKind::Announced;
+                    deadline = started + state.hold_config.timeout_for(WaitKind::Announced);
+                }
+            }
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(CacheResolve::NotFound);
+        }
+
+        let mut peek_buf = [0u8; 1];
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    return Ok(CacheResolve::NotFound);
+                }
+            }
+            _ = async {
+                if let Some(fut) = evict_notified.as_pin_mut() {
+                    fut.await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                return Ok(CacheResolve::NotFound);
+            }
+            _ = &mut session_notified => {}
+            _ = &mut cache_notified => {}
+            peek_res = stream.peek(&mut peek_buf), if monitor_disconnect => {
+                match peek_res {
+                    Ok(0) | Err(_) => return Ok(CacheResolve::Disconnected),
+                    Ok(_) => {
+                        monitor_disconnect = false;
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                return match probe_cache_session(&state.caches, decoded_rest)? {
+                    CacheProbe::Ready(entry) => Ok(CacheResolve::Ready(entry)),
+                    _ => Ok(CacheResolve::NotFound),
+                };
+            }
+        }
     }
 }
 
@@ -1221,12 +1637,13 @@ async fn handle_connection(
             let Some(path) = dmrun_core::media_path::safe_join(&state.resource_root, &rel, true)
                 .filter(|p| p.is_file())
             else {
+                let (mime, body) = not_found_asset_response(&rel);
                 write_response(
                     &mut stream,
                     "404 Not Found",
-                    "text/plain",
+                    mime,
                     &[("Cache-Control", "no-store".to_owned())],
-                    b"not found",
+                    body,
                     keep_alive,
                     head_only,
                 )
@@ -1387,32 +1804,10 @@ async fn handle_connection(
             }
         } else if let Some(rest) = req.path.strip_prefix("/cache/") {
             let decoded_rest = path_decode(rest);
-            let deadline = Instant::now() + Duration::from_secs(20);
-            let mut wait_ms = 2u64;
-            let entry = loop {
-                let notified = state.cache_notify.notified();
-                match SessionCache::open(&state.caches, &decoded_rest) {
-                    Ok(Some(BridgeCacheEntry::Unpublished)) => {
-                        let now = Instant::now();
-                        if state.shutdown.load(Ordering::Acquire) || now >= deadline {
-                            break None;
-                        }
-                        let rem = deadline.saturating_duration_since(now);
-                        let step = Duration::from_millis(wait_ms).min(rem);
-                        tokio::select! {
-                            _ = notified => {}
-                            _ = tokio::time::sleep(step) => {
-                                wait_ms = (wait_ms * 2).min(25);
-                            }
-                        }
-                    }
-                    Ok(entry) => break entry,
-                    Err(_) => break None,
-                }
-            };
-
-            match entry {
-                Some(BridgeCacheEntry::Icon(path)) => {
+            let resolved = resolve_cache_entry(&mut stream, &state, &decoded_rest, shutdown_rx).await?;
+            match resolved {
+                CacheResolve::Disconnected => return Ok(()),
+                CacheResolve::Ready(BridgeCacheEntry::Icon(path)) => {
                     if icon_frame::selects_icon_frame(&req.target) {
                         let frame_cache = Arc::clone(&state.frame_cache);
                         let query = req.query.clone();
@@ -1461,9 +1856,9 @@ async fn handle_connection(
                                 write_response(
                                     &mut stream,
                                     "404 Not Found",
-                                    "text/plain",
+                                    "image/png",
                                     &[("Cache-Control", "no-store".to_owned())],
-                                    b"not found",
+                                    b"",
                                     keep_alive,
                                     head_only,
                                 )
@@ -1484,7 +1879,7 @@ async fn handle_connection(
                         .await?;
                     }
                 }
-                Some(BridgeCacheEntry::File(mut file)) => {
+                CacheResolve::Ready(BridgeCacheEntry::File(mut file)) => {
                     let bytes = tokio::task::spawn_blocking(move || {
                         let mut data = Vec::new();
                         file.read_to_end(&mut data)?;
@@ -1512,13 +1907,14 @@ async fn handle_connection(
                     )
                     .await?;
                 }
-                _ => {
+                CacheResolve::NotFound | CacheResolve::Ready(BridgeCacheEntry::Unpublished) => {
+                    let (mime, body) = not_found_asset_response(&decoded_rest);
                     write_response(
                         &mut stream,
                         "404 Not Found",
-                        "text/plain",
+                        mime,
                         &[("Cache-Control", "no-store".to_owned())],
-                        b"not found",
+                        body,
                         keep_alive,
                         head_only,
                     )
@@ -1617,6 +2013,7 @@ async fn handle_websocket(
         ..SessionOptions::default()
     };
 
+    let session_cache_notify = Arc::clone(&state.cache_notify);
     let _session_thread = std::thread::Builder::new()
         .name("dmrun-loopback-session".into())
         .spawn(move || {
@@ -1632,6 +2029,7 @@ async fn handle_websocket(
                 packages,
                 opts,
             );
+            session_cache_notify.notify_waiters();
         });
 
     // Split inbound reader and outbound writer into independent tasks so heavy
@@ -1918,5 +2316,517 @@ mod tests {
         assert_eq!(chats, 36, "reliable output/chat messages must never be dropped");
         assert!(out.take_needs_full_resync(), "draining after view overflow must request a full resync");
         assert!(!out.take_needs_full_resync(), "take_needs_full_resync must clear the flag");
+    }
+
+    async fn spawn_test_server(
+        hold_config: HoldConfig,
+    ) -> (
+        SocketAddr,
+        Arc<SharedState>,
+        watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let resource_tempdir = tempfile::tempdir().unwrap();
+        let resource_root = resource_tempdir.path().to_owned();
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let shared = Arc::new(SharedState {
+            upstream: "127.0.0.1:1".to_owned(),
+            auth: LoopbackAuth::Guest,
+            auth_token: "testtoken1234567890abcdef1234567".to_owned(),
+            boot_ms: 1,
+            ad_policy: AdPolicy::compiled(),
+            cooldown: None,
+            ad_active: Arc::new(AtomicBool::new(false)),
+            same_session_reconnect: false,
+            preload_rsc: None,
+            packages: Arc::new(Packages::default()),
+            static_cache: None,
+            resource_root,
+            caches: CacheSessions::default(),
+            cache_notify: Arc::new(Notify::new()),
+            hold_limiter: Arc::new(HoldLimiter::default()),
+            hold_config,
+            frame_cache: Arc::new(Mutex::new(FrameCache::new())),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            _resource_tempdir: resource_tempdir,
+        });
+        let loop_state = Arc::clone(&shared);
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        if let Ok((stream, _)) = accepted {
+                            let st = Arc::clone(&loop_state);
+                            let mut conn_rx = shutdown_rx.clone();
+                            tokio::spawn(async move {
+                                let _ = handle_connection(stream, st, &mut conn_rx).await;
+                            });
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        (addr, shared, shutdown_tx, task)
+    }
+
+    async fn http_get_async(addr: SocketAddr, target: &str, token: &str) -> (String, Vec<u8>) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        (
+            String::from_utf8(raw[..split].to_vec()).unwrap(),
+            raw[split..].to_vec(),
+        )
+    }
+
+    fn header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
+        headers.lines().skip(1).find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+        })
+    }
+
+    fn register_test_session(
+        caches: &CacheSessions,
+        scope: &str,
+    ) -> Arc<Mutex<crate::browser_resources::BrowserResources>> {
+        let files = Arc::new(Mutex::new(
+            crate::browser_resources::BrowserResources::new().unwrap(),
+        ));
+        let state = Arc::new(Mutex::new(crate::NativeState::default()));
+        caches.lock().unwrap().insert(
+            scope.to_owned(),
+            crate::CacheSources {
+                files: Arc::clone(&files),
+                state,
+            },
+        );
+        files
+    }
+
+    #[test]
+    fn announced_cache_asset_holds_and_serves_200_immediately_when_bytes_land() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (addr, shared, shutdown_tx, server_task) = spawn_test_server(HoldConfig {
+                announced_timeout: Duration::from_secs(5),
+                unnamed_timeout: Duration::from_millis(200),
+            })
+            .await;
+            let token = shared.auth_token.clone();
+            let files = register_test_session(&shared.caches, "sess-1");
+
+            let js_bytes = b"console.log('bounded hold ok');";
+            let js_id = dmrun_protocol::byond_resources::update_content_id(u32::MAX, js_bytes);
+            {
+                let mut f = files.lock().unwrap();
+                let mut row = js_id.to_le_bytes().to_vec();
+                row.push(0);
+                f.handle(14, &row).unwrap();
+                f.handle(254, b"\0\0\0\0bundle.js\0").unwrap();
+                assert_eq!(f.next_request_with_media(true), Some(0u32.to_le_bytes()));
+            }
+
+            let started = Instant::now();
+            let req_task = tokio::spawn(async move {
+                http_get_async(addr, "/cache/sess-1/bundle.js", &token).await
+            });
+
+            // Wait until the HTTP request is actively held in the announced slot.
+            let wait_limit = Instant::now() + Duration::from_secs(1);
+            while shared.hold_limiter.counts() != (1, 0) {
+                assert!(Instant::now() < wait_limit, "request never entered hold limiter");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            // Deliver bytes -> BrowserResources Notify must wake the held HTTP request immediately.
+            {
+                let mut f = files.lock().unwrap();
+                let mut offer: Vec<u8> = [js_id, u32::MAX, 0, 2]
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect();
+                offer.push(1);
+                offer.extend((js_bytes.len() as u32).to_le_bytes());
+                offer.push(0);
+                offer.extend(b"bundle.js\0##action=load_rsc\0\0");
+                assert!(f.handle(159, &offer).unwrap().is_some());
+                let mut part: Vec<u8> = [js_id, u32::MAX, 1, 2, 0]
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect();
+                part.extend(js_bytes);
+                assert!(f.handle(159, &part).unwrap().is_none());
+            }
+
+            let (headers, body) = tokio::time::timeout(Duration::from_secs(1), req_task)
+                .await
+                .expect("held request must wake immediately on publish")
+                .unwrap();
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "expected immediate wakeup, took {:?}",
+                started.elapsed()
+            );
+            assert!(headers.starts_with("HTTP/1.1 200 OK"), "{headers}");
+            assert_eq!(
+                header_value(&headers, "content-type"),
+                Some("text/javascript; charset=utf-8")
+            );
+            assert_eq!(body, js_bytes);
+            assert_eq!(shared.hold_limiter.counts(), (0, 0));
+
+            // Also verify ##action=browse_file server-pushed transfer holds & serves 200 OK.
+            let png_bytes = b"\x89PNG\r\n\x1a\npushed";
+            let png_id = dmrun_protocol::byond_resources::update_content_id(u32::MAX, png_bytes);
+            {
+                let mut f = files.lock().unwrap();
+                let mut push_offer: Vec<u8> = [png_id, u32::MAX, 0, 2]
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect();
+                push_offer.push(1);
+                push_offer.extend((png_bytes.len() as u32).to_le_bytes());
+                push_offer.extend(
+                    b"\x06raw.png\0##action=browse_file;options=file%3dbanner.png%3bdisplay%3d0\0\0",
+                );
+                assert!(matches!(
+                    f.receive_push(&push_offer).unwrap(),
+                    Some(crate::browser_resources::PushStep::Ack(_))
+                ));
+            }
+            let token2 = shared.auth_token.clone();
+            let push_req = tokio::spawn(async move {
+                http_get_async(addr, "/cache/sess-1/banner.png", &token2).await
+            });
+            let wait_limit2 = Instant::now() + Duration::from_secs(1);
+            while shared.hold_limiter.counts() != (1, 0) {
+                assert!(Instant::now() < wait_limit2, "browse_file request never entered hold");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            {
+                let mut f = files.lock().unwrap();
+                let mut push_part: Vec<u8> = [png_id, u32::MAX, 1, 2, 0]
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect();
+                push_part.extend(png_bytes);
+                assert!(matches!(
+                    f.receive_push(&push_part).unwrap(),
+                    Some(crate::browser_resources::PushStep::Complete(None))
+                ));
+            }
+            let (p_headers, p_body) = tokio::time::timeout(Duration::from_secs(1), push_req)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(p_headers.starts_with("HTTP/1.1 200 OK"), "{p_headers}");
+            assert_eq!(header_value(&p_headers, "content-type"), Some("image/png"));
+            assert_eq!(p_body, png_bytes);
+            assert_eq!(shared.hold_limiter.counts(), (0, 0));
+
+            let _ = shutdown_tx.send(true);
+            let _ = server_task.await;
+        });
+    }
+
+    #[test]
+    fn unknown_asset_holds_briefly_when_pending_and_returns_extension_aware_404_mime() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (addr, shared, shutdown_tx, server_task) = spawn_test_server(HoldConfig {
+                announced_timeout: Duration::from_secs(5),
+                unnamed_timeout: Duration::from_millis(120),
+            })
+            .await;
+            let token = shared.auth_token.clone();
+            let files = register_test_session(&shared.caches, "sess-2");
+
+            // Queue a kind-0 UI asset so unnamed/pending UI work is in-flight.
+            {
+                let mut f = files.lock().unwrap();
+                f.handle(14, &[1, 2, 3, 4, 0]).unwrap();
+                f.handle(254, b"\0\0\0\0pending.js\0").unwrap();
+            }
+
+            // Unknown .css holds briefly (~120ms), then times out to 404 with text/css and empty body.
+            let t0 = Instant::now();
+            let (css_h, css_b) = http_get_async(addr, "/cache/sess-2/theme.css", &token).await;
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed >= Duration::from_millis(80) && elapsed < Duration::from_secs(2),
+                "expected bounded unnamed hold ~120ms, got {elapsed:?}"
+            );
+            assert!(css_h.starts_with("HTTP/1.1 404 Not Found"), "{css_h}");
+            assert_eq!(
+                header_value(&css_h, "content-type"),
+                Some("text/css; charset=utf-8")
+            );
+            assert!(css_b.is_empty(), "404 CSS body must be empty");
+            assert_eq!(shared.hold_limiter.counts(), (0, 0));
+
+            // Game-only extensions (.dmi / .dmf) must NOT be held even when UI files are pending.
+            let t_dmi = Instant::now();
+            let (dmi_h, dmi_b) = http_get_async(addr, "/cache/sess-2/icons.dmi", &token).await;
+            assert!(
+                t_dmi.elapsed() < Duration::from_millis(80),
+                "unknown .dmi must return 404 immediately, took {:?}",
+                t_dmi.elapsed()
+            );
+            assert!(dmi_h.starts_with("HTTP/1.1 404 Not Found"), "{dmi_h}");
+            assert_eq!(header_value(&dmi_h, "content-type"), Some("image/png"));
+            assert!(dmi_b.is_empty());
+
+            let t_dmf = Instant::now();
+            let (dmf_h, dmf_b) = http_get_async(addr, "/cache/sess-2/interface.dmf", &token).await;
+            assert!(
+                t_dmf.elapsed() < Duration::from_millis(80),
+                "unknown .dmf must return 404 immediately, took {:?}",
+                t_dmf.elapsed()
+            );
+            assert!(dmf_h.starts_with("HTTP/1.1 404 Not Found"), "{dmf_h}");
+            assert_eq!(
+                header_value(&dmf_h, "content-type"),
+                Some("application/octet-stream")
+            );
+            assert!(dmf_b.is_empty());
+
+            // Extension-aware 404 MIME types on both /cache/... and /rsc/...
+            let cases = [
+                ("/cache/missing/app.css", "text/css; charset=utf-8", true),
+                ("/cache/missing/app.js", "application/javascript; charset=utf-8", true),
+                ("/cache/missing/mod.mjs", "application/javascript; charset=utf-8", true),
+                ("/cache/missing/logo.png", "image/png", true),
+                ("/cache/missing/icon.svg", "image/svg+xml", true),
+                ("/cache/missing/font.woff2", "font/woff2", true),
+                ("/cache/missing/data.json", "application/json", true),
+                ("/cache/missing/[0xc000012]", "image/png", true),
+                ("/cache/missing/page.html", "text/html; charset=utf-8", false),
+                ("/rsc/styles/missing.css", "text/css; charset=utf-8", true),
+                ("/rsc/scripts/missing.js", "application/javascript; charset=utf-8", true),
+                ("/rsc/icons/missing.png", "image/png", true),
+                ("/rsc/fonts/missing.woff2", "font/woff2", true),
+                ("/rsc/ui/missing.svg", "image/svg+xml", true),
+            ];
+            for (path, expected_mime, expect_empty) in cases {
+                let (h, b) = http_get_async(addr, path, &token).await;
+                assert!(h.starts_with("HTTP/1.1 404 Not Found"), "{path}: {h}");
+                assert_eq!(
+                    header_value(&h, "content-type"),
+                    Some(expected_mime),
+                    "wrong 404 MIME for {path}"
+                );
+                assert_eq!(
+                    b.is_empty(),
+                    expect_empty,
+                    "unexpected 404 body emptiness for {path}: {:?}",
+                    String::from_utf8_lossy(&b)
+                );
+            }
+
+            let _ = shutdown_tx.send(true);
+            let _ = server_task.await;
+        });
+    }
+
+    #[test]
+    fn hold_limiter_enforces_caps_announced_precedence_and_raii_cleanup() {
+        // 1. Direct unit verification of MAX_HELD_TOTAL = 4, MAX_HELD_UNNAMED = 2,
+        //    Announced precedence/eviction, upgrade, and RAII drop safety.
+        let limiter = Arc::new(HoldLimiter::default());
+        assert_eq!(limiter.counts(), (0, 0));
+
+        let u1 = limiter.try_acquire(WaitKind::PendingUnnamed).unwrap();
+        let u2 = limiter.try_acquire(WaitKind::PendingUnnamed).unwrap();
+        assert_eq!(limiter.counts(), (0, 2));
+        assert!(
+            limiter.try_acquire(WaitKind::PendingUnnamed).is_none(),
+            "3rd unnamed hold must be rejected at MAX_HELD_UNNAMED = 2"
+        );
+
+        let a1 = limiter.try_acquire(WaitKind::Announced).unwrap();
+        let a2 = limiter.try_acquire(WaitKind::Announced).unwrap();
+        assert_eq!(limiter.counts(), (2, 2));
+
+        // 3rd Announced evicts oldest unnamed (u1) so Announced takes precedence at MAX_HELD_TOTAL = 4.
+        let a3 = limiter.try_acquire(WaitKind::Announced).unwrap();
+        assert!(u1.is_evicted());
+        assert!(!u2.is_evicted());
+        assert_eq!(limiter.counts(), (3, 1));
+
+        // 4th Announced evicts u2.
+        let a4 = limiter.try_acquire(WaitKind::Announced).unwrap();
+        assert!(u2.is_evicted());
+        assert_eq!(limiter.counts(), (4, 0));
+
+        // 5th Announced fails because all MAX_HELD_TOTAL slots are Announced.
+        assert!(limiter.try_acquire(WaitKind::Announced).is_none());
+
+        // Dropping already-evicted unnamed guards must NOT double-decrement.
+        drop(u1);
+        drop(u2);
+        assert_eq!(limiter.counts(), (4, 0));
+
+        // Dropping Announced guards releases all slots back to (0, 0).
+        drop((a1, a2, a3, a4));
+        assert_eq!(limiter.counts(), (0, 0));
+
+        // Upgrading a PendingUnnamed hold to Announced moves it between buckets cleanly.
+        let mut up = limiter.try_acquire(WaitKind::PendingUnnamed).unwrap();
+        assert_eq!(limiter.counts(), (0, 1));
+        assert!(up.upgrade_to_announced());
+        assert_eq!(limiter.counts(), (1, 0));
+        drop(up);
+        assert_eq!(limiter.counts(), (0, 0));
+
+        // 2. Live TCP/HTTP verification: concurrent caps, eviction, and immediate
+        //    slot release when a client drops/cancels a socket mid-hold.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (addr, shared, shutdown_tx, server_task) = spawn_test_server(HoldConfig {
+                announced_timeout: Duration::from_secs(10),
+                unnamed_timeout: Duration::from_secs(10),
+            })
+            .await;
+            let token = shared.auth_token.clone();
+            let files = register_test_session(&shared.caches, "sess-cap");
+            {
+                let mut f = files.lock().unwrap();
+                let mut table = Vec::new();
+                for i in 1u32..=5 {
+                    table.extend(i.to_le_bytes());
+                    table.push(0);
+                }
+                f.handle(14, &table).unwrap();
+                for (slot, name) in [
+                    (0u32, "a1.js"),
+                    (1, "a2.js"),
+                    (2, "a3.js"),
+                    (3, "a4.js"),
+                    (4, "a5.js"),
+                ] {
+                    let mut body = slot.to_le_bytes().to_vec();
+                    body.extend(name.as_bytes());
+                    body.push(0);
+                    f.handle(254, &body).unwrap();
+                }
+            }
+
+            // Hold 2 unknown CSS requests in deterministic order (u1 first, then u2)
+            // to saturate MAX_HELD_UNNAMED = 2.
+            let u1_task = tokio::spawn({
+                let t = token.clone();
+                async move { http_get_async(addr, "/cache/sess-cap/u1.css", &t).await }
+            });
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while shared.hold_limiter.counts() != (0, 1) {
+                assert!(Instant::now() < deadline, "u1 hold did not reach (0, 1)");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let u2_task = tokio::spawn({
+                let t = token.clone();
+                async move { http_get_async(addr, "/cache/sess-cap/u2.css", &t).await }
+            });
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while shared.hold_limiter.counts() != (0, 2) {
+                assert!(Instant::now() < deadline, "unnamed holds did not reach (0, 2)");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            // 3rd unknown CSS immediately returns 404 without waiting.
+            let t3 = Instant::now();
+            let (u3_h, u3_b) = http_get_async(addr, "/cache/sess-cap/u3.css", &token).await;
+            assert!(t3.elapsed() < Duration::from_millis(100));
+            assert!(u3_h.starts_with("HTTP/1.1 404 Not Found"), "{u3_h}");
+            assert_eq!(header_value(&u3_h, "content-type"), Some("text/css; charset=utf-8"));
+            assert!(u3_b.is_empty());
+
+            // Open 2 announced requests -> reaches MAX_HELD_TOTAL = 4 as (2, 2).
+            let a1_task = tokio::spawn({
+                let t = token.clone();
+                async move { http_get_async(addr, "/cache/sess-cap/a1.js", &t).await }
+            });
+            let a2_task = tokio::spawn({
+                let t = token.clone();
+                async move { http_get_async(addr, "/cache/sess-cap/a2.js", &t).await }
+            });
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while shared.hold_limiter.counts() != (2, 2) {
+                assert!(Instant::now() < deadline, "holds did not reach (2, 2)");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            // 3rd announced request evicts u1 (which immediately receives 404) and moves counts to (3, 1).
+            let mut cancel_stream = TcpStream::connect(addr).await.unwrap();
+            let cancel_req = format!(
+                "GET /cache/sess-cap/a3.js HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+            );
+            cancel_stream.write_all(cancel_req.as_bytes()).await.unwrap();
+            let (u1_h, u1_b) = tokio::time::timeout(Duration::from_secs(1), u1_task)
+                .await
+                .expect("evicted unnamed hold must finish immediately")
+                .unwrap();
+            assert!(u1_h.starts_with("HTTP/1.1 404 Not Found"), "{u1_h}");
+            assert_eq!(header_value(&u1_h, "content-type"), Some("text/css; charset=utf-8"));
+            assert!(u1_b.is_empty());
+            assert_eq!(shared.hold_limiter.counts(), (3, 1));
+
+            // Dropping the client socket for a3.js must immediately release its RAII hold slot!
+            drop(cancel_stream);
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while shared.hold_limiter.counts() != (2, 1) {
+                assert!(
+                    Instant::now() < deadline,
+                    "cancelled socket leaked hold slot: {:?}",
+                    shared.hold_limiter.counts()
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            // Ending the session removes it from caches and wakes all remaining waiters immediately.
+            shared.caches.lock().unwrap().remove("sess-cap");
+            drop(files);
+            shared.cache_notify.notify_waiters();
+
+            for (label, handle) in [("u2", u2_task), ("a1", a1_task), ("a2", a2_task)] {
+                let (h, b) = tokio::time::timeout(Duration::from_secs(1), handle)
+                    .await
+                    .unwrap_or_else(|_| panic!("{label} did not wake on session close"))
+                    .unwrap();
+                assert!(h.starts_with("HTTP/1.1 404 Not Found"), "{label}: {h}");
+                assert!(b.is_empty(), "{label} 404 body must be empty");
+            }
+            assert_eq!(shared.hold_limiter.counts(), (0, 0));
+
+            let _ = shutdown_tx.send(true);
+            let _ = server_task.await;
+        });
     }
 }

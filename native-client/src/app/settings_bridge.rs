@@ -465,6 +465,7 @@ impl DmrunApp {
             self.static_present_count = 0;
             self.next_redraw_at = None;
             self.frame_deadline = None;
+            self.scene_pace.bump_inputs();
         }
 
         if let Some(audio) = payload.get("audio").and_then(serde_json::Value::as_object) {
