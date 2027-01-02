@@ -44,7 +44,7 @@ export interface WGPUSurface extends GPUSurface {
 
 interface WorldShadow {
   signature: string;
-  origin: readonly [number, number];
+  origin: readonly [number, number, number?];
   input: GPUBuffer;
   output: GPUBuffer;
   dirty: GPUBuffer;
@@ -1449,7 +1449,7 @@ export class WebGPUCompositor implements GPUBackend {
   }
 
   worldShadow(target: GPUSurface, scratch: GPUSurface, source: GPUSurface,
-    filter: Extract<GPUPlaneFilter, { type: 'shadow' }>, key: string, origin: readonly [number, number],
+    filter: Extract<GPUPlaneFilter, { type: 'shadow' }>, key: string, origin: readonly [number, number, number?],
     fieldOnly: boolean): boolean {
     const src = source as WGPUSurface;
     const { width, height } = src;
@@ -1483,7 +1483,7 @@ export class WebGPUCompositor implements GPUBackend {
         layout: this.worldShadowBinding,
         entries: [input, output, dirty].map((buffer, i) => ({ binding: 2 + i, resource: { buffer } })),
       });
-      history = { signature, origin: [origin[0] - width, origin[1]], input, output, dirty, group };
+      history = { signature, origin: [origin[0] - width, origin[1], origin[2]], input, output, dirty, group };
       this.worldShadows.set(key, history);
     }
     this.paramFloats.fill(0);
@@ -1497,9 +1497,10 @@ export class WebGPUCompositor implements GPUBackend {
     this.paramInts[15] = Number(fieldOnly);
     this.paramInts[20] = (origin[0] % width + width) % width;
     this.paramInts[21] = (origin[1] % height + height) % height;
-    this.paramInts[22] = Math.max(-width, Math.min(width, origin[0] - history.origin[0]));
-    this.paramInts[23] = Math.max(-height, Math.min(height, origin[1] - history.origin[1]));
-    history.origin = [origin[0], origin[1]];
+    const zChanged = origin[2] !== history.origin[2];
+    this.paramInts[22] = zChanged ? width : Math.max(-width, Math.min(width, origin[0] - history.origin[0]));
+    this.paramInts[23] = zChanged ? height : Math.max(-height, Math.min(height, origin[1] - history.origin[1]));
+    history.origin = [origin[0], origin[1], origin[2]];
     const columns = Math.floor(width / 2) + 1, rows = Math.floor(height / 2) + 1;
     this.shadowCompareOrigin[0] = ((Math.floor(origin[0] / 2) % columns) + columns) % columns;
     this.shadowCompareOrigin[1] = ((Math.floor(origin[1] / 2) % rows) + rows) % rows;

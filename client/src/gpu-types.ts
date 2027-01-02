@@ -284,7 +284,7 @@ export interface GPUBackend {
     key: string, fieldOnly?: boolean): boolean;
   clearLocalFilters?(): void;
   worldShadow?(target: GPUSurface, scratch: GPUSurface, source: GPUSurface,
-    filter: Extract<GPUPlaneFilter, { type: 'shadow' }>, key: string, origin: readonly [number, number],
+    filter: Extract<GPUPlaneFilter, { type: 'shadow' }>, key: string, origin: readonly [number, number, number?],
     fieldOnly: boolean): boolean;
   enableLocalLighting?(): void;
   regionLighting?: boolean;

@@ -493,15 +493,15 @@ export class GLPlaneGraph {
     surface: GPUSurface; inputs: [GPUSurface, number, boolean][]; signature: string; lastEpoch: number;
   }>();
   private regionBytes = 0;
-  worldOrigin?: readonly [number, number];
-  private priorRasterOrigin?: readonly [number, number];
+  worldOrigin?: readonly [number, number, number?];
+  private priorRasterOrigin?: readonly [number, number, number?];
   private focusedPlanes?: ReadonlySet<number>;
 
   private shadowDependencies(planes: readonly GPUPlane[]): Set<number> {
     const focused = new Set<number>();
     const prior = this.priorRasterOrigin, current = this.worldOrigin;
     this.priorRasterOrigin = current;
-    if (!prior || !current || prior[0] !== current[0] || prior[1] !== current[1] ||
+    if (!prior || !current || prior[0] !== current[0] || prior[1] !== current[1] || prior[2] !== current[2] ||
         this.quality.resolutionScale !== 'auto-integer') return focused;
 
     const byId = new Map(planes.map(plane => [plane.id, plane]));
@@ -838,6 +838,7 @@ export class GLPlaneGraph {
     for (const surface of [...this.usedSized]) this.releaseSized(surface);
   }
   private cacheSurface(id: number, revision: number, surface: GPUSurface | null, hud?: GPUSurface | null): void {
+    const prev = this.cache.get(id);
     const retain = (s: GPUSurface, isPrimary: boolean) => {
       this.used.delete(s);
       this.usedSized.delete(s);
@@ -850,33 +851,50 @@ export class GLPlaneGraph {
     };
     if (surface) retain(surface, true);
     if (hud && hud !== surface) retain(hud, false);
+    if (prev) this.cache.delete(id);
     this.cache.set(id, { revision, surface, hud });
+    if (prev) {
+      if (prev.surface) this.releaseCachedSurface(prev.surface, id, false);
+      if (prev.hud && prev.hud !== prev.surface) this.releaseCachedSurface(prev.hud, id, false);
+    }
+  }
+  private releaseCachedSurface(
+    s: GPUSurface,
+    id: number,
+    allowKeep: boolean,
+    keepSizeFor?: (ownerId: number) => MapSize | undefined,
+  ): void {
+    const references = this.references.get(s)! - 1;
+    if (references) {
+      this.references.set(s, references);
+      return;
+    }
+    this.references.delete(s);
+    this.cacheBytes -= s.width * s.height * 4;
+    if (this.retainedSurfaces.has(s)) return;
+    if (this.pinnedGrades.has(s)) {
+      if (s.width === this.width && s.height === this.height) this.used.add(s);
+      else this.usedSized.add(s);
+      return;
+    }
+    if (allowKeep && keepSizeFor) {
+      const ownerId = this.surfaceOwner.get(s) ?? id;
+      const keepSize = keepSizeFor(ownerId);
+      if (keepSize && s.width === keepSize.width && s.height === keepSize.height
+          && !this.reusableByPlane.has(ownerId)) {
+        this.reusableByPlane.set(ownerId, s);
+        return;
+      }
+    }
+    if (s.width === this.width && s.height === this.height) this.pool.push(s);
+    else this.releaseSizedForce(s);
   }
   private uncache(id: number, keepSizeFor?: (ownerId: number) => MapSize | undefined): void {
     const entry = this.cache.get(id);
     if (!entry) return;
     this.cache.delete(id);
-    const releaseCached = (s: GPUSurface, allowKeep: boolean) => {
-      const references = this.references.get(s)! - 1;
-      if (references) this.references.set(s, references);
-      else {
-        this.references.delete(s); this.cacheBytes -= s.width * s.height * 4;
-        if (this.retainedSurfaces.has(s)) return;
-        if (allowKeep && keepSizeFor) {
-          const ownerId = this.surfaceOwner.get(s) ?? id;
-          const keepSize = keepSizeFor(ownerId);
-          if (keepSize && s.width === keepSize.width && s.height === keepSize.height
-              && !this.reusableByPlane.has(ownerId)) {
-            this.reusableByPlane.set(ownerId, s);
-            return;
-          }
-        }
-        if (s.width === this.width && s.height === this.height) this.pool.push(s);
-        else this.releaseSizedForce(s);
-      }
-    };
-    if (entry.surface) releaseCached(entry.surface, true);
-    if (entry.hud && entry.hud !== entry.surface) releaseCached(entry.hud, false);
+    if (entry.surface) this.releaseCachedSurface(entry.surface, id, true, keepSizeFor);
+    if (entry.hud && entry.hud !== entry.surface) this.releaseCachedSurface(entry.hud, id, false, keepSizeFor);
   }
   private releaseSizedForce(surface: GPUSurface): void {
     const key = `${surface.width}x${surface.height}`;
@@ -1726,8 +1744,10 @@ export class GLPlaneGraph {
               || (allowNativeSize && !sprites[0].image.smooth && upscalerMode(this.quality.antiAliasing) === 0)
             ))
             || (allowRelayFastPath && allFromRelay && sprites[0].blend <= 2
+              && (sprites[0].blend <= 1 || sprites[0].image.premultiplied)
               && sprites[0].image.width === w && sprites[0].image.height === h
-              && !this.pinnedGrades.has(sprites[0].image))
+              && !this.pinnedGrades.has(sprites[0].image)
+              && !this.retainedSurfaces.has(sprites[0].image))
           )) {
         const single = sprites[0].image;
         const tempIdx = !this.pinnedGrades.has(single) ? temporary.indexOf(single) : -1;

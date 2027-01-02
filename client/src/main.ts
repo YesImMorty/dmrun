@@ -715,7 +715,12 @@ class Game extends InGameShellController {
   private loggedUnsupportedOpFilters = new Set<string>();
   private planeInputs = new Map<number, {
     layoutRev: number; ops: readonly DrawOp[]; opsLen: number; assets: number; deferredRev: number; glideIdsVersion: number;
-    spriteRevision: number; texts: readonly MaptextOp[]; sources: string[]; icons: Map<string, RenderNode>;
+    spriteRevision: number; texts: readonly MaptextOp[];
+    rawSources: string[]; iconSources: string[]; resolvedSources: string[];
+    targets: ReadonlyMap<string, number>; spriteTargets: ReadonlyMap<string, DrawOp>;
+    masterFilters: readonly AppearanceFilter[] | undefined;
+    eyeId: number | undefined; mobId: number | undefined;
+    icons: Map<string, RenderNode>;
     iconPaths: Set<string>; positionedIdx: number[]; positionedOps: DrawOp[]; animatedIdx: number[];
     animOpsRef: readonly DrawOp[] | null; animatedSlot: Int32Array;
   }>();
@@ -4933,16 +4938,37 @@ class Game extends InGameShellController {
       }
     }
     const eyeId = this.view?.eyeId ?? this.view?.mobId;
+    const mobId = this.view?.mobId;
     const posScratch = this.posKeyScratch;
     const canUseFrameIndices = !!frameIndices && this.lastAnimOps === this.ops;
+    const collectFilterDeps = (
+      filters: readonly AppearanceFilter[] | undefined,
+      rawSources: string[],
+      iconSources: string[],
+      iconNodes: Map<string, RenderNode>,
+      iconPaths: Set<string>,
+    ) => {
+      for (const f of filters ?? []) {
+        if (f.icon) iconPaths.add(f.icon);
+        if (f.render_source) rawSources.push(f.render_source);
+        else if ((f.type === 'displace' || f.type === 'alpha' || f.type === 'layer') && f.icon) {
+          const iconId = `icon:${f.icon}`;
+          iconNodes.set(iconId, { local: String(assetRevision(f.icon)), sources: [] });
+          iconSources.push(iconId);
+        }
+      }
+    };
     for (const [id, ops] of planeOps) {
       const master = this.masters.get(id);
+      const masterFilters = master?.filters;
       const layoutRev = this.gpuLayout!.planes.get(id)!.revision;
       const texts = scene.planeTexts.get(id) ?? EMPTY_MAPTEXTS;
       let input = this.planeInputs.get(id);
       if (!input || input.layoutRev !== layoutRev || input.opsLen !== ops.length || input.assets !== assets
-          || input.glideIdsVersion !== this.glideIdsVersion || input.texts !== texts) {
-        const positionedIdx: number[] = [], positionedOps: DrawOp[] = [], animatedIdx: number[] = [], sources: string[] = [];
+          || input.glideIdsVersion !== this.glideIdsVersion || input.texts !== texts
+          || input.eyeId !== eyeId || input.mobId !== mobId || input.masterFilters !== masterFilters) {
+        const positionedIdx: number[] = [], positionedOps: DrawOp[] = [], animatedIdx: number[] = [];
+        const rawSources: string[] = [], iconSources: string[] = [];
         const seenPositionedIds = new Set<number>();
         const iconNodes = new Map<string, RenderNode>();
         const iconPaths = new Set<string>();
@@ -4965,20 +4991,19 @@ class Game extends InGameShellController {
               positionedOps.push(op);
               seenPositionedIds.add(op.id);
               hasNonEyeWorld = true;
-            } else if ((this.glides.has(op.id) || op.id === this.view?.mobId) && !seenPositionedIds.has(op.id)) {
+            } else if ((this.glides.has(op.id) || op.id === mobId) && !seenPositionedIds.has(op.id)) {
               positionedIdx.push(i);
               positionedOps.push(op);
               seenPositionedIds.add(op.id);
             }
           }
-          if (op.source) sources.push(sourceId(op.source));
-          if (op.filters) {
-            sources.push(...filterSources(op.filters, iconNodes, sourceId, assetRevision));
-            for (const f of op.filters) if (f.icon) iconPaths.add(f.icon);
-          }
+          if (op.source) rawSources.push(op.source);
+          if (op.filters) collectFilterDeps(op.filters, rawSources, iconSources, iconNodes, iconPaths);
         }
-        sources.push(...filterSources(master?.filters, iconNodes, sourceId, assetRevision));
-        for (const f of master?.filters ?? []) if (f.icon) iconPaths.add(f.icon);
+        collectFilterDeps(masterFilters, rawSources, iconSources, iconNodes, iconPaths);
+        const resolvedSources = new Array<string>(rawSources.length + iconSources.length);
+        for (let i = 0; i < rawSources.length; i++) resolvedSources[i] = sourceId(rawSources[i]);
+        for (let i = 0; i < iconSources.length; i++) resolvedSources[rawSources.length + i] = iconSources[i];
         const animatedSlot = new Int32Array(animatedIdx.length);
         let animOpsRef: readonly DrawOp[] | null = null;
         if (canUseFrameIndices && animatedIdx.length) {
@@ -4990,8 +5015,14 @@ class Game extends InGameShellController {
         } else {
           animatedSlot.fill(-1);
         }
-        input = { layoutRev, ops, opsLen: ops.length, assets, deferredRev: deferred, glideIdsVersion: this.glideIdsVersion, spriteRevision: this.spriteRevision(ops), texts,
-          sources, icons: iconNodes, iconPaths, positionedIdx, positionedOps, animatedIdx, animOpsRef, animatedSlot };
+        input = {
+          layoutRev, ops, opsLen: ops.length, assets, deferredRev: deferred, glideIdsVersion: this.glideIdsVersion,
+          spriteRevision: this.spriteRevision(ops), texts,
+          rawSources, iconSources, resolvedSources,
+          targets: scene.targets, spriteTargets: scene.spriteTargets,
+          masterFilters, eyeId, mobId,
+          icons: iconNodes, iconPaths, positionedIdx, positionedOps, animatedIdx, animOpsRef, animatedSlot,
+        };
         this.planeInputs.set(id, input);
       } else {
         if (input.ops !== ops) {
@@ -5023,8 +5054,16 @@ class Game extends InGameShellController {
           }
           input.deferredRev = deferred;
         }
+        if (input.rawSources.length > 0 && (input.targets !== scene.targets || input.spriteTargets !== scene.spriteTargets)) {
+          const { rawSources, iconSources, resolvedSources } = input;
+          resolvedSources.length = rawSources.length + iconSources.length;
+          for (let i = 0; i < rawSources.length; i++) resolvedSources[i] = sourceId(rawSources[i]);
+          for (let i = 0; i < iconSources.length; i++) resolvedSources[rawSources.length + i] = iconSources[i];
+          input.targets = scene.targets;
+          input.spriteTargets = scene.spriteTargets;
+        }
       }
-      const { sources, texts: mts, positionedOps, animatedIdx, animatedSlot } = input;
+      const { resolvedSources: sources, texts: mts, positionedOps, animatedIdx, animatedSlot } = input;
       for (const [key, node] of input.icons) nodes.set(key, node);
       let frameKey = '';
       if (animatedIdx.length) {
@@ -7693,7 +7732,10 @@ class Game extends InGameShellController {
           const plane = planes.get(id);
           if (plane) plane.hiDpi = quality.hidpiMaptext && textSurfaces.has(`sprite:${name}`);
         }
-        if (gpu.focusedLighting) this.gpuGraph!.worldOrigin = this.rasterViewOrigin();
+        if (gpu.focusedLighting) {
+          const [ox, oy] = this.rasterViewOrigin();
+          this.gpuGraph!.worldOrigin = [ox, oy, curView?.cz ?? 0];
+        }
         // Graph and present timings are subdivisions of the whole GPU pipeline.
         const graphAt = timing ? performance.now() : 0;
         const frame = this.gpuGraph!.tryRender([...planes.values()], p => textures.filterIcon(p), this.presentationSize, checkedBatches);

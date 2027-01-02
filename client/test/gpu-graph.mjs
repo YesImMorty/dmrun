@@ -3309,7 +3309,7 @@ test('GLPlaneGraph passes through empty-sibling additive relays zero-copy and pr
   const makePlanes = rev => [
     { id: 11, target: '*Empty', empty: true, revision: rev, operations: [] },
     { id: 15, target: '*Emissive', revision: rev, operations: [{ type: 'sprites', sprites: [{ image: icon, x: 0, y: 0, width: 32, height: 32, alpha: 1, blend: 0 }] }], filters: [{ type: 'color', matrix: redTint }] },
-    { id: 16, target: '*OverlightSrc', revision: rev, operations: [{ type: 'sprites', sprites: [{ image: icon, x: 32, y: 0, width: 32, height: 32, alpha: 1, blend: 0 }] }], filters: [{ type: 'color', matrix: blueTint }] },
+    { id: 16, target: '*RENDER_PLANE_EMISSIVE_OVERLIGHT', revision: rev, operations: [{ type: 'sprites', sprites: [{ image: icon, x: 32, y: 0, width: 32, height: 32, alpha: 1, blend: 0 }] }] },
     { id: 21, target: '*OverlightPlate', revision: rev, operations: [{ type: 'relay', source: 11, blend: 2 }, { type: 'relay', source: 16, blend: 2 }] },
     { id: 0, operations: [{ type: 'relay', source: 15, blend: 0 }, { type: 'relay', source: 21, blend: 2 }] },
   ];
@@ -3334,4 +3334,221 @@ test('GLPlaneGraph passes through empty-sibling additive relays zero-copy and pr
   assert.equal(surf21Rev2, surf16Rev2, 'plane 21 must keep passing through plane 16 zero-copy across revisions');
   assert.equal(spritesCalls.length - drawsFrame1, 3);
   graph.dispose();
+});
+
+test('GLPlaneGraph.cacheSurface overwrite releases prior surface/hud refcounts without leaks (FB-390)', async () => {
+  const { qualityPreset } = await import('../dist/graphics-quality.js');
+  const created = new Set();
+  const destroyed = new Set();
+  let nextId = 1;
+  const gpu = {
+    kind: 'webgpu',
+    deviceLost: false,
+    efficientPostFX: true,
+    create(width, height, hdr = false) {
+      const s = { id: nextId++, width, height, hdr, premultiplied: false };
+      created.add(s);
+      return s;
+    },
+    destroy(s) {
+      assert.ok(created.has(s), 'must only destroy surfaces created by this backend');
+      assert.ok(!destroyed.has(s), `surface ${s.id} must never be double-destroyed`);
+      destroyed.add(s);
+    },
+    clear(t) { t.premultiplied = false; },
+    upload() {},
+    sprites(t) { t.premultiplied = true; },
+    color(t) { t.premultiplied = false; },
+    blend(t) { t.premultiplied = false; },
+    blendOpaque() {},
+    premultiply(t) { t.premultiplied = true; },
+    unpremultiply(t) { t.premultiplied = false; },
+    mask(t) { t.premultiplied = false; },
+    displace(t) { t.premultiplied = false; },
+    blur(t) { t.premultiplied = false; },
+    shadow(t) { t.premultiplied = false; },
+    bloom(t) { t.premultiplied = false; },
+    outline(t) { t.premultiplied = false; },
+    effect(t) { t.premultiplied = false; },
+    post(t) { t.premultiplied = false; },
+    present() {},
+  };
+
+  const assertAccountingExact = (graph, label) => {
+    const expectedRefs = new Map();
+    for (const entry of graph.cache.values()) {
+      if (entry.surface) expectedRefs.set(entry.surface, (expectedRefs.get(entry.surface) ?? 0) + 1);
+      if (entry.hud && entry.hud !== entry.surface) expectedRefs.set(entry.hud, (expectedRefs.get(entry.hud) ?? 0) + 1);
+    }
+    assert.equal(graph.references.size, expectedRefs.size, `${label}: references.size must match live cache surfaces`);
+    let expectedBytes = 0;
+    for (const [surf, count] of expectedRefs) {
+      assert.equal(graph.references.get(surf), count, `${label}: refcount mismatch for surface ${surf.id}`);
+      expectedBytes += surf.width * surf.height * 4;
+    }
+    assert.equal(graph.cacheBytes, expectedBytes, `${label}: cacheBytes must equal exact retained bytes`);
+  };
+
+  // 1) Direct cacheSurface overwrites: distinct surfaces, shared surface retention, and null overwrite.
+  const directGraph = new GLPlaneGraph(gpu, 128, 128);
+  const sA = gpu.create(128, 128);
+  const sB = gpu.create(128, 128);
+  const sHud1 = gpu.create(128, 128);
+  const sHud2 = gpu.create(128, 128);
+  directGraph.cacheSurface(42, 1, sA);
+  assertAccountingExact(directGraph, 'initial cacheSurface');
+
+  // Overwrite with distinct surface + hud: sA must leave references and return to pool.
+  directGraph.cacheSurface(42, 1, sB, sHud1);
+  assert.equal(directGraph.references.has(sA), false, 'replaced surface sA must not stay referenced');
+  assert.ok(directGraph.pool.includes(sA), 'replaced surface sA must return to pool');
+  assertAccountingExact(directGraph, 'distinct overwrite');
+
+  // Overwrite with shared surface sB + new sHud2: sB must remain referenced (never prematurely pooled).
+  directGraph.cacheSurface(42, 1, sB, sHud2);
+  assert.equal(directGraph.references.get(sB), 1, 'shared surface sB must keep refcount 1');
+  assert.ok(!directGraph.pool.includes(sB), 'shared surface sB must never be recycled into pool while retained');
+  assert.equal(directGraph.references.has(sHud1), false, 'replaced hud sHud1 must not stay referenced');
+  assert.ok(directGraph.pool.includes(sHud1), 'replaced hud sHud1 must return to pool');
+  assertAccountingExact(directGraph, 'shared surface overwrite');
+
+  // Overwrite with null/null clears both references cleanly.
+  directGraph.cacheSurface(42, 1, null, null);
+  assert.equal(directGraph.references.size, 0);
+  assert.equal(directGraph.cacheBytes, 0);
+  assertAccountingExact(directGraph, 'null overwrite');
+  directGraph.dispose();
+  assert.equal(destroyed.size, created.size, 'directGraph.dispose() must destroy 100% of created surfaces');
+
+  // 2) End-to-end canSplitHud transition from cached (hud: undefined) -> split HUD at identical revision.
+  created.clear();
+  destroyed.clear();
+  const splitGraph = new GLPlaneGraph(gpu, 128, 128, undefined, undefined, {
+    ...qualityPreset('ultra'),
+    gi2d: false,
+    volumetric: false,
+    bloom: 0,
+    antiAliasing: 'off',
+  });
+  const icon = { id: 0, width: 32, height: 32, premultiplied: false };
+  const worldPlane = {
+    id: 1, target: '*game', world: true, revision: 7,
+    operations: [{ type: 'sprites', sprites: [{ image: icon, x: 0, y: 0, width: 32, height: 32, alpha: 1, blend: 0 }] }],
+  };
+  const hudPlane = {
+    id: 2, target: '*hud', overlay: true, revision: 7,
+    operations: [{ type: 'sprites', sprites: [{ image: icon, x: 32, y: 0, width: 32, height: 32, alpha: 1, blend: 0 }] }],
+  };
+  const backdropPlane = {
+    id: 5, revision: 7,
+    operations: [{ type: 'sprites', sprites: [{ image: icon, x: 64, y: 0, width: 32, height: 32, alpha: 1, blend: 0 }] }],
+  };
+  const mixedRoot = {
+    id: 100, overlay: true, gameRelay: true, revision: 7,
+    operations: [
+      { type: 'relay', source: 1, blend: 0, enhance: true },
+      { type: 'relay', source: 2, blend: 0 },
+    ],
+  };
+  // Frame 1: visible plane 10 (< 100) forces renderPlane(100) first -> caches plane 100 with hud: undefined.
+  const preConsumer = {
+    id: 10, revision: 7,
+    operations: [{ type: 'relay', source: 100, blend: 0 }],
+  };
+  assert.ok(splitGraph.tryRender([worldPlane, hudPlane, backdropPlane, preConsumer, mixedRoot], () => null).ok);
+  const beforeSplit = splitGraph.cache.get(100);
+  assert.ok(beforeSplit?.surface, 'plane 100 cached on Frame 1');
+  assert.equal(beforeSplit.hud, undefined, 'Frame 1 cached plane 100 via renderPlane without split hud');
+  const priorRootSurface = beforeSplit.surface;
+  assertAccountingExact(splitGraph, 'before canSplitHud transition');
+
+  // Frame 2: remove preConsumer (id 10); backdropPlane keeps black=false so canSplitHud takes the cacheSurface branch
+  // at identical revision 7 and overwrites plane 100's entry with (raw, hudSurface).
+  assert.ok(splitGraph.tryRender([worldPlane, hudPlane, backdropPlane, mixedRoot], () => null).ok);
+  const afterSplit = splitGraph.cache.get(100);
+  assert.ok(afterSplit?.surface, 'plane 100 remains cached after canSplitHud overwrite');
+  assert.notEqual(afterSplit.hud, undefined, 'Frame 2 populated split hud on plane 100');
+  if (afterSplit.surface !== priorRootSurface && afterSplit.hud !== priorRootSurface) {
+    assert.equal(splitGraph.references.has(priorRootSurface), false, 'overwritten prior root surface must not leak in references');
+  }
+  assertAccountingExact(splitGraph, 'after canSplitHud overwrite');
+
+  // Repeat multiple transitions to prove zero cumulative refcount or cacheBytes drift.
+  for (let i = 0; i < 4; i++) {
+    assert.ok(splitGraph.tryRender([worldPlane, hudPlane, backdropPlane, preConsumer, mixedRoot], () => null).ok);
+    assertAccountingExact(splitGraph, `cycle ${i} preConsumer`);
+    assert.ok(splitGraph.tryRender([worldPlane, hudPlane, backdropPlane, mixedRoot], () => null).ok);
+    assertAccountingExact(splitGraph, `cycle ${i} splitHud`);
+  }
+  splitGraph.dispose();
+  assert.equal(destroyed.size, created.size, 'splitGraph.dispose() must destroy 100% of created surfaces');
+});
+
+test('GLPlaneGraph allowRelayFastPath rejects retainedSurfaces and straight-alpha BLEND_ADD, and worldOrigin cz breaks shadowDependencies (FB-390)', () => {
+  // 1) Straight-alpha (premultiplied: false) producer under BLEND_ADD (blend=2) must NOT zero-copy passthrough.
+  const gpu = backend();
+  gpu.color = target => { target.premultiplied = false; };
+  const blueTint = colorMatrix('#0000ff');
+  const graph = new GLPlaneGraph(gpu, 128, 128);
+  const icon = surface(32, 32);
+  const straightAddPlanes = [
+    { id: 11, target: '*Empty', empty: true, revision: 1, operations: [] },
+    {
+      id: 16, target: '*StraightSrc', revision: 1,
+      operations: [{ type: 'sprites', sprites: [{ image: icon, x: 0, y: 0, width: 32, height: 32, alpha: 1, blend: 0 }] }],
+      filters: [{ type: 'color', matrix: blueTint }],
+    },
+    { id: 21, target: '*AddPlate', revision: 1, operations: [{ type: 'relay', source: 11, blend: 2 }, { type: 'relay', source: 16, blend: 2 }] },
+    { id: 0, operations: [{ type: 'relay', source: 21, blend: 0 }] },
+  ];
+  graph.render(straightAddPlanes);
+  const surf16 = graph.cache.get(16)?.surface;
+  const surf21 = graph.cache.get(21)?.surface;
+  assert.ok(surf16 && surf21);
+  assert.equal(surf16.premultiplied, false, 'color-filtered producer is straight-alpha');
+  assert.notEqual(surf21, surf16, 'allowRelayFastPath must NOT zero-copy alias straight-alpha BLEND_ADD surface');
+  assert.equal(surf21.premultiplied, true, 'BLEND_ADD relay must composite into a premultiplied surface');
+  graph.dispose();
+
+  // 2) Region-retained producer in retainedSurfaces must NOT be zero-copy aliased by a consumer relay.
+  const regGpu = backend();
+  regGpu.regionLighting = true;
+  regGpu.surfaceWrite = () => ({ revision: 1, previous: 0 });
+  regGpu.surfaceBounds = () => undefined;
+  const regGraph = new GLPlaneGraph(regGpu, 256, 256);
+  const regPlanes = [
+    { id: 11, target: '*Empty', empty: true, revision: 1, operations: [] },
+    {
+      id: 16, target: '*RegionProducer', revision: 1,
+      operations: [{ type: 'sprites', sprites: [{ image: icon, x: 16, y: 16, width: 32, height: 32, alpha: 1, blend: 0 }] }],
+    },
+    {
+      id: 21, target: '*RegionConsumer', revision: 1,
+      operations: [{ type: 'relay', source: 11, blend: 0 }, { type: 'relay', source: 16, blend: 0 }],
+    },
+    { id: 0, operations: [{ type: 'relay', source: 21, blend: 0 }] },
+  ];
+  regGraph.render(regPlanes);
+  const regSurf16 = regGraph.cache.get(16)?.surface;
+  const regSurf21 = regGraph.cache.get(21)?.surface;
+  assert.ok(regSurf16 && regSurf21);
+  assert.equal(regGraph.retainedSurfaces.has(regSurf16), true, 'producer plane 16 must reside in retainedSurfaces');
+  assert.notEqual(regSurf21, regSurf16, 'allowRelayFastPath must NOT zero-copy alias a retainedSurfaces entry');
+  regGraph.dispose();
+
+  // 3) Pure Z-level change in worldOrigin ([x, y, cz]) with identical (x, y) must break stationary shadowDependencies.
+  const zGraph = new GLPlaneGraph(backend(), 672, 480);
+  const shadowPlanes = [
+    { id: 1, filters: [{ type: 'shadow', blur: 4, x: 0, y: 0, color: [0, 0, 0, 1] }],
+      operations: [{ type: 'relay', source: 2, blend: 1 }] },
+    { id: 2, operations: [{ type: 'relay', source: 3, blend: 1 }] },
+    { id: 3, operations: [] },
+  ];
+  zGraph.worldOrigin = [512, 320, 1];
+  assert.deepEqual([...zGraph.shadowDependencies(shadowPlanes)], [], 'first frame establishes priorRasterOrigin');
+  assert.deepEqual([...zGraph.shadowDependencies(shadowPlanes)], [1, 2, 3], 'stationary on Z=1 enables shadowDependencies');
+  zGraph.worldOrigin = [512, 320, 2];
+  assert.deepEqual([...zGraph.shadowDependencies(shadowPlanes)], [], 'pure Z-switch at identical (cx, cy) must invalidate stationary shadowDependencies');
+  assert.deepEqual([...zGraph.shadowDependencies(shadowPlanes)], [1, 2, 3], 'stationary on Z=2 re-enables shadowDependencies');
+  zGraph.dispose();
 });

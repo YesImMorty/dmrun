@@ -6034,6 +6034,301 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.ok(renderedPlanes.length === 4);
   });
 
+  await t.test('FB-390: planeInputs re-resolves render_source targets when multi-Z producer disappears and reappears without consumer layout changes', async st => {
+    const { qualityPreset } = await import('../dist/graphics-quality.js');
+    const tilePath = 'fb390-reappear.dmi';
+    icons.set(tilePath, { img: {}, meta: { w: 32, h: 32, cols: 1, states: { '': { o: 0, f: 1, d: 1 } } } });
+    const prevQuality = game.settings.quality;
+    const prevPres = { ...game.presentationSize };
+    const prevRaster = [...game.rasterScale];
+    st.after(() => {
+      icons.delete(tilePath);
+      game.settings.quality = prevQuality;
+      game.presentationSize = prevPres;
+      game.rasterScale = prevRaster;
+      game.disposeGpu();
+      game.masters.clear();
+      game.planeHitModes.clear();
+      game.priorPick = undefined;
+      game.layoutDirty = false;
+      game.view = null;
+    });
+    st.mock.property(game, 'gpuMode', 'webgl');
+    st.mock.property(game, 'webgpuStartup', undefined);
+    st.mock.property(game.settings.display, 'cameraSmoothing', false);
+    st.mock.property(game, 'view', null);
+    st.mock.property(game, 'camera', new CameraFollow());
+    st.mock.property(game, 'glides', new Map());
+    st.mock.property(game, 'departingAtoms', []);
+    st.mock.property(game, 'cameraOffset', [0, 0]);
+    st.mock.property(game, 'cameraPhase', [0, 0]);
+    game.settings.quality = qualityPreset('original');
+    game.presentationSize = { width: 160, height: 160 };
+    game.rasterScale = [1, 1];
+
+    let presentedSurface = null;
+    const spriteTex = { width: 32, height: 32, premultiplied: false, nonBlack: true };
+    const gpu = {
+      kind: 'webgl', canvas: new Element(document, 'canvas'),
+      create: (width, height) => ({ width, height, premultiplied: false, nonBlack: false }),
+      dispose() {}, destroy() {},
+      clear(target) { target.premultiplied = false; target.nonBlack = false; },
+      sprites(target, list, clear = true) {
+        if (clear) target.nonBlack = false;
+        target.premultiplied = true;
+        if (list.some(s => s.image?.nonBlack)) target.nonBlack = true;
+      },
+      unpremultiply(target, source) { target.premultiplied = false; target.nonBlack = !!source?.nonBlack; },
+      premultiply(target, source) { target.premultiplied = true; target.nonBlack = !!source?.nonBlack; },
+      blend(target, source, dst) { target.premultiplied = false; target.nonBlack = !!(source?.nonBlack || dst?.nonBlack); },
+      blendOpaque(target, source) { target.nonBlack = !!(target.nonBlack || source?.nonBlack); },
+      blendOpaqueBatch(target, list) { if (list.some(s => s.image?.nonBlack)) target.nonBlack = true; },
+      color(target, source) { target.premultiplied = false; target.nonBlack = !!source?.nonBlack; },
+      mask(target, source, maskSurf) { target.premultiplied = false; target.nonBlack = !!(source?.nonBlack && maskSurf?.nonBlack); },
+      post(target, source) { target.premultiplied = false; target.nonBlack = !!source?.nonBlack; },
+      displace(target, source) { target.premultiplied = false; target.nonBlack = !!source?.nonBlack; },
+      present(surface) { presentedSurface = surface; },
+    };
+    game.attachGpu(gpu);
+    st.mock.method(game.gpuTextures, 'frame', () => ({ image: spriteTex, uv: [0, 0, 1, 1] }));
+
+    const baseConsumerScreen = [
+      // Consumer plane -10 relays *Multiz_Below_0; its master & ops remain IDENTICAL across all frames.
+      [20, '1,1', 'pm_consumer', { p: -10, f: 128, rt: '*Multiz_Relay' }],
+      [21, '1,1', 'r_below', { p: -10, rs: '*Multiz_Below_0' }],
+      // Filter consumer plane -15 masks against *Multiz_Mask_0 via master.filters (also unchanged across frames).
+      [22, '1,1', 'pm_filter_consumer', { p: -15, f: 128, rt: '*Multiz_Masked', filters: [{ type: 'alpha', render_source: '*Multiz_Mask_0' }] }],
+      [23, '1,1', 'filter_fill', { p: -15, i: tilePath }],
+      // Root visible display plane 0 relays *Multiz_Relay.
+      [30, '1,1', 'pm_display', { p: 0, f: 128 }],
+      [31, '1,1', 'r_display', { p: 0, rs: '*Multiz_Relay' }],
+    ];
+
+    // Frame 1: producer plane -20 (*Multiz_Below_0) and mask producer -25 (*Multiz_Mask_0) exist.
+    ws.receive({
+      t: 'view', cx: 5, cy: 5, rx: 2, ry: 2, tl: 0.5, wt: 10, eyeId: 999, mobId: 2, cz: 2, pipeline: true,
+      atoms: [
+        [1, 5, 5, 0, 'lower_floor', { i: tilePath, p: -20, l: 2 }],
+        [2, 5, 5, 0, 'mask_tile', { i: tilePath, p: -25, l: 2 }],
+      ],
+      screen: [
+        [10, '1,1', 'pm_prod', { p: -20, f: 128, rt: '*Multiz_Below_0' }],
+        [11, '1,1', 'pm_mask_prod', { p: -25, f: 128, rt: '*Multiz_Mask_0' }],
+        ...baseConsumerScreen,
+      ],
+    });
+    assert.equal(game.drawGPUPipeline(100), true);
+    assert.deepEqual(game.planeInputs.get(-10)?.resolvedSources, ['plane:-20']);
+    assert.deepEqual(game.planeInputs.get(-15)?.resolvedSources, ['plane:-25']);
+    assert.ok(game.gpuGraph.cache.get(-10)?.surface?.nonBlack, 'Frame 1: consumer plane -10 rendered non-black');
+    assert.equal(presentedSurface?.nonBlack, true, 'Frame 1: presented output must be non-black');
+    const consumerLayoutRev = game.planeInputs.get(-10).layoutRev;
+
+    // Frame 2: producers removed (simulating outside_bounds() / hide_plane()) while consumer -10 & -15 stay unchanged.
+    ws.receive({
+      t: 'view', cx: 5, cy: 5, rx: 2, ry: 2, tl: 0.5, wt: 11, eyeId: 999, mobId: 2, cz: 1, pipeline: true,
+      atoms: [],
+      screen: [...baseConsumerScreen],
+    });
+    assert.equal(game.drawGPUPipeline(116), true);
+    assert.equal(game.planeInputs.get(-10).layoutRev, consumerLayoutRev, 'consumer -10 layoutRev unchanged');
+    assert.deepEqual(game.planeInputs.get(-10)?.resolvedSources, ['missing:*Multiz_Below_0']);
+    assert.deepEqual(game.planeInputs.get(-15)?.resolvedSources, ['missing:*Multiz_Mask_0']);
+    assert.ok(!game.gpuGraph.cache.get(-10)?.surface?.nonBlack, 'Frame 2: missing producer caches blank/null on consumer -10');
+    assert.equal(presentedSurface?.nonBlack, false, 'Frame 2: output is black while producer is absent');
+
+    // Frame 2b: verify operationsElided hits while producer remains absent.
+    let capturedPlanes = new Map();
+    const origTryRender = game.gpuGraph.tryRender.bind(game.gpuGraph);
+    st.mock.method(game.gpuGraph, 'tryRender', (planes, ...rest) => {
+      capturedPlanes = new Map(planes.map(p => [p.id, p]));
+      return origTryRender(planes, ...rest);
+    });
+    assert.equal(game.drawGPUPipeline(132), true);
+    assert.equal(capturedPlanes.get(-10)?.operationsElided, true, 'Frame 2b: cached null consumer is elided while still absent');
+
+    // Frame 3: producers restored with new content while consumer -10 & -15 ops/master stay IDENTICAL!
+    ws.receive({
+      t: 'view', cx: 5, cy: 5, rx: 2, ry: 2, tl: 0.5, wt: 12, eyeId: 999, mobId: 2, cz: 2, pipeline: true,
+      atoms: [
+        [3, 4, 5, 0, 'restored_floor', { i: tilePath, p: -20, l: 2 }],
+        [4, 4, 5, 0, 'restored_mask', { i: tilePath, p: -25, l: 2 }],
+      ],
+      screen: [
+        [10, '1,1', 'pm_prod', { p: -20, f: 128, rt: '*Multiz_Below_0' }],
+        [11, '1,1', 'pm_mask_prod', { p: -25, f: 128, rt: '*Multiz_Mask_0' }],
+        ...baseConsumerScreen,
+      ],
+    });
+    assert.equal(game.drawGPUPipeline(148), true);
+    assert.equal(game.planeInputs.get(-10).layoutRev, consumerLayoutRev, 'consumer -10 layoutRev still unchanged on restore');
+    assert.deepEqual(game.planeInputs.get(-10)?.resolvedSources, ['plane:-20'], 'consumer -10 must re-resolve back to plane:-20');
+    assert.deepEqual(game.planeInputs.get(-15)?.resolvedSources, ['plane:-25'], 'filter consumer -15 must re-resolve back to plane:-25');
+    assert.ok(!capturedPlanes.get(-10)?.operationsElided, 'restored producer must invalidate consumer revision so operationsElided is false');
+    assert.ok(game.gpuGraph.cache.get(-10)?.surface?.nonBlack, 'Frame 3: consumer -10 must recover non-black surface');
+    assert.equal(presentedSurface?.nonBlack, true, 'Frame 3: presented output must recover non-black immediately');
+
+    // Frame 4: render_target dynamically moves to a different producer plane (-21) while consumer -10 stays unchanged.
+    ws.receive({
+      t: 'view', cx: 5, cy: 5, rx: 2, ry: 2, tl: 0.5, wt: 13, eyeId: 999, mobId: 2, cz: 3, pipeline: true,
+      atoms: [
+        [5, 5, 4, 0, 'relocated_floor', { i: tilePath, p: -21, l: 2 }],
+      ],
+      screen: [
+        [12, '1,1', 'pm_prod_alt', { p: -21, f: 128, rt: '*Multiz_Below_0' }],
+        ...baseConsumerScreen,
+      ],
+    });
+    assert.equal(game.drawGPUPipeline(164), true);
+    assert.deepEqual(game.planeInputs.get(-10)?.resolvedSources, ['plane:-21'], 'consumer -10 must track reassigned producer plane:-21');
+    assert.ok(!capturedPlanes.get(-10)?.operationsElided, 'reassigned producer plane must clear operationsElided');
+    assert.equal(presentedSurface?.nonBlack, true, 'Frame 4: presented output stays non-black after producer reassignment');
+  });
+
+  await t.test('FB-390: repeated 4-Z-level NorthStar AI Z-switching produces non-black frames and zero stale missing: edges', async st => {
+    const { qualityPreset } = await import('../dist/graphics-quality.js');
+    const tilePath = 'fb390-northstar-4z.dmi';
+    icons.set(tilePath, { img: {}, meta: { w: 32, h: 32, cols: 1, states: { '': { o: 0, f: 1, d: 1 } } } });
+    const prevQuality = game.settings.quality;
+    const prevPres = { ...game.presentationSize };
+    const prevRaster = [...game.rasterScale];
+    st.after(() => {
+      icons.delete(tilePath);
+      game.settings.quality = prevQuality;
+      game.presentationSize = prevPres;
+      game.rasterScale = prevRaster;
+      game.disposeGpu();
+      game.masters.clear();
+      game.planeHitModes.clear();
+      game.priorPick = undefined;
+      game.layoutDirty = false;
+      game.view = null;
+    });
+    st.mock.property(game, 'gpuMode', 'webgl');
+    st.mock.property(game, 'webgpuStartup', undefined);
+    st.mock.property(game.settings.display, 'cameraSmoothing', true);
+    st.mock.property(game, 'view', null);
+    st.mock.property(game, 'camera', new CameraFollow());
+    st.mock.property(game, 'glides', new Map());
+    st.mock.property(game, 'departingAtoms', []);
+    st.mock.property(game, 'cameraOffset', [0, 0]);
+    st.mock.property(game, 'cameraPhase', [0, 0]);
+    game.settings.quality = qualityPreset('original');
+    game.presentationSize = { width: 160, height: 160 };
+    game.rasterScale = [1, 1];
+
+    let presentedSurface = null;
+    const spriteTex = { width: 32, height: 32, premultiplied: false, nonBlack: true };
+    const gpu = {
+      kind: 'webgl', canvas: new Element(document, 'canvas'),
+      focusedLighting: true,
+      create: (width, height) => ({ width, height, premultiplied: false, nonBlack: false }),
+      dispose() {}, destroy() {},
+      clear(target) { target.premultiplied = false; target.nonBlack = false; },
+      sprites(target, list, clear = true) {
+        if (clear) target.nonBlack = false;
+        target.premultiplied = true;
+        if (list.some(s => s.image?.nonBlack)) target.nonBlack = true;
+      },
+      unpremultiply(target, source) { target.premultiplied = false; target.nonBlack = !!source?.nonBlack; },
+      premultiply(target, source) { target.premultiplied = true; target.nonBlack = !!source?.nonBlack; },
+      blend(target, source, dst) { target.premultiplied = false; target.nonBlack = !!(source?.nonBlack || dst?.nonBlack); },
+      blendOpaque(target, source) { target.nonBlack = !!(target.nonBlack || source?.nonBlack); },
+      blendOpaqueBatch(target, list) { if (list.some(s => s.image?.nonBlack)) target.nonBlack = true; },
+      color(target, source) { target.premultiplied = false; target.nonBlack = !!source?.nonBlack; },
+      mask(target, source, maskSurf) { target.premultiplied = false; target.nonBlack = !!(source?.nonBlack && maskSurf?.nonBlack); },
+      post(target, source) { target.premultiplied = false; target.nonBlack = !!source?.nonBlack; },
+      displace(target, source) { target.premultiplied = false; target.nonBlack = !!source?.nonBlack; },
+      present(surface) { presentedSurface = surface; },
+    };
+    game.attachGpu(gpu);
+    st.mock.method(game.gpuTextures, 'frame', () => ({ image: spriteTex, uv: [0, 0, 1, 1] }));
+
+    // 4-Z NorthStar AI switching pattern: 0 -> 1 -> 2 -> 3 -> 2 -> 1 -> 0 repeated across 2 full cycles.
+    // On each Z-level `z`, lower/adjacent planes dynamically appear/disappear (simulating outside_bounds/hide_plane)
+    // and animate `multiz_scaled` transforms while upper/display consumer relays stay invariant in ops/master.
+    const zCycle = [0, 1, 2, 3, 2, 1, 0, 1, 2, 3, 2, 1, 0];
+    let wt = 200;
+    let now = 2000;
+    for (let step = 0; step < zCycle.length; step++) {
+      const activeZ = zCycle[step];
+      const cz = activeZ + 1;
+      const atoms = [];
+      const screen = [];
+      let nextScreenId = 100;
+      for (let z = 0; z < 4; z++) {
+        const base = -z * 100;
+        const worldPlane = base - 4;
+        const gamePlane = base - 2;
+        const ngPlane = base + 1;
+        const gameRt = `*Game rendering plate #${z}: AUTOGENERATED RENDER TGT #${z}`;
+        const ngRt = `*Non-Game rendering plate #${z}: AUTOGENERATED RENDER TGT #${z}`;
+        const belowRt = `*Game rendering plate #${z - 1}: AUTOGENERATED RENDER TGT #${z - 1}`;
+        const inBounds = z <= activeZ; // levels above activeZ are hidden / outside_bounds
+
+        if (inBounds) {
+          atoms.push([10 + z, 5, 5, 0, `deck_${z}_floor`, { i: tilePath, p: worldPlane, l: 2 }]);
+          screen.push([nextScreenId++, '1,1', `pm_world_${z}`, { p: worldPlane, f: 128, rt: `*World_${z}` }]);
+          const scale = z < activeZ ? 1 - (activeZ - z) * 0.04 : 1;
+          screen.push([nextScreenId++, '1,1', `pm_game_${z}`, {
+            p: gamePlane, f: 128, rt: gameRt,
+            an: [{ s: wt, l: 1, st: [{ t: 0.4, e: 0, v: [['tr', [scale * 1.03, 0, 0, 0, scale * 1.03, 0], [scale, 0, 0, 0, scale, 0]]] }] }],
+          }]);
+          screen.push([nextScreenId++, '1,1', `r_world_${z}`, { p: gamePlane, rs: `*World_${z}` }]);
+          if (z > 0) {
+            screen.push([nextScreenId++, '1,1', `r_below_${z}`, { p: gamePlane, rs: belowRt }]);
+          }
+          if (z === activeZ) {
+            screen.push([nextScreenId++, '1,1', `pm_ng_${z}`, { p: ngPlane, f: 128, rt: ngRt }]);
+            screen.push([nextScreenId++, '1,1', `hud_${z}`, { p: ngPlane, i: tilePath }]);
+          }
+        } else {
+          // Out-of-bounds consumer keeps its unchanged relay referencing belowRt while its producer is hidden/cut.
+          screen.push([nextScreenId++, '1,1', `pm_hidden_consumer_${z}`, { p: gamePlane, f: 128, rt: `*Hidden_${z}` }]);
+          screen.push([nextScreenId++, '1,1', `r_hidden_below_${z}`, { p: gamePlane, rs: belowRt }]);
+        }
+      }
+      // Persistent root master 0 relays the active game target via a stable consumer relay target `*Active_NorthStar_Game`.
+      const activeGameRt = `*Game rendering plate #${activeZ}: AUTOGENERATED RENDER TGT #${activeZ}`;
+      const activeNgRt = `*Non-Game rendering plate #${activeZ}: AUTOGENERATED RENDER TGT #${activeZ}`;
+      screen.push([nextScreenId++, '1,1', 'pm_bridge', { p: 50, f: 128, rt: '*Active_NorthStar_Game' }]);
+      screen.push([nextScreenId++, '1,1', 'r_bridge_active', { p: 50, rs: activeGameRt }]);
+      screen.push([nextScreenId++, '1,1', 'pm_root', { p: 0, f: 128 }]);
+      screen.push([nextScreenId++, '1,1', 'r_root_game', { p: 0, rs: '*Active_NorthStar_Game' }]);
+      screen.push([nextScreenId++, '1,1', 'r_root_ng', { p: 0, rs: activeNgRt }]);
+
+      // AI eyeId=999 absent from atoms -> drawsEye = false; identical (cx, cy) across pure Z-switches!
+      ws.receive({
+        t: 'view', cx: 5, cy: 5, rx: 2, ry: 2, tl: 0.5, wt, eyeId: 999, mobId: 2, cz, pipeline: true,
+        atoms, screen,
+      });
+      // Advance 2 frames per Z-switch (mid-animation and post-settle).
+      for (let sub = 0; sub < 2; sub++) {
+        game.ensureLayout(now);
+        game.updateAnimations(wt + sub * 0.5);
+        assert.equal(game.drawGPUPipeline(now), true, `step ${step} (Z=${activeZ}) sub ${sub}: GPU draw must succeed`);
+        assert.equal(presentedSurface?.nonBlack, true, `step ${step} (Z=${activeZ}) sub ${sub}: presented frame must not be black`);
+        assert.equal(game.gpuGraph.worldOrigin?.[2], cz, `step ${step} (Z=${activeZ}): worldOrigin[2] must track cz`);
+        const scene = game.sceneIndex();
+        for (const [pid, input] of game.planeInputs) {
+          if (!scene.planeOps.has(pid)) continue;
+          for (let i = 0; i < input.rawSources.length; i++) {
+            const raw = input.rawSources[i];
+            if (scene.targets.has(raw)) {
+              assert.equal(
+                input.resolvedSources[i],
+                `plane:${scene.targets.get(raw)}`,
+                `step ${step} (Z=${activeZ}): plane ${pid} must not retain stale missing: edge for live target ${raw}`,
+              );
+            }
+          }
+        }
+        now += 50;
+      }
+      wt += 2;
+    }
+  });
+
   await t.test('FB #312: web drag parity — 0x0 rect guard, clamped sl, pointer capture, throttling, hover suppression, cancel drop', async st => {
     const view = get('view');
     const { width, height } = view;
