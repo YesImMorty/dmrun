@@ -1130,15 +1130,23 @@ fn is_preloadable_static_ext(path: &str) -> bool {
     )
 }
 
-/// Scan declared DM resources (or bounded fallback walk of `rsc_root`) for static
-/// `.dmi`, `.ogg`, `.wav`, and `.png` files and assign deterministic `1..=N` IDs
-/// for zero-UDP HTTP Zstd ACZ preloading under `Rsc/<id>`.
+fn is_preloadable_gags_ext(path: &str) -> bool {
+    let Some((_, ext)) = path.rsplit_once('.') else {
+        return false;
+    };
+    matches!(ext.to_ascii_lowercase().as_str(), "dmi" | "png")
+}
+
+/// Scan declared DM resources AND walk `rsc_root` (plus pre-warmed `tmp/gags/icons` if present)
+/// for static `.dmi`, `.ogg`, `.wav`, and `.png` files, assigning deterministic sorted `1..=N`
+/// IDs for zero-UDP HTTP Zstd ACZ preloading under `Rsc/<id>`.
 fn scan_static_resources(
     rsc_root: &Path,
     declared_resources: &[String],
 ) -> Vec<(u32, String, Vec<u8>)> {
     // Map lowercase lookup key -> original disk-case relative path so case-sensitive
-    // Linux filesystems resolve mixed-case DM resources cleanly.
+    // Linux filesystems resolve mixed-case DM resources cleanly. BTreeMap guarantees
+    // deterministic lexicographical ordering for stable ACZ manifest hashes.
     let mut candidates: BTreeMap<String, String> = BTreeMap::new();
     for raw in declared_resources {
         let rel = sanitize_dm_asset_rel_path(raw);
@@ -1147,8 +1155,15 @@ fn scan_static_resources(
             candidates.entry(norm).or_insert(rel);
         }
     }
-    if candidates.is_empty() {
-        walk_static_rsc_dir(rsc_root, rsc_root, 0, &mut candidates);
+    // Always walk `rsc_root` in addition to `declared_resources` so runtime-constructed or
+    // undeclared static `.dmi` / audio files are also preloaded into ACZ instead of streaming
+    // on demand over UDP.
+    walk_static_rsc_dir(rsc_root, rsc_root, 0, &mut candidates);
+
+    // Also include pre-warmed GAGS icons under `tmp/gags/icons` if present.
+    let prewarmed_gags_dir = rsc_root.join("tmp").join("gags").join("icons");
+    if prewarmed_gags_dir.is_dir() {
+        walk_prewarmed_gags_dir(rsc_root, &prewarmed_gags_dir, 0, &mut candidates);
     }
 
     let mut out = Vec::new();
@@ -1190,7 +1205,7 @@ fn scan_static_resources(
 }
 
 fn walk_static_rsc_dir(root: &Path, dir: &Path, depth: usize, out: &mut BTreeMap<String, String>) {
-    if depth > 6 || out.len() >= 16_384 {
+    if depth > 8 || out.len() >= 32_768 {
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -1216,7 +1231,44 @@ fn walk_static_rsc_dir(root: &Path, dir: &Path, depth: usize, out: &mut BTreeMap
                 let raw_rel = sanitize_dm_asset_rel_path(&rel.to_string_lossy());
                 let norm = raw_rel.to_ascii_lowercase();
                 if !norm.is_empty() && is_preloadable_static_ext(&norm) {
-                    out.entry(norm).or_insert(raw_rel);
+                    // Prefer the verified on-disk casing so mixed-case assets resolve on Linux.
+                    out.insert(norm, raw_rel);
+                }
+            }
+        }
+    }
+}
+
+fn walk_prewarmed_gags_dir(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut BTreeMap<String, String>,
+) {
+    if depth > 6 || out.len() >= 32_768 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if ft.is_dir() {
+            if matches!(name_str.as_ref(), ".git" | "node_modules" | "target") {
+                continue;
+            }
+            walk_prewarmed_gags_dir(root, &path, depth + 1, out);
+        } else if ft.is_file() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                let raw_rel = sanitize_dm_asset_rel_path(&rel.to_string_lossy());
+                let norm = raw_rel.to_ascii_lowercase();
+                if !norm.is_empty() && is_preloadable_gags_ext(&norm) {
+                    out.insert(norm, raw_rel);
                 }
             }
         }
@@ -3809,6 +3861,61 @@ impl SharedAppearanceCache {
     }
 }
 
+/// Rewrite DMRun's inline icon HTML tags (`<img class="icon dmrun-inline-icon" src="/rsc/..." alt="">`)
+/// inside `maptext` into OpenDream client resource tags (`<img rsc="{res_id}">`) so the SS14 client
+/// can resolve and draw crisp inline keybind/hint icons alongside maptext.
+fn rewrite_ss14_inline_icons<'a>(
+    server: &mut Ss14Server,
+    rsc_ctx: &ResourceLookupCtx<'_>,
+    missing: &mut HashSet<String>,
+    dyn_cache: &mut DynamicIconCache,
+    text: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    const MAX_INLINE_ICONS: usize = 64;
+    use crate::icons::{INLINE_ICON_HEAD, INLINE_ICON_TAIL};
+
+    if !text.contains(INLINE_ICON_HEAD) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+
+    let mut parts = text.split(INLINE_ICON_HEAD);
+    let start = parts.next().unwrap_or_default();
+    let mut out = String::with_capacity(text.len());
+    out.push_str(start);
+
+    let mut seen: HashMap<&str, Option<i32>> = HashMap::new();
+    let mut icons = 0usize;
+    for part in parts {
+        let Some((path, rest)) = part.split_once(INLINE_ICON_TAIL) else {
+            out.push_str(INLINE_ICON_HEAD);
+            out.push_str(part);
+            continue;
+        };
+
+        if icons < MAX_INLINE_ICONS {
+            icons += 1;
+            let resolved = *seen
+                .entry(path)
+                .or_insert_with(|| resolve_icon_resource(server, rsc_ctx, missing, dyn_cache, path));
+            if let Some(res_id) = resolved.filter(|&id| id > 0) {
+                use std::fmt::Write as _;
+                let _ = write!(out, "<img rsc=\"{res_id}\">");
+            } else {
+                out.push_str(INLINE_ICON_HEAD);
+                out.push_str(path);
+                out.push_str(INLINE_ICON_TAIL);
+            }
+        } else {
+            out.push_str(INLINE_ICON_HEAD);
+            out.push_str(path);
+            out.push_str(INLINE_ICON_TAIL);
+        }
+        out.push_str(rest);
+    }
+
+    std::borrow::Cow::Owned(out)
+}
+
 /// Recursively convert a DMRun JSON appearance object into an OpenDream [`DreamAppearance`],
 /// interning nested overlays and underlays first and recording all interned IDs in `held`.
 #[allow(clippy::too_many_arguments)]
@@ -3949,7 +4056,9 @@ fn convert_appearance_json(
     }
     if let Some(mt) = map.get("mt").and_then(Json::as_str) {
         if !mt.is_empty() {
-            app.maptext = Some(mt.to_string());
+            app.maptext = Some(
+                rewrite_ss14_inline_icons(server, rsc_ctx, missing, dyn_cache, mt).into_owned(),
+            );
         }
     }
     let mw = json_num_i32(map.get("mw")).unwrap_or(icon_size.0.max(1));
@@ -5177,7 +5286,10 @@ fn build_row_animations(
             let duration_ticks_100ns = ((f64::from(time_ds) * 1_000_000.0).round() as i64).max(1);
             let easing = json_num_i32(step.get("e")).unwrap_or(0);
             let mut flags = json_num_i32(step.get("f")).unwrap_or(0);
-            if parallel && step_idx == 0 {
+            if step_idx > 0 {
+                // Within a single track, steps after step 0 MUST chain sequentially.
+                flags &= !4;
+            } else if parallel {
                 flags |= 4; // AnimationFlags.AnimationParallel (start step 0 in parallel with prior track)
             }
             let delay = json_num_i32(step.get("d"))
@@ -7445,6 +7557,13 @@ fn handle_dmrun_json_queued(
                     }
                 }
             }
+            let has_html = html_source.is_some();
+            let chrome_window = parsed.window.clone();
+            let chrome_params = if has_html {
+                build_browse_chrome_winset(&parsed)
+            } else {
+                None
+            };
             let _ = server.queue_browse(
                 peer_id,
                 &MsgBrowse {
@@ -7453,6 +7572,15 @@ fn handle_dmrun_json_queued(
                     size: parsed.size,
                 },
             );
+            if let (Some(win), Some(params)) = (
+                chrome_window
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|w| !w.is_empty()),
+                chrome_params,
+            ) {
+                let _ = server.queue_winset(peer_id, win.to_string(), params);
+            }
         }
         "sound" => {
             let file = msg.get("file").and_then(Json::as_str).unwrap_or("");
@@ -8177,6 +8305,112 @@ struct ParsedBrowseOptions {
     size: (u16, u16),
     file: Option<String>,
     display_zero: bool,
+    titlebar: Option<bool>,
+    can_resize: Option<bool>,
+    can_minimize: Option<bool>,
+    can_close: Option<bool>,
+    statusbar: Option<bool>,
+    title: Option<String>,
+}
+
+fn parse_browse_opt_bool(raw: &str) -> Option<bool> {
+    let unquoted = raw.trim().trim_matches('"').trim_matches('\'');
+    if unquoted == "0" || unquoted.eq_ignore_ascii_case("false") || unquoted.eq_ignore_ascii_case("no") {
+        Some(false)
+    } else if unquoted == "1" || unquoted.eq_ignore_ascii_case("true") || unquoted.eq_ignore_ascii_case("yes") {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+fn unquote_browse_opt_str(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                } else {
+                    out.push('\\');
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn split_browse_option_parts(options: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in options.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if matches!(ch, ';' | '&' | ',') {
+            parts.push(&options[start..idx]);
+            start = idx + ch.len_utf8();
+        }
+    }
+    if start <= options.len() {
+        parts.push(&options[start..]);
+    }
+    parts
+}
+
+fn build_browse_chrome_winset(parsed: &ParsedBrowseOptions) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(v) = parsed.titlebar {
+        parts.push(format!("titlebar={}", if v { "true" } else { "false" }));
+    }
+    if let Some(v) = parsed.can_resize {
+        parts.push(format!("can-resize={}", if v { "true" } else { "false" }));
+    }
+    if let Some(v) = parsed.can_minimize {
+        parts.push(format!("can-minimize={}", if v { "true" } else { "false" }));
+    }
+    if let Some(v) = parsed.can_close {
+        parts.push(format!("can-close={}", if v { "true" } else { "false" }));
+    }
+    if let Some(v) = parsed.statusbar {
+        parts.push(format!("statusbar={}", if v { "true" } else { "false" }));
+    }
+    if let Some(ref title) = parsed.title {
+        let mut escaped = String::with_capacity(title.len() + 4);
+        for ch in title.chars() {
+            match ch {
+                '\\' => escaped.push_str("\\\\"),
+                '"' => escaped.push_str("\\\""),
+                '%' => escaped.push_str("%25"),
+                ';' => escaped.push_str("%3B"),
+                '&' => escaped.push_str("%26"),
+                '+' => escaped.push_str("%2B"),
+                _ => escaped.push(ch),
+            }
+        }
+        parts.push(format!("title=\"{escaped}\""));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(";"))
+    }
 }
 
 fn parse_browse_options(options: &str) -> ParsedBrowseOptions {
@@ -8184,24 +8418,76 @@ fn parse_browse_options(options: &str) -> ParsedBrowseOptions {
     let mut size = DEFAULT_BROWSE_SIZE;
     let mut file = None;
     let mut display_zero = false;
-    for part in options.split([';', '&', ',']) {
+    let mut titlebar = None;
+    let mut can_resize = None;
+    let mut can_minimize = None;
+    let mut can_close = None;
+    let mut statusbar = None;
+    let mut title = None;
+    for part in split_browse_option_parts(options) {
         let Some((k, v)) = part.split_once('=') else {
             continue;
         };
         let key = k.trim().to_ascii_lowercase();
         let val = v.trim();
-        if key == "window" && !val.is_empty() {
-            window = Some(val.to_string());
-        } else if key == "size" {
-            if let Some((w_str, h_str)) = val.split_once(['x', 'X']) {
-                if let (Ok(w), Ok(h)) = (w_str.trim().parse::<u16>(), h_str.trim().parse::<u16>()) {
-                    size = (w.max(1), h.max(1));
+        match key.as_str() {
+            "window" => {
+                let unquoted = unquote_browse_opt_str(val);
+                if !unquoted.is_empty() {
+                    window = Some(unquoted);
                 }
             }
-        } else if key == "file" && !val.is_empty() {
-            file = Some(val.to_string());
-        } else if key == "display" && val == "0" {
-            display_zero = true;
+            "size" => {
+                let clean = val.trim_matches('"');
+                if let Some((w_str, h_str)) = clean.split_once(['x', 'X']) {
+                    if let (Ok(w), Ok(h)) =
+                        (w_str.trim().parse::<u16>(), h_str.trim().parse::<u16>())
+                    {
+                        size = (w.max(1), h.max(1));
+                    }
+                }
+            }
+            "file" => {
+                let unquoted = unquote_browse_opt_str(val);
+                if !unquoted.is_empty() {
+                    file = Some(unquoted);
+                }
+            }
+            "display" if val == "0" => {
+                display_zero = true;
+            }
+            "titlebar" => {
+                if let Some(b) = parse_browse_opt_bool(val) {
+                    titlebar = Some(b);
+                }
+            }
+            "can_resize" | "can-resize" => {
+                if let Some(b) = parse_browse_opt_bool(val) {
+                    can_resize = Some(b);
+                }
+            }
+            "can_minimize" | "can-minimize" => {
+                if let Some(b) = parse_browse_opt_bool(val) {
+                    can_minimize = Some(b);
+                }
+            }
+            "can_close" | "can-close" => {
+                if let Some(b) = parse_browse_opt_bool(val) {
+                    can_close = Some(b);
+                }
+            }
+            "statusbar" => {
+                if let Some(b) = parse_browse_opt_bool(val) {
+                    statusbar = Some(b);
+                }
+            }
+            "title" => {
+                let unquoted = unquote_browse_opt_str(val);
+                if !unquoted.is_empty() {
+                    title = Some(unquoted);
+                }
+            }
+            _ => {}
         }
     }
     ParsedBrowseOptions {
@@ -8209,6 +8495,12 @@ fn parse_browse_options(options: &str) -> ParsedBrowseOptions {
         size,
         file,
         display_zero,
+        titlebar,
+        can_resize,
+        can_minimize,
+        can_close,
+        statusbar,
+        title,
     }
 }
 
@@ -12847,15 +13139,16 @@ world
         let pack = dir.path().join("Content.Client.zip");
         write_synthetic_client_pack(&pack);
         std::fs::write(dir.path().join("floors.dmi"), b"PNG-FLOORS-DMI").unwrap();
-        std::fs::write(dir.path().join("human.dmi"), b"PNG-HUMAN-DMI").unwrap();
-        std::fs::create_dir_all(dir.path().join("Icons")).unwrap();
-        std::fs::write(dir.path().join("Icons/MixedCase.dmi"), b"PNG-MIXED-DMI").unwrap();
 
         let mut cfg = Ss14ServerConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &pack);
-        // Preload floors.dmi via static scan, leave human.dmi & Icons/MixedCase.dmi for dynamic resolve
+        // Preload floors.dmi via static scan, then add human.dmi & Icons/MixedCase.dmi after scan for dynamic resolve
         cfg.static_resources = scan_static_resources(dir.path(), &["floors.dmi".into()]);
         assert_eq!(cfg.static_resources.len(), 1);
         assert_eq!(cfg.static_resources[0].0, 1);
+
+        std::fs::write(dir.path().join("human.dmi"), b"PNG-HUMAN-DMI").unwrap();
+        std::fs::create_dir_all(dir.path().join("Icons")).unwrap();
+        std::fs::write(dir.path().join("Icons/MixedCase.dmi"), b"PNG-MIXED-DMI").unwrap();
 
         let mut server = Ss14Server::start(cfg).unwrap();
         let schema = ProtocolSchema::opendream_299_2_2();
@@ -17247,6 +17540,280 @@ world
         );
 
         client.disconnect();
+        server.shutdown();
+    }
+
+    #[test]
+    fn scan_static_resources_unions_declared_walked_and_prewarmed_gags_deterministically() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // 1. Declared resource + undeclared static .dmi / .ogg files found via directory walk
+        std::fs::create_dir_all(root.join("icons/mob")).unwrap();
+        std::fs::create_dir_all(root.join("sound")).unwrap();
+        std::fs::write(root.join("icons/declared.dmi"), b"PNG-DECLARED").unwrap();
+        std::fs::write(root.join("icons/mob/Undeclared.dmi"), b"PNG-UNDECLARED").unwrap();
+        std::fs::write(root.join("sound/alarm.ogg"), b"OggS-ALARM").unwrap();
+
+        // 2. Pre-warmed GAGS icons under tmp/gags/icons (.dmi and .png included, .json ignored)
+        std::fs::create_dir_all(root.join("tmp/gags/icons")).unwrap();
+        std::fs::write(root.join("tmp/gags/icons/jumpsuit_red.dmi"), b"PNG-GAGS-DMI").unwrap();
+        std::fs::write(root.join("tmp/gags/icons/badge.png"), b"PNG-GAGS-PNG").unwrap();
+        std::fs::write(root.join("tmp/gags/icons/meta.json"), b"{}").unwrap();
+
+        // 3. Excluded directories (data/, .git/, node_modules/, other tmp/ subdirs) must be skipped
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(root.join("data/secret.dmi"), b"PNG-DATA-EXCLUDED").unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/ignored.dmi"), b"PNG-GIT-EXCLUDED").unwrap();
+        std::fs::create_dir_all(root.join("tmp/other")).unwrap();
+        std::fs::write(root.join("tmp/other/scratch.dmi"), b"PNG-TMP-EXCLUDED").unwrap();
+
+        let scanned = scan_static_resources(
+            root,
+            &[
+                "icons/declared.dmi".into(),
+                "icons/mob/undeclared.dmi".into(), // also declared in lowercase -> deduplicated cleanly
+            ],
+        );
+
+        let paths: Vec<&str> = scanned.iter().map(|(_, p, _)| p.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "icons/declared.dmi",
+                "icons/mob/undeclared.dmi",
+                "sound/alarm.ogg",
+                "tmp/gags/icons/badge.png",
+                "tmp/gags/icons/jumpsuit_red.dmi",
+            ],
+            "scan_static_resources must union declared + walked + tmp/gags/icons in sorted order"
+        );
+        // Sequential deterministic 1..=N IDs
+        let ids: Vec<u32> = scanned.iter().map(|(id, _, _)| *id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5]);
+        // Second scan produces identical deterministic output
+        let scanned2 = scan_static_resources(root, &["icons/declared.dmi".into()]);
+        assert_eq!(scanned, scanned2);
+    }
+
+    #[test]
+    fn build_row_animations_clears_parallel_flag_on_subsequent_steps_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("Content.Client.zip");
+        write_synthetic_client_pack(&pack);
+
+        let cfg = Ss14ServerConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &pack);
+        let mut server = Ss14Server::start(cfg).unwrap();
+        let rsc_cache = empty_rsc_cache();
+        let web_icons = empty_web_icons();
+        let rsc_ctx = test_rsc_ctx(dir.path(), &rsc_cache, &web_icons);
+        let mut missing = HashSet::new();
+        let mut dyn_cache = DynamicIconCache::new();
+
+        let base_app = DreamAppearance::default();
+        // Track 0: non-parallel, 2 steps (step 1 erroneously carries ANIMATION_PARALLEL (4) | ANIMATION_LINEAR_TRANSFORM (2))
+        // Track 1: parallel=true, 2 steps (step 0 must preserve/set ANIMATION_PARALLEL (4);
+        //          step 1 must clear ANIMATION_PARALLEL (4) while preserving other flag bits like 2)
+        let app_obj = json!({
+            "an": [
+                {
+                    "l": 1,
+                    "s": 10.0,
+                    "st": [
+                        {"t": 2, "v": [["a", 255, 128]]},
+                        {"t": 3, "f": 6, "v": [["a", 128, 0]]}
+                    ]
+                },
+                {
+                    "l": 1,
+                    "parallel": true,
+                    "s": 10.0,
+                    "st": [
+                        {"t": 1, "f": 2, "v": [["x", 0, 8]]},
+                        {"t": 2, "f": 6, "v": [["x", 8, 0]]}
+                    ]
+                }
+            ]
+        });
+
+        let mut anim_held = Vec::new();
+        let mut events = Vec::new();
+        let _start_app = build_row_animations(
+            &mut server,
+            &rsc_ctx,
+            &mut missing,
+            &mut dyn_cache,
+            &base_app,
+            &app_obj,
+            (0.0, 0.0),
+            Some(10.0),
+            true,
+            &mut anim_held,
+            &mut events,
+        );
+
+        assert_eq!(events.len(), 4);
+        // Track 0, step 0: base start
+        assert!(!events[0].chain_anim);
+        assert_eq!(events[0].flags & 4, 0);
+        // Track 0, step 1: chains sequentially, ANIMATION_PARALLEL cleared, ANIMATION_LINEAR_TRANSFORM preserved
+        assert!(events[1].chain_anim);
+        assert_eq!(events[1].flags & 4, 0, "step_idx > 0 must clear ANIMATION_PARALLEL (4)");
+        assert_eq!(events[1].flags & 2, 2, "step_idx > 0 must preserve non-parallel flags");
+        // Track 1, step 0: starts in parallel with Track 0
+        assert!(events[2].chain_anim);
+        assert_ne!(events[2].flags & 4, 0, "step_idx == 0 of parallel track must preserve ANIMATION_PARALLEL (4)");
+        assert_eq!(events[2].flags & 2, 2, "step_idx == 0 must preserve existing flags");
+        // Track 1, step 1: chains sequentially after Track 1 step 0, ANIMATION_PARALLEL cleared
+        assert!(events[3].chain_anim);
+        assert_eq!(events[3].flags & 4, 0, "step_idx > 0 of parallel track must clear ANIMATION_PARALLEL (4)");
+        assert_eq!(events[3].flags & 2, 2, "step_idx > 0 of parallel track must preserve non-parallel flags");
+
+        for id in anim_held {
+            server.release_appearance(id);
+        }
+        server.shutdown();
+    }
+
+    #[test]
+    fn parse_browse_options_extracts_tgui_chrome_flags() {
+        let opts = "window=tgui-window-1;file=tgui-window-1.html;can_minimize=0;auto_format=0;titlebar=0;can_resize=0;size=400x600";
+        let parsed = parse_browse_options(opts);
+        assert_eq!(parsed.window.as_deref(), Some("tgui-window-1"));
+        assert_eq!(parsed.file.as_deref(), Some("tgui-window-1.html"));
+        assert_eq!(parsed.size, (400, 600));
+        assert!(!parsed.display_zero);
+        assert_eq!(parsed.titlebar, Some(false));
+        assert_eq!(parsed.can_resize, Some(false));
+        assert_eq!(parsed.can_minimize, Some(false));
+        assert_eq!(parsed.can_close, None);
+        assert_eq!(parsed.statusbar, None);
+        assert_eq!(parsed.title, None);
+        assert_eq!(
+            build_browse_chrome_winset(&parsed).as_deref(),
+            Some("titlebar=false;can-resize=false;can-minimize=false")
+        );
+
+        let quoted = "window=notes;titlebar=true;can-resize=1;can-close=false;statusbar=0;title=\"Log; \\\"Admin\\\"\"";
+        let parsed_quoted = parse_browse_options(quoted);
+        assert_eq!(parsed_quoted.window.as_deref(), Some("notes"));
+        assert_eq!(parsed_quoted.titlebar, Some(true));
+        assert_eq!(parsed_quoted.can_resize, Some(true));
+        assert_eq!(parsed_quoted.can_close, Some(false));
+        assert_eq!(parsed_quoted.statusbar, Some(false));
+        assert_eq!(parsed_quoted.title.as_deref(), Some("Log; \"Admin\""));
+        assert_eq!(
+            build_browse_chrome_winset(&parsed_quoted).as_deref(),
+            Some("titlebar=true;can-resize=true;can-close=false;statusbar=false;title=\"Log%3B \\\"Admin\\\"\"")
+        );
+    }
+
+    #[test]
+    fn rewrite_ss14_inline_icons_rewrites_maptext_icons_and_borrows_plain_text() {
+        use crate::icons::{INLINE_ICON_HEAD, INLINE_ICON_TAIL};
+
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("Content.Client.zip");
+        write_synthetic_client_pack(&pack);
+        let gen_dir = dir.path().join("data/dmrun-rsc");
+        std::fs::create_dir_all(&gen_dir).unwrap();
+        let lmb_rel = "data/dmrun-rsc/icon-lmb.dmi";
+        let rmb_rel = "data/dmrun-rsc/icon-rmb.dmi";
+        std::fs::write(dir.path().join(lmb_rel), b"PNG-LMB-HINT").unwrap();
+        std::fs::write(dir.path().join(rmb_rel), b"PNG-RMB-HINT").unwrap();
+
+        let cfg = Ss14ServerConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &pack);
+        let mut server = Ss14Server::start(cfg).unwrap();
+        let mut missing = HashSet::new();
+        let mut dyn_cache = DynamicIconCache::new();
+        let rsc_cache = empty_rsc_cache();
+        let web_icons = empty_web_icons();
+        let rsc_ctx = test_rsc_ctx(dir.path(), &rsc_cache, &web_icons);
+
+        // 1. Plain maptext without inline icon tags takes the zero-allocation Cow::Borrowed fast path.
+        let plain = "<span class='context' style='text-align: center'>空气锁</span>";
+        let plain_out =
+            rewrite_ss14_inline_icons(&mut server, &rsc_ctx, &mut missing, &mut dyn_cache, plain);
+        assert!(
+            matches!(plain_out, std::borrow::Cow::Borrowed(s) if std::ptr::eq(s, plain)),
+            "non-icon maptext must borrow input with zero allocation"
+        );
+
+        // 2. Inline icon tags resolve via resolve_icon_resource and rewrite to <img rsc="ID">.
+        let with_icons = format!(
+            "<span class='subcontext'>{INLINE_ICON_HEAD}{lmb_rel}{INLINE_ICON_TAIL} 打开 | {INLINE_ICON_HEAD}{rmb_rel}{INLINE_ICON_TAIL} 关闭 | {INLINE_ICON_HEAD}{lmb_rel}{INLINE_ICON_TAIL} 再次<br></span>"
+        );
+        let rewritten = rewrite_ss14_inline_icons(
+            &mut server,
+            &rsc_ctx,
+            &mut missing,
+            &mut dyn_cache,
+            &with_icons,
+        );
+        let lmb_id =
+            resolve_icon_resource(&mut server, &rsc_ctx, &mut missing, &mut dyn_cache, lmb_rel)
+                .expect("lmb icon must resolve");
+        let rmb_id =
+            resolve_icon_resource(&mut server, &rsc_ctx, &mut missing, &mut dyn_cache, rmb_rel)
+                .expect("rmb icon must resolve");
+        assert!(lmb_id > 0 && rmb_id > 0 && lmb_id != rmb_id);
+        assert_eq!(
+            rewritten.as_ref(),
+            format!(
+                "<span class='subcontext'><img rsc=\"{lmb_id}\"> 打开 | <img rsc=\"{rmb_id}\"> 关闭 | <img rsc=\"{lmb_id}\"> 再次<br></span>"
+            )
+        );
+
+        // 3. Unresolved icon path and unclosed tag remain intact without panicking.
+        let missing_tag = format!("{INLINE_ICON_HEAD}data/dmrun-rsc/missing.dmi{INLINE_ICON_TAIL}");
+        let unresolved = format!("prefix {missing_tag} mid {INLINE_ICON_HEAD}unclosed");
+        let unresolved_out = rewrite_ss14_inline_icons(
+            &mut server,
+            &rsc_ctx,
+            &mut missing,
+            &mut dyn_cache,
+            &unresolved,
+        );
+        assert_eq!(unresolved_out.as_ref(), unresolved);
+
+        // 4. End-to-end convert_appearance_json rewrites app.maptext inline icons.
+        let catalog = WorldVerbCatalog::default();
+        let mut held = Vec::new();
+        let app_json = json!({
+            "mt": with_icons,
+            "mw": 480,
+            "mh": 480,
+            "mx": 0,
+            "my": -1,
+        });
+        let app = convert_appearance_json(
+            &mut server,
+            &rsc_ctx,
+            &catalog,
+            &mut missing,
+            &mut dyn_cache,
+            &mut held,
+            None,
+            "screentip",
+            &app_json,
+            0.0,
+            (32, 32),
+            true,
+            false,
+            None,
+            0,
+        );
+        assert_eq!(
+            app.maptext.as_deref(),
+            Some(
+                format!(
+                    "<span class='subcontext'><img rsc=\"{lmb_id}\"> 打开 | <img rsc=\"{rmb_id}\"> 关闭 | <img rsc=\"{lmb_id}\"> 再次<br></span>"
+                )
+                .as_str()
+            )
+        );
+
         server.shutdown();
     }
 }

@@ -7,7 +7,7 @@
 //! appearance interning/GC, per-peer ECS diffing, and all `OpenDreamShared`
 //! bidirectional game messages into one clean-room MIT server engine.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -76,6 +76,124 @@ const DEFAULT_MAX_PEER_BROWSE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_MAX_GLOBAL_BROWSE_CACHE_BYTES: usize = 192 * 1024 * 1024;
 /// Maximum distinct `browse_rsc` filenames remembered per peer for deduping.
 const MAX_SENT_BROWSE_HASHES_PER_PEER: usize = 4096;
+/// Maximum byte size of a visual resource classified into Lane 0 (Urgent Small Visuals).
+const RESOURCE_LANE0_MAX_BYTES: usize = 64 * 1024;
+/// Maximum Lane 0 (urgent small visual) resources dispatched per peer per poll.
+const RESOURCE_LANE0_DISPATCH_PER_POLL: usize = 8;
+/// Maximum `rel_unordered` pending frames (in-flight + queued) before Lane 1 pauses.
+const RESOURCE_LANE1_MAX_PENDING_FRAMES: usize = 48;
+/// Maximum `rel_unordered` pending frames (in-flight + queued) before Lane 2 (audio/media) pauses.
+const RESOURCE_LANE2_MAX_PENDING_FRAMES: usize = 32;
+/// Maximum queued resource IDs buffered per peer to bound memory against request floods.
+const MAX_QUEUED_RESOURCE_REQUESTS_PER_PEER: usize = 4096;
+/// Rate-limit window for warnings when a peer requests an unknown/evicted resource ID.
+const MISSING_RESOURCE_WARN_WINDOW: Duration = Duration::from_secs(10);
+/// Maximum unknown-resource warnings emitted per peer per rate-limit window.
+const MISSING_RESOURCE_WARN_BURST: u32 = 5;
+
+/// Priority lane for on-demand `MsgRequestResource` dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResourceLane {
+    /// Lane 0: Small visual assets (`.dmi`/`.png`/`.jpg`/`.webp`/`.gif` or unknown non-audio `<= 64 KiB`).
+    UrgentSmallVisual,
+    /// Lane 1: Large visuals (`> 64 KiB`) and Web/UI assets (`.css`, `.js`, `.json`, `.html`, `.ttf`, `.otf`).
+    LargeVisualOrUi,
+    /// Lane 2: Audio & media bulk (`.ogg`, `.wav`, `.mp3`, `.mid`, `.flac`).
+    AudioMediaBulk,
+}
+
+fn classify_resource_lane(path: Option<&str>, bytes: &[u8]) -> ResourceLane {
+    let ext = path
+        .and_then(|p| p.rsplit_once('.').map(|(_, e)| e))
+        .map(str::to_ascii_lowercase);
+
+    match ext.as_deref() {
+        Some("ogg" | "wav" | "mp3" | "mid" | "midi" | "flac") => {
+            return ResourceLane::AudioMediaBulk;
+        }
+        Some("css" | "js" | "mjs" | "json" | "html" | "htm" | "ttf" | "otf" | "woff" | "woff2") => {
+            return ResourceLane::LargeVisualOrUi;
+        }
+        Some("dmi" | "png" | "jpg" | "jpeg" | "webp" | "gif") => {
+            return if bytes.len() <= RESOURCE_LANE0_MAX_BYTES {
+                ResourceLane::UrgentSmallVisual
+            } else {
+                ResourceLane::LargeVisualOrUi
+            };
+        }
+        _ => {}
+    }
+
+    // Magic-byte fallback when path is absent or extensionless (e.g. dynamic [0x...] refs).
+    if bytes.starts_with(b"OggS")
+        || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE")
+        || bytes.starts_with(b"fLaC")
+        || bytes.starts_with(b"MThd")
+        || bytes.starts_with(b"ID3")
+    {
+        return ResourceLane::AudioMediaBulk;
+    }
+
+    if bytes.len() <= RESOURCE_LANE0_MAX_BYTES {
+        ResourceLane::UrgentSmallVisual
+    } else {
+        ResourceLane::LargeVisualOrUi
+    }
+}
+
+/// Per-peer 3-lane priority queue for `MsgRequestResource` responses with deduplication.
+#[derive(Debug, Default)]
+struct PeerResourceQueue {
+    lane0_urgent: VecDeque<u32>,
+    lane1_large_ui: VecDeque<u32>,
+    lane2_audio: VecDeque<u32>,
+    queued_ids: HashSet<u32>,
+}
+
+impl PeerResourceQueue {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.queued_ids.is_empty()
+    }
+
+    #[inline]
+    fn has_lane0(&self) -> bool {
+        !self.lane0_urgent.is_empty()
+    }
+
+    fn enqueue(&mut self, res_id: u32, lane: ResourceLane) -> bool {
+        if self.queued_ids.len() >= MAX_QUEUED_RESOURCE_REQUESTS_PER_PEER {
+            return false;
+        }
+        if !self.queued_ids.insert(res_id) {
+            return false;
+        }
+        match lane {
+            ResourceLane::UrgentSmallVisual => self.lane0_urgent.push_back(res_id),
+            ResourceLane::LargeVisualOrUi => self.lane1_large_ui.push_back(res_id),
+            ResourceLane::AudioMediaBulk => self.lane2_audio.push_back(res_id),
+        }
+        true
+    }
+
+    fn pop_lane0(&mut self) -> Option<u32> {
+        let id = self.lane0_urgent.pop_front()?;
+        self.queued_ids.remove(&id);
+        Some(id)
+    }
+
+    fn pop_lane1(&mut self) -> Option<u32> {
+        let id = self.lane1_large_ui.pop_front()?;
+        self.queued_ids.remove(&id);
+        Some(id)
+    }
+
+    fn pop_lane2(&mut self) -> Option<u32> {
+        let id = self.lane2_audio.pop_front()?;
+        self.queued_ids.remove(&id);
+        Some(id)
+    }
+}
 
 /// Compute raw 32-byte BLAKE2b-256 digest (used for `MsgBrowseResource.data_hash`).
 pub fn blake2b_256_bytes(bytes: &[u8]) -> [u8; 32] {
@@ -482,6 +600,13 @@ impl ResourceRegistry {
         self.by_id.get(&id).map(|e| Arc::clone(&e.bytes))
     }
 
+    /// Retrieve raw resource bytes and optional normalized path key by ID.
+    pub fn get_entry(&self, id: u32) -> Option<(Arc<[u8]>, Option<&str>)> {
+        self.by_id
+            .get(&id)
+            .map(|e| (Arc::clone(&e.bytes), e.path_key.as_deref()))
+    }
+
     /// Number of registered resources.
     pub fn len(&self) -> usize {
         self.by_id.len()
@@ -824,6 +949,9 @@ pub struct Ss14Peer {
     browse_cache: BrowseCache,
     sent_browse_hashes: HashMap<String, [u8; 32]>,
     verb_ids: Vec<i32>,
+    resource_queue: PeerResourceQueue,
+    missing_resource_warn_count: u32,
+    missing_resource_warn_window_start: Instant,
 }
 
 impl Ss14Peer {
@@ -858,6 +986,24 @@ impl Ss14Peer {
             browse_cache: BrowseCache::new(DEFAULT_MAX_PEER_BROWSE_CACHE_BYTES),
             sent_browse_hashes: HashMap::new(),
             verb_ids: (0..initial_verb_count as i32).collect(),
+            resource_queue: PeerResourceQueue::default(),
+            missing_resource_warn_count: 0,
+            missing_resource_warn_window_start: now,
+        }
+    }
+
+    fn should_log_missing_resource(&mut self, now: Instant) -> bool {
+        if now.saturating_duration_since(self.missing_resource_warn_window_start)
+            >= MISSING_RESOURCE_WARN_WINDOW
+        {
+            self.missing_resource_warn_window_start = now;
+            self.missing_resource_warn_count = 0;
+        }
+        if self.missing_resource_warn_count < MISSING_RESOURCE_WARN_BURST {
+            self.missing_resource_warn_count += 1;
+            true
+        } else {
+            false
         }
     }
 
@@ -1633,11 +1779,144 @@ impl Ss14Server {
             self.disconnect_peer_internal(peer_id, "Handshake timed out", true);
         }
 
+        // 4. Pump per-peer 3-lane priority resource queues whenever `rel_unordered` has headroom.
+        self.pump_all_resource_queues(now);
+
         if !self.pending_events.is_empty() {
             events.append(&mut self.pending_events);
         }
 
         events
+    }
+
+    fn dispatch_resource_to_peer(
+        &mut self,
+        peer_id: PeerId,
+        res_id: u32,
+        urgent: bool,
+        now: Instant,
+    ) -> bool {
+        self.resources.touch_dynamic(res_id);
+        let Some(bytes) = self.resources.get_bytes(res_id) else {
+            if let Some(peer) = self.peers.get_mut(&peer_id) {
+                if peer.should_log_missing_resource(now) {
+                    eprintln!(
+                        "[dmrun-ss14] peer {:?} queued resource id {res_id} was evicted before dispatch",
+                        peer_id
+                    );
+                }
+            }
+            return false;
+        };
+        let resp = MsgResource {
+            resource_id: res_id as i32,
+            resource_data: bytes.to_vec(),
+        };
+        let Ok(wire) = resp.encode(self.schema) else {
+            return false;
+        };
+        let queued = if urgent {
+            self.lidgren
+                .queue_reliable_unordered_urgent_at(peer_id, &wire, now)
+        } else {
+            self.lidgren.queue_at(
+                peer_id,
+                NetDeliveryMethod::ReliableUnordered,
+                0,
+                &wire,
+                wire.len() * 8,
+                now,
+            )
+        };
+        if queued.is_ok() {
+            self.perf.resources_sent = self.perf.resources_sent.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn pump_peer_resource_queue(&mut self, peer_id: PeerId, now: Instant) {
+        let has_queued = self
+            .peers
+            .get(&peer_id)
+            .is_some_and(|p| !p.resource_queue.is_empty());
+        if !has_queued {
+            return;
+        }
+
+        let mut dispatched_lane0 = false;
+        let mut dispatched_any = false;
+
+        // Lane 0 (Urgent Small Visuals <= 64 KiB): ALWAYS dispatched first and inserted at the
+        // front of `rel_unordered_send` so small icons preempt active bulk audio transfers.
+        for _ in 0..RESOURCE_LANE0_DISPATCH_PER_POLL {
+            let next_id = self
+                .peers
+                .get_mut(&peer_id)
+                .and_then(|p| p.resource_queue.pop_lane0());
+            let Some(res_id) = next_id else {
+                break;
+            };
+            if self.dispatch_resource_to_peer(peer_id, res_id, true, now) {
+                dispatched_lane0 = true;
+                dispatched_any = true;
+            }
+        }
+
+        // Lane 1 & Lane 2: only dispatched when Lane 0 is empty (and no Lane 0 burst just ran
+        // this poll) and `rel_unordered` pending window depth has headroom.
+        let lane0_empty = self
+            .peers
+            .get(&peer_id)
+            .is_some_and(|p| !p.resource_queue.has_lane0());
+        if !dispatched_lane0 && lane0_empty {
+            let pending_frames = self
+                .lidgren
+                .peer(peer_id)
+                .map_or(usize::MAX, |p| p.rel_unordered_pending_frames());
+            if pending_frames < RESOURCE_LANE1_MAX_PENDING_FRAMES {
+                let next_lane1 = self
+                    .peers
+                    .get_mut(&peer_id)
+                    .and_then(|p| p.resource_queue.pop_lane1());
+                if let Some(res_id) = next_lane1 {
+                    if self.dispatch_resource_to_peer(peer_id, res_id, false, now) {
+                        dispatched_any = true;
+                    }
+                } else if pending_frames < RESOURCE_LANE2_MAX_PENDING_FRAMES {
+                    let next_lane2 = self
+                        .peers
+                        .get_mut(&peer_id)
+                        .and_then(|p| p.resource_queue.pop_lane2());
+                    if let Some(res_id) = next_lane2 {
+                        if self.dispatch_resource_to_peer(peer_id, res_id, false, now) {
+                            dispatched_any = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if dispatched_any {
+            self.lidgren.flush_peer_now(peer_id);
+        }
+    }
+
+    fn pump_all_resource_queues(&mut self, now: Instant) {
+        let mut peer_ids = std::mem::take(&mut self.scratch_peer_ids);
+        peer_ids.clear();
+        peer_ids.extend(
+            self.peers
+                .iter()
+                .filter(|(_, p)| !p.resource_queue.is_empty())
+                .map(|(&id, _)| id),
+        );
+        for &peer_id in &peer_ids {
+            self.pump_peer_resource_queue(peer_id, now);
+        }
+        peer_ids.clear();
+        self.scratch_peer_ids = peer_ids;
     }
 
     /// Queue `MsgState` (plus `NewAppearancesEvent`, screen overlay, and client image
@@ -3080,16 +3359,17 @@ impl Ss14Server {
                     if req.resource_id > 0 {
                         let res_id = req.resource_id as u32;
                         self.resources.touch_dynamic(res_id);
-                        if let Some(bytes) = self.resources.get_bytes(res_id) {
-                            let resp = MsgResource {
-                                resource_id: req.resource_id,
-                                resource_data: bytes.to_vec(),
-                            };
-                            if let Ok(wire) = resp.encode(self.schema) {
-                                if self.send_reliable_unordered(peer_id, &wire).is_ok() {
-                                    self.perf.resources_sent =
-                                        self.perf.resources_sent.saturating_add(1);
-                                }
+                        if let Some((bytes, path)) = self.resources.get_entry(res_id) {
+                            let lane = classify_resource_lane(path, &bytes);
+                            if let Some(peer) = self.peers.get_mut(&peer_id) {
+                                peer.resource_queue.enqueue(res_id, lane);
+                            }
+                        } else if let Some(peer) = self.peers.get_mut(&peer_id) {
+                            if peer.should_log_missing_resource(now) {
+                                eprintln!(
+                                    "[dmrun-ss14] peer {:?} requested missing/evicted resource id {res_id}",
+                                    peer_id
+                                );
                             }
                         }
                     }
@@ -3484,6 +3764,222 @@ mod tests {
             .unwrap();
         assert!(!sent, "files exceeding MAX_FRAGMENTED_BYTES must not emit MsgBrowseResource");
         assert!(server.global_browse_cache.get("huge.bin").is_none());
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&pack);
+    }
+
+    #[test]
+    fn resource_priority_lane0_tiny_dmi_preempts_queued_2mb_ogg() {
+        use std::net::UdpSocket;
+        use crate::lidgren::{
+            decode_datagram, encode_connect_frame, encode_connection_established_frame,
+            FragmentReassembler, LidgrenFrame, NetMessageType, DEFAULT_APP_ID,
+        };
+
+        // Verify lane classification across extensions, sizes, and magic-byte fallback.
+        assert_eq!(
+            classify_resource_lane(Some("icons/gags_hat.dmi"), &[0u8; 4096]),
+            ResourceLane::UrgentSmallVisual
+        );
+        assert_eq!(
+            classify_resource_lane(Some("icons/huge_sheet.dmi"), &[0u8; 128 * 1024]),
+            ResourceLane::LargeVisualOrUi
+        );
+        assert_eq!(
+            classify_resource_lane(Some("tgui/bundle.js"), &[0u8; 1024]),
+            ResourceLane::LargeVisualOrUi
+        );
+        assert_eq!(
+            classify_resource_lane(Some("sound/bgm.ogg"), &[0u8; 1024]),
+            ResourceLane::AudioMediaBulk
+        );
+        assert_eq!(
+            classify_resource_lane(None, b"OggS\x00\x02audio"),
+            ResourceLane::AudioMediaBulk
+        );
+
+        let pack = std::env::temp_dir().join(format!(
+            "dmrun_ss14_res_prio_test_{}_{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(pack.join("dummy.txt"), b"ok").unwrap();
+        let cfg = Ss14ServerConfig::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0, &pack);
+        let mut server = Ss14Server::start(cfg).unwrap();
+        let srv_addr = server.local_addr();
+
+        let ogg_id = server.register_dynamic_resource(
+            Some("sound/theme.ogg"),
+            vec![0x5Au8; 2 * 1024 * 1024],
+        );
+        let dmi_id = server.register_dynamic_resource(
+            Some("icons/gags_hat.dmi"),
+            vec![0x89u8; 4 * 1024],
+        );
+        let dmi2_id = server.register_dynamic_resource(
+            Some("icons/gags_coat.dmi"),
+            vec![0x77u8; 4 * 1024],
+        );
+        let ogg2_id = server.register_dynamic_resource(
+            Some("sound/ambience.ogg"),
+            vec![0x33u8; 1024 * 1024],
+        );
+
+        // Complete minimal Lidgren handshake over loopback UDP to obtain a live PeerId.
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let connect = encode_connect_frame(DEFAULT_APP_ID, 0xCAFE, 0.0, &[]).unwrap();
+        client.send_to(&connect.encode().unwrap(), srv_addr).unwrap();
+        let mut buf = [0u8; 65_536];
+        let mut got_resp = false;
+        for _ in 0..40 {
+            let _ = server.poll();
+            if let Ok((len, _)) = client.recv_from(&mut buf) {
+                if decode_datagram(&buf[..len])
+                    .unwrap()
+                    .iter()
+                    .any(|f| f.msg_type == NetMessageType::ConnectResponse)
+                {
+                    got_resp = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(got_resp, "expected ConnectResponse");
+        let est = encode_connection_established_frame(0.01);
+        client.send_to(&est.encode().unwrap(), srv_addr).unwrap();
+        for _ in 0..40 {
+            let _ = server.poll();
+            if !server.peers.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        let peer_id = *server.peers.keys().next().expect("peer connected");
+        server.peers.get_mut(&peer_id).unwrap().lifecycle = PeerLifecycle::InGame;
+
+        let now = Instant::now();
+        let mut out_events = Vec::new();
+
+        // Request 2 MiB .ogg FIRST, then tiny 4 KiB .dmi SECOND (+ duplicate .dmi to verify dedup).
+        let req_ogg = MsgRequestResource {
+            resource_id: ogg_id as i32,
+        }
+        .encode(server.schema)
+        .unwrap();
+        let req_dmi = MsgRequestResource {
+            resource_id: dmi_id as i32,
+        }
+        .encode(server.schema)
+        .unwrap();
+        server.handle_post_login_message(peer_id, &req_ogg, now, &mut out_events);
+        server.handle_post_login_message(peer_id, &req_dmi, now, &mut out_events);
+        server.handle_post_login_message(peer_id, &req_dmi, now, &mut out_events);
+
+        {
+            let q = &server.peers[&peer_id].resource_queue;
+            assert_eq!(q.lane0_urgent.len(), 1, "duplicate Lane 0 request must deduplicate");
+            assert_eq!(q.lane2_audio.len(), 1);
+        }
+
+        // First pump MUST dispatch Lane 0 tiny .dmi and hold Lane 2 2 MiB .ogg back!
+        server.pump_all_resource_queues(now);
+        assert!(server.peers[&peer_id].resource_queue.lane0_urgent.is_empty());
+        assert_eq!(
+            server.peers[&peer_id].resource_queue.lane2_audio.len(),
+            1,
+            "Lane 2 2 MiB .ogg must wait while Lane 0 dispatches"
+        );
+
+        let mut reassembler = FragmentReassembler::default();
+        let mut first_msg: Option<MsgResource> = None;
+        let mut ack_payload = Vec::new();
+        while let Ok((len, _)) = client.recv_from(&mut buf) {
+            for frame in decode_datagram(&buf[..len]).unwrap() {
+                if frame.msg_type == NetMessageType::UserReliableUnordered {
+                    ack_payload.push(frame.msg_type.to_u8());
+                    ack_payload.extend_from_slice(&frame.seq.to_le_bytes());
+                    let raw = if frame.is_fragment {
+                        match reassembler
+                            .insert(&frame.payload, frame.payload_bit_len, now)
+                            .unwrap()
+                        {
+                            Some(m) => m.payload,
+                            None => continue,
+                        }
+                    } else {
+                        frame.payload
+                    };
+                    first_msg = Some(MsgResource::decode(&raw, server.schema).unwrap());
+                }
+            }
+            if first_msg.is_some() {
+                break;
+            }
+        }
+        let first_msg = first_msg.expect("tiny .dmi must arrive immediately ahead of 2 MiB .ogg");
+        assert_eq!(first_msg.resource_id, dmi_id as i32);
+        assert_eq!(first_msg.resource_data.len(), 4 * 1024);
+
+        // ACK the tiny .dmi so rel_unordered drains to 0 and Lane 2 starts streaming the 2 MiB .ogg.
+        let ack = LidgrenFrame {
+            msg_type: NetMessageType::Acknowledge,
+            is_fragment: false,
+            seq: 0,
+            payload_bit_len: (ack_payload.len() * 8) as u16,
+            payload: ack_payload,
+        };
+        client.send_to(&ack.encode().unwrap(), srv_addr).unwrap();
+        for _ in 0..40 {
+            let _ = server.poll_at(now);
+            if server.peers[&peer_id].resource_queue.lane2_audio.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            server.peers[&peer_id].resource_queue.lane2_audio.is_empty(),
+            "2 MiB .ogg should begin once Lane 0 is empty and rel_unordered is clear"
+        );
+        assert!(
+            server
+                .lidgren
+                .peer(peer_id)
+                .unwrap()
+                .rel_unordered_pending_frames()
+                >= RESOURCE_LANE2_MAX_PENDING_FRAMES
+        );
+
+        // While 2 MiB .ogg is actively saturating rel_unordered, queue another 1 MiB .ogg AND
+        // another 4 KiB .dmi: the tiny .dmi MUST still dispatch immediately while the 2nd .ogg waits!
+        let req_ogg2 = MsgRequestResource {
+            resource_id: ogg2_id as i32,
+        }
+        .encode(server.schema)
+        .unwrap();
+        let req_dmi2 = MsgRequestResource {
+            resource_id: dmi2_id as i32,
+        }
+        .encode(server.schema)
+        .unwrap();
+        server.handle_post_login_message(peer_id, &req_ogg2, now, &mut out_events);
+        server.handle_post_login_message(peer_id, &req_dmi2, now, &mut out_events);
+        server.pump_all_resource_queues(now);
+
+        assert!(
+            server.peers[&peer_id].resource_queue.lane0_urgent.is_empty(),
+            "Lane 0 tiny .dmi must dispatch even while a 2 MiB .ogg is in flight"
+        );
+        assert_eq!(
+            server.peers[&peer_id].resource_queue.lane2_audio.len(),
+            1,
+            "second Lane 2 .ogg must remain deferred while rel_unordered pending depth >= 32"
+        );
+
         server.shutdown();
         let _ = std::fs::remove_dir_all(&pack);
     }

@@ -68,11 +68,180 @@ const MAX_POLL_BYTES: usize = 4 * 1024 * 1024;
 /// Number of higher-sequence ACKs past an unacked frame before triggering immediate fast-retransmit.
 const FAST_RETRANSMIT_HOLE_THRESHOLD: u8 = 3;
 
-/// Maximum per-frame retransmit backoff delay (4 seconds).
+/// Maximum per-frame retransmit backoff delay for bulk / unordered channels (4 seconds).
 const MAX_RETRANSMIT_BACKOFF_SECS: f64 = 4.0;
+
+/// Maximum per-frame retransmit backoff delay on `ReliableOrdered` channel 0 (0.5 seconds)
+/// so interactive game state and appearances recover quickly from packet loss.
+const MAX_CH0_RETRANSMIT_BACKOFF_SECS: f64 = 0.5;
+
+/// Maximum control / channel-0 datagrams flushed per peer per poll tick.
+const MAX_CTRL_DATAGRAMS_PER_FLUSH: usize = 64;
+
+/// Maximum bulk (channel >= 1 / `ReliableUnordered`) datagrams flushed per peer per poll tick.
+const MAX_BULK_DATAGRAMS_PER_FLUSH: usize = 24;
+
+/// Maximum bulk payload bytes flushed per peer per poll tick (30 KiB) so large media/browse
+/// bursts cannot overflow client `SO_RCVBUF` or starve channel-0 game state.
+const MAX_BULK_BYTES_PER_FLUSH: usize = 30 * 1024;
 
 /// Window during which a spoofed `Connect` with a different UID cannot hijack an active `Connected` peer.
 const ACTIVE_PEER_CONNECT_PROTECT: Duration = Duration::from_secs(5);
+
+/// Best-effort raise of UDP `SO_SNDBUF` and `SO_RCVBUF` to 4 MiB (fallback 1 MiB) using zero-dep FFI.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+fn tune_udp_socket_buffers(socket: &UdpSocket) {
+    use std::ffi::{c_int, c_void};
+    use std::os::unix::io::AsRawFd;
+
+    #[cfg(target_os = "linux")]
+    const SOL_SOCKET: c_int = 1;
+    #[cfg(target_os = "linux")]
+    const SO_SNDBUF: c_int = 7;
+    #[cfg(target_os = "linux")]
+    const SO_RCVBUF: c_int = 8;
+
+    #[cfg(not(target_os = "linux"))]
+    const SOL_SOCKET: c_int = 0xffff;
+    #[cfg(not(target_os = "linux"))]
+    const SO_SNDBUF: c_int = 0x1001;
+    #[cfg(not(target_os = "linux"))]
+    const SO_RCVBUF: c_int = 0x1002;
+
+    extern "C" {
+        fn setsockopt(
+            socket: c_int,
+            level: c_int,
+            name: c_int,
+            value: *const c_void,
+            option_len: u32,
+        ) -> c_int;
+    }
+
+    let fd = socket.as_raw_fd();
+    let targets: [c_int; 2] = [4 * 1024 * 1024, 1024 * 1024];
+    for opt in [SO_SNDBUF, SO_RCVBUF] {
+        for target in targets {
+            // SAFETY: `fd` is a valid open UDP socket descriptor owned by `socket`, and
+            // `&target` points to an initialized `c_int` of length `size_of::<c_int>()`.
+            let rc = unsafe {
+                setsockopt(
+                    fd,
+                    SOL_SOCKET,
+                    opt,
+                    std::ptr::from_ref(&target).cast::<c_void>(),
+                    std::mem::size_of::<c_int>() as u32,
+                )
+            };
+            if rc == 0 {
+                break;
+            }
+        }
+    }
+}
+
+/// Best-effort raise of UDP `SO_SNDBUF` and `SO_RCVBUF` to 4 MiB (fallback 1 MiB) on Windows.
+#[cfg(windows)]
+fn tune_udp_socket_buffers(socket: &UdpSocket) {
+    use std::ffi::c_int;
+    use std::os::windows::io::AsRawSocket;
+
+    const SOL_SOCKET: c_int = 0xffff;
+    const SO_SNDBUF: c_int = 0x1001;
+    const SO_RCVBUF: c_int = 0x1002;
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn setsockopt(
+            s: usize,
+            level: c_int,
+            optname: c_int,
+            optval: *const u8,
+            optlen: c_int,
+        ) -> c_int;
+    }
+
+    let raw = socket.as_raw_socket() as usize;
+    let targets: [c_int; 2] = [4 * 1024 * 1024, 1024 * 1024];
+    for opt in [SO_SNDBUF, SO_RCVBUF] {
+        for target in targets {
+            // SAFETY: `raw` is a valid open Winsock UDP socket handle owned by `socket`, and
+            // `&target` points to an initialized `c_int` of length `size_of::<c_int>()`.
+            let rc = unsafe {
+                setsockopt(
+                    raw,
+                    SOL_SOCKET,
+                    opt,
+                    std::ptr::from_ref(&target).cast::<u8>(),
+                    std::mem::size_of::<c_int>() as c_int,
+                )
+            };
+            if rc == 0 {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(not(any(
+    windows,
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)))]
+fn tune_udp_socket_buffers(_socket: &UdpSocket) {}
+
+/// Returns true for control frames and channel-0 gameplay traffic prioritized ahead of bulk transfers.
+#[inline]
+fn is_ctrl_priority(msg_type: NetMessageType) -> bool {
+    !matches!(
+        msg_type,
+        NetMessageType::UserReliableUnordered
+            | NetMessageType::UserReliableOrdered(1..)
+            | NetMessageType::UserReliableSequenced(1..)
+    )
+}
+
+/// Returns true when a UDP `send_to` error indicates transient kernel buffer backpressure
+/// (`WouldBlock` or OS `ENOBUFS` / `WSAENOBUFS`) and frames must be retained for retry.
+#[inline]
+fn is_transient_send_backpressure(err: &std::io::Error) -> bool {
+    if err.kind() == ErrorKind::WouldBlock {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if err.raw_os_error() == Some(105) {
+        return true;
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    if err.raw_os_error() == Some(55) {
+        return true;
+    }
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(10055) {
+        return true;
+    }
+    false
+}
 
 /// Unique server-assigned identifier for a connected Lidgren peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -223,17 +392,46 @@ impl ReliableSender {
     }
 
     #[inline]
+    fn in_flight_len(&self) -> usize {
+        usize::try_from(relative_sequence_number(self.next_seq, self.window_start)).unwrap_or(0)
+    }
+
+    #[inline]
     fn has_in_flight(&self) -> bool {
         self.window_start != self.next_seq
     }
 
-    fn enqueue(&mut self, frame: QueuedReliableFrame, now: Instant, out: &mut Vec<PeerFrame>) {
+    fn enqueue(
+        &mut self,
+        frame: QueuedReliableFrame,
+        now: Instant,
+        out: &mut VecDeque<PeerFrame>,
+    ) {
         self.queued_bytes = self.queued_bytes.saturating_add(frame.payload.len());
         self.queued.push_back(frame);
         self.pump_window(now, out);
     }
 
-    fn pump_window(&mut self, now: Instant, out: &mut Vec<PeerFrame>) {
+    /// Push an urgent unordered batch to the front of `self.queued` (preserving internal
+    /// fragment order) and place any immediately-pumped frames at the front of `out`.
+    fn enqueue_front_batch(
+        &mut self,
+        frames: impl DoubleEndedIterator<Item = QueuedReliableFrame>,
+        now: Instant,
+        out: &mut VecDeque<PeerFrame>,
+    ) {
+        for frame in frames.rev() {
+            self.queued_bytes = self.queued_bytes.saturating_add(frame.payload.len());
+            self.queued.push_front(frame);
+        }
+        let mut pumped = VecDeque::new();
+        self.pump_window(now, &mut pumped);
+        while let Some(pf) = pumped.pop_back() {
+            out.push_front(pf);
+        }
+    }
+
+    fn pump_window(&mut self, now: Instant, out: &mut VecDeque<PeerFrame>) {
         while (relative_sequence_number(self.next_seq, self.window_start) as usize)
             < RELIABLE_WINDOW_SIZE
         {
@@ -259,13 +457,13 @@ impl ReliableSender {
                 holes_seen: 0,
                 acked: false,
             });
-            out.push(frame);
+            out.push_back(frame);
         }
     }
 
     /// Mark `seq` as acknowledged. Returns an RTT sample if this packet was never retransmitted,
     /// and triggers hole-in-sequence fast-retransmit for earlier unacked frames.
-    fn on_ack(&mut self, seq: u16, now: Instant, out: &mut Vec<PeerFrame>) -> Option<Duration> {
+    fn on_ack(&mut self, seq: u16, now: Instant, out: &mut VecDeque<PeerFrame>) -> Option<Duration> {
         let rel = relative_sequence_number(seq, self.window_start);
         if rel < 0 || (rel as usize) >= RELIABLE_WINDOW_SIZE {
             return None;
@@ -296,7 +494,7 @@ impl ReliableSender {
                             entry.holes_seen = 0;
                             entry.last_resend = now;
                             entry.send_count = entry.send_count.saturating_add(1);
-                            out.push(entry.frame.clone());
+                            out.push_back(entry.frame.clone());
                         }
                     }
                 }
@@ -325,7 +523,9 @@ impl ReliableSender {
         &mut self,
         now: Instant,
         base_resend_delay: Duration,
-        out: &mut Vec<PeerFrame>,
+        tlp_delay: Option<Duration>,
+        max_backoff_secs: f64,
+        out: &mut VecDeque<PeerFrame>,
     ) {
         if self.window_start == self.next_seq {
             return;
@@ -336,15 +536,26 @@ impl ReliableSender {
             let slot = (seq as usize) % RELIABLE_WINDOW_SIZE;
             if let Some(entry) = self.in_flight[slot].as_mut() {
                 if !entry.acked {
-                    let exp = entry.send_count.saturating_sub(1).min(12) as i32;
-                    let delay_secs =
-                        (base_secs * 1.5_f64.powi(exp)).min(MAX_RETRANSMIT_BACKOFF_SECS);
-                    let frame_delay = Duration::from_secs_f64(delay_secs);
+                    let frames_after =
+                        relative_sequence_number(self.next_seq, seq).saturating_sub(1);
+                    let frame_delay = if entry.send_count == 1
+                        && frames_after < i32::from(FAST_RETRANSMIT_HOLE_THRESHOLD)
+                    {
+                        if let Some(tlp) = tlp_delay {
+                            tlp.min(Duration::from_secs_f64(max_backoff_secs))
+                        } else {
+                            Duration::from_secs_f64(base_secs.min(max_backoff_secs))
+                        }
+                    } else {
+                        let exp = entry.send_count.saturating_sub(1).min(12) as i32;
+                        let delay_secs = (base_secs * 1.5_f64.powi(exp)).min(max_backoff_secs);
+                        Duration::from_secs_f64(delay_secs)
+                    };
                     if now.saturating_duration_since(entry.last_resend) >= frame_delay {
                         entry.last_resend = now;
                         entry.holes_seen = 0;
                         entry.send_count = entry.send_count.saturating_add(1);
-                        out.push(entry.frame.clone());
+                        out.push_back(entry.frame.clone());
                     }
                 }
             }
@@ -492,9 +703,10 @@ pub struct LidgrenPeer {
     rel_sequenced_recv: [u16; NUM_CHANNELS as usize],
     rel_ordered_recv: [Option<Box<ReliableOrderedReceiver>>; NUM_CHANNELS as usize],
 
-    // Pending frames to transmit on next flush
+    // Pending frames to transmit on next flush (priority-separated)
     pending_acks: Vec<(u8, u16)>,
-    outgoing_frames: Vec<PeerFrame>,
+    outgoing_ctrl_frames: VecDeque<PeerFrame>,
+    outgoing_bulk_frames: VecDeque<PeerFrame>,
 }
 
 impl LidgrenPeer {
@@ -530,7 +742,8 @@ impl LidgrenPeer {
             rel_sequenced_recv: [0; NUM_CHANNELS as usize],
             rel_ordered_recv: std::array::from_fn(|_| None),
             pending_acks: Vec::new(),
-            outgoing_frames: Vec::new(),
+            outgoing_ctrl_frames: VecDeque::new(),
+            outgoing_bulk_frames: VecDeque::new(),
         }
     }
 
@@ -575,6 +788,38 @@ impl LidgrenPeer {
         self.decrypt_errors
     }
 
+    /// Number of `ReliableUnordered` frames currently occupying the active send window.
+    #[inline]
+    pub fn rel_unordered_in_flight_len(&self) -> usize {
+        self.rel_unordered_send.in_flight_len()
+    }
+
+    /// Number of `ReliableUnordered` frames waiting behind the send window.
+    #[inline]
+    pub fn rel_unordered_queued_len(&self) -> usize {
+        self.rel_unordered_send.queued_len()
+    }
+
+    /// Total `ReliableUnordered` pending frames (in-flight window + queued backlog).
+    #[inline]
+    pub fn rel_unordered_pending_frames(&self) -> usize {
+        self.rel_unordered_send
+            .in_flight_len()
+            .saturating_add(self.rel_unordered_send.queued_len())
+    }
+
+    /// Number of control / channel-0 frames awaiting UDP socket flush.
+    #[inline]
+    pub fn outgoing_ctrl_len(&self) -> usize {
+        self.outgoing_ctrl_frames.len()
+    }
+
+    /// Number of bulk frames (channel >= 1 / `ReliableUnordered`) awaiting UDP socket flush.
+    #[inline]
+    pub fn outgoing_bulk_len(&self) -> usize {
+        self.outgoing_bulk_frames.len()
+    }
+
     /// Enable transparent AEAD XChaCha20-Poly1305 encryption for all subsequent
     /// incoming and outgoing Data messages on this peer (library control frames
     /// remain unencrypted).
@@ -594,6 +839,12 @@ impl LidgrenPeer {
 
     fn resend_delay(&self) -> Duration {
         let secs = (2.0 * self.rtt_secs + 0.025).max(0.050);
+        Duration::from_secs_f64(secs)
+    }
+
+    /// Tail-loss probe timeout for unacked tail packets on `ReliableOrdered` channel 0.
+    fn ch0_tlp_delay(&self) -> Duration {
+        let secs = (2.0 * self.rtt_secs).max(0.050);
         Duration::from_secs_f64(secs)
     }
 
@@ -668,6 +919,7 @@ impl LidgrenPeer {
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn queue_application_message(
         &mut self,
         method: NetDeliveryMethod,
@@ -676,6 +928,7 @@ impl LidgrenPeer {
         payload_bits: usize,
         now: Instant,
         max_queued: (usize, usize),
+        urgent_unordered: bool,
     ) -> Result<()> {
         let (max_queued_frames, max_queued_bytes) = max_queued;
         let msg_type = NetMessageType::from_delivery(method, channel)?;
@@ -701,8 +954,11 @@ impl LidgrenPeer {
             (&payload[..required_bytes], payload_bits)
         };
 
+        let front_of_queue = urgent_unordered && method == NetDeliveryMethod::ReliableUnordered;
+        let is_ctrl = is_ctrl_priority(msg_type);
+
         // Fast path: unfragmented message (~99% of game traffic) avoids Vec<pieces> allocation
-        // and allocates only a single Arc<[u8]> shared between in_flight and outgoing_frames.
+        // and allocates only a single Arc<[u8]> shared between in_flight and outgoing frames.
         if !needs_fragmentation(wire_bits, self.mtu) {
             let bit_len = wire_bits as u16;
             let data: Arc<[u8]> = match encrypted_storage {
@@ -713,7 +969,7 @@ impl LidgrenPeer {
                 NetDeliveryMethod::Unreliable => {
                     let seq = self.unreliable_send_seq;
                     self.unreliable_send_seq = (seq + 1) % NUM_SEQUENCE_NUMBERS;
-                    self.outgoing_frames.push(PeerFrame {
+                    self.outgoing_ctrl_frames.push_back(PeerFrame {
                         msg_type,
                         is_fragment: false,
                         seq,
@@ -724,7 +980,7 @@ impl LidgrenPeer {
                 NetDeliveryMethod::UnreliableSequenced => {
                     let seq = self.unreliable_seq_send[channel as usize];
                     self.unreliable_seq_send[channel as usize] = (seq + 1) % NUM_SEQUENCE_NUMBERS;
-                    self.outgoing_frames.push(PeerFrame {
+                    self.outgoing_ctrl_frames.push_back(PeerFrame {
                         msg_type,
                         is_fragment: false,
                         seq,
@@ -750,20 +1006,29 @@ impl LidgrenPeer {
                             max_queued_bytes
                         );
                     }
-                    let mut out = std::mem::take(&mut self.outgoing_frames);
+                    let mut out = if is_ctrl {
+                        std::mem::take(&mut self.outgoing_ctrl_frames)
+                    } else {
+                        std::mem::take(&mut self.outgoing_bulk_frames)
+                    };
                     let sender = self
                         .reliable_sender_mut(msg_type)
                         .expect("reliable delivery always maps to a ReliableSender");
-                    sender.enqueue(
-                        QueuedReliableFrame {
-                            is_fragment: false,
-                            payload_bit_len: bit_len,
-                            payload: data,
-                        },
-                        now,
-                        &mut out,
-                    );
-                    self.outgoing_frames = out;
+                    let qframe = QueuedReliableFrame {
+                        is_fragment: false,
+                        payload_bit_len: bit_len,
+                        payload: data,
+                    };
+                    if front_of_queue {
+                        sender.enqueue_front_batch(std::iter::once(qframe), now, &mut out);
+                    } else {
+                        sender.enqueue(qframe, now, &mut out);
+                    }
+                    if is_ctrl {
+                        self.outgoing_ctrl_frames = out;
+                    } else {
+                        self.outgoing_bulk_frames = out;
+                    }
                 }
             }
             return Ok(());
@@ -778,7 +1043,7 @@ impl LidgrenPeer {
                 for f in frags {
                     let seq = self.unreliable_send_seq;
                     self.unreliable_send_seq = (seq + 1) % NUM_SEQUENCE_NUMBERS;
-                    self.outgoing_frames.push(PeerFrame {
+                    self.outgoing_ctrl_frames.push_back(PeerFrame {
                         msg_type,
                         is_fragment: true,
                         seq,
@@ -791,7 +1056,7 @@ impl LidgrenPeer {
                 for f in frags {
                     let seq = self.unreliable_seq_send[channel as usize];
                     self.unreliable_seq_send[channel as usize] = (seq + 1) % NUM_SEQUENCE_NUMBERS;
-                    self.outgoing_frames.push(PeerFrame {
+                    self.outgoing_ctrl_frames.push_back(PeerFrame {
                         msg_type,
                         is_fragment: true,
                         seq,
@@ -821,23 +1086,43 @@ impl LidgrenPeer {
                     );
                 }
 
-                // Split borrow: temporarily move outgoing_frames out, enqueue into sender, restore.
-                let mut out = std::mem::take(&mut self.outgoing_frames);
+                // Split borrow: temporarily move outgoing queue out, enqueue into sender, restore.
+                let mut out = if is_ctrl {
+                    std::mem::take(&mut self.outgoing_ctrl_frames)
+                } else {
+                    std::mem::take(&mut self.outgoing_bulk_frames)
+                };
                 let sender = self
                     .reliable_sender_mut(msg_type)
                     .expect("reliable delivery always maps to a ReliableSender");
-                for f in frags {
-                    sender.enqueue(
-                        QueuedReliableFrame {
+                if front_of_queue {
+                    sender.enqueue_front_batch(
+                        frags.into_iter().map(|f| QueuedReliableFrame {
                             is_fragment: true,
                             payload_bit_len: f.payload_bit_len,
                             payload: Arc::from(f.payload),
-                        },
+                        }),
                         now,
                         &mut out,
                     );
+                } else {
+                    for f in frags {
+                        sender.enqueue(
+                            QueuedReliableFrame {
+                                is_fragment: true,
+                                payload_bit_len: f.payload_bit_len,
+                                payload: Arc::from(f.payload),
+                            },
+                            now,
+                            &mut out,
+                        );
+                    }
                 }
-                self.outgoing_frames = out;
+                if is_ctrl {
+                    self.outgoing_ctrl_frames = out;
+                } else {
+                    self.outgoing_bulk_frames = out;
+                }
             }
         }
         Ok(())
@@ -849,14 +1134,14 @@ impl LidgrenPeer {
         }
         let max_per_frame = (self.mtu.saturating_sub(FRAME_HEADER_BYTES) / 3).max(1);
         let acks = std::mem::take(&mut self.pending_acks);
-        for chunk in acks.chunks(max_per_frame) {
+        for chunk in acks.chunks(max_per_frame).rev() {
             let mut buf = Vec::with_capacity(chunk.len() * 3);
             for &(orig_type, seq) in chunk {
                 buf.push(orig_type);
                 buf.extend_from_slice(&seq.to_le_bytes());
             }
             let bit_len = (chunk.len() * 24) as u16;
-            self.outgoing_frames.push(PeerFrame {
+            self.outgoing_ctrl_frames.push_front(PeerFrame {
                 msg_type: NetMessageType::Acknowledge,
                 is_fragment: false,
                 seq: 0,
@@ -871,15 +1156,25 @@ impl LidgrenPeer {
             return;
         }
         let delay = self.resend_delay();
-        let mut out = std::mem::take(&mut self.outgoing_frames);
-        self.rel_unordered_send
-            .collect_retransmits(now, delay, &mut out);
+        let ch0_tlp = self.ch0_tlp_delay();
+        self.rel_unordered_send.collect_retransmits(
+            now,
+            delay,
+            None,
+            MAX_RETRANSMIT_BACKOFF_SECS,
+            &mut self.outgoing_bulk_frames,
+        );
         let mut seq_mask = self.active_sequenced_mask;
         while seq_mask != 0 {
             let ch = seq_mask.trailing_zeros() as usize;
             seq_mask &= seq_mask - 1;
             if let Some(sender) = self.rel_sequenced_send[ch].as_deref_mut() {
-                sender.collect_retransmits(now, delay, &mut out);
+                let out = if ch == 0 {
+                    &mut self.outgoing_ctrl_frames
+                } else {
+                    &mut self.outgoing_bulk_frames
+                };
+                sender.collect_retransmits(now, delay, None, MAX_RETRANSMIT_BACKOFF_SECS, out);
             }
         }
         let mut ord_mask = self.active_ordered_mask;
@@ -887,10 +1182,25 @@ impl LidgrenPeer {
             let ch = ord_mask.trailing_zeros() as usize;
             ord_mask &= ord_mask - 1;
             if let Some(sender) = self.rel_ordered_send[ch].as_deref_mut() {
-                sender.collect_retransmits(now, delay, &mut out);
+                if ch == 0 {
+                    sender.collect_retransmits(
+                        now,
+                        delay,
+                        Some(ch0_tlp),
+                        MAX_CH0_RETRANSMIT_BACKOFF_SECS,
+                        &mut self.outgoing_ctrl_frames,
+                    );
+                } else {
+                    sender.collect_retransmits(
+                        now,
+                        delay,
+                        None,
+                        MAX_RETRANSMIT_BACKOFF_SECS,
+                        &mut self.outgoing_bulk_frames,
+                    );
+                }
             }
         }
-        self.outgoing_frames = out;
     }
 
     fn handle_ack_payload(&mut self, payload: &[u8], payload_bit_len: u16, now: Instant) {
@@ -898,21 +1208,28 @@ impl LidgrenPeer {
         if payload.len() < count * 3 {
             return;
         }
-        let mut out = std::mem::take(&mut self.outgoing_frames);
+        let mut ctrl_out = std::mem::take(&mut self.outgoing_ctrl_frames);
+        let mut bulk_out = std::mem::take(&mut self.outgoing_bulk_frames);
         for i in 0..count {
             let off = i * 3;
             let orig_byte = payload[off];
             let seq = u16::from_le_bytes([payload[off + 1], payload[off + 2]]);
             if let Ok(orig_type) = NetMessageType::from_u8(orig_byte) {
+                let out = if is_ctrl_priority(orig_type) {
+                    &mut ctrl_out
+                } else {
+                    &mut bulk_out
+                };
                 let sample = self
                     .reliable_sender_mut(orig_type)
-                    .and_then(|sender| sender.on_ack(seq, now, &mut out));
+                    .and_then(|sender| sender.on_ack(seq, now, out));
                 if let Some(rtt) = sample {
                     self.update_rtt(rtt);
                 }
             }
         }
-        self.outgoing_frames = out;
+        self.outgoing_ctrl_frames = ctrl_out;
+        self.outgoing_bulk_frames = bulk_out;
     }
 
     fn release_data_frame(
@@ -1075,11 +1392,13 @@ impl LidgrenServer {
         Self::from_socket(socket, config)
     }
 
-    /// Wrap an existing `UdpSocket` (switches it to non-blocking mode).
+    /// Wrap an existing `UdpSocket` (switches it to non-blocking mode and raises
+    /// `SO_SNDBUF` / `SO_RCVBUF` to 4 MiB with a 1 MiB fallback on a best-effort basis).
     pub fn from_socket(socket: UdpSocket, config: LidgrenConfig) -> Result<Self> {
         socket
             .set_nonblocking(true)
             .context("failed to set Lidgren UDP socket non-blocking")?;
+        tune_udp_socket_buffers(&socket);
         Ok(Self {
             socket,
             config,
@@ -1210,6 +1529,39 @@ impl LidgrenServer {
         payload_bits: usize,
         now: Instant,
     ) -> Result<()> {
+        self.queue_at_with_priority(peer_id, method, channel, payload, payload_bits, now, false)
+    }
+
+    /// Enqueue an urgent `ReliableUnordered` payload (e.g. Lane-0 small visuals) at the front
+    /// of the peer's `ReliableUnordered` send queue so it preempts in-flight bulk audio transfers.
+    pub fn queue_reliable_unordered_urgent_at(
+        &mut self,
+        peer_id: PeerId,
+        payload: &[u8],
+        now: Instant,
+    ) -> Result<()> {
+        self.queue_at_with_priority(
+            peer_id,
+            NetDeliveryMethod::ReliableUnordered,
+            0,
+            payload,
+            payload.len() * 8,
+            now,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn queue_at_with_priority(
+        &mut self,
+        peer_id: PeerId,
+        method: NetDeliveryMethod,
+        channel: u8,
+        payload: &[u8],
+        payload_bits: usize,
+        now: Instant,
+        urgent_unordered: bool,
+    ) -> Result<()> {
         let max_frames = self.config.max_queued_reliable_frames;
         let max_bytes = self.config.max_queued_reliable_bytes;
         let peer = self
@@ -1226,6 +1578,7 @@ impl LidgrenServer {
             payload_bits,
             now,
             (max_frames, max_bytes),
+            urgent_unordered,
         ) {
             Ok(()) => Ok(()),
             Err(err) => {
@@ -1234,7 +1587,9 @@ impl LidgrenServer {
                     let reason = "Send queue overflow (stalled reader)";
                     if let Some(mut dropped) = self.remove_peer_internal(peer_id) {
                         if let Ok(frame) = encode_disconnect_frame(reason) {
-                            dropped.outgoing_frames.push(PeerFrame::from_lidgren(frame));
+                            dropped
+                                .outgoing_ctrl_frames
+                                .push_front(PeerFrame::from_lidgren(frame));
                             let (dgrams, bytes) =
                                 Self::flush_peer(&self.socket, &mut self.send_buf, &mut dropped);
                             self.datagrams_sent = self.datagrams_sent.saturating_add(dgrams);
@@ -1325,7 +1680,8 @@ impl LidgrenServer {
             bail!("unknown peer {peer_id:?}");
         };
         let frame = encode_disconnect_frame(reason)?;
-        peer.outgoing_frames.push(PeerFrame::from_lidgren(frame));
+        peer.outgoing_ctrl_frames
+            .push_front(PeerFrame::from_lidgren(frame));
         let (dgrams, bytes) = Self::flush_peer(&self.socket, &mut self.send_buf, &mut peer);
         self.datagrams_sent = self.datagrams_sent.saturating_add(dgrams);
         self.bytes_sent = self.bytes_sent.saturating_add(bytes);
@@ -1400,7 +1756,7 @@ impl LidgrenServer {
                         peer.next_ping_number = peer.next_ping_number.wrapping_add(1);
                         peer.last_ping_sent = now;
                         peer.pending_ping = Some((num, now));
-                        peer.outgoing_frames.push(PeerFrame {
+                        peer.outgoing_ctrl_frames.push_back(PeerFrame {
                             msg_type: NetMessageType::Ping,
                             is_fragment: false,
                             seq: 0,
@@ -1482,7 +1838,8 @@ impl LidgrenServer {
                             if frame.payload_bit_len >= 8 && !frame.payload.is_empty() {
                                 let ping_num = frame.payload[0];
                                 let pong = encode_pong_frame(ping_num, net_time);
-                                peer.outgoing_frames.push(PeerFrame::from_lidgren(pong));
+                                peer.outgoing_ctrl_frames
+                                    .push_back(PeerFrame::from_lidgren(pong));
                             }
                         }
                     }
@@ -1534,7 +1891,7 @@ impl LidgrenServer {
                             // Keep server send MTU conservative (1200 IPv4 / 1408 IPv6) to avoid
                             // black-holing restricted paths from unverified inbound probes.
                             let bytes = (probe_len as i32).to_le_bytes();
-                            peer.outgoing_frames.push(PeerFrame {
+                            peer.outgoing_ctrl_frames.push_back(PeerFrame {
                                 msg_type: NetMessageType::ExpandMtuSuccess,
                                 is_fragment: false,
                                 seq: 0,
@@ -1623,7 +1980,8 @@ impl LidgrenServer {
                     if let Some(peer) = self.peers.get_mut(&existing_id) {
                         peer.last_heard = now;
                         if let Ok(rf) = resp_frame {
-                            peer.outgoing_frames.push(PeerFrame::from_lidgren(rf));
+                            peer.outgoing_ctrl_frames
+                                .push_back(PeerFrame::from_lidgren(rf));
                         }
                     }
                     return;
@@ -1676,54 +2034,137 @@ impl LidgrenServer {
         let mtu = self.default_mtu_for(addr);
         let mut peer = LidgrenPeer::new(peer_id, addr, client_uid, hail, mtu, now);
         if let Ok(rf) = resp_frame {
-            peer.outgoing_frames.push(PeerFrame::from_lidgren(rf));
+            peer.outgoing_ctrl_frames
+                .push_back(PeerFrame::from_lidgren(rf));
         }
         self.addr_to_peer.insert(addr, peer_id);
         self.peers.insert(peer_id, peer);
     }
 
-    fn flush_peer(socket: &UdpSocket, send_buf: &mut Vec<u8>, peer: &mut LidgrenPeer) -> (u64, u64) {
+    fn flush_queue_with<F>(
+        queue: &mut VecDeque<PeerFrame>,
+        mtu: usize,
+        max_datagrams: usize,
+        max_bytes: usize,
+        send_buf: &mut Vec<u8>,
+        mut send_fn: F,
+    ) -> (u64, u64, bool)
+    where
+        F: FnMut(&[u8]) -> std::io::Result<usize>,
+    {
+        let mut dgrams_sent = 0u64;
+        let mut bytes_sent = 0u64;
+
+        while !queue.is_empty() && (dgrams_sent as usize) < max_datagrams {
+            if max_bytes > 0 && dgrams_sent > 0 && (bytes_sent as usize) >= max_bytes {
+                break;
+            }
+
+            send_buf.clear();
+            let mut packed = 0usize;
+            let mut encode_failed = false;
+
+            for frame in queue.iter() {
+                let flen = frame.encoded_len();
+                if packed > 0 && send_buf.len() + flen > mtu {
+                    break;
+                }
+                if encode_frame_parts_into(
+                    frame.msg_type,
+                    frame.is_fragment,
+                    frame.seq,
+                    frame.payload_bit_len,
+                    &frame.payload,
+                    send_buf,
+                )
+                .is_err()
+                {
+                    encode_failed = true;
+                    break;
+                }
+                packed += 1;
+            }
+
+            if encode_failed && packed == 0 {
+                // Drop a single unencodable frame so it cannot wedge the queue forever.
+                queue.pop_front();
+                send_buf.clear();
+                continue;
+            }
+
+            if packed == 0 || send_buf.is_empty() {
+                break;
+            }
+
+            match send_fn(send_buf) {
+                Ok(n) => {
+                    queue.drain(..packed);
+                    dgrams_sent += 1;
+                    bytes_sent += n as u64;
+                    send_buf.clear();
+                }
+                Err(e) if is_transient_send_backpressure(&e) => {
+                    // Preserve every unsent frame in place at the front of `queue` and stop
+                    // flushing this peer for the current poll tick.
+                    send_buf.clear();
+                    return (dgrams_sent, bytes_sent, true);
+                }
+                Err(_) => {
+                    queue.drain(..packed);
+                    send_buf.clear();
+                }
+            }
+        }
+
+        (dgrams_sent, bytes_sent, false)
+    }
+
+    fn flush_peer_with<F>(
+        peer: &mut LidgrenPeer,
+        send_buf: &mut Vec<u8>,
+        mut send_fn: F,
+    ) -> (u64, u64)
+    where
+        F: FnMut(&[u8], SocketAddr) -> std::io::Result<usize>,
+    {
         peer.drain_acks_into_outgoing();
-        if peer.outgoing_frames.is_empty() {
+        if peer.outgoing_ctrl_frames.is_empty() && peer.outgoing_bulk_frames.is_empty() {
             return (0, 0);
         }
         let mtu = peer.mtu;
         let addr = peer.addr;
-        let mut dgrams_sent = 0u64;
-        let mut bytes_sent = 0u64;
-        send_buf.clear();
 
-        for frame in peer.outgoing_frames.drain(..) {
-            let flen = frame.encoded_len();
-            if !send_buf.is_empty() && send_buf.len() + flen > mtu {
-                if let Ok(n) = socket.send_to(send_buf, addr) {
-                    dgrams_sent += 1;
-                    bytes_sent += n as u64;
-                }
-                send_buf.clear();
-            }
-            if encode_frame_parts_into(
-                frame.msg_type,
-                frame.is_fragment,
-                frame.seq,
-                frame.payload_bit_len,
-                &frame.payload,
-                send_buf,
-            )
-            .is_err()
-            {
-                send_buf.clear();
-                break;
-            }
+        // 1. Drain control + channel-0 frames first (up to generous burst cap).
+        let (ctrl_dgrams, ctrl_bytes, hit_bp) = Self::flush_queue_with(
+            &mut peer.outgoing_ctrl_frames,
+            mtu,
+            MAX_CTRL_DATAGRAMS_PER_FLUSH,
+            0,
+            send_buf,
+            |buf| send_fn(buf, addr),
+        );
+        if hit_bp || !peer.outgoing_ctrl_frames.is_empty() || peer.outgoing_bulk_frames.is_empty() {
+            return (ctrl_dgrams, ctrl_bytes);
         }
-        if !send_buf.is_empty() {
-            if let Ok(n) = socket.send_to(send_buf, addr) {
-                dgrams_sent += 1;
-                bytes_sent += n as u64;
-            }
-            send_buf.clear();
-        }
-        (dgrams_sent, bytes_sent)
+
+        // 2. Pace bulk frames (channel >= 1 & ReliableUnordered) so large media/browse
+        //    bursts never overflow client SO_RCVBUF or starve control/state updates.
+        let (bulk_dgrams, bulk_bytes, _) = Self::flush_queue_with(
+            &mut peer.outgoing_bulk_frames,
+            mtu,
+            MAX_BULK_DATAGRAMS_PER_FLUSH,
+            MAX_BULK_BYTES_PER_FLUSH,
+            send_buf,
+            |buf| send_fn(buf, addr),
+        );
+        (
+            ctrl_dgrams.saturating_add(bulk_dgrams),
+            ctrl_bytes.saturating_add(bulk_bytes),
+        )
+    }
+
+    fn flush_peer(socket: &UdpSocket, send_buf: &mut Vec<u8>, peer: &mut LidgrenPeer) -> (u64, u64) {
+        Self::flush_peer_with(peer, send_buf, |buf, addr| socket.send_to(buf, addr))
     }
 }
 
@@ -2681,5 +3122,180 @@ mod tests {
         let backoff_retx2 = recv_frames(&client);
         assert_eq!(backoff_retx2.len(), 1);
         assert_eq!(backoff_retx2[0].seq, 0);
+    }
+
+    #[test]
+    fn flush_peer_retains_frames_on_wouldblock_without_dropping() {
+        let now = Instant::now();
+        let addr: SocketAddr = "127.0.0.1:42000".parse().unwrap();
+        let mut peer = LidgrenPeer::new(PeerId(1), addr, 123, Vec::new(), 1200, now);
+        peer.state = PeerState::Connected;
+
+        for i in 0..3u8 {
+            peer.outgoing_ctrl_frames.push_back(PeerFrame {
+                msg_type: NetMessageType::UserReliableOrdered(0),
+                is_fragment: false,
+                seq: u16::from(i),
+                payload_bit_len: 16 * 8,
+                payload: Arc::from(vec![0xB0 + i; 16]),
+            });
+        }
+        peer.outgoing_bulk_frames.push_back(PeerFrame {
+            msg_type: NetMessageType::UserReliableUnordered,
+            is_fragment: false,
+            seq: 0,
+            payload_bit_len: 32 * 8,
+            payload: Arc::from(vec![0xEE; 32]),
+        });
+
+        let mut send_buf = Vec::with_capacity(2048);
+
+        // Simulate kernel WouldBlock on the first send attempt: ZERO frames may be dropped,
+        // and bulk queue must remain untouched until ctrl clears.
+        let (dgrams, bytes) = LidgrenServer::flush_peer_with(&mut peer, &mut send_buf, |_, _| {
+            Err(std::io::Error::from(ErrorKind::WouldBlock))
+        });
+        assert_eq!((dgrams, bytes), (0, 0));
+        assert_eq!(peer.outgoing_ctrl_len(), 3);
+        assert_eq!(peer.outgoing_bulk_len(), 1);
+
+        // Now allow sends to succeed: all 3 ctrl frames + 1 bulk frame must arrive intact.
+        let mut emitted: Vec<Vec<LidgrenFrame>> = Vec::new();
+        let (dgrams2, bytes2) =
+            LidgrenServer::flush_peer_with(&mut peer, &mut send_buf, |buf, _| {
+                emitted.push(decode_datagram(buf).expect("valid datagram"));
+                Ok(buf.len())
+            });
+        assert_eq!(dgrams2, 2);
+        assert!(bytes2 > 0);
+        assert_eq!(peer.outgoing_ctrl_len(), 0);
+        assert_eq!(peer.outgoing_bulk_len(), 0);
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted[0].len(), 3);
+        for (i, frame) in emitted[0].iter().enumerate() {
+            assert_eq!(frame.msg_type, NetMessageType::UserReliableOrdered(0));
+            assert_eq!(frame.seq, i as u16);
+            assert_eq!(frame.payload, vec![0xB0 + i as u8; 16]);
+        }
+        assert_eq!(emitted[1].len(), 1);
+        assert_eq!(emitted[1][0].msg_type, NetMessageType::UserReliableUnordered);
+        assert_eq!(emitted[1][0].payload, vec![0xEE; 32]);
+    }
+
+    #[test]
+    fn flush_peer_prioritizes_ch0_ahead_of_bulk_and_paces_bulk_burst() {
+        let now = Instant::now();
+        let addr: SocketAddr = "127.0.0.1:42001".parse().unwrap();
+        let mut peer = LidgrenPeer::new(PeerId(2), addr, 456, Vec::new(), 1200, now);
+        peer.state = PeerState::Connected;
+
+        // Queue 40 MTU-sized bulk frames FIRST (~40 KiB > 30 KiB / 24-dgram cap).
+        for i in 0..40u16 {
+            peer.outgoing_bulk_frames.push_back(PeerFrame {
+                msg_type: NetMessageType::UserReliableUnordered,
+                is_fragment: true,
+                seq: i,
+                payload_bit_len: 1000 * 8,
+                payload: Arc::from(vec![0x55; 1000]),
+            });
+        }
+        // Queue 2 channel-0 control/state frames AFTER the bulk burst.
+        for i in 0..2u16 {
+            peer.outgoing_ctrl_frames.push_back(PeerFrame {
+                msg_type: NetMessageType::UserReliableOrdered(0),
+                is_fragment: false,
+                seq: i,
+                payload_bit_len: 24 * 8,
+                payload: Arc::from(vec![0xC0 + i as u8; 24]),
+            });
+        }
+
+        let mut send_buf = Vec::with_capacity(2048);
+        let mut emitted: Vec<Vec<LidgrenFrame>> = Vec::new();
+        let (dgrams, _) = LidgrenServer::flush_peer_with(&mut peer, &mut send_buf, |buf, _| {
+            emitted.push(decode_datagram(buf).expect("valid datagram"));
+            Ok(buf.len())
+        });
+
+        // First datagram MUST carry the ch-0 frames, ahead of all 40 queued bulk frames.
+        assert!(!emitted.is_empty());
+        assert_eq!(emitted[0].len(), 2);
+        assert_eq!(emitted[0][0].msg_type, NetMessageType::UserReliableOrdered(0));
+        assert_eq!(emitted[0][1].msg_type, NetMessageType::UserReliableOrdered(0));
+        assert_eq!(peer.outgoing_ctrl_len(), 0);
+
+        // Bulk burst must be paced (<= MAX_BULK_DATAGRAMS_PER_FLUSH) with remainder retained.
+        let bulk_emitted = (dgrams as usize) - 1;
+        assert!((1..=MAX_BULK_DATAGRAMS_PER_FLUSH).contains(&bulk_emitted));
+        assert_eq!(peer.outgoing_bulk_len(), 40 - bulk_emitted);
+    }
+
+    #[test]
+    fn channel0_backoff_is_bounded_and_tail_packet_uses_fast_tlp() {
+        let cfg = LidgrenConfig {
+            ping_interval: Duration::from_secs(60),
+            ..Default::default()
+        };
+        let mut server = LidgrenServer::bind("127.0.0.1:0".parse().unwrap(), cfg).unwrap();
+        let srv_addr = server.local_addr().unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let mut now = Instant::now();
+        client
+            .send_to(
+                &encode_connect_frame("RobustToolbox", 7171, 0.0, &[])
+                    .unwrap()
+                    .encode()
+                    .unwrap(),
+                srv_addr,
+            )
+            .unwrap();
+        server.poll(now);
+        let _ = recv_frames(&client);
+        client
+            .send_to(
+                &encode_connection_established_frame(0.01).encode().unwrap(),
+                srv_addr,
+            )
+            .unwrap();
+        let events = server.poll(now);
+        let peer_id = match events.as_slice() {
+            [LidgrenEvent::Connected { peer_id, .. }] => *peer_id,
+            other => panic!("expected Connected, got {other:?}"),
+        };
+
+        // 1. Tail-loss probe: default rtt=50ms -> min_rto = max(2*50ms, 50ms) = 100ms
+        //    (faster than the 125ms non-tail base_resend_delay).
+        server
+            .send_at(
+                peer_id,
+                NetDeliveryMethod::ReliableOrdered,
+                0,
+                b"tail-state",
+                b"tail-state".len() * 8,
+                now,
+            )
+            .unwrap();
+        let initial = recv_frames(&client);
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].seq, 0);
+
+        now += Duration::from_millis(105);
+        assert!(server.poll(now).is_empty());
+        let tlp_retx = recv_frames(&client);
+        assert_eq!(tlp_retx.len(), 1);
+        assert_eq!(tlp_retx[0].seq, 0);
+
+        // 2. Repeatedly miss ACKs so backoff saturates; ch-0 must remain capped at <= 0.5s!
+        for _ in 0..8 {
+            now += Duration::from_millis(510);
+            assert!(server.poll(now).is_empty());
+            let retx = recv_frames(&client);
+            assert_eq!(retx.len(), 1);
+            assert_eq!(retx[0].seq, 0);
+        }
     }
 }
