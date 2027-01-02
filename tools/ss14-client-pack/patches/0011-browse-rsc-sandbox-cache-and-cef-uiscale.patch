@@ -1,0 +1,208 @@
+# MIT License — Copyright (c) 2026 DMRun Contributors
+#
+# Fix official SS14 FULL_RELEASE browse_rsc disk-cache rejections and CEF HiDPI
+# (display.uiScale != 1.0) sizing/VRAM artifacts:
+#
+# - DreamResourceManager: persist browse_rsc cache files under sandbox-safe `.dat`
+#   filenames (and underscore-sanitized server dir names) accepted by RobustToolbox's
+#   WritableDirProvider.CheckSafeName (which forbids .js/.css/.html/.ttf/.woff2), and
+#   populate the in-memory cache first with non-fatal disk persistence so TGUI,
+#   TGChat (tgui-panel.bundle.js/css), statbrowser, and web fonts always load.
+# - EntryPoint: pin DisplayUIScale = 1.0f and ResAutoScaleEnabled = false in memory
+#   during PreInit (matching upstream's DisplayWindowMode override for shared SS14
+#   client_config.toml), preventing Robust.Client.WebView 288.1.0's PixelSize vs
+#   1.0x CEF OSR mismatch from leaving uninitialized VRAM strips and clipping fixed-
+#   pixel BYOND DMF controls.
+
+diff --git a/OpenDreamClient/EntryPoint.cs b/OpenDreamClient/EntryPoint.cs
+index a7eb0707..feaa6451 100644
+--- a/OpenDreamClient/EntryPoint.cs
++++ b/OpenDreamClient/EntryPoint.cs
+@@ -40,6 +40,15 @@ public sealed partial class EntryPoint : GameClient {
+         // SS14 supports fullscreen, but it breaks us horribly. This disables fullscreen if it's already set.
+         config.SetCVar(CVars.DisplayWindowMode, 0);
+ 
++        // SS14 players commonly configure display.uiScale != 1.0 (e.g. 1.25 / 1.5), or OS DPI
++        // scaling applies when DisplayUIScale == 0. Robust.Client.WebView 288.1.0 allocates its
++        // GPU texture at PixelSize (Size * UIScale) while Linux CEF OSR paints at logical Size (1.0x),
++        // leaving uninitialized VRAM strips around every browser control and clipping fixed-pixel
++        // BYOND DMF controls. Pin UI scale to 1.0 in memory for the OpenDream session without
++        // saving over the user's shared client_config.toml.
++        config.SetCVar(CVars.DisplayUIScale, 1.0f);
++        config.SetCVar(CVars.ResAutoScaleEnabled, false);
++
+         config.SetCVar(CVars.RenderTileEdges, false);
+ 
+         if (config.GetCVar(OpenDreamCVars.SpoofIEUserAgent)) {
+diff --git a/OpenDreamClient/Resources/DreamResourceManager.cs b/OpenDreamClient/Resources/DreamResourceManager.cs
+index 0e60e24d..802c8c36 100644
+--- a/OpenDreamClient/Resources/DreamResourceManager.cs
++++ b/OpenDreamClient/Resources/DreamResourceManager.cs
+@@ -204,9 +204,39 @@ internal sealed partial class DreamResourceManager : IDreamResourceManager {
+         }
+     }
+ 
++    private static string GetSafeDiskCacheFilename(string sanitizedFilename) {
++        var needsEscape = false;
++        for (int i = 0; i < sanitizedFilename.Length; i++) {
++            var ch = sanitizedFilename[i];
++            if (ch == ':' || ch == '~' || ch == '/' || ch == '\\' || char.IsWhiteSpace(ch) || char.IsControl(ch)) {
++                needsEscape = true;
++                break;
++            }
++        }
++
++        if (!needsEscape)
++            return sanitizedFilename + ".dat";
++
++        var sb = new StringBuilder(sanitizedFilename.Length + 24);
++        for (int i = 0; i < sanitizedFilename.Length; i++) {
++            var ch = sanitizedFilename[i];
++            if (ch == ':' || ch == '~' || ch == '/' || ch == '\\' || char.IsWhiteSpace(ch) || char.IsControl(ch)) {
++                sb.Append('_');
++            } else {
++                sb.Append(ch);
++            }
++        }
++
++        var nameHash = CryptoGenericHashBlake2B.Hash(8, Encoding.UTF8.GetBytes(sanitizedFilename), ReadOnlySpan<byte>.Empty);
++        sb.Append('_');
++        sb.Append(Convert.ToHexString(nameHash));
++        sb.Append(".dat");
++        return sb.ToString();
++    }
++
+     private bool TryGetCacheFilePathSanitized(string sanitizedFilename, out ResPath path) {
+         if (TryGetCacheDirectory(out var cacheDir)) {
+-            path = cacheDir / sanitizedFilename;
++            path = cacheDir / GetSafeDiskCacheFilename(sanitizedFilename);
+             return true;
+         }
+ 
+@@ -235,8 +265,17 @@ internal sealed partial class DreamResourceManager : IDreamResourceManager {
+     }
+ 
+     private void InitializeCacheDirectoryForChannel(INetChannel channel) {
+-        var address = channel.RemoteEndPoint.ToString();
+-        address = address.Replace(':', '.').Replace('/', '_').Replace('\\', '_'); // colons aren't legal on Windows
++        var rawAddress = channel.RemoteEndPoint.ToString();
++        var dirSb = new StringBuilder(rawAddress.Length);
++        for (int i = 0; i < rawAddress.Length; i++) {
++            var ch = rawAddress[i];
++            if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_') {
++                dirSb.Append(ch);
++            } else {
++                dirSb.Append('_');
++            }
++        }
++        var address = dirSb.Length > 0 ? dirSb.ToString() : "default";
+         var dir = new ResPath($"/OpenDream/Cache/{address}");
+ 
+         lock (_cacheDirLock) {
+@@ -258,7 +297,7 @@ internal sealed partial class DreamResourceManager : IDreamResourceManager {
+             if (_cacheDirectory == default)
+                 throw new InvalidOperationException("Cache directory has not been initialized.");
+ 
+-            return _cacheDirectory / sanitizedFilename;
++            return _cacheDirectory / GetSafeDiskCacheFilename(sanitizedFilename);
+         }
+     }
+ 
+@@ -308,14 +347,18 @@ internal sealed partial class DreamResourceManager : IDreamResourceManager {
+ 
+         ActiveBrowseRscRequest? createdReq = null;
+         try {
+-            EnsureCacheDirectory();
+-            var cachePath = GetCacheFilePathSanitized(cacheKey);
+-
+             byte[]? diskBytes = null;
+-            lock (_cacheDirLock) {
+-                if (_cacheDirectory != default && _resourceManager.UserData.Exists(cachePath)) {
+-                    diskBytes = ReadFileBytesLocked(cachePath);
++            ResPath cachePath = default;
++            try {
++                EnsureCacheDirectory();
++                cachePath = GetCacheFilePathSanitized(cacheKey);
++                lock (_cacheDirLock) {
++                    if (_cacheDirectory != default && _resourceManager.UserData.Exists(cachePath)) {
++                        diskBytes = ReadFileBytesLocked(cachePath);
++                    }
+                 }
++            } catch (Exception diskEx) {
++                _sawmill.Debug($"Disk cache read skipped for \"{message.Filename}\": {diskEx.Message}");
+             }
+ 
+             if (diskBytes != null) {
+@@ -328,9 +371,15 @@ internal sealed partial class DreamResourceManager : IDreamResourceManager {
+                 }
+ 
+                 _sawmill.Debug($"Cache hit for {message.Filename} but hashes did not match (hash: {BitConverter.ToString(fileHash)}). Re-requesting!");
+-                lock (_cacheDirLock) {
+-                    if (_cacheDirectory != default && _resourceManager.UserData.Exists(cachePath)) {
+-                        _resourceManager.UserData.Delete(cachePath);
++                if (cachePath != default) {
++                    try {
++                        lock (_cacheDirLock) {
++                            if (_cacheDirectory != default && _resourceManager.UserData.Exists(cachePath)) {
++                                _resourceManager.UserData.Delete(cachePath);
++                            }
++                        }
++                    } catch (Exception delEx) {
++                        _sawmill.Debug($"Failed to delete stale disk cache file \"{message.Filename}\": {delEx.Message}");
+                     }
+                 }
+                 RemoveFromMemoryCache(cacheKey);
+@@ -433,11 +482,17 @@ internal sealed partial class DreamResourceManager : IDreamResourceManager {
+ 
+         var succeeded = false;
+         try {
+-            EnsureCacheDirectory();
+-            var cachePath = GetCacheFilePathSanitized(cacheKey);
+-            WriteCacheFileLocked(cachePath, message.Data);
++            // Always populate in-memory cache first so CEF can serve the asset even if disk persistence is restricted.
+             StoreInMemoryCache(cacheKey, message.Data, dataHash);
+             succeeded = true;
++
++            try {
++                EnsureCacheDirectory();
++                var cachePath = GetCacheFilePathSanitized(cacheKey);
++                WriteCacheFileLocked(cachePath, message.Data);
++            } catch (Exception diskEx) {
++                _sawmill.Warning($"Failed to persist browse_rsc file \"{message.Filename}\" to disk cache (serving from memory): {diskEx.Message}");
++            }
+         } catch (Exception e) {
+             _sawmill.Error($"Failed to cache browse_rsc file \"{message.Filename}\": {e}");
+         } finally {
+@@ -671,8 +726,8 @@ internal sealed partial class DreamResourceManager : IDreamResourceManager {
+ 
+     public ResPath GetCacheFilePath(string filename) {
+         var sanitized = SanitizeCacheFilename(filename);
+-        if (TryGetCacheDirectory(out var cacheDir)) {
+-            return cacheDir / sanitized;
++        if (TryGetCacheFilePathSanitized(sanitized, out var existingPath)) {
++            return existingPath;
+         }
+ 
+         EnsureCacheDirectory();
+@@ -813,12 +868,17 @@ internal sealed partial class DreamResourceManager : IDreamResourceManager {
+ 
+     public ResPath CreateCacheFile(string filename, byte[] data) {
+         var sanitized = SanitizeCacheFilename(filename);
+-        EnsureCacheDirectory();
+ 
+-        // in BYOND when filename is a path everything except the filename at the end gets ignored - meaning all resource files end up directly in the cache folder
+-        var path = GetCacheFilePathSanitized(sanitized);
+-        WriteCacheFileLocked(path, data);
++        // Always populate memory cache first; disk persistence uses a sandbox-safe .dat filename.
+         StoreInMemoryCache(sanitized, data, hash: null);
++        try {
++            EnsureCacheDirectory();
++            var path = GetCacheFilePathSanitized(sanitized);
++            WriteCacheFileLocked(path, data);
++        } catch (Exception diskEx) {
++            _sawmill.Warning($"Failed to persist cache file \"{filename}\" to disk (serving from memory): {diskEx.Message}");
++        }
++
+         return new ResPath(sanitized);
+     }
+ 
