@@ -1974,9 +1974,14 @@ pub struct WgpuCompositor {
     unresolved_static_indices: Vec<usize>,
     prepared_dmi_anim_indices: Vec<usize>,
     prepared_used_layers: Vec<u32>,
-    /// Deduplicated active `sliced = true` mega-DMI icon paths referenced by `prepared_static_ops`,
-    /// kept touched in `AssetManager` CPU RAM LRU so turning/equipping never drops sprites.
-    prepared_sliced_icons: Vec<Arc<str>>,
+    /// Deduplicated active visible icon paths (sliced and non-sliced) referenced by
+    /// `prepared_static_ops`, kept touched in `AssetManager` CPU RAM LRU so un-interacted
+    /// on-screen sprites stay warm ahead of off-screen rooms.
+    prepared_active_icons: Vec<Arc<str>>,
+    /// Deduplicated icon paths whose sprite resolution missed in `pack_frame_sprites` while
+    /// an async disk/HTTP load was in flight (prevents freezing incomplete frames in the
+    /// static-frame skip cache and signals `has_incomplete_work` as soon as loaded).
+    unresolved_frame_icons: Vec<Arc<str>>,
     last_frame_used_layers_mask: u64,
     resolved_sheets: Vec<ResolvedSheet>,
     next_sheet_serial: u64,
@@ -1988,7 +1993,7 @@ pub struct WgpuCompositor {
     // Reusable scratch vectors for zero-allocation `rebuild_prepared_static` passes.
     scratch_static_keys: Vec<OpSortKey>,
     scratch_op_sheets: Vec<usize>,
-    scratch_checked_sheets: Vec<bool>,
+    scratch_checked_sheets: Vec<u8>,
     scratch_need_resolve_ops: Vec<usize>,
     last_assets_rev: u64,
     last_assets_invalidation_gen: u64,
@@ -2174,6 +2179,7 @@ impl WgpuCompositor {
     pub fn invalidate_assets(&mut self) {
         self.mega_atlas.invalidate_all();
         let _ = self.mega_atlas.take_evicted_layers();
+        self.last_atlas_evictions = self.mega_atlas.evictions();
         self.icon_to_sheet.clear();
         self.resolved_sheets.clear();
         self.free_sheet_slots.clear();
@@ -2181,7 +2187,8 @@ impl WgpuCompositor {
         self.unresolved_static_indices.clear();
         self.mp_scratch.sliced_cell_cache.clear();
         self.prepared_used_layers.clear();
-        self.prepared_sliced_icons.clear();
+        self.prepared_active_icons.clear();
+        self.unresolved_frame_icons.clear();
         self.last_frame_used_layers_mask = 0;
         self.filter_icon_textures.clear();
         self.filter_icon_map.clear();
@@ -2213,12 +2220,16 @@ impl WgpuCompositor {
         self.filter_icon_map.clear();
         self.cpu_filter_masks.clear();
         self.displaced_sprite_cache.clear();
+        self.mega_atlas.invalidate_all();
+        let _ = self.mega_atlas.take_evicted_layers();
+        self.last_atlas_evictions = self.mega_atlas.evictions();
         self.icon_to_sheet.clear();
         self.resolved_sheets.clear();
         self.free_sheet_slots.clear();
         self.baked_cell_cache.clear();
         self.unresolved_static_indices.clear();
-        self.prepared_sliced_icons.clear();
+        self.prepared_active_icons.clear();
+        self.unresolved_frame_icons.clear();
         self.mp_scratch.sliced_cell_cache.clear();
         self.fog_tex = None;
         self.fog_polar_tex = None;
@@ -2280,6 +2291,8 @@ impl WgpuCompositor {
         self.mp_scratch.prepared_static_unit_order.clear();
         self.prepared_dmi_anim_indices.clear();
         self.prepared_used_layers.clear();
+        self.prepared_active_icons.clear();
+        self.unresolved_frame_icons.clear();
         self.last_frame_used_layers_mask = 0;
         self.cached_compiled_graph = None;
         self.cached_graph_key = None;
@@ -2882,6 +2895,11 @@ impl WgpuCompositor {
                     .pending_edge_screen_icons
                     .iter()
                     .any(|p| assets.get_or_request(p).is_some() || assets.is_failed(p)))
+            || (!self.unresolved_frame_icons.is_empty()
+                && self
+                    .unresolved_frame_icons
+                    .iter()
+                    .any(|p| assets.is_loaded(p)))
     }
 
     /// Exact next wall-clock `Instant` when the live scene will visually change on its own,
@@ -3224,7 +3242,7 @@ impl WgpuCompositor {
             self.resolved_sheets.clear();
             self.free_sheet_slots.clear();
             self.baked_cell_cache.clear();
-            self.prepared_sliced_icons.clear();
+            self.prepared_active_icons.clear();
             self.mp_scratch.sliced_cell_cache.clear();
             self.prepared_static_dirty = true;
         } else if self.mp_scratch.sliced_cell_cache.len() > MAX_SLICED_CELL_CACHE {
@@ -3282,8 +3300,8 @@ impl WgpuCompositor {
         //    - Selective per-layer eviction when Mega-Atlas evicted specific layer(s).
         //    - Incremental O(unresolved) resolution when `assets_rev` bumped during streaming HTTP downloads!
         self.touch_active_atlas_layers();
-        if !self.prepared_static_dirty && !self.prepared_sliced_icons.is_empty() {
-            assets.touch_paths(self.prepared_sliced_icons.iter().map(Arc::as_ref));
+        if !self.prepared_static_dirty && !self.prepared_active_icons.is_empty() {
+            assets.touch_paths(self.prepared_active_icons.iter().map(Arc::as_ref));
         }
         match assets.take_invalidation_delta(&mut self.last_assets_invalidation_gen) {
             crate::scene::AssetInvalidationDelta::None => {}
@@ -4175,6 +4193,7 @@ impl WgpuCompositor {
         let can_cache_static = self.incoming_view_rev != 0
             && !frame_evicted
             && !self.prepared_static_dirty
+            && self.unresolved_frame_icons.is_empty()
             && !self.sprite_particles.needs_step_or_live(now_ms)
             && !extras_has_work
             && !camera.has_active_glides(now_ms)
@@ -4815,7 +4834,7 @@ impl WgpuCompositor {
             self.resolved_sheets.clear();
             self.free_sheet_slots.clear();
             self.baked_cell_cache.clear();
-            self.prepared_sliced_icons.clear();
+            self.prepared_active_icons.clear();
             self.mp_scratch.sliced_cell_cache.clear();
             self.displaced_sprite_cache.clear();
             self.fallback_particle_dot_uploaded = false;
@@ -4823,22 +4842,25 @@ impl WgpuCompositor {
             return;
         }
         let atlas = &self.mega_atlas;
-        let is_evicted_layer = |layer: u32, layer_gen: u64| -> bool {
-            (layer < 64 && (evicted_mask & (1u64 << layer)) != 0)
-                || atlas.layer_generation(layer) != layer_gen
+        // Every eviction in `ShelfAtlasAllocator` increments `page.generation` via `clear_for_reuse`,
+        // so comparing `layer_generation(layer) != layer_gen` strictly purges dead entries from
+        // evicted layers WITHOUT falsely evicting brand-new live sheets placed onto the reused
+        // layer during the same pass!
+        let is_stale_layer = |layer: u32, layer_gen: u64| -> bool {
+            atlas.layer_generation(layer) != layer_gen
         };
 
         // 1. Purge only sliced cells, pre-baked cells, & displaced sprites residing on evicted layer(s).
         self.mp_scratch
             .sliced_cell_cache
-            .retain(|_, (reg, layer_gen)| !is_evicted_layer(reg.layer, *layer_gen));
+            .retain(|_, (reg, layer_gen)| !is_stale_layer(reg.layer, *layer_gen));
         self.displaced_sprite_cache.retain(|k, entry| {
             (entry.src_layers_mask & evicted_mask) == 0
-                && !is_evicted_layer(k.src_layer, k.src_gen)
-                && !is_evicted_layer(entry.region.layer, entry.atlas_gen)
+                && !is_stale_layer(k.src_layer, k.src_gen)
+                && !is_stale_layer(entry.region.layer, entry.atlas_gen)
         });
         self.baked_cell_cache
-            .retain(|_, b| b.is_empty || b.oversized_sheet || !is_evicted_layer(b.atlas_layer, b.atlas_gen));
+            .retain(|_, b| b.is_empty || b.oversized_sheet || !is_stale_layer(b.atlas_layer, b.atlas_gen));
 
         // 2. Purge only non-sliced sheets residing on evicted layer(s) from `icon_to_sheet`,
         //    recycling their `resolved_sheets` slot indices without shifting unaffected sheets.
@@ -4846,7 +4868,7 @@ impl WgpuCompositor {
         let free_slots = &mut self.free_sheet_slots;
         self.icon_to_sheet.retain(|_, &mut idx| {
             let entry = &resolved[idx];
-            if !entry.sliced && is_evicted_layer(entry.region.layer, entry.region_gen) {
+            if !entry.sliced && is_stale_layer(entry.region.layer, entry.region_gen) {
                 free_slots.push(idx);
                 false
             } else {
@@ -4874,7 +4896,7 @@ impl WgpuCompositor {
                 ..
             } = &op.kind
             {
-                if is_evicted_layer(*atlas_layer, *atlas_gen) {
+                if is_stale_layer(*atlas_layer, *atlas_gen) {
                     let c_idx = *cached_op_idx;
                     let grp = *group;
                     op.kind = PreparedStaticKind::PendingSprite {
@@ -5037,6 +5059,23 @@ impl WgpuCompositor {
         }
     }
 
+    #[inline]
+    fn record_unresolved_frame_icon(&mut self, assets: &AssetManager, icon: &str) {
+        if icon.is_empty() || self.unresolved_frame_icons.len() >= 64 {
+            return;
+        }
+        if !(assets.is_in_flight(icon) || assets.is_loaded(icon)) {
+            return;
+        }
+        if !self
+            .unresolved_frame_icons
+            .iter()
+            .any(|p| p.as_ref() == icon)
+        {
+            self.unresolved_frame_icons.push(Arc::from(icon));
+        }
+    }
+
     /// Resolve a sprite's `(atlas_uv, atlas_layer, atlas_gen, size)` handling oversized DMI cell
     /// slicing, `movement=1` states, finite `loop` timelines, and `flick()` one-shot animations.
     #[allow(clippy::too_many_arguments)]
@@ -5053,7 +5092,14 @@ impl WgpuCompositor {
         flick_ds: Option<f64>,
         moving: bool,
     ) -> Option<([f32; 4], u32, u64, [f32; 2])> {
-        let sheet_idx = self.resolve_sheet_index(device, queue, assets, icon)?;
+        let Some(sheet_idx) = self.resolve_sheet_index(device, queue, assets, icon) else {
+            self.record_unresolved_frame_icon(assets, icon);
+            return None;
+        };
+        if self.resolved_sheets[sheet_idx].last_ram_touch_frame != self.frame_id {
+            self.resolved_sheets[sheet_idx].last_ram_touch_frame = self.frame_id;
+            assets.touch_path(icon);
+        }
         let (sw, sh, region, region_gen, sliced) = {
             let entry = &self.resolved_sheets[sheet_idx];
             (
@@ -5109,10 +5155,6 @@ impl WgpuCompositor {
         let col = (slot % cols) as u32;
         let row = (slot / cols) as u32;
         if sliced {
-            if self.resolved_sheets[sheet_idx].last_ram_touch_frame != self.frame_id {
-                self.resolved_sheets[sheet_idx].last_ram_touch_frame = self.frame_id;
-                assets.touch_path(icon);
-            }
             if let Some(&(cached_reg, cached_gen)) =
                 self.mp_scratch.sliced_cell_cache.get(&(sheet_idx, slot))
             {
@@ -5135,6 +5177,7 @@ impl WgpuCompositor {
             } else {
                 let Some(sheet) = assets.get_or_request(icon) else {
                     self.mp_scratch.cell_key_scratch = cell_key;
+                    self.record_unresolved_frame_icon(assets, icon);
                     return None;
                 };
                 self.mega_atlas.ensure_uploaded_subrect(
@@ -5750,7 +5793,6 @@ impl WgpuCompositor {
         };
 
         let mut oversized_sheet = false;
-        let mut transient_fallback = false;
         let (atlas_layer, atlas_gen, static_uv, size, dmi_anim) = if !has_states {
             (
                 region.layer,
@@ -5806,20 +5848,18 @@ impl WgpuCompositor {
                             None,
                         )
                     } else {
-                        oversized_sheet = true;
-                        transient_fallback = true;
-                        (
-                            fallback_region.layer,
-                            fallback_gen,
-                            [
-                                fallback_region.u0,
-                                fallback_region.v0,
-                                fallback_region.u1,
-                                fallback_region.v1,
-                            ],
-                            [icon_w as f32, icon_h as f32],
+                        // Sliced sheet was evicted from CPU RAM while reloading asynchronously:
+                        // emit `PendingSprite` (without caching) so `unresolved_static_indices`
+                        // upgrades it back to a baked static sprite as soon as `assets_rev` bumps!
+                        let op_group = self.cached_static_ops[cached_op_idx].group;
+                        return (
+                            PreparedStaticKind::PendingSprite {
+                                cached_op_idx,
+                                group: op_group,
+                            },
+                            false,
                             None,
-                        )
+                        );
                     }
                 } else {
                     oversized_sheet = true;
@@ -5904,15 +5944,13 @@ impl WgpuCompositor {
             oversized_sheet,
             is_empty: false,
         };
-        if !transient_fallback {
-            if self.baked_cell_cache.len() >= 4096 {
-                self.baked_cell_cache.clear();
-            }
-            self.baked_cell_cache.insert(cell_cache_key, baked.clone());
-            if persist_to_atom_cache {
-                self.static_atom_cache
-                    .store_bake(cache_slot, cache_op_idx, baked.clone());
-            }
+        if self.baked_cell_cache.len() >= 4096 {
+            self.baked_cell_cache.clear();
+        }
+        self.baked_cell_cache.insert(cell_cache_key, baked.clone());
+        if persist_to_atom_cache {
+            self.static_atom_cache
+                .store_bake(cache_slot, cache_op_idx, baked.clone());
         }
         let op = &self.cached_static_ops[cached_op_idx];
         Self::build_prepared_sprite_from_baked(cached_op_idx, op, &baked)
@@ -5993,7 +6031,24 @@ impl WgpuCompositor {
                         &mut move_key_buf,
                         true,
                     );
+                    let still_pending =
+                        matches!(new_kind, PreparedStaticKind::PendingSprite { .. });
                     self.prepared_static_ops[prep_idx].kind = new_kind;
+                    if still_pending {
+                        still_unresolved.push(prep_idx);
+                        continue;
+                    }
+                    if self.resolved_sheets[sheet_idx].last_ram_touch_frame != self.frame_id {
+                        self.resolved_sheets[sheet_idx].last_ram_touch_frame = self.frame_id;
+                        assets.touch_path(&icon);
+                    }
+                    if !self
+                        .prepared_active_icons
+                        .iter()
+                        .any(|p| p.as_ref() == icon.as_ref())
+                    {
+                        self.prepared_active_icons.push(icon);
+                    }
                     if needs_anim && !self.prepared_dmi_anim_indices.contains(&prep_idx) {
                         self.prepared_dmi_anim_indices.push(prep_idx);
                     }
@@ -6094,11 +6149,12 @@ impl WgpuCompositor {
             //  - Pre-baked unchanged ops (~93%) validate in O(1) array lookup and set a bit in
             //    `touched_layers_mask` (zero `icon_to_sheet` or `mega_atlas` HashMap probes!).
             //  - Unbaked ops look up `icon_to_sheet` ONCE and store `op_sheets[i]`, recording
-            //    only genuinely missing/evicted icons in `need_resolve_ops`.
+            //    EVERY op referencing a missing/stale sheet in `need_resolve_ops` (with `checked_sheets`
+            //    states: 0 = unchecked, 1 = verified live, 2 = known stale, 3 = failed re-resolution).
             op_sheets.clear();
             op_sheets.resize(ops_len, usize::MAX);
             checked_sheets.clear();
-            checked_sheets.resize(self.resolved_sheets.len(), false);
+            checked_sheets.resize(self.resolved_sheets.len(), 0);
             need_resolve_ops.clear();
             // Seed with the previous frame's active layers so dynamic overlays, animated sliced
             // cells, and HUD sheets stay protected during Pass 1 sheet uploads.
@@ -6126,25 +6182,41 @@ impl WgpuCompositor {
                     }
                 }
                 if let Some(&sidx) = self.icon_to_sheet.get(op.icon.as_ref()) {
-                    op_sheets[i] = sidx;
                     let entry = &self.resolved_sheets[sidx];
-                    if !checked_sheets[sidx] {
-                        checked_sheets[sidx] = true;
-                        if !entry.sliced {
-                            if self.mega_atlas.layer_generation(entry.region.layer)
-                                == entry.region_gen
-                            {
-                                if entry.region.layer < 64 {
-                                    touched_layers_mask |= 1u64 << entry.region.layer;
+                    match checked_sheets[sidx] {
+                        0 => {
+                            if !entry.sliced {
+                                if self.mega_atlas.layer_generation(entry.region.layer)
+                                    == entry.region_gen
+                                {
+                                    checked_sheets[sidx] = 1;
+                                    op_sheets[i] = sidx;
+                                    if entry.region.layer < 64 {
+                                        touched_layers_mask |= 1u64 << entry.region.layer;
+                                    }
+                                } else {
+                                    checked_sheets[sidx] = 2;
+                                    op_sheets[i] = usize::MAX;
+                                    need_resolve_ops.push(i);
                                 }
                             } else {
-                                need_resolve_ops.push(i);
+                                checked_sheets[sidx] = 1;
+                                op_sheets[i] = sidx;
+                                any_unbaked_sliced = true;
                             }
-                        } else {
-                            any_unbaked_sliced = true;
                         }
-                    } else if entry.sliced {
-                        any_unbaked_sliced = true;
+                        1 => {
+                            op_sheets[i] = sidx;
+                            if entry.sliced {
+                                any_unbaked_sliced = true;
+                            }
+                        }
+                        _ => {
+                            // Shared stale sheet: NEVER leave `op_sheets[i] = sidx`, or ops 2..N
+                            // would bake dead atlas coordinates if re-resolution returns `None`!
+                            op_sheets[i] = usize::MAX;
+                            need_resolve_ops.push(i);
+                        }
                     }
                 } else {
                     need_resolve_ops.push(i);
@@ -6174,7 +6246,14 @@ impl WgpuCompositor {
                 for &i in &need_resolve_ops {
                     let icon = Arc::clone(&self.cached_static_ops[i].icon);
                     if let Some(&sidx) = self.icon_to_sheet.get(icon.as_ref()) {
-                        if checked_sheets.get(sidx).copied().unwrap_or(false)
+                        let state = checked_sheets.get(sidx).copied().unwrap_or(0);
+                        if state == 3 {
+                            // Already failed re-resolution in this pass (evicted from CPU RAM,
+                            // reload already triggered); keep ALL sharing ops as `PendingSprite`!
+                            op_sheets[i] = usize::MAX;
+                            continue;
+                        }
+                        if state == 1
                             && (self.resolved_sheets[sidx].sliced
                                 || self.mega_atlas.layer_generation(
                                     self.resolved_sheets[sidx].region.layer,
@@ -6190,14 +6269,20 @@ impl WgpuCompositor {
                     if let Some(idx) = self.resolve_sheet_index(device, queue, assets, &icon) {
                         op_sheets[i] = idx;
                         if idx >= checked_sheets.len() {
-                            checked_sheets.resize(idx + 1, false);
+                            checked_sheets.resize(idx + 1, 0);
                         }
-                        checked_sheets[idx] = true;
+                        checked_sheets[idx] = 1;
                         if self.resolved_sheets[idx].sliced {
                             any_unbaked_sliced = true;
                         }
                     } else {
                         op_sheets[i] = usize::MAX;
+                        if let Some(&sidx) = self.icon_to_sheet.get(icon.as_ref()) {
+                            if sidx >= checked_sheets.len() {
+                                checked_sheets.resize(sidx + 1, 0);
+                            }
+                            checked_sheets[sidx] = 3;
+                        }
                     }
                 }
             }
@@ -6351,9 +6436,16 @@ impl WgpuCompositor {
                     hit
                 } else {
                     let sheet_idx = op_sheets[i];
-                    if sheet_idx == usize::MAX {
-                        // Icon is still streaming over HTTP — keep an exact-order placeholder slot
-                        // so `resolve_unresolved_static_ops` fills it in-place in O(1) when it arrives!
+                    let sheet_stale = sheet_idx != usize::MAX
+                        && self.resolved_sheets.get(sheet_idx).is_none_or(|entry| {
+                            !entry.sliced
+                                && self.mega_atlas.layer_generation(entry.region.layer)
+                                    != entry.region_gen
+                        });
+                    if sheet_idx == usize::MAX || sheet_stale {
+                        // Icon is still streaming/reloading (or its sheet was evicted mid-pass) —
+                        // keep an exact-order placeholder slot so `resolve_unresolved_static_ops`
+                        // fills it in-place in O(1) instead of baking dead atlas coordinates!
                         let out_idx = self.prepared_static_ops.len();
                         self.unresolved_static_indices.push(out_idx);
                         self.prepared_static_ops.push(PreparedStaticOp {
@@ -6385,6 +6477,17 @@ impl WgpuCompositor {
                 if matches!(kind, PreparedStaticKind::Empty { .. }) {
                     continue;
                 }
+                if matches!(kind, PreparedStaticKind::PendingSprite { .. }) {
+                    let out_idx = self.prepared_static_ops.len();
+                    self.unresolved_static_indices.push(out_idx);
+                    self.prepared_static_ops.push(PreparedStaticOp {
+                        plane,
+                        sort_key,
+                        overlap_key,
+                        kind,
+                    });
+                    continue;
+                }
                 if let Some(layer) = used_layer {
                     layers_seen |= 1u64 << layer;
                 }
@@ -6401,7 +6504,9 @@ impl WgpuCompositor {
             }
 
             // Phase E: Verify NO baked static op points to a layer evicted during Phase B or Phase D
-            // (e.g., an `ensure_uploaded_subrect` eviction invalidating an earlier base sheet or cell!).
+            // (e.g., an `ensure_uploaded_subrect` eviction invalidating an earlier base sheet or cell!),
+            // and ALWAYS purge dead off-screen/dynamic/HUD sheet references before advancing
+            // `last_atlas_evictions`!
             let evictions_after_pass = self.mega_atlas.evictions();
             if evictions_after_pass != evictions_before_pass {
                 let (evicted_all, evicted_mask) = self.mega_atlas.take_evicted_layers();
@@ -6410,17 +6515,18 @@ impl WgpuCompositor {
                 {
                     self.fallback_particle_dot_uploaded = false;
                 }
-                let any_stale = self.prepared_static_ops.iter().any(|op| {
-                    matches!(
-                        &op.kind,
-                        PreparedStaticKind::Sprite {
-                            atlas_layer,
-                            atlas_gen,
-                            oversized_sheet: false,
-                            ..
-                        } if *atlas_gen != self.mega_atlas.layer_generation(*atlas_layer)
-                    )
-                });
+                let any_stale = evicted_all
+                    || self.prepared_static_ops.iter().any(|op| {
+                        matches!(
+                            &op.kind,
+                            PreparedStaticKind::Sprite {
+                                atlas_layer,
+                                atlas_gen,
+                                oversized_sheet: false,
+                                ..
+                            } if *atlas_gen != self.mega_atlas.layer_generation(*atlas_layer)
+                        )
+                    });
                 if any_stale {
                     if attempt < 2 {
                         // Selectively purge ONLY the evicted layer(s) before retrying so the
@@ -6429,8 +6535,8 @@ impl WgpuCompositor {
                         continue;
                     }
                     // Pathological single-view overflow (> max_layers): neutralize stale entries to
-                    // transparent fallback and keep `prepared_static_dirty = true` without swallowing
-                    // `last_atlas_evictions`.
+                    // transparent fallback, purge dead sheet/cell caches, and keep
+                    // `prepared_static_dirty = true` without swallowing `last_atlas_evictions`.
                     let fb = self.mega_atlas.fallback_region();
                     let fb_uv = [fb.u0, fb.v0, fb.u1, fb.v1];
                     let fb_gen = self.mega_atlas.layer_generation(fb.layer);
@@ -6452,7 +6558,14 @@ impl WgpuCompositor {
                             }
                         }
                     }
+                    self.invalidate_evicted_atlas_layers(evicted_all, evicted_mask);
                     break;
+                } else {
+                    // Even when no live static op was invalidated (e.g. an evicted layer belonged
+                    // to dynamic, HUD, or off-screen sheets), we MUST still purge dead entries
+                    // from `icon_to_sheet`, `baked_cell_cache`, `sliced_cell_cache`, and
+                    // `displaced_sprite_cache` before `last_atlas_evictions` advances!
+                    self.invalidate_evicted_atlas_layers(evicted_all, evicted_mask);
                 }
             }
 
@@ -6460,25 +6573,27 @@ impl WgpuCompositor {
             break;
         }
 
-        // Keep active `sliced = true` mega-DMIs (hair/clothing/inhands/machines) warm in
-        // `AssetManager` CPU RAM LRU so turning or equipping never drops sprites for 1-5 frames.
-        self.prepared_sliced_icons.clear();
+        // Keep ALL active visible sprite sheets (both sliced mega-DMIs and non-sliced
+        // floors/walls/machines/HUD) warm in `AssetManager` CPU RAM LRU so un-interacted
+        // visible sprites never evict ahead of off-screen rooms!
+        self.prepared_active_icons.clear();
         checked_sheets.clear();
-        checked_sheets.resize(self.resolved_sheets.len(), false);
+        checked_sheets.resize(self.resolved_sheets.len(), 0);
         for i in 0..ops_len {
             let sidx = op_sheets[i];
-            if sidx == usize::MAX || sidx >= self.resolved_sheets.len() || checked_sheets[sidx] {
+            if sidx == usize::MAX
+                || sidx >= self.resolved_sheets.len()
+                || checked_sheets[sidx] != 0
+            {
                 continue;
             }
-            if self.resolved_sheets[sidx].sliced {
-                checked_sheets[sidx] = true;
-                self.resolved_sheets[sidx].last_ram_touch_frame = self.frame_id;
-                self.prepared_sliced_icons
-                    .push(Arc::clone(&self.cached_static_ops[i].icon));
-            }
+            checked_sheets[sidx] = 1;
+            self.resolved_sheets[sidx].last_ram_touch_frame = self.frame_id;
+            self.prepared_active_icons
+                .push(Arc::clone(&self.cached_static_ops[i].icon));
         }
-        if !self.prepared_sliced_icons.is_empty() {
-            assets.touch_paths(self.prepared_sliced_icons.iter().map(Arc::as_ref));
+        if !self.prepared_active_icons.is_empty() {
+            assets.touch_paths(self.prepared_active_icons.iter().map(Arc::as_ref));
         }
 
         self.scratch_static_keys = static_keys;
@@ -6609,6 +6724,7 @@ impl WgpuCompositor {
         self.scratch_planes_seen.clear();
         self.scratch_plane_has_world.clear();
         self.scratch_plane_has_screen.clear();
+        self.unresolved_frame_icons.clear();
         for items in self.scratch_plane_items.values_mut() {
             items.clear();
         }
@@ -14720,7 +14836,8 @@ mod tests {
             self.mp_scratch.prepared_static_units.clear();
             self.mp_scratch.prepared_static_unit_order.clear();
             self.prepared_used_layers.clear();
-            self.prepared_sliced_icons.clear();
+            self.prepared_active_icons.clear();
+            self.unresolved_frame_icons.clear();
             self.last_frame_used_layers_mask = 0;
             self.prepared_static_dirty = true;
             self.last_atlas_evictions = self.mega_atlas.evictions();
@@ -21626,5 +21743,788 @@ mod tests {
             retry_rem >= Duration::from_millis(900) && retry_rem <= Duration::from_millis(1100),
             "expected ~1s transient retry wakeup, got {retry_rem:?}"
         );
+    }
+
+    #[test]
+    fn phase_e_eviction_with_no_stale_static_ops_purges_evicted_icon_and_baked_caches() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let mut comp = WgpuCompositor::new_for_gpu(&gpu, 96, 96);
+        // Tiny 2-layer atlas (layer 0 = pinned fallback, layer 1 = single 256x256 durable page)
+        // so each 200x200 sheet occupies an entire page and a 3rd sheet MUST evict layer 1!
+        comp.replace_mega_atlas_for_test(&gpu.device, &gpu.queue, 256, 2);
+
+        let assets = AssetManager::with_disk_cache_dir(32, None, 0);
+        // Layer 0 (pinned) holds `pinned_fill.dmi` (200x200); layer 1 (unpinned) holds
+        // `offscreen.dmi` (200x200); uploading `new_room.dmi` (200x200) then MUST evict layer 1!
+        assets.insert_sheet(make_solid_sheet("pinned_fill.dmi", 200, 200, [0, 0, 255, 255]));
+        assets.insert_sheet(make_solid_sheet("offscreen.dmi", 200, 200, [255, 0, 0, 255]));
+        assets.insert_sheet(make_solid_sheet("new_room.dmi", 200, 200, [0, 255, 0, 255]));
+        let mut settings = RenderSettings::default();
+        settings.smooth_lighting = false;
+        settings.fog_of_war = false;
+        settings.radiance_cascades = false;
+        let mut cam = CameraFollow::new(true);
+
+        // Frame 1: render Room A (`pinned_fill.dmi` fills layer 0; `offscreen.dmi` occupies layer 1 gen 1).
+        let view_a = make_3x3_view(vec![
+            AtomRow {
+                id: 1,
+                x: 0,
+                y: 0,
+                rank: 0,
+                name: "pinned_fill".into(),
+                app: Arc::new(App {
+                    i: Some("pinned_fill.dmi".into()),
+                    s: Some(String::new()),
+                    p: Some(0),
+                    l: Some(1.0),
+                    ..Default::default()
+                }),
+                glide: None,
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+                pose: None,
+            },
+            AtomRow {
+                id: 2,
+                x: 1,
+                y: 1,
+                rank: 1,
+                name: "room_a".into(),
+                app: Arc::new(App {
+                    i: Some("offscreen.dmi".into()),
+                    s: Some(String::new()),
+                    p: Some(0),
+                    l: Some(2.0),
+                    ..Default::default()
+                }),
+                glide: None,
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+                pose: None,
+            },
+        ]);
+        let _ = render_and_readback_rgba(
+            &gpu,
+            &mut comp,
+            &view_a,
+            1,
+            &mut cam,
+            &assets,
+            &settings,
+            10.0,
+            0.1,
+        );
+        assert!(comp.icon_to_sheet.contains_key("offscreen.dmi"));
+        let offscreen_layer = comp.resolved_sheets[comp.icon_to_sheet["offscreen.dmi"]]
+            .region
+            .layer;
+        assert_eq!(
+            offscreen_layer, 1,
+            "offscreen.dmi must land on evictable layer 1"
+        );
+        let evictions_before = comp.mega_atlas.evictions();
+        assert!(!comp.baked_cell_cache.is_empty());
+
+        // Frame 2: switch to Room B (`new_room.dmi` evicts layer 1 during Pass 1/Phase B and
+        // lands on reused layer 1 at gen 2, so Phase E sees `evictions_after != before` with
+        // `any_stale == false`).
+        let view_b = make_3x3_view(vec![AtomRow {
+            id: 3,
+            x: 1,
+            y: 1,
+            rank: 0,
+            name: "room_b".into(),
+            app: Arc::new(App {
+                i: Some("new_room.dmi".into()),
+                s: Some(String::new()),
+                p: Some(0),
+                l: Some(2.0),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+            pose: None,
+        }]);
+        let _ = render_and_readback_rgba(
+            &gpu,
+            &mut comp,
+            &view_b,
+            2,
+            &mut cam,
+            &assets,
+            &settings,
+            26.0,
+            0.26,
+        );
+
+        assert!(
+            comp.mega_atlas.evictions() > evictions_before,
+            "uploading new_room.dmi must trigger a real layer-1 eviction"
+        );
+
+        assert!(
+            !comp.icon_to_sheet.contains_key("offscreen.dmi"),
+            "Phase E must purge evicted off-screen sheets from icon_to_sheet even when any_stale == false"
+        );
+        assert!(
+            comp.icon_to_sheet.contains_key("new_room.dmi"),
+            "newly uploaded live sheet on the reused layer must remain in icon_to_sheet"
+        );
+        assert!(
+            comp.baked_cell_cache.values().all(|b| {
+                b.is_empty
+                    || b.oversized_sheet
+                    || comp.mega_atlas.layer_generation(b.atlas_layer) == b.atlas_gen
+            }),
+            "baked_cell_cache must retain zero entries pointing at evicted layer generations"
+        );
+        assert_eq!(
+            comp.prepared_static_ops
+                .iter()
+                .filter(|op| matches!(op.kind, PreparedStaticKind::Sprite { .. }))
+                .count(),
+            1,
+            "new_room.dmi must remain a live baked Sprite (not converted to PendingSprite)"
+        );
+        assert!(!comp.prepared_static_dirty);
+        assert_eq!(comp.last_atlas_evictions, comp.mega_atlas.evictions());
+    }
+
+    #[test]
+    fn multi_op_shared_stale_sheet_evicted_from_ram_marks_all_ops_pending_and_recovers() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let mut comp = WgpuCompositor::new_for_gpu(&gpu, 96, 96);
+        comp.replace_mega_atlas_for_test(&gpu.device, &gpu.queue, 256, 2);
+
+        let assets = AssetManager::with_disk_cache_dir(32, None, 0);
+        assets.insert_sheet(make_solid_sheet("pinned_fill.dmi", 200, 200, [10, 10, 10, 255]));
+        let shared = make_solid_sheet("shared_floor.dmi", 200, 200, [40, 180, 220, 255]);
+        assets.insert_sheet(shared.clone());
+        let mut settings = RenderSettings::default();
+        settings.smooth_lighting = false;
+        settings.fog_of_war = false;
+        settings.radiance_cascades = false;
+        let mut cam = CameraFollow::new(true);
+
+        let mk_tile = |id: u64, x: i32, y: i32| AtomRow {
+            id,
+            x,
+            y,
+            rank: 0,
+            name: format!("tile_{id}").into(),
+            app: Arc::new(App {
+                i: Some("shared_floor.dmi".into()),
+                s: Some(String::new()),
+                p: Some(0),
+                l: Some(2.0),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+            pose: None,
+        };
+
+        // Frame 1: `pinned_fill.dmi` occupies pinned layer 0; `shared_floor.dmi` occupies layer 1 (gen 1).
+        let view1 = make_3x3_view(vec![
+            AtomRow {
+                id: 1,
+                x: 0,
+                y: 0,
+                rank: 0,
+                name: "pinned".into(),
+                app: Arc::new(App {
+                    i: Some("pinned_fill.dmi".into()),
+                    s: Some(String::new()),
+                    p: Some(0),
+                    l: Some(1.0),
+                    ..Default::default()
+                }),
+                glide: None,
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+                pose: None,
+            },
+            mk_tile(2, 1, 0),
+        ]);
+        let _ = render_and_readback_rgba(
+            &gpu,
+            &mut comp,
+            &view1,
+            1,
+            &mut cam,
+            &assets,
+            &settings,
+            10.0,
+            0.1,
+        );
+        let sidx = comp.icon_to_sheet["shared_floor.dmi"];
+        let old_layer = comp.resolved_sheets[sidx].region.layer;
+        let old_gen = comp.resolved_sheets[sidx].region_gen;
+        assert_eq!(old_layer, 1, "shared_floor.dmi must land on evictable layer 1");
+
+        // Evict layer 1 in `mega_atlas` (bumping its generation) while leaving `icon_to_sheet`
+        // holding the stale `sidx` (exact state produced if an eviction was missed), AND clear
+        // `shared_floor.dmi` from `assets` CPU RAM so `resolve_sheet_index` returns `None`!
+        let _ = comp.mega_atlas.ensure_uploaded(
+            &gpu.device,
+            &gpu.queue,
+            &comp.atlas_tex_bgl,
+            &comp.nearest_sampler,
+            &comp.linear_sampler,
+            "evictor.dmi",
+            200,
+            200,
+            &vec![255u8; 200 * 200 * 4],
+            comp.frame_id + 1,
+        );
+        let _ = comp.mega_atlas.take_evicted_layers();
+        comp.last_atlas_evictions = comp.mega_atlas.evictions();
+        assert_ne!(comp.mega_atlas.layer_generation(old_layer), old_gen);
+
+        assets.clear();
+        comp.last_assets_invalidation_gen = assets.invalidation_generation();
+        // Clear Frame 1's baked_cell_cache so we directly prove Frame 2 does NOT bake dead
+        // gen-1 atlas coordinates for ops 2..3 into baked_cell_cache!
+        comp.baked_cell_cache.clear();
+
+        // Frame 2: 3 fresh static tiles ALL share the stale `shared_floor.dmi` entry!
+        let view2 = make_3x3_view(vec![mk_tile(10, 0, 0), mk_tile(11, 1, 0), mk_tile(12, 2, 0)]);
+        let _ = render_and_readback_rgba(
+            &gpu,
+            &mut comp,
+            &view2,
+            2,
+            &mut cam,
+            &assets,
+            &settings,
+            26.0,
+            0.26,
+        );
+
+        assert_eq!(
+            comp.prepared_static_ops.len(),
+            3,
+            "all 3 sharing ops must emit PendingSprite slots"
+        );
+        assert!(
+            comp.prepared_static_ops
+                .iter()
+                .all(|op| matches!(op.kind, PreparedStaticKind::PendingSprite { .. })),
+            "ALL 3 ops sharing a stale evicted sheet must become PendingSprite (none may bake dead atlas coords)"
+        );
+        assert_eq!(comp.unresolved_static_indices, vec![0, 1, 2]);
+        assert!(
+            comp.baked_cell_cache.values().all(|b| {
+                b.is_empty
+                    || b.oversized_sheet
+                    || comp.mega_atlas.layer_generation(b.atlas_layer) == b.atlas_gen
+            }),
+            "no stale atlas coords may be persisted into baked_cell_cache"
+        );
+
+        // Once the sheet finishes reloading into `assets`, `has_incomplete_work` flips true and
+        // the next frame incrementally resolves ALL 3 ops into live Sprites!
+        assets.insert_sheet(shared);
+        assert!(comp.has_incomplete_work(&assets));
+        let _ = render_and_readback_rgba(
+            &gpu,
+            &mut comp,
+            &view2,
+            2,
+            &mut cam,
+            &assets,
+            &settings,
+            42.0,
+            0.42,
+        );
+        assert!(comp.unresolved_static_indices.is_empty());
+        assert_eq!(
+            comp.prepared_static_ops
+                .iter()
+                .filter(|op| matches!(op.kind, PreparedStaticKind::Sprite { .. }))
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn release_transient_caches_invalidates_mega_atlas_and_syncs_evictions() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let mut comp = WgpuCompositor::new_for_gpu(&gpu, 96, 96);
+        let assets = AssetManager::with_disk_cache_dir(16, None, 0);
+        assets.insert_sheet(make_solid_sheet("floor.dmi", 32, 32, [100, 120, 140, 255]));
+        let mut settings = RenderSettings::default();
+        settings.smooth_lighting = false;
+        settings.fog_of_war = false;
+        settings.radiance_cascades = false;
+        let mut cam = CameraFollow::new(true);
+        let view = make_3x3_view(vec![AtomRow {
+            id: 1,
+            x: 1,
+            y: 1,
+            rank: 0,
+            name: "floor".into(),
+            app: Arc::new(App {
+                i: Some("floor.dmi".into()),
+                s: Some(String::new()),
+                p: Some(0),
+                l: Some(2.0),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+            pose: None,
+        }]);
+        let _ = render_and_readback_rgba(
+            &gpu,
+            &mut comp,
+            &view,
+            1,
+            &mut cam,
+            &assets,
+            &settings,
+            10.0,
+            0.1,
+        );
+        assert!(comp.mega_atlas.peek("floor.dmi").is_some());
+        assert!(!comp.prepared_active_icons.is_empty());
+
+        comp.release_transient_caches(&gpu.device);
+        assert!(comp.mega_atlas.peek("floor.dmi").is_none());
+        assert_eq!(comp.mega_atlas.peek_evicted_layers(), (false, 0));
+        assert_eq!(comp.last_atlas_evictions, comp.mega_atlas.evictions());
+        assert!(comp.icon_to_sheet.is_empty());
+        assert!(comp.prepared_active_icons.is_empty());
+        assert!(comp.unresolved_frame_icons.is_empty());
+    }
+
+    #[test]
+    fn active_nonsliced_and_dynamic_visible_sheets_stay_warm_in_asset_lru_ahead_of_offscreen() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let mut comp = WgpuCompositor::new_for_gpu(&gpu, 96, 96);
+        let assets = AssetManager::with_disk_cache_dir(64, None, 0);
+
+        // Insert visible non-sliced static & dynamic sheets FIRST (so they sit at the very back
+        // of the LRU queue unless actively touched by the compositor without any pointer hover!).
+        assets.insert_sheet(make_solid_sheet(
+            "visible_static.dmi",
+            384,
+            384,
+            [20, 200, 80, 255],
+        ));
+        assets.insert_sheet(make_solid_sheet(
+            "visible_dyn.dmi",
+            384,
+            384,
+            [200, 80, 20, 255],
+        ));
+        // Insert 10 cold off-screen room sheets (~576 KiB each; total ~6.9 MiB > 4 MiB budget).
+        for i in 0..10 {
+            assets.insert_sheet(make_solid_sheet(
+                &format!("offscreen_{i}.dmi"),
+                384,
+                384,
+                [80, 80, 80, 255],
+            ));
+        }
+
+        let mut settings = RenderSettings::default();
+        settings.smooth_lighting = false;
+        settings.fog_of_war = false;
+        settings.radiance_cascades = false;
+        let mut cam = CameraFollow::new(true);
+
+        // Make atom 2 dynamic via an active `flick()` so it renders through `resolve_sprite_cell`.
+        comp.apply_flick(
+            &crate::protocol::FlickMsg {
+                id: 2,
+                kind: "flick".into(),
+                value: String::new(),
+                icon: Some("visible_dyn.dmi".into()),
+            },
+            0.0,
+            Some(10.0),
+        );
+
+        let view = make_3x3_view(vec![
+            AtomRow {
+                id: 1,
+                x: 0,
+                y: 0,
+                rank: 0,
+                name: "static_floor".into(),
+                app: Arc::new(App {
+                    i: Some("visible_static.dmi".into()),
+                    s: Some(String::new()),
+                    p: Some(0),
+                    l: Some(2.0),
+                    ..Default::default()
+                }),
+                glide: None,
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+                pose: None,
+            },
+            AtomRow {
+                id: 2,
+                x: 1,
+                y: 1,
+                rank: 1,
+                name: "dynamic_mob".into(),
+                app: Arc::new(App {
+                    i: Some("visible_dyn.dmi".into()),
+                    s: Some(String::new()),
+                    p: Some(0),
+                    l: Some(4.0),
+                    ..Default::default()
+                }),
+                glide: None,
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+                pose: None,
+            },
+        ]);
+
+        // Render two frames (without ever calling `get_hit_sheet_or_request` / pointer hover).
+        let _ = render_and_readback_rgba(
+            &gpu,
+            &mut comp,
+            &view,
+            1,
+            &mut cam,
+            &assets,
+            &settings,
+            16.0,
+            0.16,
+        );
+        let _ = render_and_readback_rgba(
+            &gpu,
+            &mut comp,
+            &view,
+            1,
+            &mut cam,
+            &assets,
+            &settings,
+            32.0,
+            0.32,
+        );
+
+        // Enforce 4 MiB RAM budget -> cold off-screen rooms must evict BEFORE visible sheets!
+        assets.set_ram_budget_bytes(4 * 1024 * 1024);
+        assert!(
+            assets.is_loaded("visible_static.dmi"),
+            "non-interacted visible static sheet must be touched in AssetManager LRU and survive eviction"
+        );
+        assert!(
+            assets.is_loaded("visible_dyn.dmi"),
+            "non-interacted visible dynamic sheet must be touched in AssetManager LRU and survive eviction"
+        );
+        assert!(
+            !assets.is_loaded("offscreen_0.dmi"),
+            "cold off-screen sheets must evict before active visible sheets"
+        );
+    }
+
+    #[test]
+    fn sliced_transient_fallback_emits_pending_and_recovers_when_reloaded() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let mut comp = WgpuCompositor::new_for_gpu(&gpu, 96, 96);
+        let assets = AssetManager::with_disk_cache_dir(32, None, 0);
+
+        // Build a sparse mega-DMI (>512px, >=12 states, >=64 frames, 32x32 cells) so it resolves
+        // as `sliced = true`!
+        let mut states = HashMap::new();
+        for i in 0..16usize {
+            states.insert(
+                format!("st_{i}"),
+                crate::scene::dmi::DmiState {
+                    name: format!("st_{i}"),
+                    dirs: 4,
+                    frames: 1,
+                    delays: vec![1.0],
+                    rewind: false,
+                    loop_count: 0,
+                    movement: false,
+                    first_frame: i * 4,
+                },
+            );
+        }
+        let mega_sheet = crate::scene::DecodedSpriteSheet {
+            path: "mega_sliced.dmi".into(),
+            width: 544,
+            height: 544,
+            rgba: vec![255u8; 544 * 544 * 4],
+            meta: crate::scene::dmi::DmiMetadata {
+                version: "4.0".into(),
+                width: 32,
+                height: 32,
+                states,
+                total_frames: 64,
+            },
+        };
+        assets.insert_sheet(mega_sheet.clone());
+        let mut settings = RenderSettings::default();
+        settings.smooth_lighting = false;
+        settings.fog_of_war = false;
+        settings.radiance_cascades = false;
+        let mut cam = CameraFollow::new(true);
+
+        // Frame 1: resolve `mega_sliced.dmi` (`st_0`) so `icon_to_sheet` caches its `sliced=true` metadata.
+        let view1 = make_3x3_view(vec![AtomRow {
+            id: 1,
+            x: 0,
+            y: 0,
+            rank: 0,
+            name: "s0".into(),
+            app: Arc::new(App {
+                i: Some("mega_sliced.dmi".into()),
+                s: Some("st_0".into()),
+                p: Some(0),
+                l: Some(2.0),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+            pose: None,
+        }]);
+        let _ = render_and_readback_rgba(
+            &gpu,
+            &mut comp,
+            &view1,
+            1,
+            &mut cam,
+            &assets,
+            &settings,
+            10.0,
+            0.1,
+        );
+        let sidx = comp.icon_to_sheet["mega_sliced.dmi"];
+        assert!(comp.resolved_sheets[sidx].sliced);
+
+        // Evict `mega_sliced.dmi` from CPU RAM (simulating LRU eviction while `resolved_sheets`
+        // keeps `sliced=true` metadata), then request a NEVER-UPLOADED state `st_1`!
+        assets.clear();
+        comp.last_assets_invalidation_gen = assets.invalidation_generation();
+
+        let view2 = make_3x3_view(vec![AtomRow {
+            id: 2,
+            x: 1,
+            y: 1,
+            rank: 0,
+            name: "s1".into(),
+            app: Arc::new(App {
+                i: Some("mega_sliced.dmi".into()),
+                s: Some("st_1".into()),
+                p: Some(0),
+                l: Some(2.0),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+            pose: None,
+        }]);
+        let _ = render_and_readback_rgba(
+            &gpu,
+            &mut comp,
+            &view2,
+            2,
+            &mut cam,
+            &assets,
+            &settings,
+            26.0,
+            0.26,
+        );
+
+        assert!(
+            matches!(
+                comp.prepared_static_ops.first().map(|o| &o.kind),
+                Some(PreparedStaticKind::PendingSprite { .. })
+            ),
+            "evicted sliced sheet subcell miss must emit PendingSprite instead of un-tracked fallback"
+        );
+        assert_eq!(comp.unresolved_static_indices, vec![0]);
+
+        // Re-insert `mega_sliced.dmi` (simulating background reload finishing) -> `has_incomplete_work`
+        // becomes true and next frame resolves it cleanly into a baked Sprite!
+        assets.insert_sheet(mega_sheet);
+        assert!(comp.has_incomplete_work(&assets));
+        let _ = render_and_readback_rgba(
+            &gpu,
+            &mut comp,
+            &view2,
+            2,
+            &mut cam,
+            &assets,
+            &settings,
+            42.0,
+            0.42,
+        );
+        assert!(comp.unresolved_static_indices.is_empty());
+        assert!(matches!(
+            comp.prepared_static_ops.first().map(|o| &o.kind),
+            Some(PreparedStaticKind::Sprite {
+                oversized_sheet: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn dynamic_missing_sprite_tracks_unresolved_frame_icon_and_avoids_freezing_static_frame() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let mut comp = WgpuCompositor::new_for_gpu(&gpu, 96, 96);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let assets = AssetManager::with_disk_cache_dir(32, None, 0);
+        // Attach a closed endpoint and hold all HTTP permits so `in_flight` stays active for our test!
+        let ep = crate::protocol::ServerEndpoint {
+            http_base: "http://127.0.0.1:1/".into(),
+            ws_base: "ws://127.0.0.1:1/".into(),
+            ws_port_override: None,
+            display_host: "127.0.0.1:1".into(),
+            secure: false,
+        };
+        assets.attach_endpoint(rt.handle(), ep);
+        let _held = rt.block_on(async {
+            assets
+                .http_sem_for_test()
+                .acquire_many_owned(4)
+                .await
+                .unwrap()
+        });
+
+        let mut settings = RenderSettings::default();
+        settings.smooth_lighting = false;
+        settings.fog_of_war = false;
+        settings.radiance_cascades = false;
+        let mut cam = CameraFollow::new(true);
+        comp.apply_flick(
+            &crate::protocol::FlickMsg {
+                id: 7,
+                kind: "flick".into(),
+                value: String::new(),
+                icon: Some("dyn_loading.dmi".into()),
+            },
+            0.0,
+            Some(10.0),
+        );
+        let view = make_3x3_view(vec![AtomRow {
+            id: 7,
+            x: 1,
+            y: 1,
+            rank: 0,
+            name: "dyn_mob".into(),
+            app: Arc::new(App {
+                i: Some("dyn_loading.dmi".into()),
+                s: Some(String::new()),
+                p: Some(0),
+                l: Some(4.0),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+            pose: None,
+        }]);
+
+        let _ = render_and_readback_rgba(
+            &gpu,
+            &mut comp,
+            &view,
+            1,
+            &mut cam,
+            &assets,
+            &settings,
+            16.0,
+            0.16,
+        );
+        assert!(
+            comp.unresolved_frame_icons
+                .iter()
+                .any(|p| p.as_ref() == "dyn_loading.dmi"),
+            "missing in-flight dynamic sprite must be recorded in unresolved_frame_icons"
+        );
+        assert!(
+            comp.last_frame_sig.is_none(),
+            "frame with unresolved in-flight sprite must not freeze into static-frame skip cache"
+        );
+
+        // Once the sheet finishes loading, `has_incomplete_work` signals immediately and the
+        // follow-up frame clears `unresolved_frame_icons`!
+        assets.insert_sheet(make_solid_sheet(
+            "dyn_loading.dmi",
+            32,
+            32,
+            [255, 255, 0, 255],
+        ));
+        assert!(comp.has_incomplete_work(&assets));
+        let _ = render_and_readback_rgba(
+            &gpu,
+            &mut comp,
+            &view,
+            1,
+            &mut cam,
+            &assets,
+            &settings,
+            32.0,
+            0.32,
+        );
+        assert!(comp.unresolved_frame_icons.is_empty());
+
+        assets.detach();
     }
 }

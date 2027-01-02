@@ -4264,6 +4264,7 @@ impl DmrunApp {
         if let Some(bridge) = self.ui_bridge.as_ref() {
             bridge.set_wake_callback(self.ui_wake_cb.clone());
         }
+        self.assets.set_wake_callback(self.session_wake_cb.clone());
         if let Some(ws) = self.ws.as_ref() {
             ws.set_wake_callback(self.session_wake_cb.clone());
         }
