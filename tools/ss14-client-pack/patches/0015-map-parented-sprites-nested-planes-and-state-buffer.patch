@@ -1,0 +1,133 @@
+diff --git a/OpenDreamClient/ClientVerbSystem.cs b/OpenDreamClient/ClientVerbSystem.cs
+index 0d61249..2b16cef 100644
+--- a/OpenDreamClient/ClientVerbSystem.cs
++++ b/OpenDreamClient/ClientVerbSystem.cs
+@@ -226,7 +226,7 @@ public sealed partial class ClientVerbSystem : VerbSystem {
+                         if (verb.Accessibility.IsO() && (srcUid == usrUid || srcXform.ParentUid == usrUid))
+                             continue;
+ 
+-                        if (usrXform.GridUid is not { } gridUid || srcXform.GridUid != gridUid)
++                        if (usrXform.GridUid is not { } gridUid || srcXform.MapUid != usrXform.MapUid)
+                             continue;
+                         if (!_gridQuery.TryGetComponent(gridUid, out var grid))
+                             continue;
+diff --git a/OpenDreamClient/EntryPoint.cs b/OpenDreamClient/EntryPoint.cs
+index 498f750..1b64d30 100644
+--- a/OpenDreamClient/EntryPoint.cs
++++ b/OpenDreamClient/EntryPoint.cs
+@@ -84,6 +84,8 @@ public sealed partial class EntryPoint : GameClient {
+         IoCManager.InjectDependencies(this);
+ 
+         _configurationManager.OverrideDefault(CVars.NetPredict, false);
++        _configurationManager.OverrideDefault(CVars.NetInterp, false); // AtomGlideSystem already smooths movement
++        _configurationManager.OverrideDefault(CVars.NetBufferSize, 1);
+         _configurationManager.OverrideDefault(CVars.ResAutoScaleEnabled, false); // Fixes weird scaling when sizing windows too small
+ 
+         IoCManager.Resolve<DreamUserInterfaceStateManager>().Initialize();
+diff --git a/OpenDreamClient/Input/ContextMenu/ContextMenuPopup.xaml.cs b/OpenDreamClient/Input/ContextMenu/ContextMenuPopup.xaml.cs
+index 2570573..8a13903 100644
+--- a/OpenDreamClient/Input/ContextMenu/ContextMenuPopup.xaml.cs
++++ b/OpenDreamClient/Input/ContextMenu/ContextMenuPopup.xaml.cs
+@@ -80,7 +80,7 @@ internal sealed partial class ContextMenuPopup : Popup {
+         foreach (var uid in entities) {
+             if (!_xformQuery.TryGetComponent(uid, out var transform)) // Has a transform
+                 continue;
+-            if (!_entityManager.HasComponent<MapGridComponent>(transform.ParentUid)) // Not a child of another entity
++            if (!_entityManager.HasComponent<MapGridComponent>(transform.ParentUid) && transform.ParentUid != transform.MapUid) // Not a child of another entity
+                 continue;
+             if (!_spriteQuery.TryGetComponent(uid, out var sprite)) // Has a sprite
+                 continue;
+diff --git a/OpenDreamClient/Rendering/DMISpriteSystem.cs b/OpenDreamClient/Rendering/DMISpriteSystem.cs
+index 6a79abb..f314d8f 100644
+--- a/OpenDreamClient/Rendering/DMISpriteSystem.cs
++++ b/OpenDreamClient/Rendering/DMISpriteSystem.cs
+@@ -67,8 +67,8 @@ internal sealed partial class DMISpriteSystem : EntitySystem {
+     public bool IsVisible(DMISpriteComponent sprite, TransformComponent transform, int? seeInvisibility, Box2? worldAABB, out Vector2 worldPos) {
+         worldPos = default;
+ 
+-        // Only render movables not inside another movable's contents (parented to the grid)
+-        if (transform.ParentUid != transform.GridUid)
++        // Robust reparents movables from the grid to the map when a tile next to them turns empty
++        if (transform.ParentUid != transform.GridUid && transform.ParentUid != transform.MapUid)
+             return false;
+ 
+         var icon = sprite.Icon;
+diff --git a/OpenDreamClient/Rendering/DreamViewOverlay.cs b/OpenDreamClient/Rendering/DreamViewOverlay.cs
+index e1c4b52..ad1cd94 100644
+--- a/OpenDreamClient/Rendering/DreamViewOverlay.cs
++++ b/OpenDreamClient/Rendering/DreamViewOverlay.cs
+@@ -538,8 +538,12 @@ internal sealed partial class DreamViewOverlay : Overlay {
+         int depth = 0,
+         bool skipClientImages = false,
+         int? overrideFallbackPlane = null,
+-        float? overrideFallbackLayer = null
++        float? overrideFallbackLayer = null,
++        List<RendererMetaData>? planeResult = null
+     ) {
++        // Other planes are never part of a KEEP_TOGETHER group, however deep the groups nest
++        planeResult ??= result;
++
+         var appearance = icon.Appearance;
+         if (appearance is null) // Appearance hasn't loaded yet
+             return;
+@@ -756,10 +760,10 @@ internal sealed partial class DreamViewOverlay : Overlay {
+                                 (visAppearance.AppearanceFlags & AppearanceFlags.KeepApart) != 0;
+ 
+                 if (!keepTogether || keepApart) {
+-                    ProcessIconComponents(sprite.Icon, current.Position, visContentEntity, isScreen, true, ref tieBreaker, result, seeVis, current, keepTogether: false, subLayerGroup: -1, depth: depth + 1);
++                    ProcessIconComponents(sprite.Icon, current.Position, visContentEntity, isScreen, true, ref tieBreaker, resolvedVisPlane != current.Plane ? planeResult : result, seeVis, current, keepTogether: false, subLayerGroup: -1, depth: depth + 1, planeResult: planeResult);
+                 } else {
+                     current.KeepTogetherGroup ??= RentMetaDataList(4);
+-                    ProcessIconComponents(sprite.Icon, current.Position, visContentEntity, isScreen, true, ref tieBreaker, current.KeepTogetherGroup, seeVis, current, keepTogether: true, subLayerGroup: -1, depth: depth + 1);
++                    ProcessIconComponents(sprite.Icon, current.Position, visContentEntity, isScreen, true, ref tieBreaker, current.KeepTogetherGroup, seeVis, current, keepTogether: true, subLayerGroup: -1, depth: depth + 1, planeResult: planeResult);
+                 }
+             }
+             ReturnEntityList(underContents);
+@@ -781,10 +785,10 @@ internal sealed partial class DreamViewOverlay : Overlay {
+                             (underlayAppearance.AppearanceFlags & AppearanceFlags.KeepApart) != 0;
+ 
+             if (!keepTogether || keepApart) {
+-                ProcessIconComponents(underlay, current.Position, uid, isScreen, false, ref tieBreaker, result, seeVis, current, keepTogether: false, subLayerGroup: -1, depth: depth + 1);
++                ProcessIconComponents(underlay, current.Position, uid, isScreen, false, ref tieBreaker, resolvedUnderlayPlane != current.Plane ? planeResult : result, seeVis, current, keepTogether: false, subLayerGroup: -1, depth: depth + 1, planeResult: planeResult);
+             } else {
+                 current.KeepTogetherGroup ??= RentMetaDataList(4);
+-                ProcessIconComponents(underlay, current.Position, uid, isScreen, false, ref tieBreaker, current.KeepTogetherGroup, seeVis, current, keepTogether: true, subLayerGroup: -1, depth: depth + 1);
++                ProcessIconComponents(underlay, current.Position, uid, isScreen, false, ref tieBreaker, current.KeepTogetherGroup, seeVis, current, keepTogether: true, subLayerGroup: -1, depth: depth + 1, planeResult: planeResult);
+             }
+         }
+ 
+@@ -805,10 +809,10 @@ internal sealed partial class DreamViewOverlay : Overlay {
+                             (overlayAppearance.AppearanceFlags & AppearanceFlags.KeepApart) != 0;
+ 
+             if (!keepTogether || keepApart) {
+-                ProcessIconComponents(overlay, current.Position, uid, isScreen, false, ref tieBreaker, result, seeVis, current, keepTogether: false, subLayerGroup: 1, depth: depth + 1);
++                ProcessIconComponents(overlay, current.Position, uid, isScreen, false, ref tieBreaker, resolvedOverlayPlane != current.Plane ? planeResult : result, seeVis, current, keepTogether: false, subLayerGroup: 1, depth: depth + 1, planeResult: planeResult);
+             } else {
+                 current.KeepTogetherGroup ??= RentMetaDataList(4);
+-                ProcessIconComponents(overlay, current.Position, uid, isScreen, false, ref tieBreaker, current.KeepTogetherGroup, seeVis, current, keepTogether: true, subLayerGroup: 1, depth: depth + 1);
++                ProcessIconComponents(overlay, current.Position, uid, isScreen, false, ref tieBreaker, current.KeepTogetherGroup, seeVis, current, keepTogether: true, subLayerGroup: 1, depth: depth + 1, planeResult: planeResult);
+             }
+         }
+ 
+@@ -825,7 +829,7 @@ internal sealed partial class DreamViewOverlay : Overlay {
+                     continue;
+ 
+                 tieBreaker++;
+-                ProcessIconComponents(ciSprite.Icon, current.Position, uid, isScreen, false, ref tieBreaker, result, seeVis, current, keepTogether: false, subLayerGroup: 1, depth: depth + 1, skipClientImages: true);
++                ProcessIconComponents(ciSprite.Icon, current.Position, uid, isScreen, false, ref tieBreaker, result, seeVis, current, keepTogether: false, subLayerGroup: 1, depth: depth + 1, skipClientImages: true, planeResult: planeResult);
+             }
+         }
+ 
+@@ -844,10 +848,10 @@ internal sealed partial class DreamViewOverlay : Overlay {
+                                 (visAppearance.AppearanceFlags & AppearanceFlags.KeepApart) != 0;
+ 
+                 if (!keepTogether || keepApart) {
+-                    ProcessIconComponents(sprite.Icon, current.Position, visContentEntity, isScreen, true, ref tieBreaker, result, seeVis, current, keepTogether: false, subLayerGroup: 1, depth: depth + 1);
++                    ProcessIconComponents(sprite.Icon, current.Position, visContentEntity, isScreen, true, ref tieBreaker, resolvedVisPlane != current.Plane ? planeResult : result, seeVis, current, keepTogether: false, subLayerGroup: 1, depth: depth + 1, planeResult: planeResult);
+                 } else {
+                     current.KeepTogetherGroup ??= RentMetaDataList(4);
+-                    ProcessIconComponents(sprite.Icon, current.Position, visContentEntity, isScreen, true, ref tieBreaker, current.KeepTogetherGroup, seeVis, current, keepTogether: true, subLayerGroup: 1, depth: depth + 1);
++                    ProcessIconComponents(sprite.Icon, current.Position, visContentEntity, isScreen, true, ref tieBreaker, current.KeepTogetherGroup, seeVis, current, keepTogether: true, subLayerGroup: 1, depth: depth + 1, planeResult: planeResult);
+                 }
+             }
+             ReturnEntityList(overContents);
