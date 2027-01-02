@@ -12,6 +12,12 @@ import {
 export const admissionClosed = (probe?: ServerProbeItem): boolean =>
   probe?.online === true && probe.admissionOpen === false;
 
+export function normalizeCodebase(raw?: string | null): string | null {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed || trimmed.toLowerCase() === 'unknown') return null;
+  return trimmed;
+}
+
 export const admissionPhase = (phase: unknown): ServerProbeItem['admissionPhase'] =>
   phase === 'booting' || phase === 'verifying' || phase === 'shutting_down' ? phase : undefined;
 
@@ -112,7 +118,7 @@ export function buildStations(state: LauncherStateSnapshot): UnifiedStation[] {
       description: fav.description || probe?.tagline || '',
       bannerUrl: probeBanners[0] ?? null,
       bannerUrls: probeBanners,
-      codebase: probe?.codebase ?? null,
+      codebase: normalizeCodebase(probe?.codebase),
       language: probe?.language ?? null,
       tags: probe?.tags ?? [],
       players: probe?.players ?? null,
@@ -184,7 +190,7 @@ export function buildStations(state: LauncherStateSnapshot): UnifiedStation[] {
         existing.bannerUrls = normalizeBannerUrls(existing.bannerUrls[0], dirBanners);
         existing.bannerUrl = existing.bannerUrls[0] ?? null;
       }
-      existing.codebase = existing.codebase || dir.codebase || null;
+      existing.codebase = normalizeCodebase(existing.codebase) || normalizeCodebase(dir.codebase);
       existing.language = existing.language || dir.language || null;
       if (existing.tags.length === 0 && dir.tags) existing.tags = dir.tags;
       if (existing.players === null) existing.players = dir.players;
@@ -219,7 +225,7 @@ export function buildStations(state: LauncherStateSnapshot): UnifiedStation[] {
         description: dirDesc,
         bannerUrl: mergedBanners[0] ?? null,
         bannerUrls: mergedBanners,
-        codebase: dir.codebase ?? null,
+        codebase: normalizeCodebase(probe?.codebase) || normalizeCodebase(dir.codebase),
         language: dir.language ?? null,
         tags: dir.tags ?? [],
         players: probe?.players ?? dir.players,

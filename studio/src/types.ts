@@ -306,6 +306,7 @@ export interface Instance {
   auth_mode: "legacy" | "pubkey" | "email" | "email-verify" | "sso";
   server_name: string;
   server_desc: string;
+  server_codebase: string;
   server_region: string;
   server_tags: string[];
   external_storage?: Record<string, string>;
@@ -325,6 +326,17 @@ export interface Instance {
   runtime: Runtime;
   resolved_worktree_dir: string;
   webhook_path: string;
+}
+export interface BrandingSyncStatus {
+  attempted: boolean;
+  applied: boolean;
+  error?: string | null;
+}
+export interface SaveInstanceResult {
+  ok?: boolean;
+  instance?: Instance;
+  branding_sync?: BrandingSyncStatus;
+  restart_required?: boolean;
 }
 export interface PlatformArtifactSummary {
   id: string;

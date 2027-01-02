@@ -2151,11 +2151,39 @@ fn dispatch_instance_api(
                     return StudioResponse::error(409, format!("{error:#}"));
                 }
             }
+            let before_cfg = current_rec.config.clone();
             match state.operator.store.update(id, patch) {
-                Ok(view) => StudioResponse::json(
-                    200,
-                    json!({ "ok": true, "instance": view.redact_for_principal(principal) }),
-                ),
+                Ok(view) => {
+                    let after_rec = state.operator.store.get(id);
+                    let (branding_sync, restart_required) = if let Some(ref rec) = after_rec {
+                        let is_running = state.operator.supervisor.is_running(id)
+                            || (rec.config.external_managed
+                                && matches!(rec.runtime.state.as_str(), "running" | "starting"));
+                        let branding_did_change =
+                            crate::operator::branding_changed(&before_cfg, &rec.config);
+                        let restart_only =
+                            crate::operator::restart_only_changed(&before_cfg, &rec.config);
+                        let sync_status = if is_running && branding_did_change {
+                            state.operator.sync_live_branding(id, Some(&before_cfg), &rec.config)
+                        } else {
+                            crate::operator::BrandingSyncStatus::default()
+                        };
+                        let restart_req = is_running
+                            && (restart_only || (sync_status.attempted && !sync_status.applied));
+                        (sync_status, restart_req)
+                    } else {
+                        (crate::operator::BrandingSyncStatus::default(), false)
+                    };
+                    StudioResponse::json(
+                        200,
+                        json!({
+                            "ok": true,
+                            "instance": view.redact_for_principal(principal),
+                            "branding_sync": branding_sync,
+                            "restart_required": restart_required,
+                        }),
+                    )
+                }
                 Err(e) => StudioResponse::error(400, format!("{e:#}")),
             }
         }

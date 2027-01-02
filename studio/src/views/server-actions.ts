@@ -1,6 +1,6 @@
 import { api, HttpError } from "../api";
 import type { Context } from "../context";
-import type { Instance, Sync } from "../types";
+import type { Instance, SaveInstanceResult, Sync } from "../types";
 import { t } from "../i18n";
 import { btn, el, modal, row, toast } from "../ui";
 import { withBrowse } from "../browse";
@@ -78,13 +78,13 @@ export function gameLink(ctx: Context, i: Instance, cls = "button primary", ...l
   return game;
 }
 
-export async function saveInstance(path: string, body: Record<string, unknown>) {
+export async function saveInstance(path: string, body: Record<string, unknown>): Promise<SaveInstanceResult> {
   try {
-    await api.request(path, { method: "PUT", body });
+    return await api.request<SaveInstanceResult>(path, { method: "PUT", body });
   } catch (e) {
     if (body.auto_deploy_mode === "hot_reload" && e instanceof HttpError && e.status === 400) {
       body.auto_deploy_mode = "round_end";
-      await api.request(path, { method: "PUT", body });
+      return await api.request<SaveInstanceResult>(path, { method: "PUT", body });
     } else {
       throw e;
     }

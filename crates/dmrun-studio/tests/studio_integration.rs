@@ -3696,3 +3696,215 @@ fn ss14_settings_crud_validation_persistence_and_rbac() {
     assert!(cleared["instance"]["ss14_port"].is_null());
     assert!(cleared["instance"]["ss14_desc"].is_null());
 }
+
+#[test]
+fn live_branding_sync_and_restart_required_on_instance_update() {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = tmp.path().join("live-wt");
+    fs::create_dir_all(&wt).unwrap();
+    fs::write(wt.join("tgstation.dme"), "/world/New()\n\t..()\n").unwrap();
+
+    // Mock dmrun binary that stays running until SIGTERM so supervisor.is_running(id) == true.
+    let mock_dmrun = tmp.path().join("mock-dmrun-brand.sh");
+    fs::write(
+        &mock_dmrun,
+        "#!/usr/bin/env sh\n\
+         trap 'exit 0' TERM INT\n\
+         while true; do sleep 0.1; done\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&mock_dmrun, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Reserve an unused loopback port, release it so Supervisor::start() passes its
+    // port-availability preflight, then bind our mock `/admin/branding` server on it.
+    let mock_port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    let handle = spawn_for_test(StudioConfig {
+        http_port: 0,
+        data_dir: tmp.path().join("studio-brand-data"),
+        workspace_root: workspace_root_dir(),
+        token: Some("brand-owner-tok".into()),
+        dmrun_bin: Some(mock_dmrun),
+        ..Default::default()
+    })
+    .unwrap();
+    let api = format!("{}/api/v1", handle.base_url());
+    let tok = Some("brand-owner-tok");
+
+    let (st, created) = http_json(
+        "POST",
+        &format!("{api}/instances"),
+        tok,
+        &[],
+        Some(&json!({
+            "id": "brand-live",
+            "name": "Brand Live",
+            "worktree_dir": wt.to_string_lossy(),
+            "dme_path": "tgstation.dme",
+            "http_port": mock_port,
+            "bind_addr": "127.0.0.1",
+            "admin_token": "game-adm-42",
+            "server_name": "Initial Name",
+            "server_desc": "Initial Desc",
+            "server_codebase": "tgstation",
+            "server_tags": ["MRP"],
+            "extra_env": {
+                "DMRUN_SERVER_BANNER_URL": "https://cdn.example/old.png"
+            }
+        })),
+    );
+    assert_eq!(st, 201, "{created}");
+    assert_eq!(created["instance"]["server_codebase"], "tgstation");
+
+    // Start instance so supervisor.is_running("brand-live") == true.
+    let (st, started) = http_json(
+        "POST",
+        &format!("{api}/instances/brand-live/start"),
+        tok,
+        &[],
+        None,
+    );
+    assert_eq!(st, 200, "{started}");
+
+    // Now bind mock loopback HTTP game server on `mock_port` to receive `/admin/branding`.
+    let mock_http = tiny_http::Server::http(("127.0.0.1", mock_port)).unwrap();
+    let return_404 = Arc::new(AtomicBool::new(false));
+    let stop_http = Arc::new(AtomicBool::new(false));
+    let captured: Arc<Mutex<Vec<(String, Option<String>, Value)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+
+    let return_404_bg = Arc::clone(&return_404);
+    let stop_http_bg = Arc::clone(&stop_http);
+    let captured_bg = Arc::clone(&captured);
+    let http_thread = thread::spawn(move || {
+        while !stop_http_bg.load(Ordering::Relaxed) {
+            let Ok(Some(mut req)) = mock_http.recv_timeout(Duration::from_millis(50)) else {
+                continue;
+            };
+            let url = req.url().to_string();
+            let auth = req
+                .headers()
+                .iter()
+                .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("Authorization"))
+                .map(|h| h.value.as_str().to_string());
+            let mut body_str = String::new();
+            let _ = req.as_reader().read_to_string(&mut body_str);
+            let parsed: Value = serde_json::from_str(&body_str).unwrap_or(Value::Null);
+            captured_bg.lock().unwrap().push((url.clone(), auth, parsed));
+            if url == "/admin/branding" {
+                if return_404_bg.load(Ordering::Relaxed) {
+                    let _ = req.respond(
+                        tiny_http::Response::from_string(r#"{"ok":false,"error":"not found"}"#)
+                            .with_status_code(404),
+                    );
+                } else {
+                    let _ = req.respond(
+                        tiny_http::Response::from_string(r#"{"ok":true,"applied":true}"#)
+                            .with_status_code(200),
+                    );
+                }
+            } else {
+                let _ = req.respond(tiny_http::Response::empty(404));
+            }
+        }
+    });
+
+    // 1. Saving branding fields on a running instance pushes POST /admin/branding and reports live sync.
+    let (st, updated) = http_json(
+        "PUT",
+        &format!("{api}/instances/brand-live"),
+        tok,
+        &[],
+        Some(&json!({
+            "server_name": "TianGuan Station",
+            "server_desc": "Live updated tagline",
+            "server_codebase": "TianGuan13",
+            "server_tags": ["MRP", "zh-CN"],
+            "extra_env": {}
+        })),
+    );
+    assert_eq!(st, 200, "{updated}");
+    assert_eq!(updated["instance"]["server_codebase"], "TianGuan13");
+    assert_eq!(updated["branding_sync"]["attempted"], true);
+    assert_eq!(updated["branding_sync"]["applied"], true);
+    assert!(updated["branding_sync"].get("error").is_none());
+    assert_eq!(updated["restart_required"], false);
+
+    {
+        let calls = captured.lock().unwrap();
+        assert_eq!(calls.len(), 1, "expected exactly 1 /admin/branding push: {calls:?}");
+        assert_eq!(calls[0].0, "/admin/branding");
+        assert_eq!(calls[0].1.as_deref(), Some("Bearer game-adm-42"));
+        assert_eq!(calls[0].2["name"], "TianGuan Station");
+        assert_eq!(calls[0].2["tagline"], "Live updated tagline");
+        assert_eq!(calls[0].2["codebase"], "TianGuan13");
+        assert_eq!(calls[0].2["tags"], json!(["MRP", "zh-CN"]));
+        // Removing DMRUN_SERVER_BANNER_URL sends empty banner_url to clear live.
+        assert_eq!(calls[0].2["banner_url"], "");
+    }
+
+    // 2. Older server returning 404 on /admin/branding still returns 200 OK with applied=false & restart_required=true.
+    return_404.store(true, Ordering::Relaxed);
+    let (st, legacy_resp) = http_json(
+        "PUT",
+        &format!("{api}/instances/brand-live"),
+        tok,
+        &[],
+        Some(&json!({
+            "server_name": "TianGuan Station v2"
+        })),
+    );
+    assert_eq!(st, 200, "{legacy_resp}");
+    assert_eq!(legacy_resp["branding_sync"]["attempted"], true);
+    assert_eq!(legacy_resp["branding_sync"]["applied"], false);
+    assert!(legacy_resp["branding_sync"]["error"].as_str().is_some());
+    assert_eq!(legacy_resp["restart_required"], true);
+
+    // 3. Saving a restart-only field (like defines) on a running instance sets restart_required=true without branding sync.
+    let calls_before = captured.lock().unwrap().len();
+    let (st, def_resp) = http_json(
+        "PUT",
+        &format!("{api}/instances/brand-live"),
+        tok,
+        &[],
+        Some(&json!({
+            "defines": ["CBT"]
+        })),
+    );
+    assert_eq!(st, 200, "{def_resp}");
+    assert_eq!(def_resp["branding_sync"]["attempted"], false);
+    assert_eq!(def_resp["branding_sync"]["applied"], false);
+    assert_eq!(def_resp["restart_required"], true);
+    assert_eq!(captured.lock().unwrap().len(), calls_before);
+
+    // Stop instance and release mock HTTP server before testing stopped-instance PUT.
+    let (st, _) = http_json("POST", &format!("{api}/instances/brand-live/stop"), tok, &[], None);
+    assert_eq!(st, 200);
+    stop_http.store(true, Ordering::Relaxed);
+    http_thread.join().unwrap();
+
+    let (st, stopped_resp) = http_json(
+        "PUT",
+        &format!("{api}/instances/brand-live"),
+        tok,
+        &[],
+        Some(&json!({
+            "defines": ["CBT", "FAST_BOOT"],
+            "server_codebase": "NovaSector"
+        })),
+    );
+    assert_eq!(st, 200, "{stopped_resp}");
+    assert_eq!(stopped_resp["branding_sync"]["attempted"], false);
+    assert_eq!(stopped_resp["restart_required"], false);
+}

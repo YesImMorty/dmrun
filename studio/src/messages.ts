@@ -45,6 +45,8 @@ http_port|HTTP 端口|HTTP port||||HTTP-порт
 create|创建|Create||||Создать
 cancel|取消|Cancel||キャンセル|취소|Отмена|Cancelar
 saved|已保存|Saved||||Сохранено
+savedLive|已保存并实时同步到运行中的服务器|Saved and synced live to running server|已儲存並即時同步到執行中的伺服器|保存し、稼働中のサーバーへリアルタイム同期しました|저장하고 실행 중인 서버에 실시간 동기화했습니다|Сохранено и применено на работающем сервере|Guardado y sincronizado en vivo con el servidor en marcha
+savedRestart|已保存，需下次换局或重启后生效|Saved — takes effect on next round or restart|已儲存，需下次換局或重新啟動後生效|保存しました（次のラウンドまたは再起動後に反映されます）|저장됨 — 다음 라운드 또는 재시작 후 적용됩니다|Сохранено — вступит в силу в следующем раунде или после перезапуска|Guardado — se aplicará en la próxima ronda o al reiniciar
 done|操作完成|Completed||||Готово
 copy|复制|Copy|復制|||Копировать
 copied|已复制|Copied|已復制|||Скопировано
@@ -128,8 +130,14 @@ auth_mode|身份验证|Authentication|身份驗证|||Авторизация
 community|社区信息|Community|社區信息|||Сообщество
 server_name|服务器名称|Server name|服務器名称|||Публичное название
 server_desc|服务器介绍|Description|服務器介绍|||Описание
+server_codebase|代码库|Codebase|程式碼庫|コードベース|코드베이스|Кодовая база|Código base
 server_region|地区|Region|地區|||Регион
 server_tags|服务器标签|Server tags|服務器標簽|||Теги сервера
+communityConflictTitle|检测到社区信息覆盖冲突|Community branding conflict detected|偵測到社群資訊覆寫衝突|コミュニティ情報の競合を検出しました|커뮤니티 브랜딩 충돌이 감지되었습니다|Обнаружен конфликт настроек сообщества|Se detectó un conflicto de marca de la comunidad
+communityConflictCli|额外参数中的 --server-name ({value}) 会覆盖上方名称设置。|--server-name ({value}) in Extra arguments overrides the Name field above.|額外參數中的 --server-name ({value}) 會覆寫上方名稱設定。|追加引数の --server-name ({value}) が上の名前設定を上書きします。|추가 인수의 --server-name ({value})이(가) 위의 이름 설정을 덮어씁니다.|Аргумент --server-name ({value}) в доп. аргументах переопределяет поле «Название».|El argumento --server-name ({value}) en Argumentos extra sobrescribe el campo Nombre.
+communityConflictEnvActive|环境变量 {keys} 当前生效（因上方对应字段为空）。|Environment variable(s) {keys} are active because the corresponding field above is empty.|環境變數 {keys} 目前生效（因上方對應欄位為空）。|環境変数 {keys} が有効です（上の対応項目が空のため）。|위의 해당 필드가 비어 있어 환경 변수 {keys}이(가) 적용 중입니다.|Переменные окружения {keys} активны, так как соответствующее поле выше пусто.|Las variables de entorno {keys} están activas porque el campo correspondiente está vacío.
+communityConflictEnvShadowed|环境变量 {keys} 与上方字段重复（已被上方表单值覆盖）。|Environment variable(s) {keys} duplicate fields above (overridden by the form values).|環境變數 {keys} 與上方欄位重複（已被上方表單值覆寫）。|環境変数 {keys} は上の項目と重複しています（フォーム値が優先されます）。|환경 변수 {keys}이(가) 위 필드와 중복됩니다(폼 값이 우선 적용됨).|Переменные окружения {keys} дублируют поля выше (переопределены значениями формы).|Las variables de entorno {keys} duplican los campos de arriba (prevalecen los valores del formulario).
+communityConflictClean|清理冲突项|Clean up conflicts|清理衝突項|競合を整理|충돌 정리|Очистить конфликты|Limpiar conflictos
 hub_url|Hub URL|||||URL хаба
 hub_public_key|Hub 公钥|Hub public key||||Публичный ключ хаба
 admin_token|管理员令牌|Admin token||||Токен администратора

@@ -36,6 +36,7 @@ import {
 } from '../dist/launcher-app.js';
 import { SUPPORTED_LOCALES } from '../dist/i18n-locales.js';
 import { ICONS } from '../dist/launcher-icons.js';
+import { buildStations, normalizeCodebase } from '../dist/launcher-stations.js';
 import { renderMarkdownInto, selectLocalizedReleaseNotes } from '../dist/markdown-lite.js';
 import { SettingsOverlay } from '../dist/settings-overlay.js';
 
@@ -5012,4 +5013,92 @@ test('fb-357: SettingsOverlay defers structural updates during active slider dra
 
   mirrorInput.blur();
   assert.equal(document.getElementById('dm-opt-max-fps').options[0].textContent.includes('165 Hz'), true, 'deferred structural rebuild must flush on blur');
+});
+
+test('normalizeCodebase filters unknown fallback and Hero subtitle avoids duplicate station names', (t) => {
+  // 1. normalizeCodebase strips empty / "unknown" (case-insensitive) and trims valid values.
+  assert.equal(normalizeCodebase(undefined), null);
+  assert.equal(normalizeCodebase(null), null);
+  assert.equal(normalizeCodebase(''), null);
+  assert.equal(normalizeCodebase('   '), null);
+  assert.equal(normalizeCodebase('unknown'), null);
+  assert.equal(normalizeCodebase('UNKNOWN'), null);
+  assert.equal(normalizeCodebase('  Unknown  '), null);
+  assert.equal(normalizeCodebase('  TianGuan13  '), 'TianGuan13');
+
+  // 2. buildStations ignores "unknown" codebase from both probe and directory.
+  const stations = buildStations({
+    version: '1.0.0',
+    favorites: [{ name: 'Fav Station', address: 'https://fav.example', description: 'Fav desc', featured: true }],
+    recentAddresses: [],
+    directory: {
+      loading: false,
+      activeMirror: '',
+      error: null,
+      servers: [
+        { id: 'fav', name: 'Fav Station', address: 'https://fav.example', tagline: 'Fav desc', players: 3, online: true, codebase: 'unknown', tags: [] },
+        { id: 'dir-unk', name: 'Dir Unknown', address: 'https://unk.example', tagline: '', players: 2, online: true, codebase: 'UNKNOWN', tags: [] },
+        { id: 'dir-probe', name: 'Dir Probe', address: 'https://probe.example', tagline: '', players: 1, online: true, codebase: 'unknown', tags: [] },
+      ],
+      discoveredMirrors: [],
+    },
+    probes: {
+      'https://fav.example': { online: true, players: 3, codebase: 'unknown' },
+      'https://probe.example': { online: true, players: 1, codebase: ' TianGuan13 ' },
+    },
+    sessions: {},
+    local: { dir: '', entries: [], error: null, runningDme: null },
+    studio: {
+      workspace: '', remoteUrl: '', remoteTokenSet: false, detectedWorkspaces: [], assetCounts: null,
+      engineAvailable: false, enginePath: null, studioDistAvailable: false, vscodeExtPath: null,
+      fleet: { remote: false, loading: false, error: null, instances: [] },
+    },
+  });
+  assert.equal(stations.find((s) => s.address === 'https://fav.example')?.codebase, null);
+  assert.equal(stations.find((s) => s.address === 'https://unk.example')?.codebase, null);
+  assert.equal(stations.find((s) => s.address === 'https://probe.example')?.codebase, 'TianGuan13');
+
+  // 3. Hero subtitle avoids repeating station name when liveName only differs by whitespace or "· DMRun" suffix.
+  const { document } = setupDom(t);
+  const adapter = new NativeLauncherAdapter(() => {});
+  const app = new LauncherApp({
+    doc: document,
+    mount: document.getElementById('mount'),
+    adapter,
+    locale: 'zh-Hans',
+  });
+  t.after(() => app.dispose());
+
+  const makeState = (name, liveName, description, codebase = 'unknown') => ({
+    t: 'launcher_state',
+    version: '1.0.0',
+    favorites: [{ name, address: 'https://tg.example', description, featured: true }],
+    recentAddresses: [],
+    directory: { loading: false, activeMirror: '', error: null, servers: [], discoveredMirrors: [] },
+    probes: {
+      'https://tg.example': { online: true, players: 5, name: liveName, codebase, tags: ['MRP'] },
+    },
+    sessions: {},
+    local: { dir: '', entries: [], error: null, runningDme: null },
+    studio: {
+      workspace: '', remoteUrl: '', remoteTokenSet: false, detectedWorkspaces: [], assetCounts: null,
+      engineAvailable: false, enginePath: null, studioDistAvailable: false, vscodeExtPath: null,
+      fleet: { remote: false, loading: false, error: null, instances: [] },
+    },
+  });
+
+  // Same name modulo " · DMRun" suffix and whitespace -> subtitle shows only description, and "unknown" codebase is absent.
+  app.applyLauncherState(makeState('天关十三站 · DMRun', '  天关十三站  ', '中文空间站社区', 'unknown'));
+  assert.equal(document.querySelector('.dm-hero-headline')?.textContent, '天关十三站');
+  assert.equal(document.querySelector('.dm-hero-subtitle')?.textContent, '中文空间站社区');
+  assert.doesNotMatch(document.querySelector('.dm-hero-meta')?.textContent ?? '', /unknown/i);
+
+  // Reverse direction: favorite has clean name, probe liveName carries " · DMRun" -> still no duplication.
+  app.applyLauncherState(makeState('天关十三站', '天关十三站 · DMRun', '中文空间站社区', 'TianGuan13'));
+  assert.equal(document.querySelector('.dm-hero-subtitle')?.textContent, '中文空间站社区');
+  assert.match(document.querySelector('.dm-hero-meta')?.textContent ?? '', /TianGuan13/);
+
+  // Distinct liveName still displays "liveName · description".
+  app.applyLauncherState(makeState('天关十三站', '天关十三站 测试服 · DMRun', '中文空间站社区', 'TianGuan13'));
+  assert.equal(document.querySelector('.dm-hero-subtitle')?.textContent, '天关十三站 测试服 · 中文空间站社区');
 });

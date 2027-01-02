@@ -184,6 +184,10 @@
   .dk-srv-hub-bar { display: flex; align-items: center; gap: 6px; flex: none; padding: 5px 10px; border-bottom: 1px solid var(--gap); background: var(--panel); font-size: 12px; }
   .dk-srv-hub-status { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 6px; }
   .dk-srv-hub-pill { flex: none; padding: 1px 6px; border-radius: 3px; background: var(--btn); font-size: 11px; font-weight: 600; }
+  .dk-srv-warn { display: grid; gap: 5px; margin: 0 0 8px; padding: 7px 9px; border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--line)); border-left: 3px solid var(--warn); border-radius: 4px; background: color-mix(in srgb, var(--warn) 12%, var(--inset)); font-size: 12px; line-height: 16px; }
+  .dk-srv-warn-title { font-weight: 600; color: var(--warn); }
+  .dk-srv-warn-line { margin: 0; color: var(--fg); overflow-wrap: anywhere; }
+  .dk-srv-warn > .dk-btn { justify-self: start; margin-top: 2px; }
   .dk-merges:empty { display: none; }
   .dk-merge { display: flex; align-items: center; gap: 7px; min-height: 28px; padding: 0 3px 0 6px; }
   .dk-merge > .dk-cut { flex: 1; color: var(--fg); }

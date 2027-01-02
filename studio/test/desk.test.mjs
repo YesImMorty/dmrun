@@ -1431,3 +1431,135 @@ test("SS14 settings section renders fields, placeholders, header badge, and save
     life.abort();
   });
 });
+
+test("Community section renders server_codebase, live conflict warning with cleanup, and live-sync vs restart toasts", async () => {
+  await withDom(async ({ dom, services }) => {
+    const savedPayloads = [];
+    const toasts = [];
+    let nextSaveResponse = {
+      ok: true,
+      branding_sync: { attempted: true, applied: true },
+      restart_required: false,
+    };
+    services.withBrowse = (_ctx, f) => f;
+    services.saveInstance = async (_path, body) => {
+      savedPayloads.push(body);
+      return nextSaveResponse;
+    };
+    services.toast = (msg) => { toasts.push(msg); };
+    services.tags = (values, change) => {
+      const box = services.el("div");
+      const inp = services.input(values.join(", "));
+      inp.oninput = () => change(inp.value.split(",").map((s) => s.trim()).filter(Boolean));
+      box.append(inp);
+      return box;
+    };
+    services.area = (v = "") => { const a = services.el("textarea"); a.value = v; return a; };
+    services.numeric = (v = "", min, max) => {
+      const i = services.input(String(v), "number");
+      if (min != null) i.min = String(min);
+      if (max != null) i.max = String(max);
+      return i;
+    };
+    services.action = (text, fn, cls = "") => {
+      const b = services.el("button", cls, text);
+      b.type = "button";
+      b.onclick = fn;
+      return b;
+    };
+    services.copy = () => {};
+
+    const mod = await import(bundleModule('export { settingsDock } from "./server-dock"; export { ServerEdits } from "./server-settings";', "../src/desk/") + "#community-dock");
+    const inst = {
+      id: "brand1", name: "BrandOne", repo_url: "https://example.org/a.git", branch: "master", dme_path: "a.dme",
+      auto_pull_interval_mins: 0, auto_deploy_mode: "manual", webhook_secret: "sec", http_port: 8380,
+      bind_addr: "127.0.0.1", lenient: true, fast_init: true, no_cache: false, hot_reload: true, hot_reload_watch: true,
+      defines: [], auth_mode: "legacy", server_name: "Alpha Station", server_desc: "", server_codebase: "",
+      server_region: "CN", server_tags: ["MRP"], public_url: "", hub_url: "", hub_public_key: "", admin_token: "",
+      auto_start: false, auto_restart: false,
+      extra_args: ["--behind-proxy", "--server-name", "Stale CLI"],
+      extra_env: {
+        DMRUN_SERVER_NAME: "Stale Env",
+        DMRUN_SERVER_CODEBASE: "TianGuan13",
+        DMRUN_SERVER_LANGUAGE: "zh-CN",
+      },
+      test_merges: [], resolved_worktree_dir: "/srv/brand1", webhook_path: "/wh",
+      runtime: { state: "running", git_dirty: false, pending_deploy: false, crash_count: 0 },
+    };
+    const life = new dom.window.AbortController();
+    const edits = new mod.ServerEdits();
+    const layout = { right: 320, rightOpen: true, sections: { "server:community": true } };
+    const desk = { layout, saveLayout: (p) => Object.assign(layout, p), edits: () => edits, changed: () => {}, editLive: () => {}, sampled: () => {} };
+    const ctx = {
+      root: dom.window.document.body, signal: life.signal, instances: [inst], info: {}, selected: "brand1", embedded: false,
+      can: () => true, navigate: () => {}, refresh: async () => {}, sampleFleet: async () => [inst], create: () => {},
+    };
+    const dock = mod.settingsDock({ ctx, instance: inst, path: "instances/brand1", desk, edits, sync: async () => ({}) });
+    edits.changed = () => dock.redraw();
+    dom.window.document.body.append(...dock.nodes);
+
+    // 1. server_codebase field renders with expected placeholder.
+    const cbInput = dom.window.document.querySelector('input[aria-label="srv_f_server_codebase"]');
+    assert.ok(cbInput);
+    assert.equal(cbInput.placeholder, "TianGuan13 / tgstation / NovaSector");
+
+    // 2. Conflict warning callout is visible with cleanup button for owner.
+    const warnBox = dom.window.document.querySelector(".dk-srv-warn");
+    assert.ok(warnBox && !warnBox.hidden);
+    assert.match(warnBox.textContent, /srv_communityConflictCli/);
+    assert.match(warnBox.textContent, /srv_communityConflictEnvActive/);
+    assert.match(warnBox.textContent, /srv_communityConflictEnvShadowed/);
+    const cleanBtn = warnBox.querySelector('[data-clean-community-conflicts="true"]');
+    assert.ok(cleanBtn);
+
+    // 3. Clicking Clean up conflicts removes conflicts, promotes DMRUN_SERVER_CODEBASE, and queues unsaved edits.
+    cleanBtn.click();
+    assert.equal(warnBox.hidden, true);
+    assert.equal(cbInput.value, "TianGuan13");
+    assert.equal(edits.form.get("server_codebase"), "TianGuan13");
+    assert.equal(edits.form.get("extra_args"), "--behind-proxy");
+    assert.deepEqual(edits.form.get("extra_env"), [["DMRUN_SERVER_LANGUAGE", "zh-CN"]]);
+
+    // 4. Saving with live branding sync toasts srv_savedLive.
+    const saveBtn = dom.window.document.querySelector("button.primary");
+    saveBtn.click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(savedPayloads.at(-1), {
+      extra_args: ["--behind-proxy"],
+      extra_env: { DMRUN_SERVER_LANGUAGE: "zh-CN" },
+      server_codebase: "TianGuan13",
+    });
+    assert.equal(toasts.at(-1), "srv_savedLive");
+
+    // 5. Saving a restart-required change toasts srv_savedRestart.
+    nextSaveResponse = {
+      ok: true,
+      branding_sync: { attempted: false, applied: false },
+      restart_required: true,
+    };
+    const regionInput = dom.window.document.querySelector('input[aria-label="srv_f_server_region"]');
+    regionInput.value = "JP";
+    regionInput.oninput();
+    saveBtn.click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(toasts.at(-1), "srv_savedRestart");
+
+    // 6. Operator without manage_instances sees warning but NO cleanup button.
+    const opRoot = services.el("div");
+    dom.window.document.body.append(opRoot);
+    const opEdits = new mod.ServerEdits();
+    const opDock = mod.settingsDock({
+      ctx: { ...ctx, can: (p) => p === "manage_git" || p === "operate_instance" },
+      instance: inst,
+      path: "instances/brand1",
+      desk,
+      edits: opEdits,
+      sync: async () => ({}),
+    });
+    opRoot.append(...opDock.nodes);
+    const opWarn = opRoot.querySelector(".dk-srv-warn");
+    assert.ok(opWarn && !opWarn.hidden);
+    assert.equal(opWarn.querySelector('[data-clean-community-conflicts="true"]'), null);
+    life.abort();
+  });
+});

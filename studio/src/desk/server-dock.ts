@@ -1,7 +1,7 @@
 import type { Context } from "../context";
 import { clock as clockIn, nextPull, type ServerStatus } from "../server-state";
 import type { Hot, Instance, Merge, Sync } from "../types";
-import { action, api, area, copy, el, host, input, numeric, run, select, t } from "../tools-host";
+import { action, api, area, copy, el, host, input, numeric, run, select, t, toast } from "../tools-host";
 import { applyHot, applyReplay } from "../views/rounds";
 import { icon } from "./icons";
 import { clampSize } from "./layout";
@@ -9,8 +9,9 @@ import { sash } from "./sash";
 import { locked } from "./server-choice";
 import type { ServerDesk } from "./server";
 import {
-  access, byondHubInfo, canEditSource, type Form, formOf, type MergeEdit, type Part, saveEdits, savePlan, SECTIONS, type SectionId,
-  type ServerEdits, type Setting, SETTINGS, WATCH_CLIENT,
+  access, byondHubInfo, canEditSource, detectCommunityConflicts, type Form, formOf, type MergeEdit, type Part,
+  resolveCommunityConflicts, saveEdits, savePlan, SECTIONS, type SectionId, type ServerEdits, type Setting, SETTINGS,
+  WATCH_CLIENT,
 } from "./server-settings";
 
 interface DockOptions {
@@ -84,6 +85,11 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
   const hubStatusRow = el("div", "dk-srv-hub-status");
   hubStatusRow.dataset.find = "byond hub";
   sections.byond_hub.body.append(hubStatusRow);
+  const communityConflictBox = el("div", "dk-srv-warn");
+  communityConflictBox.dataset.find = "community conflict server_name extra_args extra_env";
+  communityConflictBox.setAttribute("role", "alert");
+  communityConflictBox.hidden = true;
+  sections.community.body.append(communityConflictBox);
   const merges = el("div", "dk-list dk-merges"), addMerge = mergeForm();
   for (const setting of [...SETTINGS, WATCH_CLIENT]) {
     const control = build(setting);
@@ -235,6 +241,7 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
     }
     drawByondHub();
     drawSs14();
+    drawCommunityConflicts();
     drawSync();
     drawMerges();
     filter();
@@ -287,6 +294,63 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
     }
   }
 
+  function drawCommunityConflicts() {
+    const rawArgs = String(edits.value("extra_args", base) ?? "");
+    const curArgs = rawArgs.split("\n").map((line) => line.trim()).filter(Boolean);
+    const rawEnv = (edits.value("extra_env", base) as [string, string][] | undefined) ?? [];
+    const curEnv = Object.fromEntries(rawEnv.filter(([k]) => String(k).trim()));
+    const curCommunity = {
+      server_name: String(edits.value("server_name", base) ?? ""),
+      server_desc: String(edits.value("server_desc", base) ?? ""),
+      server_codebase: String(edits.value("server_codebase", base) ?? ""),
+      server_region: String(edits.value("server_region", base) ?? ""),
+      server_tags: (edits.value("server_tags", base) as string[] | undefined) ?? [],
+    };
+    const conflicts = detectCommunityConflicts(curArgs, curEnv, curCommunity);
+    if (!conflicts.length) {
+      sections.community.note.textContent = "";
+      sections.community.note.className = "dk-count";
+      communityConflictBox.hidden = true;
+      communityConflictBox.replaceChildren();
+      return;
+    }
+    sections.community.note.textContent = t("srv_communityConflictBadge", { n: conflicts.length });
+    sections.community.note.className = "dk-count amber";
+    const nodes: HTMLElement[] = [el("b", "dk-srv-warn-title", t("srv_communityConflictTitle"))];
+    const cli = conflicts.find((c) => c.kind === "cliServerName");
+    if (cli) {
+      nodes.push(el("p", "dk-srv-warn-line", t("srv_communityConflictCli", { value: cli.value || '""' })));
+    }
+    const activeEnv = conflicts.filter((c) => c.kind === "env" && c.effect === "active").map((c) => c.key);
+    const shadowedEnv = conflicts.filter((c) => c.kind === "env" && c.effect === "shadowed").map((c) => c.key);
+    if (activeEnv.length) {
+      nodes.push(el("p", "dk-srv-warn-line", t("srv_communityConflictEnvActive", { keys: activeEnv.join(", ") })));
+    }
+    if (shadowedEnv.length) {
+      nodes.push(el("p", "dk-srv-warn-line", t("srv_communityConflictEnvShadowed", { keys: shadowedEnv.join(", ") })));
+    }
+    if (can("manage_instances")) {
+      const cleanBtn = action(t("srv_communityConflictClean"), () => {
+        const resolved = resolveCommunityConflicts(curArgs, curEnv, curCommunity);
+        const nextArgs = resolved.extraArgs.join("\n");
+        const nextEnv = Object.entries(resolved.extraEnv);
+        edits.put("extra_args", nextArgs, base);
+        controls.get("extra_args")?.show(nextArgs);
+        edits.put("extra_env", nextEnv, base);
+        controls.get("extra_env")?.show(nextEnv);
+        if (resolved.server_codebase !== undefined) {
+          edits.put("server_codebase", resolved.server_codebase, base);
+          controls.get("server_codebase")?.show(resolved.server_codebase);
+        }
+        redraw();
+      }, "dk-btn");
+      cleanBtn.dataset.cleanCommunityConflicts = "true";
+      nodes.push(cleanBtn);
+    }
+    communityConflictBox.hidden = false;
+    communityConflictBox.replaceChildren(...nodes);
+  }
+
   function drawFoot() {
     const { count, pending, failed, saving } = edits, parts = [...failed.keys()].map((part) => t("srv_part_" + part)).join(", ");
     const lost = (["settings", "merges"] as Part[]).some((part) => failed.has(part));
@@ -326,6 +390,14 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
     if ("clear_byond_hub_password" in saved) {
       controls.get("clear_byond_hub_password")?.show(false);
       controls.get("byond_hub_password")?.show("");
+    }
+    const saveRes = edits.lastSaveResult;
+    if (!edits.failed.has("settings") && saveRes) {
+      if (saveRes.branding_sync?.applied && !saveRes.restart_required) {
+        toast(t("srv_savedLive"));
+      } else if (saveRes.restart_required) {
+        toast(t("srv_savedRestart"));
+      }
     }
     if (!signal.aborted) await ctx.refresh();
   }
@@ -453,6 +525,7 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
     else if (key === "ss14_port") field.placeholder = "12121";
     else if (key === "ss14_client_pack") field.placeholder = "Content.Client.zip";
     else if (key === "ss14_public_address") field.placeholder = "ss14://play.example.org:1212";
+    else if (key === "server_codebase") field.placeholder = "TianGuan13 / tgstation / NovaSector";
     field.oninput = () => {
       if (key === "byond_hub_password" && field.value) {
         edits.put("clear_byond_hub_password", false, base);
@@ -465,8 +538,8 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
       : kind === "file" ? withBrowse(ctx, field, "file", ["dme"])
       : kind === "folder" ? withBrowse(ctx, field, "folder") : field;
     const wide = kind === "file" || kind === "folder" || key === "public_url" || key === "hub_url" || key === "hub_public_key"
-      || key === "server_desc" || key === "byond_hub" || key === "byond_hub_address" || key === "byond_hub_password"
-      || key === "ss14_client_pack" || key === "ss14_public_address" || key === "ss14_desc";
+      || key === "server_desc" || key === "server_codebase" || key === "byond_hub" || key === "byond_hub_address"
+      || key === "byond_hub_password" || key === "ss14_client_pack" || key === "ss14_public_address" || key === "ss14_desc";
     return control(wide ? long(name, box) : line("srv_f_" + key, box, kind !== "secret"), (value) => {
       field.value = String(value);
       if (kind !== "secret") field.title = field.value;

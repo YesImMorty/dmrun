@@ -40,6 +40,7 @@ function instance(id: string, name: string): Instance {
     auth_mode: "legacy",
     server_name: name,
     server_desc: "",
+    server_codebase: "NovaSector",
     server_region: "APAC",
     server_tags: ["SS13"],
     public_url: "",

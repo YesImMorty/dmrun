@@ -55,6 +55,8 @@ srv_notThere|尚未创建|Not created|尚未建立|未作成|만들지 않음|Н
 srv_settings|设置|Settings|設定|設定|설정|Настройки|Ajustes
 srv_findSetting|查找设置|Find a setting|尋找設定|設定を検索|설정 찾기|Найти настройку|Buscar un ajuste
 srv_saved|已保存|Saved|已儲存|保存済み|저장됨|Сохранено|Guardado
+srv_savedLive|已保存并实时同步到运行中的服务器|Saved and synced live to running server|已儲存並即時同步到執行中的伺服器|保存し、稼働中のサーバーへリアルタイム同期しました|저장하고 실행 중인 서버에 실시간 동기화했습니다|Сохранено и применено на работающем сервере|Guardado y sincronizado en vivo con el servidor en marcha
+srv_savedRestart|已保存，需下次换局或重启后生效|Saved — takes effect on next round or restart|已儲存，需下次換局或重新啟動後生效|保存しました（次のラウンドまたは再起動後に反映されます）|저장됨 — 다음 라운드 또는 재시작 후 적용됩니다|Сохранено — вступит в силу в следующем раунде или после перезапуска|Guardado — se aplicará en la próxima ronda o al reiniciar
 srv_saving|正在保存|Saving|正在儲存|保存中|저장 중|Сохранение|Guardando
 srv_unsaved|未保存的更改：{n}|Unsaved changes: {n}|未儲存的變更：{n}|未保存の変更: {n}|저장하지 않은 변경: {n}|Не сохранено изменений: {n}|Cambios sin guardar: {n}
 srv_notSaved|未保存：{parts}|Not saved: {parts}|未儲存：{parts}|保存されていません: {parts}|저장되지 않음: {parts}|Не сохранено: {parts}|Sin guardar: {parts}
@@ -155,8 +157,15 @@ srv_f_build_triggers|构建触发路径（每行一条，留空则每次变更�
 srv_f_extra_env|环境变量|Environment variables|環境變數|環境変数|환경 변수|Переменные окружения|Variables de entorno
 srv_f_server_name|名称|Name|名稱|名前|이름|Название|Nombre
 srv_f_server_desc|简介|Description|簡介|説明|설명|Описание|Descripción
+srv_f_server_codebase|代码库|Codebase|程式碼庫|コードベース|코드베이스|Кодовая база|Código base
 srv_f_server_region|地区|Region|地區|地域|지역|Регион|Región
 srv_f_server_tags|标签|Tags|標籤|タグ|태그|Метки|Etiquetas
+srv_communityConflictTitle|检测到社区信息覆盖冲突|Community branding conflict detected|偵測到社群資訊覆寫衝突|コミュニティ情報の競合を検出しました|커뮤니티 브랜딩 충돌이 감지되었습니다|Обнаружен конфликт настроек сообщества|Se detectó un conflicto de marca de la comunidad
+srv_communityConflictCli|额外参数中的 --server-name ({value}) 会覆盖上方名称设置。|--server-name ({value}) in Extra arguments overrides the Name field above.|額外參數中的 --server-name ({value}) 會覆寫上方名稱設定。|追加引数の --server-name ({value}) が上の名前設定を上書きします。|추가 인수의 --server-name ({value})이(가) 위의 이름 설정을 덮어씁니다.|Аргумент --server-name ({value}) в доп. аргументах переопределяет поле «Название».|El argumento --server-name ({value}) en Argumentos extra sobrescribe el campo Nombre.
+srv_communityConflictEnvActive|环境变量 {keys} 当前生效（因上方对应字段为空）。|Environment variable(s) {keys} are active because the corresponding field above is empty.|環境變數 {keys} 目前生效（因上方對應欄位為空）。|環境変数 {keys} が有効です（上の対応項目が空のため）。|위의 해당 필드가 비어 있어 환경 변수 {keys}이(가) 적용 중입니다.|Переменные окружения {keys} активны, так как соответствующее поле выше пусто.|Las variables de entorno {keys} están activas porque el campo correspondiente está vacío.
+srv_communityConflictEnvShadowed|环境变量 {keys} 与上方字段重复（已被上方表单值覆盖）。|Environment variable(s) {keys} duplicate fields above (overridden by the form values).|環境變數 {keys} 與上方欄位重複（已被上方表單值覆寫）。|環境変数 {keys} は上の項目と重複しています（フォーム値が優先されます）。|환경 변수 {keys}이(가) 위 필드와 중복됩니다(폼 값이 우선 적용됨).|Переменные окружения {keys} дублируют поля выше (переопределены значениями формы).|Las variables de entorno {keys} duplican los campos de arriba (prevalecen los valores del formulario).
+srv_communityConflictClean|清理冲突项|Clean up conflicts|清理衝突項|競合を整理|충돌 정리|Очистить конфликты|Limpiar conflictos
+srv_communityConflictBadge|冲突 {n}|Conflicts: {n}|衝突 {n}|競合 {n}|충돌 {n}|Конфликты: {n}|Conflictos: {n}
 srv_f_hub_url|Hub 地址|Hub address|Hub 位址|Hub のアドレス|허브 주소|Адрес хаба|Dirección del hub
 srv_f_hub_public_key|Hub 公钥|Hub public key|Hub 公鑰|Hub の公開鍵|허브 공개 키|Открытый ключ хаба|Clave pública del hub
 srv_f_admin_token|管理令牌|Admin token|管理權杖|管理トークン|관리자 토큰|Токен админа|Token de administración

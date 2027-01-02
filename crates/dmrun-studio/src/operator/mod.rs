@@ -19,8 +19,309 @@ use serde::Serialize;
 use crate::now_ms;
 
 use self::git::{GitRollbackResult, GitStatusInfo, GitSyncResult};
-use self::store::{InstanceView, Store};
+use self::store::{InstanceConfig, InstanceView, Store};
 use self::supervisor::{ArmUpgradeResult, BuildOutcome, BuildResult, PrewarmResult, Supervisor};
+
+/// Result of attempting to live-sync community branding to a running game server via `POST /admin/branding`.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct BrandingSyncStatus {
+    pub attempted: bool,
+    pub applied: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Environment variable keys inside `extra_env` that map directly to live-syncable branding fields.
+pub(crate) const BRANDING_ENV_KEYS: &[&str] = &[
+    "DMRUN_SERVER_NAME",
+    "DMRUN_SERVER_TAGLINE",
+    "DMRUN_SERVER_DESC",
+    "DMRUN_SERVER_CODEBASE",
+    "DMRUN_SERVER_TAGS",
+    "DMRUN_SERVER_LANGUAGE",
+    "DMRUN_SERVER_BANNER_URL",
+    "DMRUN_SERVER_BANNER_URLS",
+    "DMRUN_SERVER_BANNER_ROTATE_SECS",
+];
+
+fn non_empty_trimmed(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn lookup_extra_env<'a>(cfg: &'a InstanceConfig, key: &str) -> Option<&'a str> {
+    cfg.extra_env
+        .get(key)
+        .or_else(|| {
+            cfg.extra_env
+                .iter()
+                .find(|(k, _)| k.trim() == key)
+                .map(|(_, v)| v)
+        })
+        .map(String::as_str)
+}
+
+fn trimmed_non_empty_tags(tags: &[String]) -> Vec<String> {
+    tags.iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn parse_csv_tags(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn parse_banner_url_list(raw: &str) -> Vec<String> {
+    raw.split([',', '\n', '\r'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Extract the effective `--server-name` value from `extra_args`, if present.
+pub(crate) fn extract_cli_server_name(extra_args: &[String]) -> Option<String> {
+    let mut result: Option<String> = None;
+    let mut i = 0;
+    while i < extra_args.len() {
+        let arg = extra_args[i].trim();
+        if let Some(val) = arg.strip_prefix("--server-name=") {
+            result = non_empty_trimmed(val).map(str::to_string);
+        } else if arg == "--server-name" {
+            if let Some(next) = extra_args.get(i + 1) {
+                result = non_empty_trimmed(next).map(str::to_string);
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    result
+}
+
+/// Compute the effective live branding payload for `POST /admin/branding`.
+pub fn effective_branding_payload(cfg: &InstanceConfig) -> serde_json::Value {
+    effective_branding_payload_for_update(None, cfg)
+}
+
+/// Compute the effective live branding payload for `POST /admin/branding`, including
+/// optional `extra_env` extras (`language`, `banner_url`, `banner_urls`, `banner_rotate_secs`)
+/// whenever present in `after.extra_env` OR changed relative to `before`.
+pub(crate) fn effective_branding_payload_for_update(
+    before: Option<&InstanceConfig>,
+    after: &InstanceConfig,
+) -> serde_json::Value {
+    let cli_server_name = extract_cli_server_name(&after.extra_args);
+    let name = cli_server_name
+        .or_else(|| non_empty_trimmed(&after.server_name).map(str::to_string))
+        .or_else(|| {
+            lookup_extra_env(after, "DMRUN_SERVER_NAME")
+                .and_then(non_empty_trimmed)
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    let tagline = non_empty_trimmed(&after.server_desc)
+        .or_else(|| lookup_extra_env(after, "DMRUN_SERVER_TAGLINE").and_then(non_empty_trimmed))
+        .unwrap_or("")
+        .to_string();
+    let codebase = non_empty_trimmed(&after.server_codebase)
+        .or_else(|| lookup_extra_env(after, "DMRUN_SERVER_CODEBASE").and_then(non_empty_trimmed))
+        .unwrap_or("")
+        .to_string();
+    let structured_tags = trimmed_non_empty_tags(&after.server_tags);
+    let tags = if !structured_tags.is_empty() {
+        structured_tags
+    } else if let Some(raw) = lookup_extra_env(after, "DMRUN_SERVER_TAGS") {
+        parse_csv_tags(raw)
+    } else {
+        Vec::new()
+    };
+
+    let mut map = serde_json::Map::new();
+    map.insert("name".into(), serde_json::Value::String(name));
+    map.insert("tagline".into(), serde_json::Value::String(tagline));
+    map.insert("codebase".into(), serde_json::Value::String(codebase));
+    map.insert("tags".into(), serde_json::json!(tags));
+
+    let env_changed = |key: &str| {
+        before.is_some_and(|b| {
+            lookup_extra_env(b, key).map(str::trim) != lookup_extra_env(after, key).map(str::trim)
+        })
+    };
+
+    if let Some(val) = lookup_extra_env(after, "DMRUN_SERVER_LANGUAGE") {
+        map.insert(
+            "language".into(),
+            serde_json::Value::String(val.trim().to_string()),
+        );
+    } else if env_changed("DMRUN_SERVER_LANGUAGE") {
+        map.insert("language".into(), serde_json::Value::String(String::new()));
+    }
+
+    if let Some(val) = lookup_extra_env(after, "DMRUN_SERVER_BANNER_URL") {
+        map.insert(
+            "banner_url".into(),
+            serde_json::Value::String(val.trim().to_string()),
+        );
+    } else if env_changed("DMRUN_SERVER_BANNER_URL") {
+        map.insert("banner_url".into(), serde_json::Value::String(String::new()));
+    }
+
+    if let Some(val) = lookup_extra_env(after, "DMRUN_SERVER_BANNER_URLS") {
+        map.insert(
+            "banner_urls".into(),
+            serde_json::json!(parse_banner_url_list(val)),
+        );
+    } else if env_changed("DMRUN_SERVER_BANNER_URLS") {
+        map.insert("banner_urls".into(), serde_json::json!(Vec::<String>::new()));
+    }
+
+    if let Some(val) = lookup_extra_env(after, "DMRUN_SERVER_BANNER_ROTATE_SECS") {
+        let secs = val
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&n| n > 0)
+            .unwrap_or(0);
+        map.insert("banner_rotate_secs".into(), serde_json::json!(secs));
+    } else if env_changed("DMRUN_SERVER_BANNER_ROTATE_SECS") {
+        map.insert("banner_rotate_secs".into(), serde_json::json!(0u64));
+    }
+
+    serde_json::Value::Object(map)
+}
+
+/// True when any branding field, CLI `--server-name`, or `DMRUN_SERVER_*` branding env key changed.
+pub(crate) fn branding_changed(before: &InstanceConfig, after: &InstanceConfig) -> bool {
+    before.server_name.trim() != after.server_name.trim()
+        || before.server_desc.trim() != after.server_desc.trim()
+        || before.server_codebase.trim() != after.server_codebase.trim()
+        || trimmed_non_empty_tags(&before.server_tags) != trimmed_non_empty_tags(&after.server_tags)
+        || extract_cli_server_name(&before.extra_args) != extract_cli_server_name(&after.extra_args)
+        || BRANDING_ENV_KEYS.iter().any(|k| {
+            lookup_extra_env(before, k).map(str::trim) != lookup_extra_env(after, k).map(str::trim)
+        })
+}
+
+fn non_branding_extra_env(cfg: &InstanceConfig) -> std::collections::BTreeMap<&str, &str> {
+    cfg.extra_env
+        .iter()
+        .filter_map(|(k, v)| {
+            let kt = k.trim();
+            if kt.is_empty() || BRANDING_ENV_KEYS.contains(&kt) {
+                None
+            } else {
+                Some((kt, v.as_str()))
+            }
+        })
+        .collect()
+}
+
+/// True when any field that CANNOT be applied live (requiring a game restart/next round) changed.
+pub(crate) fn restart_only_changed(before: &InstanceConfig, after: &InstanceConfig) -> bool {
+    // Destructure exhaustively so any future InstanceConfig field must be explicitly classified.
+    let InstanceConfig {
+        id: _,
+        name: _,
+        repo_url: _,
+        branch: _,
+        dme_path: b_dme_path,
+        worktree_dir: b_worktree_dir,
+        auto_pull_interval_mins: _,
+        auto_deploy_mode: _,
+        webhook_secret: _,
+        http_port: b_http_port,
+        bind_addr: b_bind_addr,
+        byond_native_port: b_byond_native_port,
+        byond_topic_port: b_byond_topic_port,
+        byond_hub: b_byond_hub,
+        byond_hub_visibility: b_byond_hub_visibility,
+        byond_hub_password: b_byond_hub_password,
+        byond_hub_address: b_byond_hub_address,
+        ss14_port: b_ss14_port,
+        ss14_client_pack: b_ss14_client_pack,
+        ss14_auth: b_ss14_auth,
+        ss14_public_address: b_ss14_public_address,
+        ss14_hub_urls: b_ss14_hub_urls,
+        ss14_tags: b_ss14_tags,
+        ss14_desc: b_ss14_desc,
+        lenient: b_lenient,
+        fast_init: b_fast_init,
+        no_cache: b_no_cache,
+        hot_reload: _,
+        hot_reload_watch: _,
+        hot_reload_interval_ms: _,
+        replay_enabled: _,
+        replay_publish: _,
+        replay_include_chat: _,
+        replay_include_statpanel: _,
+        replay_include_inputs: _,
+        replay_record_hz: _,
+        replay_keyframe_secs: _,
+        replay_max_disk_mib: _,
+        replay_max_rounds: _,
+        defines: b_defines,
+        auth_mode: b_auth_mode,
+        server_name: _,
+        server_desc: _,
+        server_codebase: _,
+        server_region: b_server_region,
+        server_tags: _,
+        public_url: b_public_url,
+        hub_url: b_hub_url,
+        hub_public_key: b_hub_public_key,
+        admin_token: b_admin_token,
+        auto_start: _,
+        auto_restart: _,
+        external_managed: b_external_managed,
+        systemd_unit: b_systemd_unit,
+        extra_args: b_extra_args,
+        extra_env: _,
+        build_command: _,
+        build_triggers: _,
+        external_storage: b_external_storage,
+        runtime_generated: b_runtime_generated,
+    } = before;
+
+    b_dme_path != &after.dme_path
+        || b_worktree_dir != &after.worktree_dir
+        || b_http_port != &after.http_port
+        || b_bind_addr != &after.bind_addr
+        || b_byond_native_port != &after.byond_native_port
+        || b_byond_topic_port != &after.byond_topic_port
+        || b_byond_hub != &after.byond_hub
+        || b_byond_hub_visibility != &after.byond_hub_visibility
+        || b_byond_hub_password != &after.byond_hub_password
+        || b_byond_hub_address != &after.byond_hub_address
+        || b_ss14_port != &after.ss14_port
+        || b_ss14_client_pack != &after.ss14_client_pack
+        || b_ss14_auth != &after.ss14_auth
+        || b_ss14_public_address != &after.ss14_public_address
+        || b_ss14_hub_urls != &after.ss14_hub_urls
+        || b_ss14_tags != &after.ss14_tags
+        || b_ss14_desc != &after.ss14_desc
+        || b_lenient != &after.lenient
+        || b_fast_init != &after.fast_init
+        || b_no_cache != &after.no_cache
+        || b_defines != &after.defines
+        || b_auth_mode != &after.auth_mode
+        || b_server_region != &after.server_region
+        || b_public_url != &after.public_url
+        || b_hub_url != &after.hub_url
+        || b_hub_public_key != &after.hub_public_key
+        || b_admin_token != &after.admin_token
+        || b_external_managed != &after.external_managed
+        || b_systemd_unit != &after.systemd_unit
+        || b_extra_args != &after.extra_args
+        || b_external_storage != &after.external_storage
+        || b_runtime_generated != &after.runtime_generated
+        || non_branding_extra_env(before) != non_branding_extra_env(after)
+}
 
 /// Combined result returned by `deploy_instance` (`sync -> build -> prewarm -> arm/restart`).
 #[derive(Clone, Debug, Serialize)]
@@ -242,6 +543,53 @@ impl OperatorManager {
                     response.content_type = "application/json; charset=utf-8".into();
                 }
                 response
+            }
+        }
+    }
+
+    pub(crate) fn sync_live_branding(
+        &self,
+        id: &str,
+        before: Option<&InstanceConfig>,
+        after: &InstanceConfig,
+    ) -> BrandingSyncStatus {
+        let payload = effective_branding_payload_for_update(before, after);
+        let resp = self.proxy_round(id, "POST", "/admin/branding", Some(&payload));
+        if resp.status == 200 {
+            self.supervisor.push_studio_log(
+                id,
+                "live branding synced to running server via POST /admin/branding",
+            );
+            BrandingSyncStatus {
+                attempted: true,
+                applied: true,
+                error: None,
+            }
+        } else {
+            let err_msg = serde_json::from_slice::<serde_json::Value>(&resp.body)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+                .unwrap_or_else(|| {
+                    let raw = String::from_utf8_lossy(&resp.body);
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        format!("HTTP {}", resp.status)
+                    } else {
+                        format!(
+                            "HTTP {}: {}",
+                            resp.status,
+                            trimmed.chars().take(200).collect::<String>()
+                        )
+                    }
+                });
+            self.supervisor.push_studio_log(
+                id,
+                format!("live branding sync failed (HTTP {}): {}", resp.status, err_msg),
+            );
+            BrandingSyncStatus {
+                attempted: true,
+                applied: false,
+                error: Some(err_msg),
             }
         }
     }
@@ -1899,5 +2247,76 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn branding_payload_change_detection_and_restart_classification() {
+        let base: InstanceConfig = serde_json::from_value(serde_json::json!({
+            "id": "b1",
+            "name": "Station 1",
+            "server_name": "Alpha",
+            "server_desc": "Welcome",
+            "server_codebase": "TianGuan13",
+            "server_region": "CN",
+            "server_tags": ["MRP", "zh"],
+            "extra_args": ["--behind-proxy"],
+            "extra_env": {
+                "DMRUN_SERVER_NAME": "StaleEnvName",
+                "DMRUN_SERVER_BANNER_URL": "https://cdn.example/banner.png",
+                "DMRUN_SERVER_LANGUAGE": "zh-CN",
+                "CUSTOM_KEY": "1"
+            }
+        }))
+        .unwrap();
+
+        // Effective payload prefers structured fields over stale extra_env, and carries optional extras.
+        let p = effective_branding_payload(&base);
+        assert_eq!(p["name"], "Alpha");
+        assert_eq!(p["tagline"], "Welcome");
+        assert_eq!(p["codebase"], "TianGuan13");
+        assert_eq!(p["tags"], serde_json::json!(["MRP", "zh"]));
+        assert_eq!(p["banner_url"], "https://cdn.example/banner.png");
+        assert_eq!(p["language"], "zh-CN");
+        assert!(p.get("banner_urls").is_none());
+        assert!(p.get("banner_rotate_secs").is_none());
+
+        // CLI --server-name overrides server_name.
+        let mut with_cli = base.clone();
+        with_cli.extra_args.push("--server-name=CLI Override".into());
+        assert_eq!(effective_branding_payload(&with_cli)["name"], "CLI Override");
+        assert!(branding_changed(&base, &with_cli));
+        assert!(restart_only_changed(&base, &with_cli));
+
+        // Changing only live/community fields does NOT trigger restart_only_changed.
+        let mut live_edit = base.clone();
+        live_edit.server_name = "Beta".into();
+        live_edit.server_desc = "Updated tagline".into();
+        live_edit.server_codebase = "NovaSector".into();
+        live_edit.server_tags = vec!["HRP".into()];
+        live_edit.branch = "dev".into();
+        live_edit.extra_env.remove("DMRUN_SERVER_BANNER_URL");
+        assert!(branding_changed(&base, &live_edit));
+        assert!(!restart_only_changed(&base, &live_edit));
+        // Removing DMRUN_SERVER_BANNER_URL emits banner_url: "" to clear live.
+        let diff_payload = effective_branding_payload_for_update(Some(&base), &live_edit);
+        assert_eq!(diff_payload["banner_url"], "");
+        assert_eq!(diff_payload["name"], "Beta");
+        assert_eq!(diff_payload["codebase"], "NovaSector");
+
+        // Changing non-branding extra_env or defines or server_region DOES require restart.
+        let mut env_edit = base.clone();
+        env_edit.extra_env.insert("CUSTOM_KEY".into(), "2".into());
+        assert!(!branding_changed(&base, &env_edit));
+        assert!(restart_only_changed(&base, &env_edit));
+
+        let mut region_edit = base.clone();
+        region_edit.server_region = "JP".into();
+        assert!(!branding_changed(&base, &region_edit));
+        assert!(restart_only_changed(&base, &region_edit));
+
+        let mut defines_edit = base.clone();
+        defines_edit.defines.push("CBT".into());
+        assert!(!branding_changed(&base, &defines_edit));
+        assert!(restart_only_changed(&base, &defines_edit));
     }
 }

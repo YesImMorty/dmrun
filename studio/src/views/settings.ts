@@ -1,7 +1,8 @@
 import { studioPath } from "../paths.ts";
 import { api } from "../api";
+import { detectCommunityConflicts, resolveCommunityConflicts } from "../community-conflicts.ts";
 import type { Context } from "../context";
-import type { Instance } from "../types";
+import type { Instance, SaveInstanceResult } from "../types";
 import { addMessages, t } from "../i18n";
 import {
   action,
@@ -74,6 +75,7 @@ export function configuration(
   signal: AbortSignal,
 ) {
   const getters: Record<string, () => unknown> = {};
+  const inputs: Partial<Record<keyof Instance, HTMLInputElement>> = {};
   const resetters: (() => void)[] = [];
   let onDirtyCheck = () => {};
 
@@ -82,8 +84,10 @@ export function configuration(
     const filePath = key === "dme_path" || key === "worktree_dir";
     const startVal = filePath ? studioPath(initVal) : initVal;
     const n = port ? numeric(startVal, 1, 65535) : input(startVal, type);
+    if (key === "server_codebase") n.placeholder = "TianGuan13 / tgstation / NovaSector";
     n.required = ["name", "http_port", "dme_path", "bind_addr"].includes(key);
-    getters[key] = () => port ? (n.value ? n.valueAsNumber : null) : filePath ? studioPath(n.value) : n.value;
+    inputs[key] = n;
+    getters[key] = () => port ? (n.value ? n.valueAsNumber : null) : filePath ? studioPath(n.value) : key === "server_codebase" ? n.value.trim() : n.value;
     resetters.push(() => { n.value = startVal; });
     return field(
       key,
@@ -222,6 +226,9 @@ export function configuration(
   );
 
   const canManage = ctx.can("manage_instances");
+  const communityConflictBox = el("div", "warn-callout");
+  communityConflictBox.setAttribute("role", "alert");
+  communityConflictBox.hidden = true;
   const advancedBox = disclosure(
     t("advancedSettings"),
     false,
@@ -237,10 +244,12 @@ export function configuration(
       ] as const).map((k) => text(k)),
     ),
     el("h4", "", t("community")),
+    communityConflictBox,
     grid(
       ...([
         "server_name",
         "server_desc",
+        "server_codebase",
         "server_region",
         "hub_url",
         "hub_public_key",
@@ -311,7 +320,58 @@ export function configuration(
   }
 
   let saving = false;
+  function syncCommunityConflicts() {
+    const curArgs = extra.value.split("\n").map((line) => line.trim()).filter(Boolean);
+    const curEnv = Object.fromEntries(
+      Array.from(env.children)
+        .map((r) => Array.from(r.querySelectorAll("input"), (n) => n.value))
+        .filter(([key]) => key.trim()),
+    );
+    const curCommunity = {
+      server_name: String(getters.server_name?.() ?? ""),
+      server_desc: String(getters.server_desc?.() ?? ""),
+      server_codebase: String(getters.server_codebase?.() ?? ""),
+      server_region: String(getters.server_region?.() ?? ""),
+      server_tags: (getters.server_tags?.() as string[] | undefined) ?? [],
+    };
+    const conflicts = detectCommunityConflicts(curArgs, curEnv, curCommunity);
+    if (!conflicts.length) {
+      communityConflictBox.hidden = true;
+      communityConflictBox.replaceChildren();
+      return;
+    }
+    const nodes: HTMLElement[] = [el("strong", "", t("communityConflictTitle"))];
+    const cli = conflicts.find((c) => c.kind === "cliServerName");
+    if (cli) {
+      nodes.push(el("p", "", t("communityConflictCli", { value: cli.value || '""' })));
+    }
+    const activeEnv = conflicts.filter((c) => c.kind === "env" && c.effect === "active").map((c) => c.key);
+    const shadowedEnv = conflicts.filter((c) => c.kind === "env" && c.effect === "shadowed").map((c) => c.key);
+    if (activeEnv.length) {
+      nodes.push(el("p", "", t("communityConflictEnvActive", { keys: activeEnv.join(", ") })));
+    }
+    if (shadowedEnv.length) {
+      nodes.push(el("p", "", t("communityConflictEnvShadowed", { keys: shadowedEnv.join(", ") })));
+    }
+    if (canManage) {
+      const cleanBtn = btn("communityConflictClean", () => {
+        const resolved = resolveCommunityConflicts(curArgs, curEnv, curCommunity);
+        extra.value = resolved.extraArgs.join("\n");
+        env.replaceChildren();
+        Object.entries(resolved.extraEnv).forEach(([k, v]) => envRow(k, v));
+        if (resolved.server_codebase !== undefined && inputs.server_codebase) {
+          inputs.server_codebase.value = resolved.server_codebase;
+        }
+        syncDirty();
+      });
+      cleanBtn.dataset.cleanCommunityConflicts = "true";
+      nodes.push(cleanBtn);
+    }
+    communityConflictBox.hidden = false;
+    communityConflictBox.replaceChildren(...nodes);
+  }
   function syncDirty() {
+    syncCommunityConflicts();
     const count = Object.keys(diffBody()).length;
     saveBar.hidden = count === 0;
     if (count > 0) {
@@ -322,6 +382,7 @@ export function configuration(
     }
   }
   onDirtyCheck = syncDirty;
+  syncCommunityConflicts();
 
   settings.addEventListener("input", syncDirty);
   settings.addEventListener("change", syncDirty);
@@ -337,11 +398,17 @@ export function configuration(
     saving = true;
     submitBtn.disabled = discardBtn.disabled = true;
     try {
-      await api.request(path, { method: "PUT", body });
+      const res = await api.request<SaveInstanceResult>(path, { method: "PUT", body });
       initial = values();
       syncDirty();
       await ctx.refresh();
-      toast(t("saved"));
+      if (res?.branding_sync?.applied && !res?.restart_required) {
+        toast(t("savedLive"));
+      } else if (res?.restart_required) {
+        toast(t("savedRestart"));
+      } else {
+        toast(t("saved"));
+      }
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e), true);
     } finally {

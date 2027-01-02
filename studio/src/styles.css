@@ -244,6 +244,20 @@ pre { white-space: pre-wrap; font-size: 12px; }
   font-size: 12.5px;
   line-height: 1.5;
 }
+.warn-callout {
+  display: grid;
+  gap: 6px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--ac) 40%, var(--bd));
+  border-left: 3px solid var(--ac);
+  background: var(--as);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.warn-callout strong { color: var(--ac); }
+.warn-callout > button { justify-self: start; }
 .save-bar {
   position: sticky;
   bottom: 12px;

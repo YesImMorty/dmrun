@@ -3364,15 +3364,21 @@ export class LauncherApp {
     }
 
     if (heroStation) {
+      const normalizeDisplayName = (raw?: string | null): string =>
+        typeof raw === 'string' ? raw.trim().replace(/\s*·\s*DMRun$/i, '').trim() : '';
+      const normalizedHeroName = normalizeDisplayName(heroStation.name);
+      const normalizedLiveName = normalizeDisplayName(heroStation.liveName);
+      const normalizedDesc = (heroStation.description || '').trim();
+
       const headline = this.doc.createElement('h1');
       headline.className = 'dm-hero-headline';
-      headline.textContent = heroStation.name.replace(/\s*·\s*DMRun$/i, '');
+      headline.textContent = normalizedHeroName || heroStation.name;
 
-      const liveSub = heroStation.liveName && heroStation.liveName !== heroStation.name
-        ? (heroStation.description && heroStation.description !== heroStation.liveName
-          ? `${heroStation.liveName} · ${heroStation.description}`
-          : heroStation.liveName)
-        : (heroStation.description || this.state.presetBrand?.tagline || '');
+      const liveSub = normalizedLiveName && normalizedLiveName !== normalizedHeroName
+        ? (normalizedDesc && normalizedDesc !== normalizedLiveName && normalizedDesc !== (heroStation.liveName ?? '').trim()
+          ? `${normalizedLiveName} · ${normalizedDesc}`
+          : normalizedLiveName)
+        : (normalizedDesc || this.state.presetBrand?.tagline || '');
 
       const subtitle = this.doc.createElement('p');
       subtitle.className = 'dm-hero-subtitle';
@@ -6184,11 +6190,15 @@ export class LauncherApp {
     body.append(bannerWrap);
 
     // Description / live name
-    if (st.liveName && st.liveName !== st.name) {
+    const normalizeDisplayName = (raw?: string | null): string =>
+      typeof raw === 'string' ? raw.trim().replace(/\s*·\s*DMRun$/i, '').trim() : '';
+    const normalizedDossierName = normalizeDisplayName(st.name);
+    const normalizedDossierLive = normalizeDisplayName(st.liveName);
+    if (normalizedDossierLive && normalizedDossierLive !== normalizedDossierName) {
       const liveEl = this.doc.createElement('div');
       liveEl.style.fontWeight = '620';
       liveEl.style.fontSize = '13px';
-      liveEl.textContent = st.liveName;
+      liveEl.textContent = normalizedDossierLive;
       body.append(liveEl);
     }
     if (st.description) {

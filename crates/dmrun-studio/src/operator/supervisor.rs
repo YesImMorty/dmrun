@@ -2431,28 +2431,6 @@ pub fn build_run_command(
 
     cmd.current_dir(worktree_dir);
 
-    if !config.server_name.trim().is_empty() {
-        cmd.env("DMRUN_SERVER_NAME", config.server_name.trim());
-    }
-    if !config.server_desc.trim().is_empty() {
-        cmd.env("DMRUN_SERVER_TAGLINE", config.server_desc.trim());
-        cmd.env("DMRUN_SERVER_DESC", config.server_desc.trim());
-    }
-    if !config.server_region.trim().is_empty() {
-        cmd.env("DMRUN_SERVER_REGION", config.server_region.trim());
-    }
-    if !config.server_tags.is_empty() {
-        let tags = config
-            .server_tags
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(",");
-        if !tags.is_empty() {
-            cmd.env("DMRUN_SERVER_TAGS", tags);
-        }
-    }
     if !config.public_url.trim().is_empty() {
         cmd.env("DMRUN_PUBLIC_URL", config.public_url.trim());
     }
@@ -2484,6 +2462,33 @@ pub fn build_run_command(
     for (k, v) in &config.extra_env {
         if !k.trim().is_empty() {
             cmd.env(k.trim(), v);
+        }
+    }
+    // Non-empty structured Studio community fields take precedence over stale `extra_env` keys;
+    // when a structured field is empty, any `extra_env` entry still passes through as fallback.
+    if !config.server_name.trim().is_empty() {
+        cmd.env("DMRUN_SERVER_NAME", config.server_name.trim());
+    }
+    if !config.server_desc.trim().is_empty() {
+        cmd.env("DMRUN_SERVER_TAGLINE", config.server_desc.trim());
+        cmd.env("DMRUN_SERVER_DESC", config.server_desc.trim());
+    }
+    if !config.server_codebase.trim().is_empty() {
+        cmd.env("DMRUN_SERVER_CODEBASE", config.server_codebase.trim());
+    }
+    if !config.server_region.trim().is_empty() {
+        cmd.env("DMRUN_SERVER_REGION", config.server_region.trim());
+    }
+    if !config.server_tags.is_empty() {
+        let tags = config
+            .server_tags
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        if !tags.is_empty() {
+            cmd.env("DMRUN_SERVER_TAGS", tags);
         }
     }
     // Pass configured BYOND Hub password EXCLUSIVELY via env var (never argv, never logged).
@@ -2983,6 +2988,7 @@ mod tests {
             auth_mode: "pubkey".into(),
             server_name: "Nova HRP".into(),
             server_desc: "Heavy RP".into(),
+            server_codebase: "NovaSector".into(),
             server_region: "AP".into(),
             server_tags: vec!["HRP".into(), "zh".into()],
             public_url: "https://nova.example".into(),
@@ -3067,6 +3073,7 @@ mod tests {
             })
             .collect();
         assert_eq!(envs.get("DMRUN_SERVER_NAME").map(String::as_str), Some("Nova HRP"));
+        assert_eq!(envs.get("DMRUN_SERVER_CODEBASE").map(String::as_str), Some("NovaSector"));
         assert_eq!(envs.get("DMRUN_SERVER_TAGS").map(String::as_str), Some("HRP,zh"));
         assert_eq!(envs.get("DMRUN_ADMIN_TOKEN").map(String::as_str), Some("adm-secret"));
         assert_eq!(envs.get("DMRUN_HUB_PUBLIC_KEY").map(String::as_str), Some("abc123"));
@@ -3162,5 +3169,68 @@ mod tests {
             !prewarm_args.contains(&"--no-lenient".to_string()),
             "prewarm must not treat --ss14-desc value as a parser flag: {prewarm_args:?}"
         );
+    }
+
+    #[test]
+    fn build_run_command_community_fields_beat_extra_env_and_fallback_when_empty() {
+        let mut cfg: InstanceConfig = serde_json::from_value(serde_json::json!({
+            "id": "brand-prec",
+            "name": "Brand Precedence",
+            "http_port": 8395,
+            "server_name": "  Form Name  ",
+            "server_desc": "  Form Tagline  ",
+            "server_codebase": "  TianGuan13  ",
+            "server_region": "  CN  ",
+            "server_tags": ["  MRP  ", "zh"],
+            "extra_env": {
+                "DMRUN_SERVER_NAME": "Stale Env Name",
+                "DMRUN_SERVER_TAGLINE": "Stale Env Tagline",
+                "DMRUN_SERVER_DESC": "Stale Env Desc",
+                "DMRUN_SERVER_CODEBASE": "StaleCodebase",
+                "DMRUN_SERVER_REGION": "US",
+                "DMRUN_SERVER_TAGS": "stale,old",
+                "DMRUN_REPLAY_INPUTS": "1",
+                "DMRUN_SERVER_LANGUAGE": "zh-CN"
+            }
+        }))
+        .unwrap();
+
+        let env_map = |c: &InstanceConfig| -> HashMap<String, String> {
+            build_run_command(Path::new("/usr/bin/dmrun"), Path::new("/srv/game"), c)
+                .get_envs()
+                .filter_map(|(k, v)| {
+                    Some((
+                        k.to_string_lossy().into_owned(),
+                        v?.to_string_lossy().into_owned(),
+                    ))
+                })
+                .collect()
+        };
+
+        // 1. Non-empty structured community fields ALWAYS beat stale extra_env entries,
+        //    while non-community overrides like DMRUN_REPLAY_INPUTS and DMRUN_SERVER_LANGUAGE stay intact.
+        let envs = env_map(&cfg);
+        assert_eq!(envs.get("DMRUN_SERVER_NAME").map(String::as_str), Some("Form Name"));
+        assert_eq!(envs.get("DMRUN_SERVER_TAGLINE").map(String::as_str), Some("Form Tagline"));
+        assert_eq!(envs.get("DMRUN_SERVER_DESC").map(String::as_str), Some("Form Tagline"));
+        assert_eq!(envs.get("DMRUN_SERVER_CODEBASE").map(String::as_str), Some("TianGuan13"));
+        assert_eq!(envs.get("DMRUN_SERVER_REGION").map(String::as_str), Some("CN"));
+        assert_eq!(envs.get("DMRUN_SERVER_TAGS").map(String::as_str), Some("MRP,zh"));
+        assert_eq!(envs.get("DMRUN_REPLAY_INPUTS").map(String::as_str), Some("1"));
+        assert_eq!(envs.get("DMRUN_SERVER_LANGUAGE").map(String::as_str), Some("zh-CN"));
+
+        // 2. When structured community fields are empty, extra_env entries still pass through as fallback.
+        cfg.server_name.clear();
+        cfg.server_desc.clear();
+        cfg.server_codebase.clear();
+        cfg.server_region.clear();
+        cfg.server_tags.clear();
+        let fallback_envs = env_map(&cfg);
+        assert_eq!(fallback_envs.get("DMRUN_SERVER_NAME").map(String::as_str), Some("Stale Env Name"));
+        assert_eq!(fallback_envs.get("DMRUN_SERVER_TAGLINE").map(String::as_str), Some("Stale Env Tagline"));
+        assert_eq!(fallback_envs.get("DMRUN_SERVER_DESC").map(String::as_str), Some("Stale Env Desc"));
+        assert_eq!(fallback_envs.get("DMRUN_SERVER_CODEBASE").map(String::as_str), Some("StaleCodebase"));
+        assert_eq!(fallback_envs.get("DMRUN_SERVER_REGION").map(String::as_str), Some("US"));
+        assert_eq!(fallback_envs.get("DMRUN_SERVER_TAGS").map(String::as_str), Some("stale,old"));
     }
 }

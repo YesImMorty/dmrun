@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { locked, mainChoice, powerChoices, serverTone } from "../src/desk/server-choice.ts";
-import { access, byondHubInfo, formOf, hasDock, saveEdits, savePlan, ServerEdits, SETTINGS } from "../src/desk/server-settings.ts";
+import {
+  access, byondHubInfo, detectCommunityConflicts, formOf, hasDock, resolveCommunityConflicts, saveEdits, savePlan,
+  ServerEdits, SETTINGS,
+} from "../src/desk/server-settings.ts";
 import { TabList } from "../src/desk/tabs.ts";
 import { serverStatus } from "../src/server-state.ts";
 
@@ -339,4 +342,124 @@ test("SS14 hosting & Hub settings enforce owner RBAC, parse lists, and clear por
     ss14_tags: ["lang:zh", "rp:med", "region:asia_e"],
     ss14_desc: "Updated desc",
   });
+});
+
+test("server_codebase setting, community conflict detection/resolution, and saveEdits live-sync propagation", async () => {
+  const inst = server({}, {
+    server_name: "Alpha Station",
+    server_desc: "",
+    server_codebase: "TianGuan13",
+    server_region: "CN",
+    server_tags: ["MRP"],
+  });
+  const cbSetting = SETTINGS.find((s) => s.key === "server_codebase");
+  assert.ok(cbSetting);
+  assert.equal(cbSetting.section, "community");
+  assert.equal(access(cbSetting, inst, can("operator")), "edit");
+  assert.equal(access(cbSetting, inst, can("viewer")), "hide");
+
+  const base = formOf(inst);
+  assert.equal(base.server_codebase, "TianGuan13");
+  const edits = new ServerEdits();
+  edits.put("server_codebase", "  NovaSector  ", base);
+  const plan = savePlan(inst, edits, base, can("operator"));
+  assert.deepEqual(plan.settings, { server_codebase: "NovaSector" });
+
+  // saveEdits preserves return value shape while propagating branding_sync & restart_required via lastSaveResult.
+  const saved = await saveEdits(plan, edits, {
+    settings: async () => ({
+      ok: true,
+      branding_sync: { attempted: true, applied: true },
+      restart_required: false,
+    }),
+    merge: async () => {},
+    replay: async () => {},
+    hot: async () => {},
+  });
+  assert.deepEqual(saved, { server_codebase: "  NovaSector  " });
+  assert.deepEqual(edits.lastSaveResult, {
+    ok: true,
+    branding_sync: { attempted: true, applied: true },
+    restart_required: false,
+  });
+
+  edits.put("defines", ["CBT"], base);
+  await saveEdits(savePlan(inst, edits, base, can("owner")), edits, {
+    settings: async () => ({
+      ok: true,
+      branding_sync: { attempted: false, applied: false },
+      restart_required: true,
+    }),
+    merge: async () => {},
+    replay: async () => {},
+    hot: async () => {},
+  });
+  assert.equal(edits.lastSaveResult?.restart_required, true);
+  edits.discard();
+  assert.equal(edits.lastSaveResult, undefined);
+
+  // Conflict detection distinguishes CLI --server-name, active vs shadowed env keys, and ignores non-conflicting keys.
+  const conflicts = detectCommunityConflicts(
+    ["--behind-proxy", "--server-name", "CLI Override", "--lenient"],
+    {
+      DMRUN_SERVER_NAME: "Env Name",
+      DMRUN_SERVER_TAGLINE: "Active Tagline",
+      DMRUN_SERVER_CODEBASE: "LegacyCodebase",
+      DMRUN_SERVER_TAGS: "env-tag",
+      DMRUN_SERVER_REGION: "US",
+      DMRUN_SERVER_LANGUAGE: "zh-CN",
+      DMRUN_SERVER_BANNER_URL: "https://cdn.example/b.png",
+      CUSTOM_FLAG: "1",
+    },
+    {
+      server_name: "Alpha Station",
+      server_desc: "",
+      server_codebase: "",
+      server_region: "CN",
+      server_tags: ["MRP"],
+    },
+  );
+  assert.deepEqual(conflicts, [
+    { kind: "cliServerName", value: "CLI Override" },
+    { kind: "env", key: "DMRUN_SERVER_NAME", value: "Env Name", effect: "shadowed", field: "server_name" },
+    { kind: "env", key: "DMRUN_SERVER_TAGLINE", value: "Active Tagline", effect: "active", field: "server_desc" },
+    { kind: "env", key: "DMRUN_SERVER_CODEBASE", value: "LegacyCodebase", effect: "active", field: "server_codebase" },
+    { kind: "env", key: "DMRUN_SERVER_TAGS", value: "env-tag", effect: "shadowed", field: "server_tags" },
+    { kind: "env", key: "DMRUN_SERVER_REGION", value: "US", effect: "shadowed", field: "server_region" },
+  ]);
+
+  // Also detects --server-name=Value syntax.
+  const eqConflicts = detectCommunityConflicts(["--server-name=Inline Name"], {}, {});
+  assert.deepEqual(eqConflicts, [{ kind: "cliServerName", value: "Inline Name" }]);
+
+  // Resolution strips --server-name (both forms), promotes DMRUN_SERVER_CODEBASE when empty,
+  // removes conflicting env keys, and preserves non-conflicting args & env vars.
+  const resolved = resolveCommunityConflicts(
+    ["--behind-proxy", "--server-name", "CLI Override", "--server-name=Second", "--lenient"],
+    {
+      DMRUN_SERVER_NAME: "Env Name",
+      DMRUN_SERVER_TAGLINE: "Active Tagline",
+      DMRUN_SERVER_DESC: "Old Desc",
+      DMRUN_SERVER_CODEBASE: "  TianGuan13  ",
+      DMRUN_SERVER_TAGS: "env-tag",
+      DMRUN_SERVER_REGION: "US",
+      DMRUN_SERVER_LANGUAGE: "zh-CN",
+      CUSTOM_FLAG: "1",
+    },
+    { server_name: "Alpha Station", server_codebase: "" },
+  );
+  assert.deepEqual(resolved, {
+    extraArgs: ["--behind-proxy", "--lenient"],
+    extraEnv: { DMRUN_SERVER_LANGUAGE: "zh-CN", CUSTOM_FLAG: "1" },
+    server_codebase: "TianGuan13",
+  });
+
+  // When server_codebase is already non-empty, DMRUN_SERVER_CODEBASE is removed without overwriting it.
+  const resolvedKeep = resolveCommunityConflicts(
+    [],
+    { DMRUN_SERVER_CODEBASE: "OldBase" },
+    { server_codebase: "CurrentBase" },
+  );
+  assert.deepEqual(resolvedKeep, { extraArgs: [], extraEnv: {} });
+  assert.equal("server_codebase" in resolvedKeep, false);
 });

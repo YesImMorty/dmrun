@@ -205,6 +205,8 @@ pub struct InstanceConfig {
     #[serde(default)]
     pub server_desc: String,
     #[serde(default)]
+    pub server_codebase: String,
+    #[serde(default)]
     pub server_region: String,
     #[serde(default)]
     pub server_tags: Vec<String>,
@@ -531,6 +533,8 @@ pub struct CreateInstanceRequest {
     #[serde(default)]
     pub server_desc: Option<String>,
     #[serde(default)]
+    pub server_codebase: Option<String>,
+    #[serde(default)]
     pub server_region: Option<String>,
     #[serde(default)]
     pub server_tags: Option<Vec<String>>,
@@ -624,6 +628,7 @@ pub struct UpdateInstanceRequest {
     pub auth_mode: Option<String>,
     pub server_name: Option<String>,
     pub server_desc: Option<String>,
+    pub server_codebase: Option<String>,
     pub server_region: Option<String>,
     pub server_tags: Option<Vec<String>>,
     pub public_url: Option<String>,
@@ -1209,9 +1214,10 @@ impl Store {
                 .unwrap_or_else(default_replay_max_rounds),
             defines: req.defines.unwrap_or_default(),
             auth_mode,
-            server_name: req.server_name.unwrap_or_default(),
-            server_desc: req.server_desc.unwrap_or_default(),
-            server_region: req.server_region.unwrap_or_default(),
+            server_name: req.server_name.map(|s| s.trim().to_string()).unwrap_or_default(),
+            server_desc: req.server_desc.map(|s| s.trim().to_string()).unwrap_or_default(),
+            server_codebase: req.server_codebase.map(|s| s.trim().to_string()).unwrap_or_default(),
+            server_region: req.server_region.map(|s| s.trim().to_string()).unwrap_or_default(),
             server_tags: req.server_tags.unwrap_or_default(),
             public_url: req.public_url.unwrap_or_default(),
             hub_url: req.hub_url.unwrap_or_default(),
@@ -1464,13 +1470,16 @@ impl Store {
             rec.config.auth_mode = auth_mode;
         }
         if let Some(v) = patch.server_name {
-            rec.config.server_name = v;
+            rec.config.server_name = v.trim().to_string();
         }
         if let Some(v) = patch.server_desc {
-            rec.config.server_desc = v;
+            rec.config.server_desc = v.trim().to_string();
+        }
+        if let Some(v) = patch.server_codebase {
+            rec.config.server_codebase = v.trim().to_string();
         }
         if let Some(v) = patch.server_region {
-            rec.config.server_region = v;
+            rec.config.server_region = v.trim().to_string();
         }
         if let Some(v) = patch.server_tags {
             rec.config.server_tags = v;
@@ -2632,5 +2641,76 @@ mod tests {
         assert!(legacy.ss14_hub_urls.is_empty());
         assert!(legacy.ss14_tags.is_empty());
         assert_eq!(legacy.ss14_desc, None);
+    }
+
+    #[test]
+    fn server_codebase_create_patch_reload_clear_and_legacy_compat() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let created = store
+            .create(CreateInstanceRequest {
+                id: Some("cb-test".into()),
+                name: "Codebase Station".into(),
+                server_codebase: Some("  TianGuan13  ".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(created.config.server_codebase, "TianGuan13");
+
+        let patched = store
+            .update(
+                "cb-test",
+                UpdateInstanceRequest {
+                    server_codebase: Some("  NovaSector  ".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(patched.config.server_codebase, "NovaSector");
+
+        drop(store);
+        let reopened = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            reopened.get_view("cb-test").unwrap().config.server_codebase,
+            "NovaSector"
+        );
+
+        let cleared = reopened
+            .update(
+                "cb-test",
+                UpdateInstanceRequest {
+                    server_codebase: Some("   ".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(cleared.config.server_codebase, "");
+        drop(reopened);
+
+        // Legacy studio-state.json without server_codebase loads cleanly with empty default.
+        let legacy_dir = tempfile::tempdir().unwrap();
+        let legacy_json = serde_json::json!({
+            "schema_version": 1,
+            "instances": {
+                "legacy-1": {
+                    "config": {
+                        "id": "legacy-1",
+                        "name": "Legacy Station",
+                        "server_name": "Legacy",
+                        "server_desc": "Old config without server_codebase"
+                    }
+                }
+            }
+        });
+        std::fs::write(
+            legacy_dir.path().join(STATE_FILE_NAME),
+            serde_json::to_vec_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+        let legacy_store = Store::open(legacy_dir.path()).unwrap();
+        let loaded = legacy_store.get_view("legacy-1").unwrap();
+        assert_eq!(loaded.config.server_name, "Legacy");
+        assert_eq!(loaded.config.server_codebase, "");
     }
 }

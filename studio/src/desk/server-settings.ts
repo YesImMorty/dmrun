@@ -1,7 +1,16 @@
 import { studioPath } from "../paths.ts";
 import type { Can } from "../server-state.ts";
 import { hotInterval, joinDiskMib, splitDiskMib, whole } from "../setting-values.ts";
-import type { Hot, Instance, ReplayConfig } from "../types.ts";
+import type { Hot, Instance, ReplayConfig, SaveInstanceResult } from "../types.ts";
+export {
+  COMMUNITY_CONFLICT_ENV_KEYS,
+  detectCommunityConflicts,
+  resolveCommunityConflicts,
+  type CommunityConflict,
+  type CommunityConflictEnvKey,
+  type CommunityFormFields,
+  type ResolvedCommunityConflicts,
+} from "../community-conflicts.ts";
 
 export const SECTIONS = [
   "repository", "deployment", "merges", "webhook", "start", "hot", "recordings", "network", "byond_hub", "ss14", "runtime", "community",
@@ -74,6 +83,7 @@ export const SETTINGS: readonly Setting[] = [
   one("runtime", "extra_env", "env", { right: "owner" }),
   one("community", "server_name", "text"),
   one("community", "server_desc", "text"),
+  one("community", "server_codebase", "text"),
   one("community", "server_region", "text"),
   one("community", "server_tags", "tags"),
   one("community", "hub_url", "text"),
@@ -184,6 +194,7 @@ export function toBody({ key, kind, min, max, initial }: Setting, form: unknown)
   if (
     key === "byond_hub" || key === "byond_hub_address"
     || key === "ss14_client_pack" || key === "ss14_public_address" || key === "ss14_desc"
+    || key === "server_codebase"
   ) {
     return String(form ?? "").trim();
   }
@@ -202,6 +213,7 @@ export class ServerEdits {
   /** Saved, but the running server did not take it yet */
   readonly pending = new Set<"replay" | "hot">();
   readonly failed = new Map<Part, string>();
+  lastSaveResult?: SaveInstanceResult;
   saving = false;
   changed: () => void;
 
@@ -256,6 +268,7 @@ export class ServerEdits {
     this.form.clear();
     this.merges.clear();
     this.failed.clear();
+    this.lastSaveResult = undefined;
     this.changed();
   }
 }
@@ -328,6 +341,7 @@ export function savePlan(instance: Instance, edits: ServerEdits, base: Form, can
 export async function saveEdits(plan: SavePlan, edits: ServerEdits, send: Send): Promise<Form> {
   const saved: Form = {}, sent = new Map(edits.form);
   edits.failed.clear();
+  edits.lastSaveResult = undefined;
   edits.saving = true;
   edits.changed();
   const attempt = async (part: Part, work: () => Promise<unknown>, note = "") => {
@@ -346,8 +360,13 @@ export async function saveEdits(plan: SavePlan, edits: ServerEdits, send: Send):
   };
   try {
     const { settings } = plan;
-    const kept = !settings || await attempt("settings", () => send.settings(settings));
+    let settingsResult: SaveInstanceResult | undefined;
+    const kept = !settings || await attempt("settings", async () => {
+      const res = await send.settings(settings);
+      if (res && typeof res === "object") settingsResult = res as SaveInstanceResult;
+    });
     if (settings && kept) {
+      edits.lastSaveResult = settingsResult;
       Object.keys(settings).forEach(done);
       // Never retain write-only BYOND Hub secrets or clear toggles in form baselines.
       if ("byond_hub_password" in settings) saved.byond_hub_password = "";
