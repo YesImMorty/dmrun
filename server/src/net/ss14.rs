@@ -5314,9 +5314,87 @@ fn build_row_animations(
     start_app
 }
 
+/// The part of every `"an"` track that is still ahead at `now`, starting from the values reached by then.
+/// `None` when a track loops or has no start time.
+fn animation_from_now(app_obj: &Json, now: f32) -> Option<Json> {
+    let mut obj = app_obj.as_object()?.clone();
+    let mut left = Vec::new();
+    for track in obj.get("an")?.as_array()? {
+        if json_num_i32(track.get("l")).unwrap_or(1) != 1 {
+            return None;
+        }
+        let mut elapsed = now - json_num_f32(track.get("s"))?;
+        let steps = track.get("st")?.as_array()?;
+        let mut steps_left = Vec::new();
+        for (idx, step) in steps.iter().enumerate() {
+            if elapsed <= 0.0 {
+                steps_left.extend_from_slice(&steps[idx..]);
+                break;
+            }
+            elapsed -= json_num_f32(step.get("d")).unwrap_or(0.0).max(0.0);
+            let time = json_num_f32(step.get("t")).unwrap_or(0.0);
+            if elapsed < time {
+                steps_left.push(step_from_progress(step, elapsed, time));
+                steps_left.extend_from_slice(&steps[idx + 1..]);
+                break;
+            }
+            elapsed -= time;
+        }
+        if !steps_left.is_empty() {
+            let mut track = track.clone();
+            track["st"] = Json::Array(steps_left);
+            left.push(track);
+        }
+    }
+    obj.insert("an".into(), Json::Array(left));
+    Some(Json::Object(obj))
+}
+
+/// `elapsed` is negative while the step still waits for its own delay.
+fn step_from_progress(step: &Json, elapsed: f32, time: f32) -> Json {
+    let mut step = step.clone();
+    let Some(map) = step.as_object_mut() else {
+        return step;
+    };
+    if elapsed < 0.0 {
+        map.insert("d".into(), json!((-elapsed).round()));
+        return step;
+    }
+    map.remove("d");
+    map.insert("t".into(), json!(time - elapsed));
+    map.insert("e".into(), json!(0));
+    if let Some(vars) = map.get_mut("v").and_then(Json::as_array_mut) {
+        for var in vars.iter_mut().filter_map(Json::as_array_mut).filter(|v| v.len() > 2) {
+            if let Some(reached) = blend_json(&var[1], &var[2], f64::from(elapsed / time)) {
+                var[1] = reached;
+            }
+        }
+    }
+    step
+}
+
+fn blend_json(from: &Json, to: &Json, part: f64) -> Option<Json> {
+    match (from, to) {
+        (Json::Number(a), Json::Number(b)) => {
+            let (a, b) = (a.as_f64()?, b.as_f64()?);
+            Some(json!(a + (b - a) * part))
+        }
+        (Json::Array(a), Json::Array(b)) if a.len() == b.len() => {
+            a.iter().zip(b).map(|(a, b)| blend_json(a, b, part)).collect()
+        }
+        _ => None,
+    }
+}
+
 // ============================================================================
 // Per-Client View & Session State
 // ============================================================================
+
+#[derive(Clone, Debug)]
+struct BuiltAnim {
+    base: DreamAppearance,
+    start: DreamAppearance,
+}
 
 #[derive(Debug)]
 struct CachedAppearance {
@@ -5334,6 +5412,8 @@ struct CachedAppearance {
     step_xy: (f32, f32),
     /// Deterministic signature of active `"an"` tracks, if any.
     anim_sig: Option<u64>,
+    /// What an animated row was last built from and sent as.
+    anim_built: Option<Box<BuiltAnim>>,
     /// Deterministic signature of active `"particles"` JSON, if any.
     particles_sig: Option<u64>,
     /// Cached OpenDream `ParticleData` parsed from `"particles"`, if any.
@@ -9173,6 +9253,7 @@ fn apply_view_core(
         image_mouse: Option<u8>,
         world_time: Option<f32>,
         prev_anim_sig: Option<u64>,
+        prev_anim_built: Option<Box<BuiltAnim>>,
         prev_particles_sig: Option<u64>,
         can_reuse_particles: bool,
         events_out: &mut Vec<AnimationEvent>,
@@ -9218,6 +9299,7 @@ fn apply_view_core(
                         vis_children: Vec::new(),
                         step_xy,
                         anim_sig: None,
+                        anim_built: None,
                         particles_sig: None,
                         particles: None,
                     };
@@ -9252,6 +9334,7 @@ fn apply_view_core(
                         vis_children: Vec::new(),
                         step_xy,
                         anim_sig: None,
+                        anim_built: None,
                         particles_sig: None,
                         particles: None,
                     };
@@ -9294,6 +9377,7 @@ fn apply_view_core(
                             vis_children: Vec::new(),
                             step_xy,
                             anim_sig: None,
+                            anim_built: None,
                             particles_sig: None,
                             particles: None,
                         };
@@ -9345,21 +9429,34 @@ fn apply_view_core(
         }
         let anim_sig = compute_anim_signature(app_json);
         let mut anim_held_ids: Vec<u32> = Vec::new();
+        let mut anim_built: Option<Box<BuiltAnim>> = None;
         let final_app = if let Some(sig) = anim_sig {
-            let is_new_anim = prev_anim_sig != Some(sig);
-            build_row_animations(
-                server,
-                rsc_ctx,
-                missing_resources,
-                dyn_icon_cache,
-                &base_app,
-                app_json,
-                step_xy,
-                world_time,
-                is_new_anim,
-                &mut anim_held_ids,
-                events_out,
-            )
+            let running = prev_anim_built.filter(|_| prev_anim_sig == Some(sig));
+            if let Some(built) = running.as_ref().filter(|b| b.base == base_app) {
+                let start = built.start.clone();
+                anim_built = running;
+                start
+            } else {
+                // The client drops a running animation with every new appearance
+                let rebased = running
+                    .and(world_time)
+                    .and_then(|wt| animation_from_now(app_json, wt));
+                let start = build_row_animations(
+                    server,
+                    rsc_ctx,
+                    missing_resources,
+                    dyn_icon_cache,
+                    &base_app,
+                    rebased.as_ref().unwrap_or(app_json),
+                    step_xy,
+                    world_time,
+                    true,
+                    &mut anim_held_ids,
+                    events_out,
+                );
+                anim_built = Some(Box::new(BuiltAnim { base: base_app, start: start.clone() }));
+                start
+            }
         } else {
             base_app
         };
@@ -9443,6 +9540,7 @@ fn apply_view_core(
             vis_children,
             step_xy,
             anim_sig,
+            anim_built,
             particles_sig,
             particles,
         }
@@ -9460,6 +9558,8 @@ fn apply_view_core(
         }
 
         let mut ingest_full_atom = |raw: ViewAtomInput<'_>| {
+            let prev_anim_built =
+                old_atoms.get(&raw.id).and_then(|r| r.cached.anim_built.clone());
             let (prev_anim_sig, prev_particles_sig, can_reuse_particles, was_movable) =
                 match old_atoms.get(&raw.id) {
                     Some(old_r) => (
@@ -9493,11 +9593,12 @@ fn apply_view_core(
                 raw.image_mouse,
                 world_time,
                 prev_anim_sig,
+                prev_anim_built,
                 prev_particles_sig,
                 can_reuse_particles,
                 &mut row_anim_events,
             );
-            if cached.anim_sig.is_some() && cached.anim_sig == prev_anim_sig {
+            if cached.anim_sig.is_some() && cached.anim_held_ids.is_empty() {
                 if let Some(old_row) = old_atoms.get_mut(&raw.id) {
                     cached.anim_held_ids = std::mem::take(&mut old_row.cached.anim_held_ids);
                 }
@@ -9794,6 +9895,8 @@ fn apply_view_core(
 
         let mut ingest_full_screen = |raw: ViewScreenInput<'_>| {
             let prev_anim_sig = old_screen.get(&raw.id).and_then(|r| r.cached.anim_sig);
+            let prev_anim_built =
+                old_screen.get(&raw.id).and_then(|r| r.cached.anim_built.clone());
             let mut cached = build_cached_appearance(
                 server,
                 rsc_ctx,
@@ -9815,11 +9918,12 @@ fn apply_view_core(
                 None,
                 world_time,
                 prev_anim_sig,
+                prev_anim_built,
                 None,
                 false,
                 &mut row_anim_events,
             );
-            if cached.anim_sig.is_some() && cached.anim_sig == prev_anim_sig {
+            if cached.anim_sig.is_some() && cached.anim_held_ids.is_empty() {
                 if let Some(old_row) = old_screen.get_mut(&raw.id) {
                     cached.anim_held_ids = std::mem::take(&mut old_row.cached.anim_held_ids);
                 }
@@ -10127,6 +10231,8 @@ fn apply_view_core(
         };
 
         let mut ingest_delta_atom = |session: &mut ClientSession, raw: ViewAtomInput<'_>| {
+            let prev_anim_built =
+                session.atoms.get(&raw.id).and_then(|r| r.cached.anim_built.clone());
             let (prev_anim_sig, prev_particles_sig, can_reuse_particles, was_movable) =
                 match session.atoms.get(&raw.id) {
                     Some(old_r) => (
@@ -10160,12 +10266,13 @@ fn apply_view_core(
                 raw.image_mouse,
                 world_time,
                 prev_anim_sig,
+                prev_anim_built,
                 prev_particles_sig,
                 can_reuse_particles,
                 &mut row_anim_events,
             );
             let preserve_anim_held =
-                cached.anim_sig.is_some() && cached.anim_sig == prev_anim_sig;
+                cached.anim_sig.is_some() && cached.anim_held_ids.is_empty();
             let preserve_particles = can_reuse_particles
                 && cached.particles_sig.is_some()
                 && cached.particles_sig == prev_particles_sig;
@@ -10436,6 +10543,8 @@ fn apply_view_core(
 
         let mut ingest_delta_screen = |session: &mut ClientSession, raw: ViewScreenInput<'_>| {
             let prev_anim_sig = session.screen.get(&raw.id).and_then(|r| r.cached.anim_sig);
+            let prev_anim_built =
+                session.screen.get(&raw.id).and_then(|r| r.cached.anim_built.clone());
             let cached = build_cached_appearance(
                 server,
                 rsc_ctx,
@@ -10457,12 +10566,13 @@ fn apply_view_core(
                 None,
                 world_time,
                 prev_anim_sig,
+                prev_anim_built,
                 None,
                 false,
                 &mut row_anim_events,
             );
             let preserve_anim_held =
-                cached.anim_sig.is_some() && cached.anim_sig == prev_anim_sig;
+                cached.anim_sig.is_some() && cached.anim_held_ids.is_empty();
             if !cached.vis_children.is_empty() {
                 dirty_vis_children.extend(cached.vis_children.iter().cloned());
             }
@@ -14356,6 +14466,51 @@ world
             sessions[&peer_id].pending_animations.is_empty(),
             "unchanged animation signature must not re-emit AnimationEvent"
         );
+
+        // A new icon_state 2 of 5 ds into the second step sends the rest of the fade from where it is
+        let mut changed_mid_anim = same_anim_delta.clone();
+        changed_mid_anim["wt"] = json!(107.0);
+        changed_mid_anim["atoms"][0][5]["s"] = json!("text2");
+        apply_view_message(
+            peer_id,
+            &changed_mid_anim,
+            true,
+            &mut server,
+            &mut sessions,
+            &rsc_ctx,
+            &catalog,
+            &mut missing,
+            &mut dyn_cache,
+            &mut shared_app_cache,
+        );
+        let session = &sessions[&peer_id];
+        assert_eq!(session.pending_animations.len(), 1);
+        let rest = session.pending_animations[0];
+        assert_eq!((rest.delay, rest.duration_ticks_100ns), (0, 3_000_000));
+        let end = server.appearances().get(rest.target_appearance_id).unwrap();
+        assert_eq!((end.alpha, end.pixel_offset), (0, (16, 0)));
+        let now = server.appearances().get(session.atoms[&20].cached.app_id).unwrap();
+        assert_eq!((now.alpha, now.pixel_offset), (153, (6, 0)));
+        assert_eq!(now.icon_state.as_deref(), Some("text2"));
+        flush_peer_animations(peer_id, &mut server, &mut sessions);
+
+        // The same row again keeps what was sent
+        changed_mid_anim["wt"] = json!(108.0);
+        let sent_app = sessions[&peer_id].atoms[&20].cached.app_id;
+        apply_view_message(
+            peer_id,
+            &changed_mid_anim,
+            true,
+            &mut server,
+            &mut sessions,
+            &rsc_ctx,
+            &catalog,
+            &mut missing,
+            &mut dyn_cache,
+            &mut shared_app_cache,
+        );
+        assert!(sessions[&peer_id].pending_animations.is_empty());
+        assert_eq!(sessions[&peer_id].atoms[&20].cached.app_id, sent_app);
 
         // When animation ends & session disconnects, ALL animation target appearance refcounts must drop to 0!
         cleanup_session(peer_id, &mut server, &mut sessions, &net_tx, false);
