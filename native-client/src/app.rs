@@ -12496,6 +12496,13 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                     if let Some(retry) = self.retry_at {
                         wait_until = wait_until.min(retry);
                     }
+                    if let Some(asset_retry) = self.assets.next_retry_at() {
+                        if asset_retry <= now {
+                            let _ = self.assets.enqueue_due_retries(now);
+                        } else {
+                            wait_until = wait_until.min(asset_retry);
+                        }
+                    }
                     if self.assets.in_flight_count() > 0 {
                         wait_until = wait_until.min(now + Duration::from_millis(32));
                     }
@@ -12538,6 +12545,13 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                     }
                     if let Some(retry) = self.retry_at {
                         clamp(retry);
+                    }
+                    if let Some(asset_retry) = self.assets.next_retry_at() {
+                        if asset_retry <= now {
+                            let _ = self.assets.enqueue_due_retries(now);
+                        } else {
+                            clamp(asset_retry);
+                        }
                     }
                     if self.assets.in_flight_count() > 0 {
                         clamp(now + Duration::from_millis(32));

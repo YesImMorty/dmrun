@@ -1152,6 +1152,14 @@ fn wayland_render_thread_main(
                 };
                 next_poll_timeout = next_poll_timeout.min(anim_poll);
             }
+            if let Some(asset_retry) = assets.next_retry_at() {
+                if asset_retry <= now_after {
+                    let _ = assets.enqueue_due_retries(now_after);
+                } else {
+                    next_poll_timeout =
+                        next_poll_timeout.min(asset_retry.saturating_duration_since(now_after));
+                }
+            }
             if let Some(deb) = resize_debouncer.remaining(now_after) {
                 next_poll_timeout = next_poll_timeout.min(deb);
             }

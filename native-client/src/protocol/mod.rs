@@ -50,8 +50,8 @@ pub use directory::{
     normalize_directory_mirror_url, parse_directory_json, validate_http_url,
 };
 pub use http::{
-    AuthConfig, AuthSession, AuthSsoConfig, HttpClient, IconMeta, PassportHubConfig,
-    PubkeyChallenge, ServerStatus,
+    AssetHttpError, AuthConfig, AuthSession, AuthSsoConfig, HttpClient, IconMeta,
+    PassportHubConfig, PubkeyChallenge, ServerStatus,
 };
 pub use identity::{
     LocalIdentity, TOFU_DOMAIN_V1, decode_hex, encode_hex, normalize_ckey, tofu_challenge_message,

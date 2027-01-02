@@ -1862,7 +1862,7 @@ impl HitTestCache {
                 &mut sheet_cache,
                 &mut tracked_lookup,
             )
-            .map(|(hit, _)| hit)
+            .map(|rh| rh.hit)
         } else {
             self.ensure_local_dynamic(view, anim, world_time, now_sec, Some((camera, now_ms)));
             let static_plane_override = self
@@ -1889,9 +1889,12 @@ impl HitTestCache {
                 None
             };
 
+            // Only early-stop static scanning when the dynamic partition found an exact hit;
+            // a lower-priority missing-icon fallback must never hide a loaded static sprite below it.
             let dyn_root_op = dyn_hit
                 .as_ref()
-                .map(|(_, root_idx)| &self.local_ordered_dynamic_ops[*root_idx]);
+                .filter(|dh| !dh.is_fallback)
+                .map(|dh| &self.local_ordered_dynamic_ops[dh.root_idx]);
             let static_hit = if !self.local_static_ops.is_empty() {
                 hit_test_slice_with_rank(
                     &self.local_static_ops,
@@ -1912,20 +1915,26 @@ impl HitTestCache {
             };
 
             match (static_hit, dyn_hit) {
-                (Some((sh, s_root)), Some((dh, d_root))) => {
-                    if compare_hit_root_ops(
-                        &self.local_static_ops[s_root],
-                        &self.local_ordered_dynamic_ops[d_root],
+                (Some(sh), Some(dh)) => {
+                    if sh.is_fallback != dh.is_fallback {
+                        if !sh.is_fallback {
+                            Some(sh.hit)
+                        } else {
+                            Some(dh.hit)
+                        }
+                    } else if compare_hit_root_ops(
+                        &self.local_static_ops[sh.root_idx],
+                        &self.local_ordered_dynamic_ops[dh.root_idx],
                         self.cached_side_map,
                     ) == Ordering::Greater
                     {
-                        Some(sh)
+                        Some(sh.hit)
                     } else {
-                        Some(dh)
+                        Some(dh.hit)
                     }
                 }
-                (Some((sh, _)), None) => Some(sh),
-                (None, Some((dh, _))) => Some(dh),
+                (Some(sh), None) => Some(sh.hit),
+                (None, Some(dh)) => Some(dh.hit),
                 (None, None) => None,
             }
         };
@@ -2093,7 +2102,14 @@ where
         &mut sheet_cache,
         &mut sheet_lookup,
     )
-    .map(|(hit, _)| hit)
+    .map(|rh| rh.hit)
+}
+
+#[derive(Debug, Clone)]
+struct RankedHit {
+    hit: HitResult,
+    root_idx: usize,
+    is_fallback: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2110,7 +2126,7 @@ fn hit_test_slice_with_rank<'a, S, F>(
     time_ds: f64,
     sheet_cache: &mut HashMap<&'a str, Option<S>>,
     sheet_lookup: &mut F,
-) -> Option<(HitResult, usize)>
+) -> Option<RankedHit>
 where
     S: HitTestSpriteSheet,
     F: FnMut(&str) -> Option<S>,
@@ -2128,6 +2144,8 @@ where
             &local_anchors
         }
     };
+
+    let mut fallback_hit: Option<RankedHit> = None;
 
     for (idx, op) in ops.iter().enumerate().rev() {
         let root_idx = root_indices.map_or(idx, |roots| roots[idx]);
@@ -2260,8 +2278,8 @@ where
         let iy = local_y.floor() as i32;
 
         if mouse_opacity == 2 {
-            return Some((
-                HitResult {
+            return Some(RankedHit {
+                hit: HitResult {
                     id: target_id,
                     ix,
                     iy,
@@ -2272,12 +2290,15 @@ where
                     layer: op.layer,
                 },
                 root_idx,
-            ));
+                is_fallback: false,
+            });
         }
 
-        // Only explicit boxes (above) may hit without a decoded image. A
-        // pending or evicted secondary atlas must not turn a wall fixture
-        // into a 32x32 mouse target while its visible base is still resident.
+        // Exact pixel hit-testing takes full priority when the sprite sheet is resident.
+        // If an op with `mouse_opacity == 1` has an unloaded/failed sprite (`sheet.is_none()`),
+        // record ONLY the topmost such op as a lower-priority bounding-box fallback so clicks on
+        // HUD/items/mobs remain usable during asset outages while NEVER overriding a loaded
+        // sprite or `mouse_opacity == 2` atom behind it!
         if let Some(sheet) = sheet {
             let meta = sheet.meta();
             let sheet_w = sheet.sheet_width();
@@ -2315,8 +2336,8 @@ where
                         }
                     }
                     if pixel[3] > 0 {
-                        return Some((
-                            HitResult {
+                        return Some(RankedHit {
+                            hit: HitResult {
                                 id: target_id,
                                 ix,
                                 iy,
@@ -2327,13 +2348,29 @@ where
                                 layer: op.layer,
                             },
                             root_idx,
-                        ));
+                            is_fallback: false,
+                        });
                     }
                 }
             }
+        } else if fallback_hit.is_none() {
+            fallback_hit = Some(RankedHit {
+                hit: HitResult {
+                    id: target_id,
+                    ix,
+                    iy,
+                    vx,
+                    vy,
+                    screen: op.screen,
+                    plane: op.plane,
+                    layer: op.layer,
+                },
+                root_idx,
+                is_fallback: true,
+            });
         }
     }
-    None
+    fallback_hit
 }
 
 /// Helper to format a BYOND screen-loc click parameter (`"tileX:pxX,tileY:pxY"`).
@@ -4946,5 +4983,149 @@ mod tests {
         assert_eq!(hit.id, 9001);
         assert!(hit.screen);
         assert!(hit.vy.is_some_and(|vy| vy >= 400 && vy < 480));
+    }
+
+    #[test]
+    fn unloaded_sprite_lower_priority_bbox_fallback_never_overrides_loaded_sprites() {
+        let opaque_sheet = Arc::new(DecodedSpriteSheet {
+            path: "loaded_base.dmi".into(),
+            width: 32,
+            height: 32,
+            rgba: vec![255; 32 * 32 * 4],
+            meta: DmiMetadata {
+                version: "4.0".into(),
+                width: 32,
+                height: 32,
+                states: Default::default(),
+                total_frames: 1,
+            },
+        });
+        // Loaded overlay opaque ONLY in center 12..20 x 12..20 (transparent border elsewhere).
+        let mut overlay_rgba = vec![0u8; 32 * 32 * 4];
+        for py in 12..20 {
+            for px in 12..20 {
+                let i = (py * 32 + px) * 4;
+                overlay_rgba[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        let overlay_sheet = Arc::new(DecodedSpriteSheet {
+            path: "loaded_overlay.dmi".into(),
+            width: 32,
+            height: 32,
+            rgba: overlay_rgba,
+            meta: DmiMetadata {
+                version: "4.0".into(),
+                width: 32,
+                height: 32,
+                states: Default::default(),
+                total_frames: 1,
+            },
+        });
+
+        let lookup = |p: &str| match p {
+            "loaded_base.dmi" => Some(Arc::clone(&opaque_sheet)),
+            "loaded_overlay.dmi" => Some(Arc::clone(&overlay_sheet)),
+            _ => None,
+        };
+
+        let mut view = empty_view(10, 10, 1, 1);
+        let mk_atom = |id: u64, x: i32, y: i32, rank: u8, icon: &str, layer: f32, mo: u8| AtomRow {
+            id,
+            x,
+            y,
+            rank,
+            name: format!("atom_{id}").into(),
+            app: Arc::new(App {
+                i: Some(icon.into()),
+                p: Some(-4),
+                l: Some(layer),
+                m: Some(mo),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+            pose: None,
+        };
+
+        // Case 1: Tile (10,10) has ONLY unloaded sprites (unloaded turf + unloaded mob + unloaded HUD).
+        // Topmost unloaded HUD button (screen) must win via lower-priority bbox fallback!
+        view.atoms.push(mk_atom(100, 10, 10, 0, "missing_floor.dmi", 2.0, 1));
+        view.atoms.push(mk_atom(200, 10, 10, 2, "missing_mob.dmi", 4.0, 1));
+        view.screen.push(ScreenObjRow {
+            id: 300,
+            screen_loc: "2,2".into(),
+            name: "hud_btn".into(),
+            app: Arc::new(App {
+                i: Some("missing_hud.dmi".into()),
+                p: Some(20),
+                l: Some(1.0),
+                m: Some(1),
+                ..Default::default()
+            }),
+        });
+        let mut cam = CameraFollow::default();
+        cam.on_view(&view, 0.0);
+        let ops = build_hit_test_ops(&view);
+        let anim = crate::scene::animate_state::AnimationState::default();
+        let mut cache = HitTestCache::default();
+
+        // Tile (10,10) is logical [32..64, 32..64], same cell as screen_loc "2,2".
+        assert_eq!(
+            hit_test(&ops, &cam, LogicalVec2::new(48.0, 48.0), 0.0, 0.0, lookup).map(|h| h.id),
+            Some(300),
+            "topmost unloaded HUD button must be clickable via bbox fallback"
+        );
+        assert_eq!(
+            cache
+                .hit_test(&view, 1, &anim, 0.0, 0.0, &cam, LogicalVec2::new(48.0, 48.0), 0.0, 0.0, lookup)
+                .map(|h| h.id),
+            Some(300),
+            "HitTestCache must match standalone hit_test for unloaded fallback"
+        );
+
+        // Case 2: Remove HUD button -> unloaded mob (200, higher layer) wins over unloaded floor (100).
+        view.screen.clear();
+        let ops2 = build_hit_test_ops(&view);
+        assert_eq!(
+            hit_test(&ops2, &cam, LogicalVec2::new(48.0, 48.0), 0.0, 0.0, lookup).map(|h| h.id),
+            Some(200)
+        );
+        assert_eq!(
+            cache
+                .hit_test(&view, 2, &anim, 0.0, 0.0, &cam, LogicalVec2::new(48.0, 48.0), 0.0, 0.0, lookup)
+                .map(|h| h.id),
+            Some(200)
+        );
+
+        // Case 3: Loaded opaque base sprite (101) BEHIND an unloaded higher-layer sprite (200)
+        // MUST still win cleanly over the lower-priority missing-icon fallback!
+        // Also test transparent pixel on loaded overlay (250) in front of both:
+        // - center pixel (48, 48) hits loaded overlay (250)
+        // - transparent border pixel (35, 35) passes through loaded overlay AND unloaded mob (200)
+        //   to hit loaded base sprite (101)!
+        view.atoms.push(mk_atom(101, 10, 10, 0, "loaded_base.dmi", 2.5, 1));
+        view.atoms.push(mk_atom(250, 10, 10, 2, "loaded_overlay.dmi", 4.5, 1));
+        let ops3 = build_hit_test_ops(&view);
+        assert_eq!(
+            hit_test(&ops3, &cam, LogicalVec2::new(48.0, 48.0), 0.0, 0.0, lookup).map(|h| h.id),
+            Some(250),
+            "loaded opaque overlay pixel in front must win"
+        );
+        assert_eq!(
+            hit_test(&ops3, &cam, LogicalVec2::new(35.0, 35.0), 0.0, 0.0, lookup).map(|h| h.id),
+            Some(101),
+            "transparent pixel on loaded overlay + unloaded sprite above must fall through to loaded base sprite"
+        );
+        assert_eq!(
+            cache
+                .hit_test(&view, 3, &anim, 0.0, 0.0, &cam, LogicalVec2::new(35.0, 35.0), 0.0, 0.0, lookup)
+                .map(|h| h.id),
+            Some(101),
+            "HitTestCache must prefer loaded static base sprite over unloaded fallback"
+        );
     }
 }

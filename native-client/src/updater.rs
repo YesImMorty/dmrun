@@ -2052,7 +2052,7 @@ fn proxy_bypass_matches(target_host: &str, bypass_list: &str) -> bool {
 
 /// Normalize a single proxy host/URL entry (e.g. `"127.0.0.1:7890"` or `"http://127.0.0.1:7890"`)
 /// into an HTTP proxy URL accepted by `ureq::Proxy::new`.
-fn normalize_http_proxy_value(raw: &str) -> Option<String> {
+pub(crate) fn normalize_http_proxy_value(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -2244,7 +2244,7 @@ fn read_windows_system_proxy() -> Option<(String, String)> {
 ///
 /// Loopback hosts (`127.0.0.1`, `localhost`, `::1`) and `NO_PROXY` / `ProxyOverride`
 /// exclusions always return `None` (direct connection).
-fn detect_http_proxy_for_url(target_url: &str) -> Option<String> {
+pub(crate) fn detect_http_proxy_for_url(target_url: &str) -> Option<String> {
     let parsed = url::Url::parse(target_url.trim()).ok()?;
     let host = parsed.host_str()?;
     if is_loopback_host(Some(host)) {

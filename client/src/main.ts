@@ -3183,6 +3183,18 @@ class Game extends InGameShellController {
       for (const target of targets) if (isGameColorPlate(target, targets)) { shaded = true; break; }
     }
     const atomsById = shaded && sightFlags ? this.getAtomRows(view) : undefined;
+    let fallbackHit: {
+      op: DrawOp;
+      ops: DrawOp[];
+      id: number;
+      ix: number;
+      iy: number;
+      vx: number | undefined;
+      vy: number | undefined;
+      grabX: number;
+      grabY: number;
+      now: number;
+    } | null = null;
     for (let i = ops.length - 1; i >= 0; i--) {
       const op = ops[i];
       if (shaded && !op.abs) {
@@ -3263,7 +3275,10 @@ class Game extends InGameShellController {
       };
       if (ix < 0 || iy < 0 || ix >= w || iy >= h) continue;
       if (op.mo === 2) return hit();
-      if (!ic) continue;
+      if (!ic) {
+        if (op.icon && op.mo === 1 && !fallbackHit) fallbackHit = hit();
+        continue;
+      }
       const st = ic.meta.states[op.state] ?? ic.meta.states[''];
       if (!st) continue;
       const cols = ic.meta.cols;
@@ -3273,7 +3288,7 @@ class Game extends InGameShellController {
       const sy = Math.floor(idx / cols) * h + (h - 1 - iy);
       if (alphaAt(ic.img, sx, sy, op.colors) > 0) return hit();
     }
-    return null;
+    return fallbackHit;
   }
 
   private flushPendingMove(now: number) {

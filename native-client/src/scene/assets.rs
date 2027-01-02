@@ -1,4 +1,6 @@
-use crate::protocol::http::RscManifestFetch;
+use crate::protocol::http::{
+    AssetHttpError, MAX_BATCH_QUERY_BYTES, RscManifestFetch, encode_batch_path_value,
+};
 use crate::protocol::{HttpClient, ServerEndpoint};
 use crate::render::maptext::parse_skin_font_faces;
 use crate::scene::dmi::{DmiMetadata, parse_dmi_from_png};
@@ -13,23 +15,31 @@ use std::io::Read as _;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 
 const MAX_ASSET_RETRIES: u32 = 6;
 const BASE_RETRY_BACKOFF_MS: u64 = 1_000;
 const MAX_RETRY_BACKOFF_MS: u64 = 30_000;
+const MAX_RETRY_AFTER_MS: u64 = 120_000;
 
-/// Maximum concurrent HTTP requests issued by `AssetManager` (sprites + fonts combined)
-/// so burst loads reuse keep-alive connections instead of opening 30+ parallel sockets.
+/// Maximum concurrent sprite HTTP requests issued by `AssetManager` so burst loads
+/// reuse keep-alive connections instead of opening 30+ parallel sockets.
 const MAX_CONCURRENT_ASSET_HTTP: usize = 4;
+/// Dedicated HTTP concurrency semaphore for game fonts so large `.ttf`/`.otf` downloads
+/// can never starve all sprite HTTP permits.
+const MAX_CONCURRENT_FONT_HTTP: usize = 2;
+/// Maximum sprite paths coalesced into a single `/rsc-batch` request.
+const MAX_SPRITE_BATCH_SIZE: usize = 32;
 /// Maximum helper threads used by `std::thread::scope` when parallel-decoding an HTTP sprite batch.
 const MAX_BATCH_DECODE_THREADS: usize = 4;
 /// Bounded queue depth for asynchronous background disk-cache writes (`DiskWriteQueue`).
-const MAX_DISK_WRITE_QUEUE: usize = 256;
+const MAX_DISK_WRITE_QUEUE: usize = 2048;
 /// Bounded per-path invalidation journal depth before falling back to a full compositor wipe.
 const MAX_INVALIDATION_LOG: usize = 512;
+/// Minimum interval between `tracing::warn!` logs for repeated asset HTTP failures.
+const ASSET_WARN_MIN_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Granular asset-invalidation delta consumed by `WgpuCompositor` so single-path
 /// hot reloads or stale-cache refreshes purge ONLY affected sheets instead of wiping
@@ -200,20 +210,23 @@ fn is_windows_defender_rename_error(raw_os_error: Option<i32>) -> bool {
     matches!(raw_os_error, Some(5) | Some(32))
 }
 
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_RENAME_BACKOFF_MS: &[u64] = &[10, 20, 40, 60, 80, 100, 150, 200];
+
 fn rename_atomic_file(tmp: &Path, dst: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     {
         let mut last_err = None;
-        for attempt in 0..=3 {
+        for attempt in 0..=WINDOWS_RENAME_BACKOFF_MS.len() {
             match fs::rename(tmp, dst) {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     let retryable = is_windows_defender_rename_error(e.raw_os_error());
                     last_err = Some(e);
-                    if !retryable || attempt == 3 {
+                    if !retryable || attempt == WINDOWS_RENAME_BACKOFF_MS.len() {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(Duration::from_millis(WINDOWS_RENAME_BACKOFF_MS[attempt]));
                 }
             }
         }
@@ -222,6 +235,285 @@ fn rename_atomic_file(tmp: &Path, dst: &Path) -> std::io::Result<()> {
     #[cfg(not(target_os = "windows"))]
     {
         fs::rename(tmp, dst)
+    }
+}
+
+/// Returns `true` when `path` is eligible for `/rsc-batch` (matching `server/src/net.rs`
+/// and `client/src/sprites.ts`): must end with `.dmi` or `.png` (case-insensitive), contain
+/// no `?`, `\`, `:`, `#`, or control characters, and have no empty/`.`/`..` path segments.
+pub(crate) fn is_batch_eligible_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.contains(['?', '\\', ':', '#'])
+        || path.chars().any(char::is_control)
+    {
+        return false;
+    }
+    if path.split('/').any(|seg| matches!(seg, "" | "." | "..")) {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".dmi") || lower.ends_with(".png")
+}
+
+fn batch_param_byte_len(path: &str) -> usize {
+    5 + encode_batch_path_value(path).len()
+}
+
+/// Pop the next HTTP dispatch unit `(paths, use_batch)` from the Stage-2 queues while
+/// honoring `effective_batch_size`, `batch_unsupported`, and `MAX_BATCH_QUERY_BYTES`.
+fn pop_next_http_dispatch(
+    batchable: &mut VecDeque<String>,
+    singles: &mut VecDeque<String>,
+    max_batch: usize,
+    batch_unsupported: bool,
+) -> Option<(Vec<String>, bool)> {
+    if let Some(path) = singles.pop_front() {
+        return Some((vec![path], false));
+    }
+    if batchable.is_empty() {
+        return None;
+    }
+    let cap = max_batch.clamp(1, MAX_SPRITE_BATCH_SIZE);
+    if batch_unsupported || cap <= 1 {
+        let path = batchable.pop_front()?;
+        return Some((vec![path], false));
+    }
+    let mut batch = Vec::with_capacity(cap.min(batchable.len()));
+    let mut query_bytes = 0usize;
+    while batch.len() < cap {
+        let Some(front) = batchable.front() else {
+            break;
+        };
+        let param_len = batch_param_byte_len(front);
+        let added = if batch.is_empty() {
+            param_len
+        } else {
+            1 + param_len
+        };
+        if !batch.is_empty() && query_bytes + added > MAX_BATCH_QUERY_BYTES {
+            break;
+        }
+        let path = batchable.pop_front().expect("checked non-empty front");
+        query_bytes += added;
+        batch.push(path);
+        if batch.len() == 1 && query_bytes > MAX_BATCH_QUERY_BYTES {
+            return Some((batch, false));
+        }
+    }
+    let use_batch = batch.len() > 1;
+    Some((batch, use_batch))
+}
+
+struct BatchAdaptiveState {
+    effective_batch_size: AtomicUsize,
+    batch_unsupported: AtomicBool,
+    consecutive_batch_successes: AtomicU32,
+    consecutive_single_successes: AtomicU32,
+    last_warn_at: Mutex<Option<Instant>>,
+}
+
+impl BatchAdaptiveState {
+    fn new() -> Self {
+        Self {
+            effective_batch_size: AtomicUsize::new(MAX_SPRITE_BATCH_SIZE),
+            batch_unsupported: AtomicBool::new(false),
+            consecutive_batch_successes: AtomicU32::new(0),
+            consecutive_single_successes: AtomicU32::new(0),
+            last_warn_at: Mutex::new(None),
+        }
+    }
+
+    fn effective_batch_size(&self) -> usize {
+        self.effective_batch_size
+            .load(Ordering::Acquire)
+            .clamp(1, MAX_SPRITE_BATCH_SIZE)
+    }
+
+    fn is_batch_unsupported(&self) -> bool {
+        self.batch_unsupported.load(Ordering::Acquire)
+    }
+
+    fn mark_batch_unsupported(&self) {
+        self.batch_unsupported.store(true, Ordering::Release);
+    }
+
+    /// Halve future batch size (`32 -> 16 -> 8 -> 4 -> 1`) on transient `/rsc-batch` errors.
+    fn record_batch_transient(&self) -> usize {
+        self.consecutive_batch_successes.store(0, Ordering::Release);
+        self.consecutive_single_successes
+            .store(0, Ordering::Release);
+        let mut cur = self.effective_batch_size.load(Ordering::Acquire);
+        loop {
+            let next = match cur {
+                17..=usize::MAX => 16,
+                9..=16 => 8,
+                5..=8 => 4,
+                _ => 1,
+            };
+            match self.effective_batch_size.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Gradually recover batch size (`1 -> 4 -> 8 -> 16 -> 32`) after consecutive successful batches.
+    fn record_batch_success(&self) {
+        if self.is_batch_unsupported() {
+            return;
+        }
+        self.consecutive_single_successes
+            .store(0, Ordering::Release);
+        let streak = self
+            .consecutive_batch_successes
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        if streak >= 2 {
+            self.consecutive_batch_successes.store(0, Ordering::Release);
+            let mut cur = self.effective_batch_size.load(Ordering::Acquire);
+            loop {
+                let next = match cur {
+                    0..=3 => 4,
+                    4..=7 => 8,
+                    8..=15 => 16,
+                    _ => MAX_SPRITE_BATCH_SIZE,
+                };
+                match self.effective_batch_size.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+    }
+
+    /// After shrinking all the way to single fetches (`effective_batch_size == 1`), recover
+    /// back to batch size `4` once several consecutive single fetches succeed cleanly.
+    fn record_single_success(&self) {
+        if self.is_batch_unsupported() || self.effective_batch_size() > 1 {
+            return;
+        }
+        let streak = self
+            .consecutive_single_successes
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        if streak >= 4 {
+            self.consecutive_single_successes
+                .store(0, Ordering::Release);
+            let _ = self.effective_batch_size.compare_exchange(
+                1,
+                4,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
+    fn should_warn(&self) -> bool {
+        let now = Instant::now();
+        let mut last = self.last_warn_at.lock();
+        if last.is_none_or(|t| now.saturating_duration_since(t) >= ASSET_WARN_MIN_INTERVAL) {
+            *last = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// RAII cleanup guard ensuring every path inserted into `in_flight` / `fonts_in_flight` is
+/// always removed on normal completion, early return, cancellation, or panic.
+struct InFlightGuard {
+    inner: Arc<RwLock<AssetCacheInner>>,
+    paths: Vec<String>,
+    is_font: bool,
+}
+
+impl InFlightGuard {
+    fn new(inner: Arc<RwLock<AssetCacheInner>>, paths: Vec<String>, is_font: bool) -> Self {
+        Self {
+            inner,
+            paths,
+            is_font,
+        }
+    }
+
+    fn paths(&self) -> &[String] {
+        &self.paths
+    }
+
+    fn disarm(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.paths)
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.paths.is_empty() {
+            return;
+        }
+        let mut guard = self.inner.write();
+        if self.is_font {
+            for p in &self.paths {
+                guard.fonts_in_flight.remove(p);
+            }
+        } else {
+            for p in &self.paths {
+                guard.in_flight.remove(p);
+            }
+        }
+    }
+}
+
+struct PendingHttpQueues {
+    inner: Arc<RwLock<AssetCacheInner>>,
+    batchable: VecDeque<String>,
+    singles: VecDeque<String>,
+}
+
+impl PendingHttpQueues {
+    fn new(inner: Arc<RwLock<AssetCacheInner>>) -> Self {
+        Self {
+            inner,
+            batchable: VecDeque::new(),
+            singles: VecDeque::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.batchable.is_empty() && self.singles.is_empty()
+    }
+
+    fn push(&mut self, path: String) {
+        if is_batch_eligible_path(&path) && batch_param_byte_len(&path) <= MAX_BATCH_QUERY_BYTES {
+            self.batchable.push_back(path);
+        } else {
+            self.singles.push_back(path);
+        }
+    }
+}
+
+impl Drop for PendingHttpQueues {
+    fn drop(&mut self) {
+        if self.batchable.is_empty() && self.singles.is_empty() {
+            return;
+        }
+        let mut guard = self.inner.write();
+        for p in self.batchable.drain(..) {
+            guard.in_flight.remove(&p);
+        }
+        for p in self.singles.drain(..) {
+            guard.in_flight.remove(&p);
+        }
     }
 }
 
@@ -714,22 +1006,46 @@ impl DiskCache {
 struct FailedAsset {
     attempts: u32,
     retry_after: Instant,
+    permanent: bool,
 }
 
 impl FailedAsset {
-    fn next(prev: Option<Self>, now: Instant) -> Self {
+    /// Permanent failure (`HTTP 404/410` or non-image corrupt payload): never retried until
+    /// explicitly invalidated, cleared, or reconnected.
+    fn permanent(now: Instant) -> Self {
+        Self {
+            attempts: MAX_ASSET_RETRIES,
+            retry_after: now,
+            permanent: true,
+        }
+    }
+
+    /// Transient network/proxy/timeout/429/5xx failure: exponential backoff capped at 30s
+    /// (`1, 2, 4, 8, 16, 30, 30, ...`), honoring server `Retry-After` (up to 120s), and
+    /// NEVER permanently blacklisting the sprite during a session so recovering networks
+    /// self-heal automatically.
+    fn transient(prev: Option<Self>, now: Instant, retry_after_secs: Option<u64>) -> Self {
         let attempts = prev.map_or(1, |p| p.attempts.saturating_add(1));
         let shift = attempts.saturating_sub(1).min(5);
-        let delay_ms = (BASE_RETRY_BACKOFF_MS << shift).min(MAX_RETRY_BACKOFF_MS);
+        let backoff_ms = (BASE_RETRY_BACKOFF_MS << shift).min(MAX_RETRY_BACKOFF_MS);
+        let server_ms = retry_after_secs.unwrap_or(0).saturating_mul(1_000);
+        let delay_ms = backoff_ms.max(server_ms).min(MAX_RETRY_AFTER_MS);
         Self {
             attempts,
             retry_after: now + Duration::from_millis(delay_ms),
+            permanent: false,
         }
     }
 
     fn can_retry(&self, now: Instant) -> bool {
-        self.attempts < MAX_ASSET_RETRIES && now >= self.retry_after
+        !self.permanent && now >= self.retry_after
     }
+}
+
+#[derive(Debug, Clone)]
+struct FailedFont {
+    failure: FailedAsset,
+    job: FontFetchJob,
 }
 
 /// Decoded RGBA8 sprite sheet + parsed DMI metadata kept off-thread from GPU upload.
@@ -991,7 +1307,7 @@ struct AssetCacheInner {
     fonts_loaded: HashSet<String>,
     fonts_cached_ver: HashMap<String, (bool, Option<u64>)>,
     fonts_in_flight: HashSet<String>,
-    fonts_failed: HashMap<String, FailedAsset>,
+    fonts_failed: HashMap<String, FailedFont>,
     ready_fonts: Vec<LoadedFontResource>,
 }
 
@@ -1383,6 +1699,10 @@ pub struct AssetManager {
     font_req_tx: Arc<Mutex<Option<mpsc::UnboundedSender<FontFetchJob>>>>,
     http: HttpClient,
     http_sem: Arc<Semaphore>,
+    font_http_sem: Arc<Semaphore>,
+    batch_state: Arc<RwLock<Arc<BatchAdaptiveState>>>,
+    retry_notify: Arc<Notify>,
+    retry_stop: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     disk_slot: Arc<RwLock<Option<Arc<DiskCacheSlot>>>>,
 }
 
@@ -1396,7 +1716,7 @@ impl AssetManager {
     pub fn new(capacity: usize) -> Self {
         let disk_cache =
             DiskCache::default_for_subdir("dmrun-assets", MAX_ASSET_DISK_CACHE_BYTES).map(Arc::new);
-        Self::with_disk_cache_inner(capacity, disk_cache)
+        Self::with_disk_cache_inner(capacity, disk_cache, HttpClient::new())
     }
 
     /// Construct an `AssetManager` backed by an explicit disk cache directory and byte budget
@@ -1407,10 +1727,14 @@ impl AssetManager {
         max_disk_bytes: u64,
     ) -> Self {
         let disk_cache = cache_dir.map(|dir| Arc::new(DiskCache::new(dir, max_disk_bytes)));
-        Self::with_disk_cache_inner(capacity, disk_cache)
+        Self::with_disk_cache_inner(capacity, disk_cache, HttpClient::new())
     }
 
-    fn with_disk_cache_inner(capacity: usize, disk_cache: Option<Arc<DiskCache>>) -> Self {
+    fn with_disk_cache_inner(
+        capacity: usize,
+        disk_cache: Option<Arc<DiskCache>>,
+        http: HttpClient,
+    ) -> Self {
         let cap = NonZeroUsize::new(capacity.max(16)).expect("non-zero cache capacity");
         let slot = disk_cache.map(DiskCacheSlot::from_cache);
         Self {
@@ -1443,8 +1767,12 @@ impl AssetManager {
             has_ready_fonts: Arc::new(AtomicBool::new(false)),
             req_tx: Arc::new(Mutex::new(None)),
             font_req_tx: Arc::new(Mutex::new(None)),
-            http: HttpClient::new(),
+            http,
             http_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_ASSET_HTTP)),
+            font_http_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_FONT_HTTP)),
+            batch_state: Arc::new(RwLock::new(Arc::new(BatchAdaptiveState::new()))),
+            retry_notify: Arc::new(Notify::new()),
+            retry_stop: Arc::new(Mutex::new(None)),
             disk_slot: Arc::new(RwLock::new(slot)),
         }
     }
@@ -1516,24 +1844,31 @@ impl AssetManager {
             slot.cache.maybe_schedule_prune(rt, true);
         }
 
+        // Stop any previous retry wakeup task and reset adaptive batch state for the new connection.
+        if let Some(prev_stop) = self.retry_stop.lock().take() {
+            prev_stop.store(true, Ordering::Release);
+            self.retry_notify.notify_waiters();
+        }
+        let batch_state = Arc::new(BatchAdaptiveState::new());
+        *self.batch_state.write() = Arc::clone(&batch_state);
+
         let (tx, mut rx) = mpsc::unbounded_channel::<SpriteFetchReq>();
+        let (http_miss_tx, mut http_miss_rx) = mpsc::unbounded_channel::<String>();
         let (font_tx, mut font_rx) = mpsc::unbounded_channel::<FontFetchJob>();
+        let (font_http_tx, mut font_http_rx) = mpsc::unbounded_channel::<FontFetchJob>();
         *self.req_tx.lock() = Some(tx);
         *self.font_req_tx.lock() = Some(font_tx);
 
-        let inner = Arc::clone(&self.inner);
-        let revision = Arc::clone(&self.revision);
-        let http_sprites = self.http.clone();
-        let ep_sprites = endpoint.clone();
-        let sem_sprites = Arc::clone(&self.http_sem);
-        let disk_slot_sprites = Arc::clone(&self.disk_slot);
-        let rt_sprites = rt.clone();
-
+        // Stage 1 (Sprite Disk-Read Worker): resolves ALL local `DiskCache` hits immediately
+        // without EVER awaiting `http_sem`, forwarding ONLY HTTP misses to Stage 2.
+        let inner_disk_stage = Arc::clone(&self.inner);
+        let revision_disk_stage = Arc::clone(&self.revision);
+        let ep_disk_stage = endpoint.clone();
+        let disk_slot_stage = Arc::clone(&self.disk_slot);
         rt.spawn(async move {
             while let Some(first) = rx.recv().await {
-                // Coalesce burst requests up to 32 paths into a single `/rsc-batch` round-trip.
                 let mut batch = vec![first];
-                while batch.len() < 32 {
+                while batch.len() < MAX_SPRITE_BATCH_SIZE {
                     match rx.try_recv() {
                         Ok(p) => batch.push(p),
                         Err(_) => break,
@@ -1550,102 +1885,196 @@ impl AssetManager {
                     }
                 }
 
-                let current_slot = disk_slot_sprites.read().clone();
-
-                // Serve persistent disk-cache hits first without consuming an HTTP permit.
+                let current_slot = disk_slot_stage.read().clone();
                 let mut missed = if let (Some(slot), false) =
                     (current_slot.as_ref(), disk_candidates.is_empty())
                 {
                     let dc = Arc::clone(&slot.cache);
-                    let ep_disk = ep_sprites.clone();
-                    let inner_disk = Arc::clone(&inner);
-                    let rev_disk = Arc::clone(&revision);
+                    let ep_disk = ep_disk_stage.clone();
+                    let inner_disk = Arc::clone(&inner_disk_stage);
+                    let rev_disk = Arc::clone(&revision_disk_stage);
+                    let guard = InFlightGuard::new(Arc::clone(&inner_disk_stage), disk_candidates, false);
                     match tokio::task::spawn_blocking(move || {
-                        load_batch_from_disk_blocking(
-                            &dc,
-                            &ep_disk,
-                            disk_candidates,
-                            &inner_disk,
-                            &rev_disk,
-                        )
+                        load_batch_from_disk_blocking(&dc, &ep_disk, guard, &inner_disk, &rev_disk)
                     })
                     .await
                     {
                         Ok(rem) => rem,
-                        Err(_) => continue,
+                        Err(_) => Vec::new(),
                     }
                 } else {
                     disk_candidates
                 };
                 missed.extend(forced_http);
-                if missed.is_empty() {
-                    continue;
+
+                if !missed.is_empty() {
+                    let mut failed_to_hand_off = Vec::new();
+                    for path in missed {
+                        if let Err(mpsc::error::SendError(unsent)) = http_miss_tx.send(path) {
+                            failed_to_hand_off.push(unsent);
+                        }
+                    }
+                    if !failed_to_hand_off.is_empty() {
+                        let mut guard = inner_disk_stage.write();
+                        for p in failed_to_hand_off {
+                            guard.in_flight.remove(&p);
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+
+        // Stage 2 (Sprite HTTP Dispatch Worker): bounds concurrent sprite HTTP batches with
+        // dedicated `http_sem` (4 permits), enforces `/rsc-batch` eligibility, query byte cap,
+        // and adaptive batch size.
+        let inner_http_stage = Arc::clone(&self.inner);
+        let revision_http_stage = Arc::clone(&self.revision);
+        let http_sprites = self.http.clone();
+        let ep_sprites = endpoint.clone();
+        let sem_sprites = Arc::clone(&self.http_sem);
+        let disk_slot_http = Arc::clone(&self.disk_slot);
+        let batch_state_sprites = Arc::clone(&batch_state);
+        let retry_notify_sprites = Arc::clone(&self.retry_notify);
+        let rt_sprites = rt.clone();
+        rt.spawn(async move {
+            let mut queues = PendingHttpQueues::new(Arc::clone(&inner_http_stage));
+            loop {
+                if queues.is_empty() {
+                    let Some(first) = http_miss_rx.recv().await else {
+                        break;
+                    };
+                    queues.push(first);
                 }
 
-                // Bound concurrent HTTP requests across sprites & fonts via shared Semaphore.
-                // The permit is dropped inside `load_batch_http_blocking` right after network
-                // bytes arrive — NEVER held across parallel CPU decoding or disk writes!
+                // Wait for an HTTP concurrency permit before slicing so burst misses that arrive
+                // while all 4 permits are busy coalesce cleanly under the current adaptive cap.
                 let Ok(permit) = Arc::clone(&sem_sprites).acquire_owned().await else {
                     break;
                 };
+
+                // Drain up to 256 ready misses into the batchable/single queues.
+                for _ in 0..256 {
+                    match http_miss_rx.try_recv() {
+                        Ok(p) => queues.push(p),
+                        Err(_) => break,
+                    }
+                }
+
+                let max_batch = batch_state_sprites.effective_batch_size();
+                let batch_unsupported = batch_state_sprites.is_batch_unsupported();
+                let Some((dispatch_paths, use_batch)) = pop_next_http_dispatch(
+                    &mut queues.batchable,
+                    &mut queues.singles,
+                    max_batch,
+                    batch_unsupported,
+                ) else {
+                    drop(permit);
+                    continue;
+                };
+
                 let http_cl = http_sprites.clone();
                 let ep_cl = ep_sprites.clone();
-                let inner_cl = Arc::clone(&inner);
-                let rev_cl = Arc::clone(&revision);
-                let dw_cl = disk_slot_sprites
+                let inner_cl = Arc::clone(&inner_http_stage);
+                let rev_cl = Arc::clone(&revision_http_stage);
+                let dw_cl = disk_slot_http
                     .read()
                     .as_ref()
                     .map(|s| Arc::clone(&s.writer));
                 let rt_cl = rt_sprites.clone();
+                let batch_state_cl = Arc::clone(&batch_state_sprites);
+                let retry_notify_cl = Arc::clone(&retry_notify_sprites);
+                let in_flight_guard =
+                    InFlightGuard::new(Arc::clone(&inner_http_stage), dispatch_paths, false);
 
                 tokio::task::spawn_blocking(move || {
                     load_batch_http_blocking(
                         &http_cl,
                         &ep_cl,
-                        &missed,
+                        in_flight_guard,
+                        use_batch,
                         &inner_cl,
                         &rev_cl,
                         permit,
                         dw_cl.as_deref(),
                         &rt_cl,
+                        &batch_state_cl,
+                        &retry_notify_cl,
                     );
                 });
             }
         });
 
-        let inner_fonts = Arc::clone(&self.inner);
-        let revision_fonts = Arc::clone(&self.revision);
-        let ready_fonts_flag = Arc::clone(&self.has_ready_fonts);
-        let http_fonts = self.http.clone();
-        let sem_fonts = Arc::clone(&self.http_sem);
-        let disk_slot_fonts = Arc::clone(&self.disk_slot);
-        let rt_fonts = rt.clone();
+        // Stage 1 (Font Disk-Read Worker): resolves cached fonts immediately without awaiting HTTP.
+        let inner_font_disk = Arc::clone(&self.inner);
+        let revision_font_disk = Arc::clone(&self.revision);
+        let ready_fonts_disk = Arc::clone(&self.has_ready_fonts);
+        let ep_font_disk = endpoint.clone();
+        let disk_slot_font_disk = Arc::clone(&self.disk_slot);
         rt.spawn(async move {
             while let Some(job) = font_rx.recv().await {
-                let font_slot = disk_slot_fonts.read().clone();
+                let font_slot = disk_slot_font_disk.read().clone();
                 if let Some(slot) = font_slot {
                     let dc = Arc::clone(&slot.cache);
-                    let ep_disk = endpoint.clone();
-                    let inner_disk = Arc::clone(&inner_fonts);
-                    let rev_disk = Arc::clone(&revision_fonts);
-                    let flag_disk = Arc::clone(&ready_fonts_flag);
+                    let ep_disk = ep_font_disk.clone();
+                    let inner_disk = Arc::clone(&inner_font_disk);
+                    let rev_disk = Arc::clone(&revision_font_disk);
+                    let flag_disk = Arc::clone(&ready_fonts_disk);
                     let job_disk = job.clone();
-                    if let Ok(true) = tokio::task::spawn_blocking(move || {
-                        try_load_font_from_disk_blocking(
+                    let mut guard = InFlightGuard::new(
+                        Arc::clone(&inner_font_disk),
+                        vec![job.path.clone()],
+                        true,
+                    );
+                    let disk_hit = tokio::task::spawn_blocking(move || {
+                        let hit = try_load_font_from_disk_blocking(
                             &dc,
                             &ep_disk,
                             job_disk,
                             &inner_disk,
                             &rev_disk,
                             &flag_disk,
-                        )
+                        );
+                        if !hit {
+                            // Keep in `fonts_in_flight` while handing off to Stage 2 HTTP worker.
+                            let _ = guard.disarm();
+                        }
+                        hit
                     })
-                    .await
-                    {
-                        continue;
+                    .await;
+                    match disk_hit {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(_) => continue,
                     }
                 }
 
+                let path_for_cleanup = job.path.clone();
+                if font_http_tx.send(job).is_err() {
+                    inner_font_disk
+                        .write()
+                        .fonts_in_flight
+                        .remove(&path_for_cleanup);
+                    break;
+                }
+            }
+        });
+
+        // Stage 2 (Font HTTP Dispatch Worker): uses dedicated `font_http_sem` (2 permits) so
+        // large `.ttf` downloads can never starve sprite HTTP permits.
+        let inner_fonts = Arc::clone(&self.inner);
+        let revision_fonts = Arc::clone(&self.revision);
+        let ready_fonts_flag = Arc::clone(&self.has_ready_fonts);
+        let http_fonts = self.http.clone();
+        let sem_fonts = Arc::clone(&self.font_http_sem);
+        let disk_slot_fonts = Arc::clone(&self.disk_slot);
+        let batch_state_fonts = Arc::clone(&batch_state);
+        let retry_notify_fonts = Arc::clone(&self.retry_notify);
+        let rt_fonts = rt.clone();
+        rt.spawn(async move {
+            while let Some(job) = font_http_rx.recv().await {
+                let in_flight_guard =
+                    InFlightGuard::new(Arc::clone(&inner_fonts), vec![job.path.clone()], true);
                 let Ok(permit) = Arc::clone(&sem_fonts).acquire_owned().await else {
                     break;
                 };
@@ -1659,19 +2088,66 @@ impl AssetManager {
                     .as_ref()
                     .map(|s| Arc::clone(&s.writer));
                 let rt_cl = rt_fonts.clone();
+                let batch_state_cl = Arc::clone(&batch_state_fonts);
+                let retry_notify_cl = Arc::clone(&retry_notify_fonts);
                 tokio::task::spawn_blocking(move || {
                     load_font_http_blocking(
                         &http_cl,
                         &ep_cl,
                         job,
+                        in_flight_guard,
                         &inner_cl,
                         &rev_cl,
                         &flag_cl,
                         permit,
                         dw_cl.as_deref(),
                         &rt_cl,
+                        &batch_state_cl,
+                        &retry_notify_cl,
                     );
                 });
+            }
+        });
+
+        // Lightweight Retry Wakeup Task: sleeps at 0% CPU until `next_retry_at()` and
+        // re-enqueues due transient failures automatically even when the player stands still.
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        *self.retry_stop.lock() = Some(Arc::clone(&stop_flag));
+        let inner_retry = Arc::clone(&self.inner);
+        let req_tx_retry = Arc::clone(&self.req_tx);
+        let font_tx_retry = Arc::clone(&self.font_req_tx);
+        let retry_notify = Arc::clone(&self.retry_notify);
+        rt.spawn(async move {
+            loop {
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let next = next_retry_at_inner(&inner_retry);
+                match next {
+                    None => {
+                        retry_notify.notified().await;
+                    }
+                    Some(deadline) => {
+                        let now = Instant::now();
+                        if deadline <= now {
+                            let enqueued = enqueue_due_retries_inner(
+                                &inner_retry,
+                                &req_tx_retry,
+                                &font_tx_retry,
+                                now,
+                            );
+                            if enqueued == 0 {
+                                retry_notify.notified().await;
+                            }
+                        } else {
+                            let sleep_dur = deadline.saturating_duration_since(now);
+                            tokio::select! {
+                                _ = tokio::time::sleep(sleep_dur) => {}
+                                _ = retry_notify.notified() => {}
+                            }
+                        }
+                    }
+                }
             }
         });
     }
@@ -1679,6 +2155,10 @@ impl AssetManager {
     pub fn detach(&self) {
         *self.req_tx.lock() = None;
         *self.font_req_tx.lock() = None;
+        if let Some(prev_stop) = self.retry_stop.lock().take() {
+            prev_stop.store(true, Ordering::Release);
+            self.retry_notify.notify_waiters();
+        }
         let mut guard = self.inner.write();
         guard.in_flight.clear();
         guard.fonts_in_flight.clear();
@@ -1882,7 +2362,6 @@ impl AssetManager {
                 }
                 guard.failed.remove(path);
                 guard.refreshed_stale_paths.remove(path);
-                guard.in_flight.insert(path.clone());
             }
 
             for (font_path, (from_disk, cached_ver)) in &mut guard.fonts_cached_ver {
@@ -1926,12 +2405,33 @@ impl AssetManager {
             }
         }
         if !stale_paths.is_empty() {
-            if let Some(tx) = self.req_tx.lock().as_ref() {
-                for path in &stale_paths {
-                    let _ = tx.send(SpriteFetchReq {
-                        path: path.clone(),
-                        bypass_disk: true,
-                    });
+            if let Some(tx) = self.req_tx.lock().clone() {
+                let mut to_send = Vec::with_capacity(stale_paths.len());
+                {
+                    let mut guard = self.inner.write();
+                    for path in &stale_paths {
+                        if guard.in_flight.insert(path.clone()) {
+                            to_send.push(path.clone());
+                        }
+                    }
+                }
+                let mut failed_send = Vec::new();
+                for path in to_send {
+                    if tx
+                        .send(SpriteFetchReq {
+                            path: path.clone(),
+                            bypass_disk: true,
+                        })
+                        .is_err()
+                    {
+                        failed_send.push(path);
+                    }
+                }
+                if !failed_send.is_empty() {
+                    let mut guard = self.inner.write();
+                    for path in failed_send {
+                        guard.in_flight.remove(&path);
+                    }
                 }
             }
         }
@@ -1964,7 +2464,8 @@ impl AssetManager {
             }
         }
 
-        let (dropped, base) = {
+        let tx = self.req_tx.lock().clone();
+        let (dropped, base, enqueued_in_flight) = {
             let mut guard = self.inner.write();
             let should_refresh = guard.sheets.peek(path).is_some_and(|(sheet, meta, _)| {
                 let manifest_verified =
@@ -1980,21 +2481,32 @@ impl AssetManager {
             guard.refreshed_stale_paths.insert(path.to_string());
             let dropped = guard.pop_sheet(path);
             guard.failed.remove(path);
-            guard.in_flight.insert(path.to_string());
+            let enqueued = if tx.is_some() {
+                guard.in_flight.insert(path.to_string())
+            } else {
+                false
+            };
             guard.cache_epoch = guard.cache_epoch.wrapping_add(1);
             guard.record_path_invalidations(&self.invalidation_generation, [path.to_string()]);
             self.revision.fetch_add(1, Ordering::Relaxed);
-            (dropped, guard.attached_http_base.clone())
+            (dropped, guard.attached_http_base.clone(), enqueued)
         };
         drop(dropped);
         if let (Some(slot), Some(base)) = (self.disk_slot.read().clone(), base) {
             slot.cache.remove(&base, "rsc", path);
         }
-        if let Some(tx) = self.req_tx.lock().as_ref() {
-            let _ = tx.send(SpriteFetchReq {
-                path: path.to_string(),
-                bypass_disk: true,
-            });
+        if enqueued_in_flight {
+            if let Some(tx) = tx {
+                if tx
+                    .send(SpriteFetchReq {
+                        path: path.to_string(),
+                        bypass_disk: true,
+                    })
+                    .is_err()
+                {
+                    self.inner.write().in_flight.remove(path);
+                }
+            }
         }
         true
     }
@@ -2129,6 +2641,7 @@ impl AssetManager {
                 return None;
             }
         }
+        let tx = self.req_tx.lock().clone();
         // Recheck after upgrading to exclusive access; another requester may have won.
         let mut guard = self.inner.write();
         if let Some((sheet, _, _)) = guard.sheets.get(path) {
@@ -2143,12 +2656,19 @@ impl AssetManager {
                 return None;
             }
         }
+        let Some(tx) = tx else {
+            return None;
+        };
         guard.in_flight.insert(path.to_string());
-        if let Some(tx) = self.req_tx.lock().as_ref() {
-            let _ = tx.send(SpriteFetchReq {
+        drop(guard);
+        if tx
+            .send(SpriteFetchReq {
                 path: path.to_string(),
                 bypass_disk: false,
-            });
+            })
+            .is_err()
+        {
+            self.inner.write().in_flight.remove(path);
         }
         None
     }
@@ -2186,20 +2706,26 @@ impl AssetManager {
         }
         let now = Instant::now();
         if let Some(fail) = guard.fonts_failed.get(&norm) {
-            if !fail.can_retry(now) {
+            if !fail.failure.can_retry(now) {
                 return;
             }
         }
         guard.fonts_in_flight.insert(norm.clone());
+        drop(guard);
         let display_name = name
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| norm.clone());
-        let _ = tx.send(FontFetchJob {
-            path: norm,
-            name: display_name,
-            aliases,
-            cache_scope,
-        });
+        if tx
+            .send(FontFetchJob {
+                path: norm.clone(),
+                name: display_name,
+                aliases,
+                cache_scope,
+            })
+            .is_err()
+        {
+            self.inner.write().fonts_in_flight.remove(&norm);
+        }
     }
 
     /// Extract and asynchronously fetch every declared game font from a `/skin` JSON payload
@@ -2278,6 +2804,19 @@ impl AssetManager {
             .is_some_and(|f| !f.can_retry(Instant::now()))
     }
 
+    /// Earliest wall-clock `Instant` at which any non-permanent transiently failed sprite or
+    /// font is eligible to retry (ignoring assets already `in_flight` or permanently failed).
+    pub fn next_retry_at(&self) -> Option<Instant> {
+        next_retry_at_inner(&self.inner)
+    }
+
+    /// Re-enqueue any transiently failed sprites/fonts whose `retry_after` deadline has arrived.
+    /// Moves dispatched paths into `in_flight` immediately so subsequent `next_retry_at()` calls
+    /// will not spin CPU while the retry is running. Returns the number of enqueued retries.
+    pub fn enqueue_due_retries(&self, now: Instant) -> usize {
+        enqueue_due_retries_inner(&self.inner, &self.req_tx, &self.font_req_tx, now)
+    }
+
     pub fn in_flight_count(&self) -> usize {
         self.inner.read().in_flight.len()
     }
@@ -2286,7 +2825,17 @@ impl AssetManager {
         self.inner.read().failed.len()
     }
 
-    /// Record a failed fetch attempt for unit testing retry backoff behavior.
+    #[cfg(test)]
+    pub(crate) fn effective_batch_size_for_test(&self) -> usize {
+        self.batch_state.read().effective_batch_size()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn http_sem_for_test(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.http_sem)
+    }
+
+    /// Record a transient failed fetch attempt for unit testing retry backoff behavior.
     #[cfg(test)]
     pub fn mark_failed_at(&self, path: &str, now: Instant) {
         let mut guard = self.inner.write();
@@ -2294,8 +2843,159 @@ impl AssetManager {
         let prev = guard.failed.get(path).copied();
         guard
             .failed
-            .insert(path.to_string(), FailedAsset::next(prev, now));
+            .insert(path.to_string(), FailedAsset::transient(prev, now, None));
+        drop(guard);
+        self.retry_notify.notify_one();
     }
+
+    /// Record a permanent failed fetch attempt (e.g. HTTP 404) for unit testing.
+    #[cfg(test)]
+    pub fn mark_permanently_failed_at(&self, path: &str, now: Instant) {
+        let mut guard = self.inner.write();
+        guard.in_flight.remove(path);
+        guard
+            .failed
+            .insert(path.to_string(), FailedAsset::permanent(now));
+    }
+}
+
+fn next_retry_at_inner(inner: &Arc<RwLock<AssetCacheInner>>) -> Option<Instant> {
+    let guard = inner.read();
+    if guard.failed.is_empty() && guard.fonts_failed.is_empty() {
+        return None;
+    }
+    let mut earliest: Option<Instant> = None;
+    for (path, fail) in &guard.failed {
+        if fail.permanent || guard.in_flight.contains(path) {
+            continue;
+        }
+        earliest = Some(match earliest {
+            Some(cur) => cur.min(fail.retry_after),
+            None => fail.retry_after,
+        });
+    }
+    for (path, fail) in &guard.fonts_failed {
+        if fail.failure.permanent || guard.fonts_in_flight.contains(path) {
+            continue;
+        }
+        earliest = Some(match earliest {
+            Some(cur) => cur.min(fail.failure.retry_after),
+            None => fail.failure.retry_after,
+        });
+    }
+    earliest
+}
+
+fn enqueue_due_retries_inner(
+    inner: &Arc<RwLock<AssetCacheInner>>,
+    req_tx_slot: &Arc<Mutex<Option<mpsc::UnboundedSender<SpriteFetchReq>>>>,
+    font_tx_slot: &Arc<Mutex<Option<mpsc::UnboundedSender<FontFetchJob>>>>,
+    now: Instant,
+) -> usize {
+    // Fast read-lock pre-check so steady-state callers avoid taking the write lock.
+    {
+        let guard = inner.read();
+        let any_sprite_due = guard
+            .failed
+            .iter()
+            .any(|(p, f)| !f.permanent && now >= f.retry_after && !guard.in_flight.contains(p));
+        let any_font_due = guard.fonts_failed.iter().any(|(p, f)| {
+            !f.failure.permanent && now >= f.failure.retry_after && !guard.fonts_in_flight.contains(p)
+        });
+        if !any_sprite_due && !any_font_due {
+            return 0;
+        }
+    }
+
+    let req_tx = req_tx_slot.lock().clone();
+    let font_tx = font_tx_slot.lock().clone();
+    if req_tx.is_none() && font_tx.is_none() {
+        return 0;
+    }
+
+    let mut due_sprites = Vec::new();
+    let mut due_fonts = Vec::new();
+    {
+        let mut guard = inner.write();
+        if req_tx.is_some() {
+            let candidates: Vec<String> = guard
+                .failed
+                .iter()
+                .filter(|(p, f)| {
+                    !f.permanent && now >= f.retry_after && !guard.in_flight.contains(*p)
+                })
+                .map(|(p, _)| p.clone())
+                .collect();
+            for path in candidates {
+                if guard.in_flight.insert(path.clone()) {
+                    due_sprites.push(path);
+                }
+            }
+        }
+        if font_tx.is_some() {
+            let candidates: Vec<FontFetchJob> = guard
+                .fonts_failed
+                .iter()
+                .filter(|(p, f)| {
+                    !f.failure.permanent
+                        && now >= f.failure.retry_after
+                        && !guard.fonts_in_flight.contains(*p)
+                })
+                .map(|(_, f)| f.job.clone())
+                .collect();
+            for job in candidates {
+                if guard.fonts_in_flight.insert(job.path.clone()) {
+                    due_fonts.push(job);
+                }
+            }
+        }
+    }
+
+    let mut enqueued = 0usize;
+    let mut failed_sprites = Vec::new();
+    if let Some(tx) = req_tx {
+        for path in due_sprites {
+            if tx
+                .send(SpriteFetchReq {
+                    path: path.clone(),
+                    bypass_disk: false,
+                })
+                .is_ok()
+            {
+                enqueued += 1;
+            } else {
+                failed_sprites.push(path);
+            }
+        }
+    } else {
+        failed_sprites = due_sprites;
+    }
+
+    let mut failed_fonts = Vec::new();
+    if let Some(tx) = font_tx {
+        for job in due_fonts {
+            let path = job.path.clone();
+            if tx.send(job).is_ok() {
+                enqueued += 1;
+            } else {
+                failed_fonts.push(path);
+            }
+        }
+    } else {
+        failed_fonts = due_fonts.into_iter().map(|j| j.path).collect();
+    }
+
+    if !failed_sprites.is_empty() || !failed_fonts.is_empty() {
+        let mut guard = inner.write();
+        for p in failed_sprites {
+            guard.in_flight.remove(&p);
+        }
+        for p in failed_fonts {
+            guard.fonts_in_flight.remove(&p);
+        }
+    }
+
+    enqueued
 }
 
 /// Extract all game font resource paths and `@font-face` aliases from a DMRun `/skin` JSON payload.
@@ -2447,52 +3147,133 @@ fn try_load_font_from_disk_blocking(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_font_http_blocking(
     http: &HttpClient,
     endpoint: &ServerEndpoint,
     job: FontFetchJob,
+    mut in_flight_guard: InFlightGuard,
     inner: &Arc<RwLock<AssetCacheInner>>,
     revision: &Arc<AtomicU64>,
     has_ready_fonts: &Arc<AtomicBool>,
     permit: tokio::sync::OwnedSemaphorePermit,
     disk_writer: Option<&DiskWriteQueue>,
     rt: &tokio::runtime::Handle,
+    batch_state: &BatchAdaptiveState,
+    retry_notify: &Notify,
 ) {
+    enum FontFetchOutcome {
+        Loaded {
+            bytes: Vec<u8>,
+            kind: &'static str,
+            cache_key: String,
+            is_cache_ep: bool,
+        },
+        PermanentFail,
+        TransientFail {
+            retry_after_secs: Option<u64>,
+            message: String,
+        },
+    }
+
     // Track which endpoint supplied the bytes so `/cache/` fonts are only disk-cached if
     // content-hashed while `/rsc/` fonts (e.g. `fusion_pixel_12px_zh_hans.ttf`) are always cached.
-    let fetched: Option<(Vec<u8>, &'static str, String, bool)> =
-        if let Some(sc) = job.cache_scope.as_deref().filter(|s| !s.is_empty()) {
-            let scoped = format!("{sc}/{}", job.path);
-            match http.fetch_cache(endpoint, &scoped) {
-                Ok(b) if !b.is_empty() => Some((b, "font_cache", scoped, true)),
-                _ => match http.fetch_rsc(endpoint, &job.path) {
-                    Ok(b) if !b.is_empty() => Some((b, "font_rsc", job.path.clone(), false)),
-                    _ => None,
-                },
+    let outcome = if let Some(sc) = job.cache_scope.as_deref().filter(|s| !s.is_empty()) {
+        let scoped = format!("{sc}/{}", job.path);
+        match http.fetch_cache_typed(endpoint, &scoped) {
+            Ok(b) if !b.is_empty() => FontFetchOutcome::Loaded {
+                bytes: b,
+                kind: "font_cache",
+                cache_key: scoped,
+                is_cache_ep: true,
+            },
+            Ok(_) | Err(AssetHttpError::NotFound { .. }) => {
+                match http.fetch_rsc_typed(endpoint, &job.path) {
+                    Ok(b) if !b.is_empty() => FontFetchOutcome::Loaded {
+                        bytes: b,
+                        kind: "font_rsc",
+                        cache_key: job.path.clone(),
+                        is_cache_ep: false,
+                    },
+                    Ok(_) | Err(AssetHttpError::NotFound { .. }) => FontFetchOutcome::PermanentFail,
+                    Err(e) => FontFetchOutcome::TransientFail {
+                        retry_after_secs: e.retry_after_secs(),
+                        message: e.to_string(),
+                    },
+                }
             }
-        } else {
-            match http.fetch_rsc(endpoint, &job.path) {
-                Ok(b) if !b.is_empty() => Some((b, "font_rsc", job.path.clone(), false)),
-                _ => match http.fetch_cache(endpoint, &job.path) {
-                    Ok(b) if !b.is_empty() => Some((b, "font_cache", job.path.clone(), true)),
-                    _ => None,
-                },
+            Err(first_err) => {
+                // Only fall back to `/rsc/` if `/cache/` returned 404; on transient network errors,
+                // avoid doubling timeout latency while holding the semaphore permit.
+                FontFetchOutcome::TransientFail {
+                    retry_after_secs: first_err.retry_after_secs(),
+                    message: first_err.to_string(),
+                }
             }
-        };
+        }
+    } else {
+        match http.fetch_rsc_typed(endpoint, &job.path) {
+            Ok(b) if !b.is_empty() => FontFetchOutcome::Loaded {
+                bytes: b,
+                kind: "font_rsc",
+                cache_key: job.path.clone(),
+                is_cache_ep: false,
+            },
+            Ok(_) | Err(AssetHttpError::NotFound { .. }) => {
+                match http.fetch_cache_typed(endpoint, &job.path) {
+                    Ok(b) if !b.is_empty() => FontFetchOutcome::Loaded {
+                        bytes: b,
+                        kind: "font_cache",
+                        cache_key: job.path.clone(),
+                        is_cache_ep: true,
+                    },
+                    Ok(_) | Err(AssetHttpError::NotFound { .. }) => FontFetchOutcome::PermanentFail,
+                    Err(e) => FontFetchOutcome::TransientFail {
+                        retry_after_secs: e.retry_after_secs(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            Err(first_err) => FontFetchOutcome::TransientFail {
+                retry_after_secs: first_err.retry_after_secs(),
+                message: first_err.to_string(),
+            },
+        }
+    };
     // Release HTTP concurrency permit immediately once network transfer finishes!
     drop(permit);
 
-    let disk_job = fetched.as_ref().map(|(bytes, kind, cache_key, is_cache_ep)| {
-        (bytes.clone(), *kind, cache_key.clone(), *is_cache_ep)
-    });
+    if let FontFetchOutcome::TransientFail { ref message, .. } = outcome {
+        if batch_state.should_warn() {
+            tracing::warn!(
+                font = %job.path,
+                error = %message,
+                "Font HTTP fetch failed transiently; scheduling retry"
+            );
+        }
+    }
 
+    let disk_job = match &outcome {
+        FontFetchOutcome::Loaded {
+            bytes,
+            kind,
+            cache_key,
+            is_cache_ep,
+        } => Some((bytes.clone(), *kind, cache_key.clone(), *is_cache_ep)),
+        _ => None,
+    };
+
+    let mut notify_retry = false;
     let font_ver = {
         let mut guard = inner.write();
         let ver = guard.expected_ver_for(&job.path);
+        guard.fonts_in_flight.remove(&job.path);
+        let _ = in_flight_guard.disarm();
         if guard.attached_http_base.as_deref() == Some(endpoint.http_base.as_str()) {
-            guard.fonts_in_flight.remove(&job.path);
-            match fetched {
-                Some((bytes, _, _, is_cache_ep)) => {
+            match outcome {
+                FontFetchOutcome::Loaded {
+                    bytes, is_cache_ep, ..
+                } => {
                     guard.fonts_failed.remove(&job.path);
                     guard.fonts_loaded.insert(job.path.clone());
                     if !is_cache_ep {
@@ -2509,16 +3290,36 @@ fn load_font_http_blocking(
                     has_ready_fonts.store(true, Ordering::Release);
                     revision.fetch_add(1, Ordering::Relaxed);
                 }
-                None => {
-                    let prev = guard.fonts_failed.get(&job.path).copied();
-                    guard
-                        .fonts_failed
-                        .insert(job.path, FailedAsset::next(prev, Instant::now()));
+                FontFetchOutcome::PermanentFail => {
+                    guard.fonts_failed.insert(
+                        job.path.clone(),
+                        FailedFont {
+                            failure: FailedAsset::permanent(Instant::now()),
+                            job,
+                        },
+                    );
+                }
+                FontFetchOutcome::TransientFail {
+                    retry_after_secs, ..
+                } => {
+                    let prev = guard.fonts_failed.get(&job.path).map(|f| f.failure);
+                    guard.fonts_failed.insert(
+                        job.path.clone(),
+                        FailedFont {
+                            failure: FailedAsset::transient(prev, Instant::now(), retry_after_secs),
+                            job,
+                        },
+                    );
+                    notify_retry = true;
                 }
             }
         }
         ver
     };
+
+    if notify_retry {
+        retry_notify.notify_one();
+    }
 
     if let (Some((bytes, kind, cache_key, is_cache_ep)), Some(writer)) = (disk_job, disk_writer) {
         writer.enqueue_with_version(
@@ -2536,10 +3337,11 @@ fn load_font_http_blocking(
 fn load_batch_from_disk_blocking(
     disk: &DiskCache,
     endpoint: &ServerEndpoint,
-    paths: Vec<String>,
+    mut in_flight_guard: InFlightGuard,
     inner: &Arc<RwLock<AssetCacheInner>>,
     revision: &Arc<AtomicU64>,
 ) -> Vec<String> {
+    let paths = in_flight_guard.paths();
     let mut missed = Vec::new();
     let mut decoded_hits: Vec<(String, DecodedSpriteSheet, Option<u64>)> = Vec::new();
 
@@ -2578,7 +3380,11 @@ fn load_batch_from_disk_blocking(
             }
         }
     });
-    for (path, result) in paths.into_iter().zip(results) {
+
+    // Disarm guard ONLY after parallel decoding succeeds; hits are removed from `in_flight`
+    // below while misses remain protected by Stage 1's handoff into Stage 2.
+    let owned_paths = in_flight_guard.disarm();
+    for (path, result) in owned_paths.into_iter().zip(results) {
         if let Some((sheet, cached_ver)) = result {
             decoded_hits.push((path, sheet, cached_ver));
         } else {
@@ -2607,6 +3413,10 @@ fn load_batch_from_disk_blocking(
                 }
                 guard.evict_to_ram_budget(&mut evicted);
                 revision.fetch_add(1, Ordering::Relaxed);
+            } else {
+                for (path, _, _) in decoded_hits {
+                    guard.in_flight.remove(&path);
+                }
             }
             guard.cache_epoch
         };
@@ -2660,52 +3470,205 @@ fn decode_sprite_batch_parallel(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_batch_http_blocking(
     http: &HttpClient,
     endpoint: &ServerEndpoint,
-    paths: &[String],
+    mut in_flight_guard: InFlightGuard,
+    use_batch: bool,
     inner: &Arc<RwLock<AssetCacheInner>>,
     revision: &Arc<AtomicU64>,
     permit: tokio::sync::OwnedSemaphorePermit,
     disk_writer: Option<&DiskWriteQueue>,
     rt: &tokio::runtime::Handle,
+    batch_state: &BatchAdaptiveState,
+    retry_notify: &Notify,
 ) {
-    // 1. Network fetch ONLY under `permit`: fetch `/rsc-batch` plus any single-item fallback.
-    let mut raw_batch: Vec<Option<Vec<u8>>> = if paths.len() > 1 {
-        http.fetch_rsc_batch(endpoint, paths)
-            .unwrap_or_else(|_| vec![None; paths.len()])
-    } else {
-        vec![None; paths.len()]
-    };
-    raw_batch.resize_with(paths.len(), || None);
-    for (path, slot) in paths.iter().zip(raw_batch.iter_mut()) {
-        if slot.is_none() {
-            *slot = http.fetch_rsc(endpoint, path).ok();
-        }
+    #[derive(Clone, Copy)]
+    enum FailureKind {
+        Permanent,
+        Transient { retry_after_secs: Option<u64> },
     }
+
+    let paths: Vec<String> = in_flight_guard.paths().to_vec();
+    let mut raw_batch: Vec<Option<Vec<u8>>> = vec![None; paths.len()];
+    let mut failure_kinds: Vec<Option<FailureKind>> = vec![None; paths.len()];
+
+    // Helper: fetch selected slots individually via `/rsc/<path>`, stopping EARLY on the
+    // first transient network/timeout/rate-limit/5xx error so one outage never multiplies
+    // into 32 serial timeouts while holding an HTTP semaphore permit!
+    let fetch_singles_with_early_stop = |indices: &[usize],
+                                         raw_batch: &mut [Option<Vec<u8>>],
+                                         failure_kinds: &mut [Option<FailureKind>],
+                                         record_single_recovery: bool| {
+        for (pos, &idx) in indices.iter().enumerate() {
+            let path = &paths[idx];
+            match http.fetch_rsc_typed(endpoint, path) {
+                Ok(bytes) => {
+                    if record_single_recovery {
+                        batch_state.record_single_success();
+                    }
+                    raw_batch[idx] = Some(bytes);
+                }
+                Err(AssetHttpError::NotFound { status, message }) => {
+                    if batch_state.should_warn() {
+                        tracing::warn!(
+                            path = %path,
+                            status = status,
+                            error = %message,
+                            "Sprite /rsc/ resource not found (permanent)"
+                        );
+                    }
+                    failure_kinds[idx] = Some(FailureKind::Permanent);
+                }
+                Err(err) => {
+                    let retry_after_secs = err.retry_after_secs();
+                    if batch_state.should_warn() {
+                        tracing::warn!(
+                            path = %path,
+                            remaining = indices.len().saturating_sub(pos),
+                            retry_after_secs = ?retry_after_secs,
+                            error = %err,
+                            "Sprite /rsc/ fetch failed transiently; stopping serial fallback early"
+                        );
+                    }
+                    for &rem_idx in &indices[pos..] {
+                        failure_kinds[rem_idx] = Some(FailureKind::Transient { retry_after_secs });
+                    }
+                    break;
+                }
+            }
+        }
+    };
+
+    // 1. Network fetch ONLY under `permit`.
+    if use_batch && paths.len() > 1 && !batch_state.is_batch_unsupported() {
+        match http.fetch_rsc_batch(endpoint, &paths) {
+            Ok(mut items) => {
+                batch_state.record_batch_success();
+                items.resize_with(paths.len(), || None);
+                let mut missing_indices = Vec::new();
+                for (i, item) in items.into_iter().enumerate() {
+                    if let Some(bytes) = item {
+                        raw_batch[i] = Some(bytes);
+                    } else {
+                        missing_indices.push(i);
+                    }
+                }
+                // Only fetch individual `/rsc/` for explicit `None` (`len == 0` oversize/missing)
+                // slots, stopping early on the first transient network error.
+                if !missing_indices.is_empty() {
+                    fetch_singles_with_early_stop(
+                        &missing_indices,
+                        &mut raw_batch,
+                        &mut failure_kinds,
+                        false,
+                    );
+                }
+            }
+            Err(AssetHttpError::Transient {
+                status,
+                retry_after_secs,
+                message,
+            }) => {
+                // NEVER amplify a transient `/rsc-batch` error into 32 serial `/rsc/` calls!
+                // Release permit immediately and shrink future batch sizes adaptively.
+                let next_batch_size = batch_state.record_batch_transient();
+                if batch_state.should_warn() {
+                    tracing::warn!(
+                        batch_len = paths.len(),
+                        status = ?status,
+                        retry_after_secs = ?retry_after_secs,
+                        next_batch_size = next_batch_size,
+                        error = %message,
+                        "Sprite /rsc-batch transient failure; skipping serial fallback and shrinking batch size"
+                    );
+                }
+                for slot in &mut failure_kinds {
+                    *slot = Some(FailureKind::Transient { retry_after_secs });
+                }
+            }
+            Err(AssetHttpError::BatchUnsupported { status, message })
+            | Err(AssetHttpError::NotFound { status, message }) => {
+                batch_state.mark_batch_unsupported();
+                if batch_state.should_warn() {
+                    tracing::warn!(
+                        batch_len = paths.len(),
+                        status = status,
+                        error = %message,
+                        "Server does not support /rsc-batch; falling back to single /rsc/ requests"
+                    );
+                }
+                let all: Vec<usize> = (0..paths.len()).collect();
+                fetch_singles_with_early_stop(&all, &mut raw_batch, &mut failure_kinds, false);
+            }
+            Err(AssetHttpError::BadBatchRequest { status, message }) => {
+                if status == 413 {
+                    let _ = batch_state.record_batch_transient();
+                }
+                if batch_state.should_warn() {
+                    tracing::warn!(
+                        batch_len = paths.len(),
+                        status = status,
+                        error = %message,
+                        "Sprite /rsc-batch rejected request; falling back cleanly to single /rsc/ fetches"
+                    );
+                }
+                let all: Vec<usize> = (0..paths.len()).collect();
+                fetch_singles_with_early_stop(&all, &mut raw_batch, &mut failure_kinds, false);
+            }
+        }
+    } else {
+        let all: Vec<usize> = (0..paths.len()).collect();
+        fetch_singles_with_early_stop(&all, &mut raw_batch, &mut failure_kinds, true);
+    }
+
     // Release HTTP concurrency permit IMMEDIATELY after network bytes arrive so CPU decoding
     // and disk writes never stall other HTTP batches!
     drop(permit);
 
-    // 2. Parallel-decode all sheets strictly OUTSIDE the write lock and HTTP permit.
-    let decoded_batch = decode_sprite_batch_parallel(paths, &raw_batch);
+    // 2. Parallel-decode all downloaded sheets strictly OUTSIDE the write lock and HTTP permit.
+    let decoded_batch = decode_sprite_batch_parallel(&paths, &raw_batch);
 
     let mut loaded: Vec<(String, Arc<DecodedSpriteSheet>)> = Vec::with_capacity(paths.len());
-    let mut failed: Vec<String> = Vec::new();
+    let mut failed: Vec<(String, FailureKind)> = Vec::new();
     let mut to_persist: Vec<(String, Vec<u8>)> = Vec::with_capacity(paths.len());
-    for ((path, raw_opt), decoded_opt) in paths
-        .iter()
+    for (((path, raw_opt), decoded_opt), fail_kind_opt) in paths
+        .into_iter()
         .zip(raw_batch.into_iter())
         .zip(decoded_batch.into_iter())
+        .zip(failure_kinds.into_iter())
     {
         match decoded_opt {
             Some(sheet) => {
                 loaded.push((path.clone(), Arc::new(sheet)));
                 if let Some(raw) = raw_opt {
-                    to_persist.push((path.clone(), raw));
+                    to_persist.push((path, raw));
                 }
             }
-            None => failed.push(path.clone()),
+            None => {
+                // If HTTP returned 200 OK bytes that failed image decoding, treat as permanent
+                // corrupt/non-image failure; otherwise preserve the classified HTTP failure kind.
+                let kind = match fail_kind_opt {
+                    Some(k) => k,
+                    None => {
+                        if raw_opt.is_some() {
+                            if batch_state.should_warn() {
+                                tracing::warn!(
+                                    path = %path,
+                                    "Sprite payload failed image decoding (permanent)"
+                                );
+                            }
+                            FailureKind::Permanent
+                        } else {
+                            FailureKind::Transient {
+                                retry_after_secs: None,
+                            }
+                        }
+                    }
+                };
+                failed.push((path, kind));
+            }
         }
     }
 
@@ -2713,13 +3676,17 @@ fn load_batch_http_blocking(
     //    and bump `revision` ONCE so GPU uploads start immediately without waiting on disk writes.
     let mut evicted = Vec::new();
     let mut persist_vers: Vec<Option<u64>> = Vec::with_capacity(to_persist.len());
+    let mut any_transient_failure = false;
     let epoch = {
         let mut guard = inner.write();
+        let guarded_paths = in_flight_guard.disarm();
+        for p in &guarded_paths {
+            guard.in_flight.remove(p);
+        }
         if guard.attached_http_base.as_deref() == Some(endpoint.http_base.as_str()) {
             let any_loaded = !loaded.is_empty();
             for (path, sheet) in loaded {
                 let cached_ver = guard.expected_ver_for(&path);
-                guard.in_flight.remove(&path);
                 guard.failed.remove(&path);
                 guard.put_sheet_deferred(
                     path,
@@ -2737,10 +3704,16 @@ fn load_batch_http_blocking(
             }
             if !failed.is_empty() {
                 let now = Instant::now();
-                for path in failed {
-                    guard.in_flight.remove(&path);
-                    let prev = guard.failed.get(&path).copied();
-                    guard.failed.insert(path, FailedAsset::next(prev, now));
+                for (path, kind) in failed {
+                    let entry = match kind {
+                        FailureKind::Permanent => FailedAsset::permanent(now),
+                        FailureKind::Transient { retry_after_secs } => {
+                            any_transient_failure = true;
+                            let prev = guard.failed.get(&path).copied();
+                            FailedAsset::transient(prev, now, retry_after_secs)
+                        }
+                    };
+                    guard.failed.insert(path, entry);
                 }
             }
             if any_loaded {
@@ -2752,6 +3725,9 @@ fn load_batch_http_blocking(
         }
         guard.cache_epoch
     };
+    if any_transient_failure {
+        retry_notify.notify_one();
+    }
     // Preserve compact 1-bit hit masks and drop evicted RGBA buffers strictly outside the lock.
     stash_evicted_hit_masks(inner, epoch, &evicted);
     drop(evicted);
@@ -2800,17 +3776,31 @@ mod tests {
     #[test]
     fn asset_manager_backoff_retry_and_invalidation() {
         let now = Instant::now();
-        let f1 = FailedAsset::next(None, now);
+        let f1 = FailedAsset::transient(None, now, None);
         assert_eq!(f1.attempts, 1);
+        assert!(!f1.permanent);
         assert!(!f1.can_retry(now));
         assert!(f1.can_retry(now + Duration::from_millis(1100)));
 
+        // Transient failures cap at 30s backoff and NEVER permanently blacklist during a session.
         let mut cur = f1;
-        for _ in 0..5 {
-            cur = FailedAsset::next(Some(cur), now);
+        for _ in 0..9 {
+            cur = FailedAsset::transient(Some(cur), now, None);
         }
-        assert_eq!(cur.attempts, MAX_ASSET_RETRIES);
-        assert!(!cur.can_retry(now + Duration::from_secs(3600)));
+        assert_eq!(cur.attempts, 10);
+        assert!(!cur.permanent);
+        assert!(!cur.can_retry(now + Duration::from_secs(29)));
+        assert!(cur.can_retry(now + Duration::from_secs(31)));
+
+        // Server Retry-After overrides shorter exponential backoff (capped at 120s).
+        let with_ra = FailedAsset::transient(None, now, Some(15));
+        assert!(!with_ra.can_retry(now + Duration::from_secs(14)));
+        assert!(with_ra.can_retry(now + Duration::from_secs(16)));
+
+        // Permanent failures (404 / corrupt non-image) never retry until invalidated/reconnected.
+        let perm = FailedAsset::permanent(now);
+        assert!(perm.permanent);
+        assert!(!perm.can_retry(now + Duration::from_secs(3600)));
 
         let mgr = AssetManager::new(64);
         let sheet = DecodedSpriteSheet {
@@ -3851,4 +4841,382 @@ fn set_disk_cache_dir_hot_swaps_live_workers_and_bumps_old_epoch() {
     drop(srv);
     let _ = fs::remove_dir_all(dir_a);
     let _ = fs::remove_dir_all(dir_b);
+}
+
+#[test]
+fn disk_cache_hits_proceed_while_all_http_permits_are_blocked() {
+    let dir = tests::unique_temp_dir("disk_decoupled_http");
+    let png = tests::tiny_valid_png();
+    let ep = ServerEndpoint {
+        http_base: "http://127.0.0.1:1/".into(),
+        ws_base: "ws://127.0.0.1:1/".into(),
+        ws_port_override: None,
+        display_host: "127.0.0.1:1".into(),
+        secure: false,
+    };
+
+    // Populate disk cache with 8 sprites.
+    let seed = DiskCache::new(dir.clone(), 8 * 1024 * 1024);
+    for i in 0..8 {
+        seed.put(&ep.http_base, "rsc", &format!("icons/cached_{i}.dmi"), false, &png);
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mgr = AssetManager::with_disk_cache_dir(64, Some(dir.clone()), 8 * 1024 * 1024);
+
+    // Exhaust ALL 4 sprite HTTP semaphore permits before attaching/requesting!
+    let held_permits = rt
+        .block_on(async {
+            mgr.http_sem_for_test()
+                .acquire_many_owned(MAX_CONCURRENT_ASSET_HTTP as u32)
+                .await
+                .unwrap()
+        });
+    assert_eq!(mgr.http_sem_for_test().available_permits(), 0);
+
+    mgr.attach_endpoint(rt.handle(), ep);
+    for i in 0..8 {
+        assert!(mgr.get_or_request(&format!("icons/cached_{i}.dmi")).is_none());
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while mgr.loaded_count() < 8 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        mgr.loaded_count(),
+        8,
+        "all DiskCache hits must resolve immediately even when all 4 HTTP permits are blocked!"
+    );
+
+    drop(held_permits);
+    mgr.detach();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn transient_batch_failure_skips_serial_fallback_and_shrinks_batch_size() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    // Verify BatchAdaptiveState progression directly (`32 -> 16 -> 8 -> 4 -> 1` and recovery).
+    let state = BatchAdaptiveState::new();
+    assert_eq!(state.effective_batch_size(), 32);
+    assert_eq!(state.record_batch_transient(), 16);
+    assert_eq!(state.record_batch_transient(), 8);
+    assert_eq!(state.record_batch_transient(), 4);
+    assert_eq!(state.record_batch_transient(), 1);
+    assert_eq!(state.record_batch_transient(), 1);
+    for _ in 0..4 {
+        state.record_single_success();
+    }
+    assert_eq!(state.effective_batch_size(), 4);
+    for _ in 0..2 {
+        state.record_batch_success();
+    }
+    assert_eq!(state.effective_batch_size(), 8);
+    for _ in 0..2 {
+        state.record_batch_success();
+    }
+    assert_eq!(state.effective_batch_size(), 16);
+    for _ in 0..2 {
+        state.record_batch_success();
+    }
+    assert_eq!(state.effective_batch_size(), 32);
+
+    // Live mock server returning 503 on `/rsc-batch` and counting `/rsc-batch` vs `/rsc/`.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let batch_hits = Arc::new(AtomicUsize::new(0));
+    let single_hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let batch_hits_srv = Arc::clone(&batch_hits);
+    let single_hits_srv = Arc::clone(&single_hits);
+    let stop_srv = Arc::clone(&stop);
+
+    listener.set_nonblocking(true).unwrap();
+    let srv = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    let _ = reader.read_line(&mut line);
+                    let target = line.split_whitespace().nth(1).unwrap_or("");
+                    if target.starts_with("/rsc-batch") {
+                        batch_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    } else if target.starts_with("/rsc/") {
+                        single_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let resp = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let ep = ServerEndpoint {
+        http_base: format!("http://{addr}/"),
+        ws_base: format!("ws://{addr}/"),
+        ws_port_override: None,
+        display_host: addr.to_string(),
+        secure: false,
+    };
+    let mgr = AssetManager::with_disk_cache_dir(64, None, 0);
+    mgr.attach_endpoint(rt.handle(), ep);
+
+    for i in 0..16 {
+        let _ = mgr.get_or_request(&format!("icons/burst_{i:02}.dmi"));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while (mgr.failed_count() < 16 || mgr.in_flight_count() > 0) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(mgr.failed_count(), 16);
+    assert_eq!(mgr.in_flight_count(), 0);
+    assert!(
+        batch_hits.load(Ordering::SeqCst) >= 1,
+        "expected /rsc-batch request"
+    );
+    assert_eq!(
+        single_hits.load(Ordering::SeqCst),
+        0,
+        "transient /rsc-batch 503 MUST NOT fall back to 16 serial /rsc/ calls!"
+    );
+    assert!(
+        mgr.effective_batch_size_for_test() < MAX_SPRITE_BATCH_SIZE,
+        "transient /rsc-batch failure must shrink effective_batch_size (got {})",
+        mgr.effective_batch_size_for_test()
+    );
+    let next_retry = mgr
+        .next_retry_at()
+        .expect("transiently failed sprites must expose next_retry_at()");
+    // Server sent `Retry-After: 5`, so deadline must be > 3s from now.
+    assert!(
+        next_retry.saturating_duration_since(Instant::now()) >= Duration::from_secs(3),
+        "next_retry_at must honor server Retry-After header"
+    );
+
+    mgr.detach();
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+}
+
+#[test]
+fn transient_failure_auto_recovers_via_retry_wakeup_while_permanent_404_does_not() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let png = tests::tiny_valid_png();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let batch_attempt = Arc::new(AtomicUsize::new(0));
+    let batch_attempt_srv = Arc::clone(&batch_attempt);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let png_srv = png.clone();
+
+    listener.set_nonblocking(true).unwrap();
+    let srv = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    let _ = reader.read_line(&mut line);
+                    let target = line.split_whitespace().nth(1).unwrap_or("");
+                    if target.starts_with("/rsc-batch") {
+                        let attempt = batch_attempt_srv.fetch_add(1, Ordering::SeqCst);
+                        if attempt == 0 {
+                            let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes());
+                        } else {
+                            let count = target.matches("path=").count();
+                            let mut body = Vec::new();
+                            for _ in 0..count {
+                                body.extend_from_slice(&(png_srv.len() as u32).to_le_bytes());
+                                body.extend_from_slice(&png_srv);
+                            }
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.write_all(&body);
+                        }
+                    } else if target.contains("definitely_missing.dmi") {
+                        let resp =
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            png_srv.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(&png_srv);
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let ep = ServerEndpoint {
+        http_base: format!("http://{addr}/"),
+        ws_base: format!("ws://{addr}/"),
+        ws_port_override: None,
+        display_host: addr.to_string(),
+        secure: false,
+    };
+    let mgr = AssetManager::with_disk_cache_dir(64, None, 0);
+    mgr.attach_endpoint(rt.handle(), ep);
+
+    // 1. Permanent 404 must NOT appear in `next_retry_at()`.
+    let _ = mgr.get_or_request("icons/definitely_missing.dmi");
+    let d404 = Instant::now() + Duration::from_secs(2);
+    while !mgr.is_failed("icons/definitely_missing.dmi") && Instant::now() < d404 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(mgr.is_failed("icons/definitely_missing.dmi"));
+    assert!(
+        mgr.next_retry_at().is_none(),
+        "permanent 404 must not schedule retry wakeups"
+    );
+
+    // 2. Transient 503 burst (requested ONCE, never re-requested by caller) MUST self-heal
+    //    automatically via the retry wakeup timer after ~1s backoff!
+    for i in 0..4 {
+        let _ = mgr.get_or_request(&format!("icons/recover_{i}.dmi"));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mgr.loaded_count() < 4 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        mgr.loaded_count(),
+        4,
+        "transiently failed sprites must auto-recover after backoff without caller re-requesting"
+    );
+    assert!(
+        mgr.next_retry_at().is_none(),
+        "all transient retries recovered; next_retry_at must return None"
+    );
+
+    mgr.detach();
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+}
+
+#[test]
+fn in_flight_raii_guard_cleans_up_on_drop_and_detached_requests_do_not_leak() {
+    let mgr = AssetManager::with_disk_cache_dir(32, None, 0);
+
+    // Calling get_or_request while detached must NEVER leak into `in_flight`.
+    assert!(mgr.get_or_request("icons/before_attach.dmi").is_none());
+    assert!(!mgr.is_in_flight("icons/before_attach.dmi"));
+    assert_eq!(mgr.in_flight_count(), 0);
+
+    // RAII InFlightGuard cleans up automatically when dropped (panic / early exit / cancel).
+    {
+        let mut g = mgr.inner.write();
+        g.in_flight.insert("icons/panic_a.dmi".into());
+        g.in_flight.insert("icons/panic_b.dmi".into());
+        g.fonts_in_flight.insert("fonts/panic.ttf".into());
+    }
+    assert_eq!(mgr.in_flight_count(), 2);
+    {
+        let _sprite_guard = InFlightGuard::new(
+            Arc::clone(&mgr.inner),
+            vec!["icons/panic_a.dmi".into(), "icons/panic_b.dmi".into()],
+            false,
+        );
+        let _font_guard = InFlightGuard::new(
+            Arc::clone(&mgr.inner),
+            vec!["fonts/panic.ttf".into()],
+            true,
+        );
+    }
+    assert_eq!(mgr.in_flight_count(), 0);
+    assert!(mgr.inner.read().fonts_in_flight.is_empty());
+}
+
+#[test]
+fn batch_path_filtering_query_cap_percent20_and_disk_queue_hardening() {
+    // 1. Path eligibility filtering mirrors server/src/net.rs + client/src/sprites.ts.
+    assert!(is_batch_eligible_path("icons/mob/human.dmi"));
+    assert!(is_batch_eligible_path("icons/mob/Human Head.DMI"));
+    assert!(is_batch_eligible_path("icons/ui/panel.PNG"));
+    assert!(!is_batch_eligible_path("icons/anim.gif"));
+    assert!(!is_batch_eligible_path("icons/photo.jpg"));
+    assert!(!is_batch_eligible_path("icons/mob/human.dmi?v=2"));
+    assert!(!is_batch_eligible_path("icons\\mob\\human.dmi"));
+    assert!(!is_batch_eligible_path("C:icons/mob/human.dmi"));
+    assert!(!is_batch_eligible_path("/icons/mob/human.dmi"));
+    assert!(!is_batch_eligible_path("icons//mob/human.dmi"));
+    assert!(!is_batch_eligible_path("icons/../mob/human.dmi"));
+
+    // 2. Query byte cap slices batches strictly <= MAX_BATCH_QUERY_BYTES (6800 < 7000 server limit).
+    let mut batchable = VecDeque::new();
+    let mut singles = VecDeque::new();
+    singles.push_back("icons/non_batch.gif".to_string());
+    for i in 0..30 {
+        // Each encoded param is ~300 bytes -> 30 * 300 = 9000 > 6800 -> must split into >= 2 batches.
+        batchable.push_back(format!(
+            "icons/long_dir/{}_sprite_{i:02}.dmi",
+            "a".repeat(270)
+        ));
+    }
+    let first = pop_next_http_dispatch(&mut batchable, &mut singles, 32, false).unwrap();
+    assert_eq!(first, (vec!["icons/non_batch.gif".to_string()], false));
+
+    let mut total_sliced = 0usize;
+    let mut batch_count = 0usize;
+    while let Some((paths, use_batch)) =
+        pop_next_http_dispatch(&mut batchable, &mut singles, 32, false)
+    {
+        assert!(use_batch);
+        let q = crate::protocol::http::encode_batch_query(&paths);
+        assert!(
+            q.len() <= MAX_BATCH_QUERY_BYTES,
+            "sliced batch query {} exceeded MAX_BATCH_QUERY_BYTES ({})",
+            q.len(),
+            MAX_BATCH_QUERY_BYTES
+        );
+        total_sliced += paths.len();
+        batch_count += 1;
+    }
+    assert_eq!(total_sliced, 30);
+    assert!(batch_count >= 2);
+
+    // 3. Hardened DiskWriteQueue depth & Windows Defender rename backoff window.
+    assert_eq!(MAX_DISK_WRITE_QUEUE, 2048);
+    assert_eq!(WINDOWS_RENAME_BACKOFF_MS.len(), 8);
+    let total_backoff_ms: u64 = WINDOWS_RENAME_BACKOFF_MS.iter().sum();
+    assert!(
+        total_backoff_ms >= 600,
+        "Windows rename backoff window should cover >=600ms (got {total_backoff_ms}ms)"
+    );
 }

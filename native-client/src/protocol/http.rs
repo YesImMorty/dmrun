@@ -1,16 +1,131 @@
 pub use crate::config::{HubPassportSummary, decode_hub_passport_summary};
 use crate::protocol::address::ServerEndpoint;
 use crate::protocol::identity::{LocalIdentity, normalize_ckey};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::fmt;
 use std::io::Read;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_BATCH_PAYLOAD: usize = 8 * 1024 * 1024;
 const MAX_SINGLE_ASSET: usize = 32 * 1024 * 1024;
 const MAX_RSC_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 const CANONICAL_GLOBAL_HUB_ORIGIN: &str = "https://dmrun.org";
+/// Maximum query-string byte length for `/rsc-batch` (server cap is 7000 bytes).
+pub(crate) const MAX_BATCH_QUERY_BYTES: usize = 6800;
+/// Cooldown duration to prefer direct HTTP connections after a configured proxy fails
+/// while direct connectivity succeeds (avoids paying repeated 5s proxy connect timeouts).
+const PROXY_DIRECT_COOLDOWN: Duration = Duration::from_secs(60);
+const PROXY_WARN_MIN_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Structured error classification for asset HTTP requests (`/rsc-batch`, `/rsc/`, `/cache/`)
+/// so `AssetManager` can distinguish definitive 404s, unsupported batch endpoints, malformed
+/// batch requests, and transient network/proxy/rate-limit/server errors without triggering
+/// serial fallback storms or permanently blacklisting sprites.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssetHttpError {
+    /// Resource does not exist on the server (`404` / `410`).
+    NotFound { status: u16, message: String },
+    /// Server or proxy does not implement `/rsc-batch` (`404` / `405` / `501`).
+    BatchUnsupported { status: u16, message: String },
+    /// `/rsc-batch` rejected the query or a path (`400` / `413`).
+    BadBatchRequest { status: u16, message: String },
+    /// Transient transport, proxy, timeout, rate-limit, or server error (`408`, `429`, `5xx`, transport).
+    Transient {
+        status: Option<u16>,
+        retry_after_secs: Option<u64>,
+        message: String,
+    },
+}
+
+impl AssetHttpError {
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Self::NotFound { .. })
+    }
+
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Transient { .. })
+    }
+
+    pub fn retry_after_secs(&self) -> Option<u64> {
+        match self {
+            Self::Transient {
+                retry_after_secs, ..
+            } => *retry_after_secs,
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for AssetHttpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound { message, .. }
+            | Self::BatchUnsupported { message, .. }
+            | Self::BadBatchRequest { message, .. }
+            | Self::Transient { message, .. } => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for AssetHttpError {}
+
+fn parse_retry_after_secs(resp: &ureq::Response) -> Option<u64> {
+    let raw = resp.header("Retry-After")?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    raw.parse::<u64>()
+        .ok()
+        .filter(|&secs| secs > 0)
+        .map(|secs| secs.min(120))
+}
+
+fn classify_asset_http_error(err: ureq::Error, url: &str, is_batch: bool) -> AssetHttpError {
+    match err {
+        ureq::Error::Status(code, resp) => {
+            let retry_after_secs = parse_retry_after_secs(&resp);
+            let message = format!("GET {url} failed: HTTP {code}");
+            if is_batch {
+                match code {
+                    404 | 405 | 501 => AssetHttpError::BatchUnsupported {
+                        status: code,
+                        message,
+                    },
+                    400 | 413 => AssetHttpError::BadBatchRequest {
+                        status: code,
+                        message,
+                    },
+                    _ => AssetHttpError::Transient {
+                        status: Some(code),
+                        retry_after_secs,
+                        message,
+                    },
+                }
+            } else {
+                match code {
+                    404 | 410 => AssetHttpError::NotFound {
+                        status: code,
+                        message,
+                    },
+                    _ => AssetHttpError::Transient {
+                        status: Some(code),
+                        retry_after_secs,
+                        message,
+                    },
+                }
+            }
+        }
+        ureq::Error::Transport(t) => AssetHttpError::Transient {
+            status: None,
+            retry_after_secs: None,
+            message: format!("GET {url} failed: {t}"),
+        },
+    }
+}
 
 /// Response from `GET /rsc-manifest` (server-wide resource path-hash -> version-hash table).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -395,19 +510,39 @@ fn is_loopback_url(url: &str) -> bool {
         })
 }
 
+struct ProxyFallbackState {
+    cached_proxy: Option<(String, ureq::Agent)>,
+    direct_preferred_until: Option<Instant>,
+    last_warn_at: Option<Instant>,
+    #[cfg(test)]
+    test_proxy_override: Option<Option<String>>,
+}
+
 /// Blocking HTTP client (executed on worker/tokio blocking threads) for DMRun endpoints:
 /// `/status`, `/skin`, `/auth/config`, `/auth/login`, `/auth/register`, `/auth/send-code`,
 /// `/meta-batch`, `/rsc-batch`, `/rsc/<path>`, `/cache/<path>`, and global Hub `/api/v1/auth/*`.
+///
+/// Uses an explicit direct `ureq::Agent` (`try_proxy_from_env(false)`) and resolves env +
+/// Windows System Proxy via `updater::detect_http_proxy_for_url`: unsupported schemes such as
+/// `socks://`/`socks5://` are skipped cleanly, and any proxied transport/407 failure falls back
+/// automatically to direct (remembering direct preference for 60s when direct succeeds).
 #[derive(Clone)]
 pub struct HttpClient {
-    agent: ureq::Agent,
-    loopback_agent: ureq::Agent,
+    direct_agent: ureq::Agent,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    write_timeout: Duration,
+    proxy_state: Arc<Mutex<ProxyFallbackState>>,
 }
 
 impl Default for HttpClient {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn is_proxy_fallback_error(err: &ureq::Error) -> bool {
+    matches!(err, ureq::Error::Transport(_) | ureq::Error::Status(407, _))
 }
 
 /// Read an HTTP response body with a strict decompressed size cap, transparently
@@ -444,35 +579,149 @@ impl HttpClient {
     }
 
     pub fn with_timeouts(connect: Duration, read: Duration, write: Duration) -> Self {
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(connect)
-            .timeout_read(read)
-            .timeout_write(write)
-            .max_idle_connections(32)
-            .max_idle_connections_per_host(8)
-            .user_agent("DMRun-NativeClient/0.1")
-            .build();
-        let loopback_agent = ureq::AgentBuilder::new()
-            .timeout_connect(connect)
-            .timeout_read(read)
-            .timeout_write(write)
-            .max_idle_connections(32)
-            .max_idle_connections_per_host(8)
-            .user_agent("DMRun-NativeClient/0.1")
-            .try_proxy_from_env(false)
-            .build();
+        let direct_agent = Self::build_agent(connect, read, write, None);
         Self {
-            agent,
-            loopback_agent,
+            direct_agent,
+            connect_timeout: connect,
+            read_timeout: read,
+            write_timeout: write,
+            proxy_state: Arc::new(Mutex::new(ProxyFallbackState {
+                cached_proxy: None,
+                direct_preferred_until: None,
+                last_warn_at: None,
+                #[cfg(test)]
+                test_proxy_override: None,
+            })),
         }
     }
 
-    fn agent_for(&self, url: &str) -> &ureq::Agent {
-        if is_loopback_url(url) {
-            &self.loopback_agent
-        } else {
-            &self.agent
+    #[cfg(test)]
+    pub(crate) fn with_test_proxy(
+        connect: Duration,
+        read: Duration,
+        write: Duration,
+        raw_proxy: Option<String>,
+    ) -> Self {
+        let client = Self::with_timeouts(connect, read, write);
+        client.proxy_state.lock().test_proxy_override = Some(raw_proxy);
+        client
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_direct_preferred(&self) -> bool {
+        self.proxy_state
+            .lock()
+            .direct_preferred_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn build_agent(
+        connect: Duration,
+        read: Duration,
+        write: Duration,
+        proxy: Option<ureq::Proxy>,
+    ) -> ureq::Agent {
+        let mut builder = ureq::AgentBuilder::new()
+            .timeout_connect(connect)
+            .timeout_read(read)
+            .timeout_write(write)
+            .max_idle_connections(32)
+            .max_idle_connections_per_host(8)
+            .user_agent("DMRun-NativeClient/0.1")
+            .try_proxy_from_env(false);
+        if let Some(p) = proxy {
+            builder = builder.proxy(p);
         }
+        builder.build()
+    }
+
+    fn resolve_proxy_agent(&self, url: &str) -> Option<(String, ureq::Agent)> {
+        let now = Instant::now();
+        let mut state = self.proxy_state.lock();
+        if state
+            .direct_preferred_until
+            .is_some_and(|until| now < until)
+        {
+            return None;
+        }
+
+        #[cfg(test)]
+        let detected_proxy = if let Some(ref override_raw) = state.test_proxy_override {
+            override_raw
+                .as_deref()
+                .and_then(crate::updater::normalize_http_proxy_value)
+        } else if is_loopback_url(url) {
+            None
+        } else {
+            crate::updater::detect_http_proxy_for_url(url)
+        };
+
+        #[cfg(not(test))]
+        let detected_proxy = if is_loopback_url(url) {
+            None
+        } else {
+            crate::updater::detect_http_proxy_for_url(url)
+        };
+
+        let proxy_url = detected_proxy?;
+        if let Some((ref cached_url, ref cached_agent)) = state.cached_proxy {
+            if cached_url == &proxy_url {
+                return Some((proxy_url, cached_agent.clone()));
+            }
+        }
+        let proxy = ureq::Proxy::new(&proxy_url).ok()?;
+        let agent = Self::build_agent(
+            self.connect_timeout,
+            self.read_timeout,
+            self.write_timeout,
+            Some(proxy),
+        );
+        state.cached_proxy = Some((proxy_url.clone(), agent.clone()));
+        Some((proxy_url, agent))
+    }
+
+    fn call_with_proxy_fallback<F>(
+        &self,
+        url: &str,
+        mut run: F,
+    ) -> Result<ureq::Response, ureq::Error>
+    where
+        F: FnMut(&ureq::Agent) -> Result<ureq::Response, ureq::Error>,
+    {
+        if let Some((proxy_url, proxy_agent)) = self.resolve_proxy_agent(url) {
+            match run(&proxy_agent) {
+                Ok(resp) => return Ok(resp),
+                Err(proxy_err) if is_proxy_fallback_error(&proxy_err) => {
+                    let direct_res = run(&self.direct_agent);
+                    let direct_reached_origin = match &direct_res {
+                        Ok(_) => true,
+                        Err(ureq::Error::Status(code, _)) => *code != 407,
+                        Err(ureq::Error::Transport(_)) => false,
+                    };
+                    if direct_reached_origin {
+                        let now = Instant::now();
+                        let mut state = self.proxy_state.lock();
+                        state.direct_preferred_until = Some(now + PROXY_DIRECT_COOLDOWN);
+                        let should_warn = state
+                            .last_warn_at
+                            .is_none_or(|t| now.saturating_duration_since(t) >= PROXY_WARN_MIN_INTERVAL);
+                        if should_warn {
+                            state.last_warn_at = Some(now);
+                            drop(state);
+                            tracing::warn!(
+                                proxy = %proxy_url,
+                                error = %proxy_err,
+                                cooldown_secs = PROXY_DIRECT_COOLDOWN.as_secs(),
+                                "HTTP proxy failed; switched to direct connection fallback"
+                            );
+                        }
+                    }
+                    return direct_res;
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        run(&self.direct_agent)
     }
 
     fn apply_endpoint_auth(req: ureq::Request, endpoint: &ServerEndpoint) -> ureq::Request {
@@ -489,14 +738,14 @@ impl HttpClient {
     ) -> Result<(ServerStatus, Duration), String> {
         let url = endpoint.api_url("/status");
         let start = Instant::now();
-        let req = Self::apply_endpoint_auth(
-            self.agent_for(&url)
-                .get(&url)
-                .set("Cache-Control", "no-store"),
-            endpoint,
-        );
-        let resp = req
-            .call()
+        let resp = self
+            .call_with_proxy_fallback(&url, |agent| {
+                Self::apply_endpoint_auth(
+                    agent.get(&url).set("Cache-Control", "no-store"),
+                    endpoint,
+                )
+                .call()
+            })
             .map_err(|e| format!("GET /status failed: {e}"))?;
         let rtt = start.elapsed();
         let status: ServerStatus = resp
@@ -507,14 +756,14 @@ impl HttpClient {
 
     pub fn fetch_skin(&self, endpoint: &ServerEndpoint) -> Result<Value, String> {
         let url = endpoint.api_url("/skin");
-        let req = Self::apply_endpoint_auth(
-            self.agent_for(&url)
-                .get(&url)
-                .set("Accept-Encoding", "br, gzip"),
-            endpoint,
-        );
-        let resp = req
-            .call()
+        let resp = self
+            .call_with_proxy_fallback(&url, |agent| {
+                Self::apply_endpoint_auth(
+                    agent.get(&url).set("Accept-Encoding", "br, gzip"),
+                    endpoint,
+                )
+                .call()
+            })
             .map_err(|e| format!("GET /skin failed: {e}"))?;
         let bytes = read_response_bytes(resp, MAX_SINGLE_ASSET as u64, "/skin")?;
         serde_json::from_slice(&bytes).map_err(|e| format!("Invalid /skin JSON: {e}"))
@@ -523,9 +772,7 @@ impl HttpClient {
     pub fn fetch_auth_config(&self, endpoint: &ServerEndpoint) -> Result<AuthConfig, String> {
         let url = endpoint.api_url("/auth/config");
         let resp = self
-            .agent
-            .get(&url)
-            .call()
+            .call_with_proxy_fallback(&url, |agent| agent.get(&url).call())
             .map_err(|e| format!("GET /auth/config failed: {e}"))?;
         resp.into_json()
             .map_err(|e| format!("Invalid /auth/config JSON: {e}"))
@@ -538,13 +785,12 @@ impl HttpClient {
         password: &str,
     ) -> Result<AuthSession, String> {
         let url = endpoint.api_url("/auth/login");
+        let payload = serde_json::json!({
+            "email": email.trim(),
+            "password": password,
+        });
         let resp = self
-            .agent
-            .post(&url)
-            .send_json(serde_json::json!({
-                "email": email.trim(),
-                "password": password,
-            }))
+            .call_with_proxy_fallback(&url, |agent| agent.post(&url).send_json(payload.clone()))
             .map_err(format_ureq_error)?;
         resp.into_json()
             .map_err(|e| format!("Invalid /auth/login response: {e}"))
@@ -557,12 +803,11 @@ impl HttpClient {
         purpose: &str,
     ) -> Result<(), String> {
         let url = endpoint.api_url("/auth/send-code");
-        self.agent
-            .post(&url)
-            .send_json(serde_json::json!({
-                "email": email.trim(),
-                "purpose": purpose,
-            }))
+        let payload = serde_json::json!({
+            "email": email.trim(),
+            "purpose": purpose,
+        });
+        self.call_with_proxy_fallback(&url, |agent| agent.post(&url).send_json(payload.clone()))
             .map_err(format_ureq_error)?;
         Ok(())
     }
@@ -585,9 +830,7 @@ impl HttpClient {
             body["code"] = Value::String(c.to_string());
         }
         let resp = self
-            .agent
-            .post(&url)
-            .send_json(body)
+            .call_with_proxy_fallback(&url, |agent| agent.post(&url).send_json(body.clone()))
             .map_err(format_ureq_error)?;
         resp.into_json()
             .map_err(|e| format!("Invalid /auth/register response: {e}"))
@@ -601,24 +844,23 @@ impl HttpClient {
         password: &str,
     ) -> Result<(), String> {
         let url = endpoint.api_url("/auth/reset-password");
-        self.agent
-            .post(&url)
-            .send_json(serde_json::json!({
-                "email": email.trim(),
-                "code": code.trim(),
-                "password": password,
-            }))
+        let payload = serde_json::json!({
+            "email": email.trim(),
+            "code": code.trim(),
+            "password": password,
+        });
+        self.call_with_proxy_fallback(&url, |agent| agent.post(&url).send_json(payload.clone()))
             .map_err(format_ureq_error)?;
         Ok(())
     }
 
     pub fn auth_me(&self, endpoint: &ServerEndpoint, token: &str) -> Result<AuthSession, String> {
         let url = endpoint.api_url("/auth/me");
+        let auth = format!("Bearer {}", token.trim());
         let resp = self
-            .agent
-            .get(&url)
-            .set("Authorization", &format!("Bearer {}", token.trim()))
-            .call()
+            .call_with_proxy_fallback(&url, |agent| {
+                agent.get(&url).set("Authorization", &auth).call()
+            })
             .map_err(format_ureq_error)?;
         let mut session: AuthSession = resp
             .into_json()
@@ -631,11 +873,10 @@ impl HttpClient {
 
     pub fn auth_logout(&self, endpoint: &ServerEndpoint, token: &str) -> Result<(), String> {
         let url = endpoint.api_url("/auth/logout");
-        let _ = self
-            .agent
-            .post(&url)
-            .set("Authorization", &format!("Bearer {}", token.trim()))
-            .call();
+        let auth = format!("Bearer {}", token.trim());
+        let _ = self.call_with_proxy_fallback(&url, |agent| {
+            agent.post(&url).set("Authorization", &auth).call()
+        });
         Ok(())
     }
 
@@ -647,13 +888,12 @@ impl HttpClient {
         pubkey_hex: &str,
     ) -> Result<PubkeyChallenge, String> {
         let url = endpoint.api_url("/auth/pubkey/challenge");
+        let payload = serde_json::json!({
+            "key": key.trim(),
+            "pubkey": pubkey_hex.trim(),
+        });
         let resp = self
-            .agent
-            .post(&url)
-            .send_json(serde_json::json!({
-                "key": key.trim(),
-                "pubkey": pubkey_hex.trim(),
-            }))
+            .call_with_proxy_fallback(&url, |agent| agent.post(&url).send_json(payload.clone()))
             .map_err(format_ureq_error)?;
         resp.into_json()
             .map_err(|e| format!("Invalid /auth/pubkey/challenge response: {e}"))
@@ -669,15 +909,14 @@ impl HttpClient {
         signature_hex: &str,
     ) -> Result<AuthSession, String> {
         let url = endpoint.api_url("/auth/pubkey/verify");
+        let payload = serde_json::json!({
+            "key": key.trim(),
+            "pubkey": pubkey_hex.trim(),
+            "nonce": nonce.trim(),
+            "signature": signature_hex.trim(),
+        });
         let resp = self
-            .agent
-            .post(&url)
-            .send_json(serde_json::json!({
-                "key": key.trim(),
-                "pubkey": pubkey_hex.trim(),
-                "nonce": nonce.trim(),
-                "signature": signature_hex.trim(),
-            }))
+            .call_with_proxy_fallback(&url, |agent| agent.post(&url).send_json(payload.clone()))
             .map_err(format_ureq_error)?;
         resp.into_json()
             .map_err(|e| format!("Invalid /auth/pubkey/verify response: {e}"))
@@ -713,12 +952,11 @@ impl HttpClient {
         passport: &str,
     ) -> Result<AuthSession, String> {
         let url = endpoint.api_url("/auth/passport/exchange");
+        let payload = serde_json::json!({
+            "passport": passport.trim(),
+        });
         let resp = self
-            .agent_for(&url)
-            .post(&url)
-            .send_json(serde_json::json!({
-                "passport": passport.trim(),
-            }))
+            .call_with_proxy_fallback(&url, |agent| agent.post(&url).send_json(payload.clone()))
             .map_err(format_ureq_error)?;
         resp.into_json()
             .map_err(|e| format!("Invalid /auth/passport/exchange response: {e}"))
@@ -741,11 +979,17 @@ impl HttpClient {
                 continue;
             }
             let url = format!("{origin}{path}");
-            let mut req = self.agent_for(&url).post(&url);
-            if let Some(tok) = bearer_passport.map(str::trim).filter(|s| !s.is_empty()) {
-                req = req.set("Authorization", &format!("Bearer {tok}"));
-            }
-            match req.send_json(body.clone()) {
+            let auth = bearer_passport
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|tok| format!("Bearer {tok}"));
+            match self.call_with_proxy_fallback(&url, |agent| {
+                let mut req = agent.post(&url);
+                if let Some(ref a) = auth {
+                    req = req.set("Authorization", a);
+                }
+                req.send_json(body.clone())
+            }) {
                 Ok(resp) => match resp.into_json::<Value>() {
                     Ok(val) => return Ok((origin.to_string(), val)),
                     Err(e) => {
@@ -860,12 +1104,9 @@ impl HttpClient {
             .append_pair("session_id", sid)
             .finish();
         let url = format!("{origin}/api/v1/auth/byond/poll?{query}");
-        let resp = match self
-            .agent_for(&url)
-            .get(&url)
-            .set("Cache-Control", "no-store")
-            .call()
-        {
+        let resp = match self.call_with_proxy_fallback(&url, |agent| {
+            agent.get(&url).set("Cache-Control", "no-store").call()
+        }) {
             Ok(r) => r,
             Err(ureq::Error::Status(code, r)) => {
                 if let Ok(v) = r.into_json::<Value>() {
@@ -1130,7 +1371,7 @@ impl HttpClient {
                 continue;
             }
             let url = format!("{trimmed}/api/v1/auth/config");
-            match self.agent.get(&url).call() {
+            match self.call_with_proxy_fallback(&url, |agent| agent.get(&url).call()) {
                 Ok(resp) => {
                     let parsed: HubAuthConfig = resp
                         .into_json()
@@ -1223,9 +1464,7 @@ impl HttpClient {
         ser.append_pair("session_id", session_id.trim());
         let url = format!("{base}/api/v1/auth/external/poll?{}", ser.finish());
         let resp = self
-            .agent
-            .get(&url)
-            .call()
+            .call_with_proxy_fallback(&url, |agent| agent.get(&url).call())
             .map_err(format_ureq_error)?;
         let v: Value = resp
             .into_json()
@@ -1281,14 +1520,14 @@ impl HttpClient {
         }
         let query = encode_batch_query(paths);
         let url = format!("{}?{query}", endpoint.api_url("/meta-batch"));
-        let req = Self::apply_endpoint_auth(
-            self.agent_for(&url)
-                .get(&url)
-                .set("Accept-Encoding", "br, gzip"),
-            endpoint,
-        );
-        let resp = req
-            .call()
+        let resp = self
+            .call_with_proxy_fallback(&url, |agent| {
+                Self::apply_endpoint_auth(
+                    agent.get(&url).set("Accept-Encoding", "br, gzip"),
+                    endpoint,
+                )
+                .call()
+            })
             .map_err(|e| format!("GET /meta-batch failed: {e}"))?;
         let bytes = read_response_bytes(resp, MAX_BATCH_PAYLOAD as u64, "/meta-batch")?;
         let raw: Value = serde_json::from_slice(&bytes)
@@ -1324,38 +1563,58 @@ impl HttpClient {
         &self,
         endpoint: &ServerEndpoint,
         paths: &[String],
-    ) -> Result<Vec<Option<Vec<u8>>>, String> {
+    ) -> Result<Vec<Option<Vec<u8>>>, AssetHttpError> {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
         let query = encode_batch_query(paths);
         let url = format!("{}?{query}", endpoint.api_url("/rsc-batch"));
-        let req = Self::apply_endpoint_auth(
-            self.agent_for(&url)
-                .get(&url)
-                .set("Accept", "application/vnd.dmrun.atlas-batch, image/webp")
-                .set("Accept-Encoding", "br, gzip"),
-            endpoint,
-        );
-        let resp = req
-            .call()
-            .map_err(|e| format!("GET /rsc-batch failed: {e}"))?;
+        let resp = self
+            .call_with_proxy_fallback(&url, |agent| {
+                Self::apply_endpoint_auth(
+                    agent
+                        .get(&url)
+                        .set("Accept", "application/vnd.dmrun.atlas-batch, image/webp")
+                        .set("Accept-Encoding", "br, gzip"),
+                    endpoint,
+                )
+                .call()
+            })
+            .map_err(|e| classify_asset_http_error(e, &url, true))?;
         let bytes = read_response_bytes(
             resp,
             (MAX_BATCH_PAYLOAD + paths.len() * 4 + 64) as u64,
             "/rsc-batch",
-        )?;
-        parse_atlas_batch(&bytes, paths.len())
+        )
+        .map_err(|message| AssetHttpError::Transient {
+            status: Some(200),
+            retry_after_secs: None,
+            message,
+        })?;
+        parse_atlas_batch(&bytes, paths.len()).map_err(|message| AssetHttpError::Transient {
+            status: Some(200),
+            retry_after_secs: None,
+            message,
+        })
     }
 
-    pub fn fetch_rsc(&self, endpoint: &ServerEndpoint, rel_path: &str) -> Result<Vec<u8>, String> {
+    pub fn fetch_rsc_typed(
+        &self,
+        endpoint: &ServerEndpoint,
+        rel_path: &str,
+    ) -> Result<Vec<u8>, AssetHttpError> {
         let encoded = encode_path_segments(rel_path);
         let url = endpoint.api_url(&format!("/rsc/{encoded}"));
-        self.fetch_bytes_with_accept(
+        self.fetch_bytes_with_accept_typed(
             endpoint,
             &url,
             Some("image/webp, image/png, */*;q=0.8"),
         )
+    }
+
+    pub fn fetch_rsc(&self, endpoint: &ServerEndpoint, rel_path: &str) -> Result<Vec<u8>, String> {
+        self.fetch_rsc_typed(endpoint, rel_path)
+            .map_err(|e| e.to_string())
     }
 
     /// Fetch `GET /rsc-manifest` with optional `If-None-Match` ETag revalidation so clients
@@ -1366,17 +1625,20 @@ impl HttpClient {
         if_none_match: Option<&str>,
     ) -> Result<RscManifestFetch, String> {
         let url = endpoint.api_url("/rsc-manifest");
-        let mut req = Self::apply_endpoint_auth(
-            self.agent_for(&url)
-                .get(&url)
-                .set("Accept", "application/vnd.dmrun.rsc-manifest")
-                .set("Accept-Encoding", "br, gzip"),
-            endpoint,
-        );
-        if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
-            req = req.set("If-None-Match", etag);
-        }
-        match req.call() {
+        let etag_hdr = if_none_match.map(str::trim).filter(|s| !s.is_empty());
+        match self.call_with_proxy_fallback(&url, |agent| {
+            let mut req = Self::apply_endpoint_auth(
+                agent
+                    .get(&url)
+                    .set("Accept", "application/vnd.dmrun.rsc-manifest")
+                    .set("Accept-Encoding", "br, gzip"),
+                endpoint,
+            );
+            if let Some(etag) = etag_hdr {
+                req = req.set("If-None-Match", etag);
+            }
+            req.call()
+        }) {
             Ok(resp) => {
                 if resp.status() == 304 {
                     return Ok(RscManifestFetch::NotModified);
@@ -1395,10 +1657,25 @@ impl HttpClient {
     pub fn fetch_audio(&self, endpoint: &ServerEndpoint, rel_path: &str) -> Result<Vec<u8>, String> {
         let encoded = encode_path_segments(rel_path);
         let url = endpoint.api_url(&format!("/rsc/{encoded}"));
-        self.fetch_bytes_with_accept(
+        self.fetch_bytes_with_accept_typed(
             endpoint,
             &url,
             Some("audio/ogg;codecs=vorbis, audio/mpeg;q=0.9, audio/*;q=0.8"),
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn fetch_cache_typed(
+        &self,
+        endpoint: &ServerEndpoint,
+        rel_path: &str,
+    ) -> Result<Vec<u8>, AssetHttpError> {
+        let encoded = encode_path_segments(rel_path);
+        let url = endpoint.api_url(&format!("/cache/{encoded}"));
+        self.fetch_bytes_with_accept_typed(
+            endpoint,
+            &url,
+            Some("image/webp, image/png, */*;q=0.8"),
         )
     }
 
@@ -1407,32 +1684,35 @@ impl HttpClient {
         endpoint: &ServerEndpoint,
         rel_path: &str,
     ) -> Result<Vec<u8>, String> {
-        let encoded = encode_path_segments(rel_path);
-        let url = endpoint.api_url(&format!("/cache/{encoded}"));
-        self.fetch_bytes_with_accept(
-            endpoint,
-            &url,
-            Some("image/webp, image/png, */*;q=0.8"),
-        )
+        self.fetch_cache_typed(endpoint, rel_path)
+            .map_err(|e| e.to_string())
     }
 
-    fn fetch_bytes_with_accept(
+    fn fetch_bytes_with_accept_typed(
         &self,
         endpoint: &ServerEndpoint,
         url: &str,
         accept: Option<&str>,
-    ) -> Result<Vec<u8>, String> {
-        let mut req = Self::apply_endpoint_auth(
-            self.agent_for(url)
-                .get(url)
-                .set("Accept-Encoding", "br, gzip"),
-            endpoint,
-        );
-        if let Some(a) = accept {
-            req = req.set("Accept", a);
-        }
-        let resp = req.call().map_err(|e| format!("GET {url} failed: {e}"))?;
-        read_response_bytes(resp, MAX_SINGLE_ASSET as u64, url)
+    ) -> Result<Vec<u8>, AssetHttpError> {
+        let resp = self
+            .call_with_proxy_fallback(url, |agent| {
+                let mut req = Self::apply_endpoint_auth(
+                    agent.get(url).set("Accept-Encoding", "br, gzip"),
+                    endpoint,
+                );
+                if let Some(a) = accept {
+                    req = req.set("Accept", a);
+                }
+                req.call()
+            })
+            .map_err(|e| classify_asset_http_error(e, url, false))?;
+        read_response_bytes(resp, MAX_SINGLE_ASSET as u64, url).map_err(|message| {
+            AssetHttpError::Transient {
+                status: Some(200),
+                retry_after_secs: None,
+                message,
+            }
+        })
     }
 }
 
@@ -1474,12 +1754,30 @@ pub fn parse_atlas_batch(bytes: &[u8], members: usize) -> Result<Vec<Option<Vec<
     Ok(out)
 }
 
-fn encode_batch_query(paths: &[String]) -> String {
-    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-    for path in paths {
-        serializer.append_pair("path", path);
+/// Encode a single path value for `/rsc-batch?path=...` matching `server/src/net.rs`
+/// (`path_decode` with `plus_is_space = false`) and `client/src/sprites.ts::encodeAtlasPath`:
+/// preserves `/` segment separators and percent-encodes spaces as `%20` (NEVER `+`).
+pub(crate) fn encode_batch_path_value(path: &str) -> String {
+    path.split('/')
+        .map(|seg| {
+            url::form_urlencoded::byte_serialize(seg.as_bytes())
+                .collect::<String>()
+                .replace('+', "%20")
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+pub(crate) fn encode_batch_query(paths: &[String]) -> String {
+    let mut out = String::new();
+    for (idx, path) in paths.iter().enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        out.push_str("path=");
+        out.push_str(&encode_batch_path_value(path));
     }
-    serializer.finish()
+    out
 }
 
 fn encode_path_segments(path: &str) -> String {
@@ -2379,5 +2677,190 @@ mod tests {
         let summary_with_pw = decode_hub_passport_summary(&updated.passport).unwrap();
         assert_eq!(summary_with_pw.has_password, Some(true));
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn encode_batch_query_uses_percent20_for_spaces_and_preserves_slashes() {
+        let paths = vec![
+            "icons/mob/human head.dmi".to_string(),
+            "icons/name+#.DMI".to_string(),
+            "icons/a&b=c.png".to_string(),
+        ];
+        let query = encode_batch_query(&paths);
+        assert_eq!(
+            query,
+            "path=icons/mob/human%20head.dmi&path=icons/name%2B%23.DMI&path=icons/a%26b%3Dc.png"
+        );
+        assert!(
+            !query.contains('+'),
+            "encode_batch_query must never emit literal '+' for spaces (server plus_is_space=false)"
+        );
+    }
+
+    #[test]
+    fn asset_http_client_skips_unsupported_socks5_proxy_and_uses_direct_agent() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind origin");
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf);
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nPNG!";
+            sock.write_all(resp.as_bytes()).unwrap();
+        });
+        let ep = ServerEndpoint {
+            http_base: format!("http://{addr}/"),
+            ws_base: format!("ws://{addr}/"),
+            ws_port_override: None,
+            display_host: addr.to_string(),
+            secure: false,
+        };
+        let client = HttpClient::with_test_proxy(
+            Duration::from_millis(300),
+            Duration::from_millis(500),
+            Duration::from_millis(500),
+            Some("socks5://127.0.0.1:1".to_string()),
+        );
+        let bytes = client
+            .fetch_rsc_typed(&ep, "icons/mob/human.dmi")
+            .expect("unsupported socks5:// proxy must be skipped cleanly in favor of direct agent");
+        assert_eq!(bytes, b"PNG!");
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn asset_http_client_falls_back_from_wedged_http_proxy_to_direct_and_caches_preference() {
+        // 1. Mock origin server serving 2 requests cleanly.
+        let origin_listener = TcpListener::bind("127.0.0.1:0").expect("bind origin");
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let origin_hits = Arc::new(AtomicUsize::new(0));
+        let origin_hits_srv = Arc::clone(&origin_hits);
+        let origin_srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = origin_listener.accept().unwrap();
+                origin_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf);
+                let resp =
+                    "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nDIRECT";
+                sock.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        // 2. Mock wedged HTTP proxy: accepts TCP connection and stalls past read timeout.
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").expect("bind wedged proxy");
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_srv = Arc::clone(&proxy_hits);
+        let proxy_srv = std::thread::spawn(move || {
+            if let Ok((sock, _)) = proxy_listener.accept() {
+                proxy_hits_srv.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(600));
+                drop(sock);
+            }
+        });
+
+        let ep = ServerEndpoint {
+            http_base: format!("http://{origin_addr}/"),
+            ws_base: format!("ws://{origin_addr}/"),
+            ws_port_override: None,
+            display_host: origin_addr.to_string(),
+            secure: false,
+        };
+        let client = HttpClient::with_test_proxy(
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+            Some(format!("http://{proxy_addr}")),
+        );
+        assert!(!client.is_direct_preferred());
+
+        // First request hits wedged proxy, times out cleanly, falls back to direct, and succeeds!
+        let first = client
+            .fetch_rsc_typed(&ep, "icons/obj/item.dmi")
+            .expect("wedged HTTP proxy must fall back to direct agent");
+        assert_eq!(first, b"DIRECT");
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            client.is_direct_preferred(),
+            "successful direct fallback must remember direct preference during cooldown"
+        );
+
+        // Second request skips the wedged proxy immediately without paying another timeout!
+        let t0 = Instant::now();
+        let second = client
+            .fetch_rsc_typed(&ep, "icons/obj/item2.dmi")
+            .expect("second request during direct cooldown succeeds immediately");
+        assert_eq!(second, b"DIRECT");
+        assert!(
+            t0.elapsed() < Duration::from_millis(150),
+            "second request must skip wedged proxy during cooldown (took {:?})",
+            t0.elapsed()
+        );
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(origin_hits.load(Ordering::SeqCst), 2);
+
+        origin_srv.join().unwrap();
+        proxy_srv.join().unwrap();
+    }
+
+    #[test]
+    fn asset_http_error_classifies_404_405_413_429_retry_after_and_503() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind status server");
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let responses = [
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 17\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ];
+            for resp in responses {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf);
+                sock.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+        let ep = ServerEndpoint {
+            http_base: format!("http://{addr}/"),
+            ws_base: format!("ws://{addr}/"),
+            ws_port_override: None,
+            display_host: addr.to_string(),
+            secure: false,
+        };
+        let client = HttpClient::new();
+        let batch_paths = vec!["icons/a.dmi".to_string(), "icons/b.dmi".to_string()];
+
+        assert!(matches!(
+            client.fetch_rsc_typed(&ep, "icons/missing.dmi"),
+            Err(AssetHttpError::NotFound { status: 404, .. })
+        ));
+        assert!(matches!(
+            client.fetch_rsc_batch(&ep, &batch_paths),
+            Err(AssetHttpError::BatchUnsupported { status: 405, .. })
+        ));
+        assert!(matches!(
+            client.fetch_rsc_batch(&ep, &batch_paths),
+            Err(AssetHttpError::BadBatchRequest { status: 413, .. })
+        ));
+        assert!(matches!(
+            client.fetch_rsc_batch(&ep, &batch_paths),
+            Err(AssetHttpError::Transient {
+                status: Some(429),
+                retry_after_secs: Some(17),
+                ..
+            })
+        ));
+        assert!(matches!(
+            client.fetch_rsc_batch(&ep, &batch_paths),
+            Err(AssetHttpError::Transient {
+                status: Some(503),
+                retry_after_secs: None,
+                ..
+            })
+        ));
+        srv.join().unwrap();
     }
 }

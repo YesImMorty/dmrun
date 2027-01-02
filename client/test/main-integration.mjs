@@ -4187,6 +4187,96 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.equal(pick(16, 33), 602, 'a projected light does not duplicate the box');
   });
 
+  await t.test('unloaded mouse_opacity=1 sprites remain clickable via lower-priority bbox fallback without overriding loaded sprites (FB-396)', st => {
+    const view = get('view');
+    const { width, height } = view;
+    const saved = Object.fromEntries(['view', 'mouseOps', 'masters', 'planeHitModes', 'priorPick', 'pickGroups'].map(k => [k, game[k]]));
+    const rect = { left: 0, top: 0, right: 96, bottom: 96, width: 96, height: 96 };
+    st.mock.method(view, 'getBoundingClientRect', () => rect);
+    Object.assign(view, { width: 96, height: 96 });
+    game.priorPick = null;
+
+    const loadedBase = 'fb396-loaded-base.dmi';
+    const loadedOverlay = 'fb396-loaded-overlay.dmi';
+    const missingFloor = 'fb396-missing-floor.dmi';
+    const missingMob = 'fb396-missing-mob.dmi';
+    const missingHud = 'fb396-missing-hud.dmi';
+
+    const baseImg = { naturalWidth: 32, naturalHeight: 32 };
+    const basePx = new Uint8Array(32 * 32 * 4).fill(255);
+    rawPixels.set(baseImg, { data: basePx, width: 32, height: 32 });
+    icons.set(loadedBase, { img: baseImg, meta: { w: 32, h: 32, cols: 1, states: { '': { o: 0, d: 1, f: 1 } } } });
+
+    const ovImg = { naturalWidth: 32, naturalHeight: 32 };
+    const ovPx = new Uint8Array(32 * 32 * 4);
+    for (let y = 12; y < 20; y++) {
+      for (let x = 12; x < 20; x++) {
+        const idx = (y * 32 + x) * 4;
+        ovPx[idx] = ovPx[idx + 1] = ovPx[idx + 2] = ovPx[idx + 3] = 255;
+      }
+    }
+    rawPixels.set(ovImg, { data: ovPx, width: 32, height: 32 });
+    icons.set(loadedOverlay, { img: ovImg, meta: { w: 32, h: 32, cols: 1, states: { '': { o: 0, d: 1, f: 1 } } } });
+
+    // Simulate pending/failed unloaded icons (icons.get(...) === null).
+    icons.set(missingFloor, null);
+    icons.set(missingMob, null);
+    icons.set(missingHud, null);
+
+    st.after(() => {
+      for (const path of [loadedBase, loadedOverlay, missingFloor, missingMob, missingHud]) icons.delete(path);
+      rawPixels.delete(baseImg);
+      rawPixels.delete(ovImg);
+      Object.assign(game, saved);
+      Object.assign(view, { width, height });
+    });
+
+    // 1. All icons unloaded: topmost unloaded HUD button (screen) wins over unloaded mob and floor.
+    game.view = {
+      t: 'view', cx: 5, cy: 5, rx: 1, ry: 1, pipeline: true,
+      atoms: [
+        [701, 5, 5, 0, 'Missing floor', { i: missingFloor, p: -4, l: 2.0, m: 1 }],
+        [702, 5, 5, 2, 'Missing mob', { i: missingMob, p: -4, l: 4.0, m: 1 }],
+      ],
+      screen: [
+        [703, '2,2', 'Missing HUD', { i: missingHud, p: 20, l: 1.0, m: 1 }],
+      ],
+    };
+    game.layout(game.view);
+    assert.equal(game.hit({ clientX: 48, clientY: 48 })?.id, 703, 'topmost unloaded HUD button must be clickable');
+
+    // 2. Without HUD button: topmost unloaded mob (702) wins over unloaded floor (701).
+    game.view = { ...game.view, screen: [] };
+    game.layout(game.view);
+    assert.equal(game.hit({ clientX: 48, clientY: 48 })?.id, 702, 'topmost unloaded mob wins over unloaded floor');
+
+    // 3. Loaded opaque base sprite (704) behind unloaded mob (702) + loaded overlay (705) with transparent border:
+    //    - center pixel hits loaded overlay (705)
+    //    - transparent border pixel passes through loaded overlay AND unloaded mob to hit loaded base (704)!
+    game.view = {
+      t: 'view', cx: 5, cy: 5, rx: 1, ry: 1, pipeline: true,
+      atoms: [
+        [701, 5, 5, 0, 'Missing floor', { i: missingFloor, p: -4, l: 2.0, m: 1 }],
+        [704, 5, 5, 0, 'Loaded base', { i: loadedBase, p: -4, l: 2.5, m: 1 }],
+        [702, 5, 5, 2, 'Missing mob', { i: missingMob, p: -4, l: 4.0, m: 1 }],
+        [705, 5, 5, 2, 'Loaded overlay', { i: loadedOverlay, p: -4, l: 4.5, m: 1 }],
+      ],
+      screen: [],
+    };
+    game.layout(game.view);
+    assert.equal(game.hit({ clientX: 48, clientY: 48 })?.id, 705, 'opaque pixel on loaded overlay in front wins');
+    assert.equal(game.hit({ clientX: 35, clientY: 61 })?.id, 704, 'loaded base sprite behind unloaded mob beats fallback');
+
+    // 4. Icon-less atom with mo=1 must NOT synthesize a fallback hit!
+    game.view = {
+      t: 'view', cx: 5, cy: 5, rx: 1, ry: 1, pipeline: true,
+      atoms: [[706, 5, 5, 1, 'Empty effect', { p: -4, l: 3.0, m: 1 }]],
+      screen: [],
+    };
+    game.layout(game.view);
+    assert.equal(game.hit({ clientX: 48, clientY: 48 }), null, 'icon-less mo=1 atom must not hit via missing-icon fallback');
+  });
+
   await t.test('child overlay/underlay with explicit mouse_opacity=0 stays click-through while siblings inherit parent opacity', st => {
     const view = get('view');
     const oldView = game.view;

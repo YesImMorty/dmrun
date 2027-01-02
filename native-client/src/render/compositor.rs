@@ -57,7 +57,7 @@ use crate::scene::{
     compute_stage_present_rect, extract_submap_batches_from_view, flatten_atom_with_side_map,
     flatten_atom_with_side_map_glide_alpha, infer_side_map,
     is_game_color_plate, is_secondary_map_screen_loc, order_grouped_ops, parse_color,
-    parse_screen_positions, sample_app_at, sample_app_at_with_base,
+    sample_app_at, sample_app_at_with_base,
     sample_core_tracks_for_app_with_base, sample_filter_at, sample_loc_effective_alpha,
     sampled_color_to_wire, select_active_game_color_plate, side_map_offset_row, side_map_step_row,
 };
@@ -3165,6 +3165,21 @@ impl WgpuCompositor {
                     return Some(now);
                 }
                 record(ds_delta_to_instant(now, d));
+            }
+        }
+
+        // 5. Pending transient asset retries: wake at the earliest backoff deadline so failed
+        //    sprites self-heal even while the player stands still (without spinning CPU once
+        //    re-enqueued or when detached).
+        if let Some(retry_at) = assets.next_retry_at() {
+            if retry_at <= now {
+                if assets.enqueue_due_retries(now) > 0 {
+                    if let Some(next_later) = assets.next_retry_at() {
+                        record(next_later);
+                    }
+                }
+            } else {
+                record(retry_at);
             }
         }
 
@@ -13480,7 +13495,7 @@ fn hash_prepared_dmi_frames(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scene::flatten_atom_with_side_map_glide;
+    use crate::scene::{flatten_atom_with_side_map_glide, parse_screen_positions};
     use serde_json::json;
 
     #[test]
@@ -21562,6 +21577,54 @@ mod tests {
                 true,
             ),
             Some(t0)
+        );
+
+        // Static scene with permanent 404 asset failure -> stays `None` (0% CPU).
+        let _ = render_and_readback_rgba(
+            &gpu,
+            &mut comp,
+            &static_view,
+            3,
+            &mut cam,
+            &assets,
+            &settings,
+            200.0,
+            2.0,
+        );
+        assets.mark_permanently_failed_at("icons/404_missing.dmi", t0);
+        assert_eq!(
+            comp.next_scene_change_at(
+                Some(&static_view),
+                &cam,
+                &assets,
+                &extras,
+                t0,
+                200.0,
+                2.0,
+                false,
+            ),
+            None,
+            "permanent 404 failure must not schedule retry wakeups"
+        );
+
+        // Static scene with transient asset failure -> returns exact future `retry_after` (~1s)!
+        assets.mark_failed_at("icons/transient_503.dmi", t0);
+        let retry_wake = comp
+            .next_scene_change_at(
+                Some(&static_view),
+                &cam,
+                &assets,
+                &extras,
+                t0,
+                200.0,
+                2.0,
+                false,
+            )
+            .expect("transient asset failure must schedule exact retry wakeup");
+        let retry_rem = retry_wake.saturating_duration_since(t0);
+        assert!(
+            retry_rem >= Duration::from_millis(900) && retry_rem <= Duration::from_millis(1100),
+            "expected ~1s transient retry wakeup, got {retry_rem:?}"
         );
     }
 }
