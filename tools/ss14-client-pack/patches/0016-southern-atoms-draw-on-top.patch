@@ -1,5 +1,5 @@
 diff --git a/OpenDreamClient/Rendering/DreamViewOverlay.cs b/OpenDreamClient/Rendering/DreamViewOverlay.cs
-index ad1cd94..40dfde7 100644
+index ad1cd94..53e92e1 100644
 --- a/OpenDreamClient/Rendering/DreamViewOverlay.cs
 +++ b/OpenDreamClient/Rendering/DreamViewOverlay.cs
 @@ -592,6 +592,7 @@ internal sealed partial class DreamViewOverlay : Overlay {
@@ -10,6 +10,22 @@ index ad1cd94..40dfde7 100644
          current.Uid = uid;
          current.ClickUid = uid;
          current.IsScreen = isScreen;
+@@ -701,6 +702,7 @@ internal sealed partial class DreamViewOverlay : Overlay {
+             // Transform, color, alpha, filters were already applied when drawing to the render target
+             renderTargetPlaceholder.MainIcon = current.MainIcon;
+             renderTargetPlaceholder.Position = current.Position;
++            renderTargetPlaceholder.SortY = current.SortY;
+             renderTargetPlaceholder.Uid = current.Uid;
+             renderTargetPlaceholder.ClickUid = current.ClickUid;
+             renderTargetPlaceholder.IsScreen = current.IsScreen;
+@@ -865,6 +867,7 @@ internal sealed partial class DreamViewOverlay : Overlay {
+             RendererMetaData maptext = RentRendererMetaData();
+             maptext.MainIcon = icon;
+             maptext.Position = current.Position;
++            maptext.SortY = current.SortY;
+             maptext.Uid = current.Uid;
+             maptext.ClickUid = current.ClickUid;
+             maptext.IsScreen = current.IsScreen;
 diff --git a/OpenDreamClient/Rendering/RendererMetaData.cs b/OpenDreamClient/Rendering/RendererMetaData.cs
 index bb5fc65..80870f3 100644
 --- a/OpenDreamClient/Rendering/RendererMetaData.cs
