@@ -1,0 +1,15 @@
+diff --git a/OpenDreamClient/Rendering/DreamViewOverlay.cs b/OpenDreamClient/Rendering/DreamViewOverlay.cs
+index 40dfde7..4ebb429 100644
+--- a/OpenDreamClient/Rendering/DreamViewOverlay.cs
++++ b/OpenDreamClient/Rendering/DreamViewOverlay.cs
+@@ -893,8 +893,8 @@ internal sealed partial class DreamViewOverlay : Overlay {
+             result.Add(maptext);
+         }
+ 
+-        // Query entity for particles component - check for parent to make sure this is the top-level entity
+-        if (parentIcon is null && uid != EntityUid.Invalid && _particlesManager.TryGetParticleSystem(uid, out var particlesSystem)) {
++        // Overlays share the uid of their atom, only the atom itself and vis_contents children have particles of their own
++        if ((parentIcon is null || isVisChild) && uid != EntityUid.Invalid && _particlesManager.TryGetParticleSystem(uid, out var particlesSystem)) {
+             current.Particles = particlesSystem;
+         }
+ 
