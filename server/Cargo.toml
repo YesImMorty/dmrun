@@ -7,6 +7,14 @@ repository.workspace = true
 homepage.workspace = true
 description = "Independent Rust runtime for unmodified DM (BYOND) worlds with Web and Native clients"
 
+[lib]
+doctest = false
+
+[[bin]]
+name = "dmrun"
+path = "src/main.rs"
+test = false
+
 [features]
 jemalloc = ["dep:tikv-jemallocator"]
 mimalloc = ["dep:mimalloc"]

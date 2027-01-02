@@ -7,6 +7,9 @@ repository.workspace = true
 homepage.workspace = true
 description = "Clean-room pure-Rust SS14 / OpenDream wire protocol server for DMRun"
 
+[lib]
+doctest = false
+
 [dependencies]
 anyhow = "1"
 base64 = "0.22"

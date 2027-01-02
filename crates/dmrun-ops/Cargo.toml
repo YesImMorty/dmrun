@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "Production operations, authentication, federated Hub, sync relay, and Prometheus metrics for DMRun"
 
+[lib]
+doctest = false
+
 [dependencies]
 anyhow = "1"
 dmrun-core = { path = "../dmrun-core" }

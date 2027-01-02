@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "Standalone media, procedural generation, git, sound, and SQL extension backends for DMRun"
 
+[lib]
+doctest = false
+
 [dependencies]
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }

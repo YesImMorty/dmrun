@@ -9,14 +9,17 @@ description = "Independent DreamMaker Language Server (LSP) and Debug Adapter (D
 [lib]
 name = "dmrun_lsp"
 path = "src/lib.rs"
+doctest = false
 
 [[bin]]
 name = "dmrun-lsp"
 path = "src/bin/dmrun-lsp.rs"
+test = false
 
 [[bin]]
 name = "dmrun-dap"
 path = "src/bin/dmrun-dap.rs"
+test = false
 
 [dependencies]
 dm = { package = "dmrun-lang", path = "../../server/lang" }

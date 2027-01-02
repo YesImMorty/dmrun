@@ -31,6 +31,7 @@ jobs:
   sync-zed:
     name: Mirror tools/zed-dmrun to sernseek/zed-dmrun
     if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+    timeout-minutes: 15
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout dmrun

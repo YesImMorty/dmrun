@@ -6,6 +6,8 @@ on:
     paths:
       - 'client/brand/**'
       - 'client/src/**'
+      - 'client/index.html'
+      - 'client/package*.json'
       - 'client/dist/launcher-web/**'
       - 'client/build-launcher-web.mjs'
       - 'services/cf-hub/**'
@@ -37,10 +39,14 @@ concurrency:
 jobs:
   deploy-hub:
     name: Deploy Primary Hub Worker & Refresh Release Cache
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     if: >-
       github.event_name != 'pull_request' &&
+      (github.event_name != 'release' || github.event.release.prerelease != true) &&
       vars.CF_HUB_WORKER_NAME != ''
+    outputs:
+      launcher_web_uploaded: ${{ steps.upload_launcher_web.outcome == 'success' && 'true' || 'false' }}
     steps:
       - name: Check credentials
         id: creds
@@ -83,6 +89,16 @@ jobs:
           npm --prefix client run build:launcher-web
           client/node_modules/.bin/tsc -p services/cf-hub/tsconfig.json --noEmit
           node --test services/cf-hub/test/hub.test.mjs
+
+      - name: Upload built Web Launcher bundle for Mirror Worker
+        id: upload_launcher_web
+        if: steps.creds.outputs.ready == 'true' && github.event.action != 'edited' && inputs.cache_only != true
+        uses: actions/upload-artifact@v4
+        with:
+          name: launcher-web-dist
+          path: client/dist/launcher-web
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Upload & deploy primary Hub Worker (preserving dashboard vars & secrets)
         if: steps.creds.outputs.ready == 'true' && github.event.action != 'edited' && inputs.cache_only != true
@@ -192,9 +208,11 @@ jobs:
   deploy-mirror:
     name: Deploy Regional Edge Mirror Worker & Purge Cache
     needs: deploy-hub
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     if: >-
       github.event_name != 'pull_request' &&
+      (github.event_name != 'release' || github.event.release.prerelease != true) &&
       vars.CF_MIRROR_WORKER_NAME != ''
     steps:
       - name: Check credentials
@@ -221,11 +239,16 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '24'
-          cache: npm
-          cache-dependency-path: client/package-lock.json
 
-      - name: Build Web Launcher bundle
-        if: steps.creds.outputs.ready == 'true' && github.event.action != 'edited' && inputs.cache_only != true
+      - name: Download built Web Launcher bundle from Hub job
+        if: steps.creds.outputs.ready == 'true' && github.event.action != 'edited' && inputs.cache_only != true && needs.deploy-hub.outputs.launcher_web_uploaded == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: launcher-web-dist
+          path: client/dist/launcher-web
+
+      - name: Build Web Launcher bundle (fallback when Hub job skipped upload)
+        if: steps.creds.outputs.ready == 'true' && github.event.action != 'edited' && inputs.cache_only != true && needs.deploy-hub.outputs.launcher_web_uploaded != 'true'
         run: |
           set -euo pipefail
           npm ci --prefix client

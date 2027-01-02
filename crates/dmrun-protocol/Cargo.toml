@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "BYOND 516 wire codecs, resource cache protocol, and .dmf skin engine for DMRun"
 
+[lib]
+doctest = false
+
 [dependencies]
 anyhow = "1"
 dmrun-core = { path = "../dmrun-core" }

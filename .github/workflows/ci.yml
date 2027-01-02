@@ -9,6 +9,9 @@ on:
       - 'docs/**'
       - 'LICENSE'
       - '.gitignore'
+      - 'tools/zed-dmrun/**'
+      - '.github/ISSUE_TEMPLATE/**'
+      - 'tools/dmrun-agent-plugin/**'
   pull_request:
     branches: [main]
     paths-ignore:
@@ -16,36 +19,68 @@ on:
       - 'docs/**'
       - 'LICENSE'
       - '.gitignore'
+      - 'tools/zed-dmrun/**'
+      - '.github/ISSUE_TEMPLATE/**'
+      - 'tools/dmrun-agent-plugin/**'
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_FAST_INCREMENTAL: 'false'
+  CARGO_PROFILE_DEV_FAST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
   NODE_OPTIONS: --max-old-space-size=2048
 
 jobs:
   client-core:
     name: Shared client core and Wasm ABI (${{ matrix.os }})
     if: "github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')"
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
+      - name: Exclude build directories from Windows Defender real-time scanning
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, (Join-Path $env:USERPROFILE '.cargo'), $env:RUNNER_TEMP -ErrorAction Stop
+          } catch {
+            Write-Output "Skipping Defender exclusions: $($_.Exception.Message)"
+          }
       - uses: actions/checkout@v4
+      - name: Install mold linker (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends -qq mold
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+      - name: Use lld-link when available (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $candidates = @('C:\Program Files\LLVM\bin\lld-link.exe')
+          $cmd = Get-Command lld-link.exe -ErrorAction SilentlyContinue
+          if ($cmd) { $candidates = @($cmd.Source) + $candidates }
+          $lld = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          if ($lld) {
+            Add-Content -Path $env:GITHUB_ENV -Value "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld"
+            Write-Output "Using fast linker: $lld"
+          }
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-client-core-wasm
-          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
       - uses: actions/setup-node@v4
         with:
@@ -57,9 +92,12 @@ jobs:
   rust-workspace:
     name: Full runtime, workspace and deployment checks
     if: "github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')"
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install mold linker
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends -qq mold
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:
@@ -69,13 +107,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-workspace-dev-fast
-          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
       - run: npm ci --prefix client
       - name: Run full local gate including cargo test --workspace --locked
         env:
           DMRUN_PROFILE: dev-fast
-          DMRUN_TEST_CONCURRENCY: '2'
+          DMRUN_SKIP_CLIENT_UNIT: '1'
         run: bash tests/check.sh --json="$RUNNER_TEMP/check.json"
       - name: Record untested stock comparisons
         if: always()
@@ -91,9 +129,12 @@ jobs:
   isolated-e2e:
     name: Isolated loopback gameplay, editor and role release checks
     if: "github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')"
+    timeout-minutes: 35
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install mold linker
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends -qq mold
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:
@@ -111,28 +152,37 @@ jobs:
           DMRUN_PROFILE: dev-fast
         run: |
           cargo build --locked --profile dev-fast -p dmrun --bin dmrun
-          cargo test --locked --profile dev-fast -p dmrun --lib --no-run
+          cargo test --locked --profile dev-fast -p dmrun-bridge --lib --no-run
       - name: Exercise round transitions, browser gameplay, world editor and role release on loopback only
         env:
           DMRUN_PROFILE: dev-fast
+          DMRUN_USE_COMMITTED_DIST: '1'
         run: |
           sudo -n unshare --net -- bash -ec '
             ip link set lo up
             exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --init-groups \
-              env HOME="$1" PATH="$2" NODE_OPTIONS="$3" DMRUN_PROFILE="$4" bash tools/release-check.sh isolated
-          ' _ "$HOME" "$PATH" "$NODE_OPTIONS" "$DMRUN_PROFILE"
+              env HOME="$1" PATH="$2" NODE_OPTIONS="$3" DMRUN_PROFILE="$4" DMRUN_USE_COMMITTED_DIST="$5" \
+                CARGO_INCREMENTAL="$6" CARGO_PROFILE_DEV_FAST_INCREMENTAL="$7" \
+                CARGO_PROFILE_DEV_FAST_DEBUG="$8" CARGO_PROFILE_DEV_DEBUG="$9" \
+              bash tools/release-check.sh isolated
+          ' _ "$HOME" "$PATH" "$NODE_OPTIONS" "$DMRUN_PROFILE" "$DMRUN_USE_COMMITTED_DIST" \
+            "$CARGO_INCREMENTAL" "$CARGO_PROFILE_DEV_FAST_INCREMENTAL" \
+            "$CARGO_PROFILE_DEV_FAST_DEBUG" "$CARGO_PROFILE_DEV_DEBUG"
 
   native-client:
     name: Native library, protocol, live view and shader checks
     if: "github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')"
+    timeout-minutes: 35
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install mold linker
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends -qq mold
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-native-client
-          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
           workspaces: |
             .
@@ -142,11 +192,11 @@ jobs:
   windows-server:
     name: Windows MSVC server, Studio and tools
     if: "github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')"
+    timeout-minutes: 45
     runs-on: windows-latest
     env:
       CARGO_BUILD_JOBS: '4'
       RUST_TEST_THREADS: '4'
-      CARGO_PROFILE_DEV_FAST_DEBUG: '0'
     defaults:
       run:
         shell: bash
@@ -179,23 +229,39 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-windows-server-dev-fast
-          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
+      - name: Build Windows server, Studio and tool test binaries
+        run: |
+          cargo test --locked --profile dev-fast --no-run \
+            -p dmrun-lang -p dmrun-pack -p dmrun-core -p dmrun-studio -p dmrun \
+            --lib --test studio_reboot --test world_snapshot --test atelier_preview
       - name: Test DM parser and streaming packer
         run: cargo test --locked --profile dev-fast -p dmrun-lang -p dmrun-pack
       - name: Test server and Studio libraries, managed reboot, snapshots and playtest
         run: |
           cargo test --locked --profile dev-fast -p dmrun -p dmrun-core -p dmrun-studio --lib
-          cargo test --locked --profile dev-fast -p dmrun --test studio_reboot --test world_snapshot --test atelier_preview -- --test-threads=1
+          cargo test --locked --profile dev-fast -p dmrun --test world_snapshot > "$RUNNER_TEMP/world_snapshot.log" 2>&1 &
+          pid_snap=$!
+          cargo test --locked --profile dev-fast -p dmrun --test atelier_preview > "$RUNNER_TEMP/atelier_preview.log" 2>&1 &
+          pid_atelier=$!
+          rc_snap=0
+          wait "$pid_snap" || rc_snap=$?
+          rc_atelier=0
+          wait "$pid_atelier" || rc_atelier=$?
+          cat "$RUNNER_TEMP/world_snapshot.log"
+          cat "$RUNNER_TEMP/atelier_preview.log"
+          (( rc_snap == 0 && rc_atelier == 0 ))
+          cargo test --locked --profile dev-fast -p dmrun --test studio_reboot -- --test-threads=1
 
   windows-native:
     name: Windows MSVC native client, WGSL and delta
     if: "github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')"
+    timeout-minutes: 45
     runs-on: windows-latest
     env:
       CARGO_BUILD_JOBS: '4'
       RUST_TEST_THREADS: '4'
-      CARGO_PROFILE_DEV_FAST_DEBUG: '0'
     defaults:
       run:
         shell: bash
@@ -228,7 +294,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-windows-native-dev-fast
-          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
           workspaces: |
             .
@@ -238,6 +304,7 @@ jobs:
           DMRUN_BIN: ${{ github.workspace }}/target/dev-fast/dmrun.exe
         run: |
           cargo build --locked --profile dev-fast -p dmrun --bin dmrun
+          cargo test --locked --profile dev-fast --manifest-path native-client/Cargo.toml --no-default-features --lib --test protocol_prediction_suite --test render_3a_suite --no-run
           cargo test --locked --profile dev-fast --manifest-path native-client/Cargo.toml --no-default-features --lib --test protocol_prediction_suite
           cargo check --locked --profile dev-fast --manifest-path native-client/Cargo.toml --features webview,audio --bin dmrun-client --bin dmrun-webview-host
       - name: Validate native WGSL and round-trip both delta codecs
@@ -253,20 +320,24 @@ jobs:
   jit:
     name: Interpreter, bytecode and Cranelift parity
     if: "github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')"
+    timeout-minutes: 35
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install mold linker
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends -qq mold
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-jit
-          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
       - run: bash tools/release-check.sh jit
 
   web-and-services:
     name: Web, shell, Studio, CF Hub, extension and registry
     if: "github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')"
+    timeout-minutes: 25
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -282,7 +353,7 @@ jobs:
           python3 -B tests/client-release.py Manifest Metadata Publication VerifyRun
       - name: Reproduce committed assets and test services and browser layouts
         env:
-          DMRUN_TEST_CONCURRENCY: '2'
+          DMRUN_TEST_CONCURRENCY: '4'
         run: |
           bash tools/release-check.sh web
           git diff --exit-code HEAD -- client/dist/launcher-web client/dist/native-shell studio/dist
@@ -292,8 +363,17 @@ jobs:
   windows-web:
     name: Windows web client, shell and Studio
     if: "github.event_name != 'push' || github.ref != 'refs/heads/main' || !startsWith(github.event.head_commit.message, 'release: v')"
+    timeout-minutes: 25
     runs-on: windows-latest
     steps:
+      - name: Exclude build directories from Windows Defender real-time scanning
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP -ErrorAction Stop
+          } catch {
+            Write-Output "Skipping Defender exclusions: $($_.Exception.Message)"
+          }
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -312,19 +392,31 @@ jobs:
             Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
           if (!$chrome) { throw 'Chrome is required for the Studio browser tests' }
           "DMRUN_CHROMIUM=$chrome" >> $env:GITHUB_ENV
-      - name: Compile the client and build both shell bundles
+      - name: Compile the client and build shell and Studio bundles in parallel
         shell: bash
         run: |
-          node client/node_modules/typescript/bin/tsc -p client
-          node client/build-entry.mjs
-          npm --prefix client run build:native-shell
-          npm --prefix client run build:launcher-web
-      - name: Run client tests with two workers
+          set -euo pipefail
+          (node client/node_modules/typescript/bin/tsc -p client && node client/build-entry.mjs) > "$RUNNER_TEMP/build-client.log" 2>&1 &
+          pid_client=$!
+          npm --prefix client run build:native-shell > "$RUNNER_TEMP/build-native-shell.log" 2>&1 &
+          pid_native=$!
+          npm --prefix client run build:launcher-web > "$RUNNER_TEMP/build-launcher-web.log" 2>&1 &
+          pid_launcher=$!
+          (node client/node_modules/typescript/bin/tsc -p studio --noEmit && node studio/build.mjs) > "$RUNNER_TEMP/build-studio.log" 2>&1 &
+          pid_studio=$!
+          failed=0
+          for pair in "client:$pid_client" "native-shell:$pid_native" "launcher-web:$pid_launcher" "studio:$pid_studio"; do
+            name=${pair%%:*}
+            pid=${pair##*:}
+            rc=0
+            wait "$pid" || rc=$?
+            cat "$RUNNER_TEMP/build-$name.log"
+            if (( rc != 0 )); then failed=1; fi
+          done
+          (( failed == 0 ))
+      - name: Run client tests with four workers
         shell: bash
-        run: npm --prefix client test -- --concurrency 2
-      - name: Type-check, build and test Studio
+        run: npm --prefix client test -- --no-build --concurrency 4
+      - name: Test Studio with four workers
         shell: bash
-        run: |
-          node client/node_modules/typescript/bin/tsc -p studio --noEmit
-          node studio/build.mjs
-          node --test --test-concurrency=2 "studio/test/*.mjs"
+        run: node --test --test-concurrency=4 "studio/test/*.mjs"

@@ -14,6 +14,58 @@ trap 'rm -rf -- "$scratch"' EXIT
 
 die() { echo "Release check blocked: $*" >&2; exit 1; }
 
+pool_max=4
+pool_running=0
+pool_names=()
+
+pool_init() {
+    pool_max=${1:-4}
+    pool_running=0
+    pool_names=()
+}
+
+pool_spawn() {
+    local name=$1
+    shift
+    while (( pool_running >= pool_max )); do
+        wait -n 2>/dev/null || true
+        pool_running=$((pool_running - 1))
+    done
+    (
+        set +e
+        (set -euo pipefail; "$@")
+        rc=$?
+        printf '%d\n' "$rc" > "$scratch/$name.rc"
+        exit "$rc"
+    ) > "$scratch/$name.log" 2>&1 &
+    pool_running=$((pool_running + 1))
+    pool_names+=("$name")
+}
+
+pool_wait() {
+    while (( pool_running > 0 )); do
+        wait -n 2>/dev/null || true
+        pool_running=$((pool_running - 1))
+    done
+    local failed=0 name rc
+    for name in "${pool_names[@]}"; do
+        rc=1
+        if [[ -f "$scratch/$name.rc" ]]; then
+            read -r rc < "$scratch/$name.rc" || rc=1
+        fi
+        if (( rc != 0 )); then
+            echo "=== FAIL [$name] (exit $rc) ===" >&2
+            cat "$scratch/$name.log" >&2
+            failed=1
+        else
+            echo "=== PASS [$name] ==="
+            cat "$scratch/$name.log"
+        fi
+    done
+    pool_names=()
+    (( failed == 0 )) || die "one or more parallel checks failed"
+}
+
 build_engine() {
     cargo build --locked --profile "$profile" -p dmrun --bin dmrun "$@"
     [[ -x "$engine" ]] || die "missing engine at $engine"
@@ -27,12 +79,11 @@ assets() {
     cp -R client/{src,brand,index.html,tsconfig.json,build-native-shell.mjs,build-launcher-web.mjs,package.json} "$scratch/client/"
     ln -s "$root/client/node_modules" "$scratch/client/node_modules"
     cp -R studio/{src,assets,build.mjs,index.html,tsconfig.json} "$scratch/studio/"
-    (
-        cd "$scratch"
-        node client/build-native-shell.mjs
-        node client/build-launcher-web.mjs
-        node studio/build.mjs
-    )
+    pool_init 3
+    pool_spawn assets-native-shell bash -ec 'cd "$1" && node client/build-native-shell.mjs' _ "$scratch"
+    pool_spawn assets-launcher-web bash -ec 'cd "$1" && node client/build-launcher-web.mjs' _ "$scratch"
+    pool_spawn assets-studio bash -ec 'cd "$1" && node studio/build.mjs' _ "$scratch"
+    pool_wait
     for directory in client/dist/launcher-web client/dist/native-shell studio/dist; do
         diff -qr -- "$directory" "$scratch/$directory" ||
             die "stale or unexpected files in $directory. Rebuild and commit the complete output."
@@ -50,27 +101,38 @@ browser_path() {
 web() {
     assets
     browser_path
-    npm --prefix client run typecheck
-    npm --prefix client run build
-    npm --prefix client run build:native-shell
-    npm --prefix client run build:launcher-web
-    npm --prefix client test
-    node studio/build.mjs
-    client/node_modules/.bin/tsc -p studio --noEmit
-    node --test studio/test/*.mjs
-    client/node_modules/.bin/tsc -p services/cf-hub/tsconfig.json --noEmit
-    node --test services/cf-hub/test/hub.test.mjs
-    (cd tools/vscode-dmrun && node build.mjs && node test/extension.test.mjs)
-    node --test hub/federation.test.mjs
-    node hub/validate-federation.mjs
-    DMRUN_STUDIO_DIST="$root/studio/dist" npm --prefix client run test:layout
-    node client/scripts/check-native-commands.mjs
-    node client/scripts/check-audio-recovery.mjs
-    npm --prefix client run test:studio
+    # Stage 1: build client/dist (strict tsc + esbuild entry bundles) in parallel with
+    # independent typechecks, service/extension/federation checks, and browser checks
+    # against the committed dist bundles just verified byte-for-byte by assets().
+    pool_init 4
+    pool_spawn web-client-build npm --prefix client run build
+    pool_spawn web-services bash -ec '
+        client/node_modules/.bin/tsc -p studio --noEmit
+        client/node_modules/.bin/tsc -p services/cf-hub/tsconfig.json --noEmit
+        node --test services/cf-hub/test/hub.test.mjs
+        (cd tools/vscode-dmrun && node build.mjs && node test/extension.test.mjs)
+        node --test hub/federation.test.mjs
+        node hub/validate-federation.mjs
+    '
+    pool_spawn web-layout env DMRUN_STUDIO_DIST="$root/studio/dist" npm --prefix client run test:layout
+    pool_spawn web-native-studio bash -ec '
+        node client/scripts/check-native-commands.mjs
+        npm --prefix client run test:studio
+    '
+    pool_wait
+    # Stage 2: run client unit tests (--no-build reuses Stage 1 tsc output without
+    # overwriting it via buildFast), Studio unit/browser tests, and audio recovery.
+    pool_init 3
+    pool_spawn web-client-unit npm --prefix client test -- --no-build
+    pool_spawn web-studio-unit node --test --test-concurrency="${DMRUN_TEST_CONCURRENCY:-4}" studio/test/*.mjs
+    pool_spawn web-audio-recovery node client/scripts/check-audio-recovery.mjs
+    pool_wait
 }
 
 native() {
     build_engine
+    cargo test --locked --manifest-path native-client/Cargo.toml --profile "$profile" \
+        --no-default-features --lib --test protocol_prediction_suite --test render_3a_suite --no-run
     cargo test --locked --manifest-path native-client/Cargo.toml --profile "$profile" \
         --no-default-features --lib --test protocol_prediction_suite
     cargo test --locked --manifest-path native-client/Cargo.toml --profile "$profile" \
@@ -105,14 +167,26 @@ jit() {
     sed '/^[[:space:]]*del(world)[[:space:]]*$/d' tests/diff/vm_quickening_jit.dme > "$scratch/vm_quickening_jit.dme"
     (
         cd "$scratch"
-        for mode in ast bytecode jit; do
-            export DMRUN_VM=on DMRUN_JIT=0 DMRUN_VM_STATS=1
-            if [[ $mode == ast ]]; then export DMRUN_VM=off; fi
-            if [[ $mode == jit ]]; then export DMRUN_JIT=1; fi
-            ./dmrun-jit run vm_quickening_jit.dme --no-cache --headless --fast --ticks 4 >"$mode.log" 2>&1
+        run_jit_mode() {
+            local mode=$1 vm=on jit_flag=0
+            if [[ $mode == ast ]]; then vm=off; fi
+            if [[ $mode == jit ]]; then jit_flag=1; fi
+            DMRUN_VM="$vm" DMRUN_JIT="$jit_flag" DMRUN_VM_STATS=1 \
+                ./dmrun-jit run vm_quickening_jit.dme --no-cache --headless --fast --ticks 4 >"$mode.log" 2>&1
             sed -n 's/^\[world\.log\] //p' "$mode.log" >"$mode.output"
             grep -q '^pruned_meta:' "$mode.output" || { cat "$mode.log"; die "$mode fixture did not finish"; }
-        done
+        }
+        run_jit_mode ast &
+        pid_ast=$!
+        run_jit_mode bytecode &
+        pid_bc=$!
+        run_jit_mode jit &
+        pid_jit=$!
+        rc=0
+        wait "$pid_ast" || rc=$?
+        wait "$pid_bc" || rc=$?
+        wait "$pid_jit" || rc=$?
+        (( rc == 0 )) || exit "$rc"
         diff -u ast.output bytecode.output
         diff -u ast.output jit.output
         grep -F '[vm-stats] enabled=false' ast.log || die 'AST mode was not exercised'
@@ -121,53 +195,18 @@ jit() {
     )
 }
 
-isolated() {
-    # This phase must never run against a public listener or an existing world.
-    python3 -c 'import socket, sys; sys.exit(0 if {n for _, n in socket.if_nameindex()} == {"lo"} else 1)' ||
-        die 'run isolated in a network namespace containing only lo (see docs/release-gates.md)'
-    # A binary left by an older checkout can pass readyz but implement a
-    # different control protocol. Use the current sources and cached dependencies.
-    build_engine --offline
-    python3 -B tools/round-bench.py --size 80 --timers 5000 --clients 4 --runs 1 --seconds 1 \
-        --max-overrun-pct 40 --max-ack-ms 2500 "$engine"
-    python3 -B tests/role-release.py "$engine"
-    node tests/studio-orphan.mjs "$engine"
-    python3 -B tests/round-bench.py
-    # The real browser tests create and close disposable worlds on loopback.
-    browser_path
-    export DMRUN_BIN=$engine
-    npm --prefix client run build
-    npm --prefix client run build:native-shell
-    npm --prefix client run build:launcher-web
-    node studio/build.mjs
-    # Run independent loopback browser checks across 2 parallel lanes to utilize CI cores safely.
-    (
-        set -euo pipefail
-        node client/scripts/check-web-input.mjs
-        node client/scripts/check-entry-hold.mjs
-        node client/scripts/check-diagnostic-summary.mjs
-        node client/scripts/check-keyboard-paths.mjs
-        node client/scripts/check-wall-fixtures.mjs
-        node client/scripts/check-wall-clicks.mjs
-        node client/scripts/check-game-layout.mjs
-    ) &
-    lane_a=$!
-    (
-        set -euo pipefail
-        node client/scripts/check-world-editor.mjs
-        node --test client/scripts/check-studio-switch.mjs
-    ) &
-    lane_b=$!
-    wait "$lane_a"
-    wait "$lane_b"
+isolated_equipment_pixels() {
     # This ignored Rust fixture needs the real HTTP server and Chromium.
     # An empty --exact selection is a successful Cargo exit. Require one test.
     DMRUN_CLIENT_DIR="$root/client" CHROMIUM="$DMRUN_CHROMIUM" \
-        cargo test --offline --locked --profile "$profile" -p dmrun --lib -- \
-        --ignored --exact bridge::view::equipment_tests::stock_equipment_browser_pixels \
+        cargo test --offline --locked --profile "$profile" -p dmrun-bridge --lib -- \
+        --ignored --exact stock_equipment_browser_pixels \
         --nocapture --test-threads=1 | tee "$scratch/equipment.log"
     grep -Fq 'test result: ok. 1 passed; 0 failed;' "$scratch/equipment.log" ||
         die "equipment replay test was not exercised"
+}
+
+isolated_entry_timing() {
     DMRUN_TIMING_ONLY=0 DMRUN_TIMING_SAMPLES=1 node client/scripts/check-entry-timing.mjs > "$scratch/entry-timing.json"
     python3 - "$scratch/entry-timing.json" <<'PY'
 import json, sys
@@ -179,6 +218,51 @@ if doc["timingOnly"] or expected - checked or {h + "-direct" for h in expected} 
     sys.exit("Incomplete entry interaction or accessibility checks")
 PY
     echo "PASS Web and shell entry, keyboard, command acknowledgement and accessibility"
+}
+
+isolated() {
+    # This phase must never run against a public listener or an existing world.
+    python3 -c 'import socket, sys; sys.exit(0 if {n for _, n in socket.if_nameindex()} == {"lo"} else 1)' ||
+        die 'run isolated in a network namespace containing only lo (see docs/release-gates.md)'
+    # A binary left by an older checkout can pass readyz but implement a
+    # different control protocol. Use the current sources and cached dependencies.
+    build_engine --offline
+    # Run round-bench solo first so parallel CPU load cannot skew overrun/ack thresholds.
+    python3 -B tools/round-bench.py --size 80 --timers 5000 --clients 4 --runs 1 --seconds 1 \
+        --max-overrun-pct 40 --max-ack-ms 2500 "$engine"
+    # The real browser tests create and close disposable worlds on loopback.
+    browser_path
+    export DMRUN_BIN=$engine
+    if [[ ${DMRUN_USE_COMMITTED_DIST:-0} == 1 ]]; then
+        for committed in client/dist/native-shell/app.js client/dist/launcher-web/app.js studio/dist/index.html; do
+            [[ -f $committed ]] || die "DMRUN_USE_COMMITTED_DIST=1 requires committed $committed"
+        done
+        node client/build-entry.mjs
+    else
+        pool_init 4
+        pool_spawn isolated-build-client npm --prefix client run build
+        pool_spawn isolated-build-native-shell npm --prefix client run build:native-shell
+        pool_spawn isolated-build-launcher-web npm --prefix client run build:launcher-web
+        pool_spawn isolated-build-studio node studio/build.mjs
+        pool_wait
+    fi
+    # Schedule all independent loopback checks longest-first (LPT) across 4 workers.
+    pool_init 4
+    pool_spawn iso-entry-timing isolated_entry_timing
+    pool_spawn iso-web-input node client/scripts/check-web-input.mjs
+    pool_spawn iso-role-release python3 -B tests/role-release.py "$engine"
+    pool_spawn iso-game-layout node client/scripts/check-game-layout.mjs
+    pool_spawn iso-world-editor node client/scripts/check-world-editor.mjs
+    pool_spawn iso-equipment-pixels isolated_equipment_pixels
+    pool_spawn iso-keyboard-paths node client/scripts/check-keyboard-paths.mjs
+    pool_spawn iso-wall-clicks node client/scripts/check-wall-clicks.mjs
+    pool_spawn iso-entry-hold node client/scripts/check-entry-hold.mjs
+    pool_spawn iso-diagnostic-summary node client/scripts/check-diagnostic-summary.mjs
+    pool_spawn iso-wall-fixtures node client/scripts/check-wall-fixtures.mjs
+    pool_spawn iso-studio-switch node --test client/scripts/check-studio-switch.mjs
+    pool_spawn iso-studio-orphan node tests/studio-orphan.mjs "$engine"
+    pool_spawn iso-round-bench-unit python3 -B tests/round-bench.py
+    pool_wait
 }
 
 stock_preflight() {

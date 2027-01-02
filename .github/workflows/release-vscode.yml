@@ -45,6 +45,7 @@ jobs:
   build-toolchains:
     name: Build dmrun-lsp, dmrun-dap & dmrun (${{ matrix.vsix_target }})
     if: ${{ inputs.republish_tag == '' }}
+    timeout-minutes: 60
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -177,6 +178,7 @@ jobs:
     name: Package Platform VSIXs & Publish
     needs: [build-toolchains]
     if: ${{ always() && (inputs.republish_tag != '' || needs.build-toolchains.result == 'success') }}
+    timeout-minutes: 30
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -186,6 +188,8 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '24'
+          cache: npm
+          cache-dependency-path: client/package-lock.json
 
       - name: Download existing VSIXs from GitHub Release
         if: ${{ inputs.republish_tag != '' }}

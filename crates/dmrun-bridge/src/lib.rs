@@ -596,6 +596,14 @@ pub fn run_stock_equipment_browser_pixels(native_dir: &Path) {
     assert!(node.wait().unwrap().success());
 }
 
+#[cfg(test)]
+#[test]
+#[ignore = "requires Chromium, the browser bundle and a built dmrun HTTP server"]
+fn stock_equipment_browser_pixels() {
+    let native_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/native");
+    run_stock_equipment_browser_pixels(&native_dir);
+}
+
 fn notify(out: &BridgeOut, message: &str) {
     eprintln!("[bridge] {message}");
     let _ = out.send(

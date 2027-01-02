@@ -30,9 +30,12 @@ jobs:
   warm-engine-linux:
     name: Warm Linux engine release cache
     if: "github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'release: v')"
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install mold linker
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends -qq mold
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -46,6 +49,7 @@ jobs:
   warm-client-linux:
     name: Warm Linux client release cache
     if: "github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'release: v')"
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
@@ -78,6 +82,7 @@ jobs:
   warm-engine-windows:
     name: Warm Windows engine release cache
     if: "github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'release: v')"
+    timeout-minutes: 60
     runs-on: windows-latest
     env:
       CARGO_PROFILE_RELEASE_DEBUG: '0'
@@ -119,6 +124,7 @@ jobs:
   warm-client-windows:
     name: Warm Windows client release cache
     if: "github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'release: v')"
+    timeout-minutes: 60
     runs-on: windows-latest
     env:
       CARGO_PROFILE_RELEASE_DEBUG: '0'

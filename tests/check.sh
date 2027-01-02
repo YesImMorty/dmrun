@@ -250,7 +250,9 @@ run_rust() {
 }
 
 run_client() {
-    if [[ -f "$here/client/scripts/test-fast.mjs" ]]; then
+    if [[ ${DMRUN_SKIP_CLIENT_UNIT:-0} == 1 ]]; then
+        node "$here/client/scripts/build-fast.mjs" --quiet
+    elif [[ -f "$here/client/scripts/test-fast.mjs" ]]; then
         node "$here/client/scripts/test-fast.mjs" --all --typecheck
     else
         (cd "$here/client" && npx --no-install tsc -p .)

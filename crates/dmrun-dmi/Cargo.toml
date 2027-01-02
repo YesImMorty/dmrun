@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "Pure DMI sprite-sheet metadata, PNG codec, icon pixel ops, and frame cropper for DMRun"
 
+[lib]
+doctest = false
+
 [dependencies]
 anyhow = "1"
 dmrun-core = { path = "../dmrun-core" }

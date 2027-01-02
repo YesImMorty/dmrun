@@ -42,6 +42,52 @@ function mockBrowser(t, reply) {
   return { requests, sources };
 }
 
+function mockClock(t) {
+  const perfNowBefore = performance.now;
+  const setTimeoutBefore = globalThis.setTimeout;
+  const clearTimeoutBefore = globalThis.clearTimeout;
+  let now = 1000;
+  let nextId = 1;
+  const timers = new Map();
+  performance.now = () => now;
+  globalThis.setTimeout = (fn, ms = 0, ...args) => {
+    const id = nextId++;
+    timers.set(id, { at: now + Math.max(0, Number(ms) || 0), fn, args });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    timers.delete(id);
+  };
+  t.after(() => {
+    performance.now = perfNowBefore;
+    globalThis.setTimeout = setTimeoutBefore;
+    globalThis.clearTimeout = clearTimeoutBefore;
+  });
+  return {
+    async advance(ms) {
+      const target = now + ms;
+      for (;;) {
+        let nextIdToRun = null;
+        let nextAt = Infinity;
+        for (const [id, entry] of timers) {
+          if (entry.at <= target && entry.at < nextAt) {
+            nextAt = entry.at;
+            nextIdToRun = id;
+          }
+        }
+        if (nextIdToRun === null) break;
+        const entry = timers.get(nextIdToRun);
+        timers.delete(nextIdToRun);
+        now = entry.at;
+        entry.fn(...entry.args);
+        await setImmediate();
+      }
+      now = target;
+      await setImmediate();
+    },
+  };
+}
+
 test('coalesces sprites into metadata and atlas batches, including literal + and #', async t => {
   const first = 'icons/x+ #.dmi';
   const second = 'icons/中文.PNG';
@@ -132,6 +178,7 @@ test('complete atlas members survive a broken tail and only missing entries fall
 });
 
 test('a rate-limited atlas recovers while the view is stationary without expanding the failed batch', async t => {
+  const clock = mockClock(t);
   const path = 'icons/turf/floors/carpet.dmi';
   let atlasRequests = 0;
   const { requests } = mockBrowser(t, url => {
@@ -146,7 +193,7 @@ test('a rate-limited atlas recovers while the view is stationary without expandi
   for (let i = 0; i < 100; i++) assert.equal(sprite.icon(path), null);
   assert.equal(sprite.failedIcon(path), false);
   assert.equal(requests.length, 2);
-  await delay(1250);
+  await clock.advance(1250);
   assert.equal(atlasRequests, 2);
   assert.equal(requests.length, 3, 'reuse the successful metadata');
   assert.ok(sprite.icon(path));
@@ -171,6 +218,7 @@ for (const status of [403, 404]) test(`a definitive ${status} waits for hot relo
 });
 
 test('parks backoff after leaving a scene and retry resumes on return', async t => {
+  const clock = mockClock(t);
   const path = 'icons/turf/leave-test.dmi';
   let attempts = 0;
   mockBrowser(t, url => {
@@ -185,11 +233,11 @@ test('parks backoff after leaving a scene and retry resumes on return', async t 
   scene.update(occupied, 0, false, true);
   await setImmediate();
   scene.update({ atoms: [], screen: [] }, 1, false, true);
-  await delay(2250);
+  await clock.advance(2250);
   assert.equal(attempts, 1, 'an atlas that left the view consumes no new request');
   assert.equal(sprite.failedIcon(path), false);
   scene.update(occupied, 2400, false, true);
-  await delay(100);
+  await clock.advance(100);
   assert.equal(attempts, 2);
   assert.ok(sprite.icon(path));
 });

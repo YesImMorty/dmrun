@@ -6,10 +6,25 @@ import { build } from 'esbuild';
 
 const clientDir = dirname(fileURLToPath(import.meta.url));
 const defaultOutdir = resolve(clientDir, 'dist/launcher-web');
-const outdir = process.argv[2] ? resolve(process.argv[2]) : defaultOutdir;
+const cliArgs = process.argv.slice(2);
+let outArg;
+for (let i = 0; i < cliArgs.length; i++) {
+  if (cliArgs[i] === '--out' && cliArgs[i + 1]) {
+    outArg = cliArgs[++i];
+  } else if (cliArgs[i].startsWith('--out=')) {
+    outArg = cliArgs[i].slice('--out='.length);
+  } else if (!cliArgs[i].startsWith('-') && !outArg) {
+    outArg = cliArgs[i];
+  }
+}
+const outdir = outArg ? resolve(outArg) : defaultOutdir;
 const brandOut = resolve(outdir, 'brand');
+const distOut = resolve(outdir, 'dist');
 
-await mkdir(brandOut, { recursive: true });
+await Promise.all([
+  mkdir(brandOut, { recursive: true }),
+  mkdir(distOut, { recursive: true }),
+]);
 
 const cssParts = await Promise.all([
   readFile(resolve(clientDir, 'src/theme-tokens.css'), 'utf8'),
@@ -91,7 +106,19 @@ await Promise.all([
     legalComments: 'none',
     tsconfig: resolve(clientDir, 'tsconfig.json'),
   }),
+  // Ship the same GPU renderer in a disposable read-only game frame.
+  build({
+    entryPoints: ['entry.ts', 'atlas-inflate.ts'].map(n => resolve(clientDir, 'src', n)),
+    outdir: distOut,
+    bundle: true,
+    format: 'esm',
+    loader: { '.css': 'text' },
+    target: 'es2022',
+    minify: true,
+  }),
   copyFile(resolve(clientDir, 'src/launcher-web.html'), resolve(outdir, 'index.html')),
+  copyFile(resolve(clientDir, 'index.html'), resolve(outdir, 'replay.html')),
+  copyFile(heroWebpSrc, resolve(distOut, 'hero-station.webp')),
   writeFile(resolve(outdir, 'style.css'), [cssParts[0], baseCss, cssParts[1], cssParts[2], cssParts[3], cssParts[4]].join('\n\n'), 'utf8'),
   ...iconTasks,
 ]);
@@ -106,11 +133,3 @@ const kb = (bytes) => `${(bytes / 1024).toFixed(1)} KiB`;
 console.log(
   `build:launcher-web -> ${outdir} (index.html ${kb(htmlStat.size)}, app.js ${kb(jsStat.size)}, style.css ${kb(cssStat.size)})`,
 );
-
-// Ship the same GPU renderer in a disposable read-only game frame.
-await writeFile(resolve(outdir,'replay.html'),await readFile(resolve(clientDir,'index.html')));
-await build({
-  entryPoints:['entry.ts','atlas-inflate.ts'].map(n=>resolve(clientDir,'src',n)),
-  outdir:resolve(outdir,'dist'),bundle:true,format:'esm',loader:{'.css':'text'},target:'es2022',minify:true,
-});
-await copyFile(heroWebpSrc,resolve(outdir,'dist/hero-station.webp'));

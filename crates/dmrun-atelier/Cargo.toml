@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "Pure-Rust DMI sprite codec, GAGS greyscale previewer, and DMM map inspector for DMRun Studio"
 
+[lib]
+doctest = false
+
 [dependencies]
 anyhow = "1"
 dm = { package = "dmrun-lang", path = "../../server/lang" }

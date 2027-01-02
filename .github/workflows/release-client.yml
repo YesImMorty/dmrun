@@ -42,6 +42,7 @@ jobs:
   metadata:
     name: Resolve version and required release checks
     if: github.event_name != 'workflow_dispatch' || inputs.publish_run_id == ''
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
@@ -92,6 +93,7 @@ jobs:
     name: Prepare verified frontend bundles
     needs: [metadata]
     if: "!cancelled() && needs.metadata.result == 'success'"
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ needs.metadata.outputs.tag }}
@@ -141,6 +143,7 @@ jobs:
     name: Build Windows x86_64 engine (dmrun.exe)
     needs: [metadata]
     if: "!cancelled() && needs.metadata.result == 'success'"
+    timeout-minutes: 60
     runs-on: windows-latest
     env:
       CARGO_PROFILE_RELEASE_DEBUG: '0'
@@ -209,6 +212,7 @@ jobs:
     name: Build Windows x86_64 client & delta
     needs: [metadata]
     if: "!cancelled() && needs.metadata.result == 'success'"
+    timeout-minutes: 60
     runs-on: windows-latest
     env:
       CARGO_PROFILE_RELEASE_DEBUG: '0'
@@ -289,6 +293,7 @@ jobs:
       !cancelled() && needs.prepare.result == 'success' &&
       needs.build-engine-windows.result == 'success' &&
       needs.build-client-windows.result == 'success'
+    timeout-minutes: 30
     runs-on: windows-latest
     steps:
       - name: Exclude build directories from Windows Defender real-time scanning
@@ -438,10 +443,14 @@ jobs:
     name: Build Linux x86_64 engine (dmrun)
     needs: [metadata]
     if: "!cancelled() && needs.metadata.result == 'success'"
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Install mold linker
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends -qq mold
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -474,6 +483,7 @@ jobs:
     name: Build Linux x86_64 client, webview-host & delta
     needs: [metadata]
     if: "!cancelled() && needs.metadata.result == 'success'"
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
@@ -539,6 +549,7 @@ jobs:
       !cancelled() && needs.prepare.result == 'success' &&
       needs.build-engine-linux.result == 'success' &&
       needs.build-client-linux.result == 'success'
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -689,6 +700,7 @@ jobs:
        (needs.metadata.outputs.run_trusted == 'false' && needs.trusted.result == 'skipped')) &&
       needs.prepare.result == 'success' &&
       needs.package-windows.result == 'success' && needs.package-linux.result == 'success'
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     concurrency:
       # The stable channel is shared by all tags. Do not discard an older pending run.
@@ -751,6 +763,7 @@ jobs:
     permissions:
       actions: read
       contents: write
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     concurrency:
       group: client-assets-publish

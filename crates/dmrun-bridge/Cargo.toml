@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "BYOND 516 browser gateway, DreamSeeker-consistent BYOND ad gate, and embedded loopback server for DMRun"
 
+[lib]
+doctest = false
+
 [features]
 default = []
 loopback = ["dep:tokio", "dep:tokio-tungstenite", "dep:futures-util"]

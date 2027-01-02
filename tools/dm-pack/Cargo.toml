@@ -9,10 +9,12 @@ description = "Deterministic portable world bundler (.dmrunpkg) and stock BYOND 
 [lib]
 name = "dmrun_pack"
 path = "src/lib.rs"
+doctest = false
 
 [[bin]]
 name = "dmrun-pack"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 dm = { package = "dmrun-lang", path = "../../server/lang" }

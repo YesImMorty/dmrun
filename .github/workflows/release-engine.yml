@@ -7,9 +7,10 @@ on:
       - 'client/src/**'
       - 'client/index.html'
       - 'client/package*.json'
-      - 'client/build-*.mjs'
+      - 'client/build-entry.mjs'
       - 'server/**'
       - 'crates/**'
+      - '!crates/dmrun-client-core/**'
       - 'studio/src/**'
       - 'studio/index.html'
       - 'studio/assets/**'
@@ -57,6 +58,7 @@ jobs:
     if: >-
       github.event_name != 'release' ||
       (github.event.release.prerelease != true && startsWith(github.event.release.tag_name, 'v'))
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -141,7 +143,7 @@ jobs:
                   return None
               return [line.strip() for line in res.stdout.splitlines() if line.strip()]
 
-          web_re = re.compile(r"^client/(src/|index\.html$|package.*\.json$|build-.*\.mjs$)")
+          web_re = re.compile(r"^client/(src/|index\.html$|package.*\.json$|build-entry\.mjs$)")
           eng_re = re.compile(r"^(server/|crates/(?!dmrun-client-core/)|studio/(src/|index\.html$|assets/|build\.mjs$)|Cargo\.toml$|Cargo\.lock$)")
 
           prev_web = (prev or {}).get("components", {}).get("web_client")
@@ -196,12 +198,11 @@ jobs:
         if: steps.plan.outputs.build_web == 'true'
         run: |
           set -euo pipefail
-          npm --prefix client run typecheck
+          npm --prefix client run build
           CHROME_PATH="$(command -v chromium || command -v chromium-browser || command -v google-chrome)"
           test -n "$CHROME_PATH"
           CHROME_PATH="$CHROME_PATH" node client/scripts/check-gpu-shaders.mjs
-          CHROME_PATH="$CHROME_PATH" npm --prefix client test
-          npm --prefix client run build
+          CHROME_PATH="$CHROME_PATH" npm --prefix client test -- --no-build
           test -s client/index.html
           test -s client/dist/entry.js
           test -s client/dist/main.js
@@ -224,6 +225,10 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Packaged ${FILENAME} (${SIZE} bytes, sha256=${SHA})"
 
+      - name: Install mold linker
+        if: steps.plan.outputs.build_engine == 'true'
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends -qq mold
+
       - name: Setup Rust toolchain
         if: steps.plan.outputs.build_engine == 'true'
         uses: dtolnay/rust-toolchain@stable
@@ -232,7 +237,6 @@ jobs:
         if: steps.plan.outputs.build_engine == 'true'
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-engine-linux
           shared-key: release-engine-linux
           cache-on-failure: true
 
