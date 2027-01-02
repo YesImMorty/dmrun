@@ -7,11 +7,11 @@
 //! appearance interning/GC, per-peer ECS diffing, and all `OpenDreamShared`
 //! bidirectional game messages into one clean-room MIT server engine.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, RwLock};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -31,16 +31,16 @@ use crate::hub::{AuthClient, HubAdvertiser, HubConfig, VerifiedSs14User, DEFAULT
 use crate::lidgren::{LidgrenConfig, LidgrenEvent, LidgrenServer, NetDeliveryMethod, PeerId};
 use crate::netser::MappedStrings;
 use crate::opendream::{
-    AllVerbsEvent, AnimationEvent, AppearanceInterner, AtomClickedEvent, AtomDraggedEvent,
-    ClientEntityEvent, DreamAppearance, ExecuteVerbEvent, FlickEvent, MouseAtomEvent,
-    MsgAckLoadInterface, MsgAlert, MsgBrowse, MsgBrowseResource, MsgBrowseResourceRequest,
-    MsgBrowseResourceResponse, MsgCommandRepeat, MsgFtp, MsgLink, MsgLoadInterface,
-    MsgLookupResource, MsgLookupResourceResponse, MsgNotifyResourceUpdate, MsgOutput, MsgPrompt,
-    MsgPromptList, MsgPromptResponse, MsgRequestResource, MsgResource, MsgSelectStatPanel,
-    MsgSound, MsgSoundQuery, MsgSoundQueryResponse, MsgUpdateClientInfo, MsgUpdateStatPanels,
-    MsgWinClone, MsgWinExists, MsgWinGet, MsgWinSet, PromptValue, RegisterVerbEvent,
-    RemoveAppearancesEvent, RepeatVerbEvent, SoundData, Ss14PlayerScene, StatClickedEvent,
-    UpdateClientVerbsEvent, VerbInfo, STANDARD_MOVEMENT_VERBS,
+    AddClientImageEvent, AllVerbsEvent, AnimationEvent, AppearanceInterner, AtomClickedEvent,
+    AtomDraggedEvent, ClientEntityEvent, DreamAppearance, ExecuteVerbEvent, FlickEvent,
+    MouseAtomEvent, MsgAckLoadInterface, MsgAlert, MsgBrowse, MsgBrowseResource,
+    MsgBrowseResourceRequest, MsgBrowseResourceResponse, MsgCommandRepeat, MsgFtp, MsgLink,
+    MsgLoadInterface, MsgLookupResource, MsgLookupResourceResponse, MsgNotifyResourceUpdate,
+    MsgOutput, MsgPrompt, MsgPromptList, MsgPromptResponse, MsgRequestResource, MsgResource,
+    MsgSelectStatPanel, MsgSound, MsgSoundQuery, MsgSoundQueryResponse, MsgUpdateClientInfo,
+    MsgUpdateStatPanels, MsgWinClone, MsgWinExists, MsgWinGet, MsgWinSet, PromptValue,
+    RegisterVerbEvent, RemoveAppearancesEvent, RemoveClientImageEvent, RepeatVerbEvent, SoundData,
+    Ss14PlayerScene, StatClickedEvent, UpdateClientVerbsEvent, VerbInfo, STANDARD_MOVEMENT_VERBS,
 };
 use crate::robust::{
     CvarValue, LoginType, MsgConVars, MsgEncryptionRequest, MsgEncryptionResponse, MsgEntity,
@@ -52,6 +52,30 @@ use crate::robust::{
 use crate::schema::ProtocolSchema;
 
 type Blake2b256 = Blake2b<U32>;
+
+/// Number of background worker threads executing HTTP `hasJoined` auth checks.
+const AUTH_WORKER_COUNT: usize = 4;
+/// Maximum queued background authentication checks before shedding load.
+const AUTH_QUEUE_CAPACITY: usize = 64;
+/// Bounded wait during server shutdown for auth worker threads before detaching.
+const AUTH_SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+/// Maximum time a non-`InGame` peer may stall in any single handshake stage.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Maximum total time a peer may spend before reaching `InGame`.
+const MAX_TOTAL_HANDSHAKE_TIME: Duration = Duration::from_secs(60);
+/// Minimum interval between client-requested full state resyncs (`MsgStateRequestFull`).
+const FULL_STATE_REQUEST_COOLDOWN: Duration = Duration::from_secs(2);
+/// Dedicated `ReliableOrdered` channel for bulk `MsgBrowseResourceResponse` payloads
+/// so multi-MB TGUI bundles never head-of-line block channel 0 (`MsgState`, chat, input).
+const BROWSE_RESOURCE_CHANNEL: u8 = 1;
+/// Default LRU byte cap for dynamic (non-manifest) entries in [`ResourceRegistry`] (256 MiB).
+pub const DEFAULT_MAX_DYNAMIC_RESOURCE_BYTES: usize = 256 * 1024 * 1024;
+/// Per-peer LRU byte cap for pending `browse_rsc` payloads (64 MiB).
+const DEFAULT_MAX_PEER_BROWSE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// Server-wide LRU byte cap for fallback `global_browse_cache` payloads (192 MiB).
+const DEFAULT_MAX_GLOBAL_BROWSE_CACHE_BYTES: usize = 192 * 1024 * 1024;
+/// Maximum distinct `browse_rsc` filenames remembered per peer for deduping.
+const MAX_SENT_BROWSE_HASHES_PER_PEER: usize = 4096;
 
 /// Compute raw 32-byte BLAKE2b-256 digest (used for `MsgBrowseResource.data_hash`).
 pub fn blake2b_256_bytes(bytes: &[u8]) -> [u8; 32] {
@@ -82,20 +106,191 @@ fn normalize_verb_key(name: &str) -> String {
     name.trim().replace([' ', '_'], "-").to_ascii_lowercase()
 }
 
+/// Strip control characters, newlines, and HTML/path metacharacters from a username,
+/// collapsing internal whitespace runs into single spaces.
+fn strip_unsafe_username_chars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(64));
+    let mut last_was_space = false;
+    for ch in raw.chars() {
+        if ch.is_control()
+            || matches!(ch, '<' | '>' | '&' | '"' | '\'' | '\\' | '/' | '`')
+        {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !out.is_empty() && !last_was_space {
+                out.push(' ');
+                last_was_space = true;
+            }
+        } else {
+            out.push(ch);
+            last_was_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Validate and sanitize an unauthenticated guest username to `2..=32` safe characters,
+/// enforcing the `guest@` prefix under [`AuthMode::Optional`] so unauthenticated players
+/// cannot impersonate authenticated SS14 accounts.
+fn sanitize_guest_username(raw: &str, peer_id: PeerId, enforce_guest_prefix: bool) -> String {
+    let mut cleaned = strip_unsafe_username_chars(raw);
+    if enforce_guest_prefix {
+        if cleaned
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("guest@"))
+        {
+            cleaned = cleaned[6..].trim().to_string();
+        }
+        cleaned.retain(|c| c != '@');
+        let base: String = cleaned.trim().chars().take(26).collect();
+        let base = base.trim();
+        if base.chars().count() < 2 {
+            format!("guest@player{}", peer_id.0)
+        } else {
+            format!("guest@{base}")
+        }
+    } else {
+        let base: String = cleaned.chars().take(32).collect();
+        let base = base.trim();
+        if base.chars().count() < 2 {
+            format!("guest@{}", peer_id.0)
+        } else {
+            base.to_string()
+        }
+    }
+}
+
+/// Defensively sanitize an authenticated username returned by the SS14 auth server.
+fn sanitize_verified_username(raw: &str, user_id: Uuid) -> String {
+    let cleaned = strip_unsafe_username_chars(raw);
+    let trimmed: String = cleaned.chars().take(32).collect();
+    let trimmed = trimmed.trim();
+    if trimmed.chars().count() < 2 {
+        format!("user_{}", &user_id.simple().to_string()[..8])
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[derive(Debug)]
+struct ResourceEntry {
+    bytes: Arc<[u8]>,
+    path_key: Option<String>,
+    is_dynamic: bool,
+    last_used: u64,
+}
+
 /// Static + dynamic DM resource registry serving `MsgLookupResource` and `MsgRequestResource`.
-#[derive(Debug, Default)]
+///
+/// Static manifest entries added via [`Self::insert_static`] are never evicted. Dynamic runtime
+/// resources added via [`Self::register_dynamic`] or [`Self::upsert_dynamic_bytes`] are bounded
+/// by an LRU byte cap (default `256 MiB`).
+#[derive(Debug)]
 pub struct ResourceRegistry {
-    by_id: HashMap<u32, Arc<[u8]>>,
+    by_id: HashMap<u32, ResourceEntry>,
     path_to_id: HashMap<String, u32>,
     next_dynamic_id: u32,
+    dynamic_bytes: usize,
+    max_dynamic_bytes: usize,
+    lru_clock: u64,
+    lru_order: VecDeque<(u32, u64)>,
+}
+
+impl Default for ResourceRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ResourceRegistry {
     pub fn new() -> Self {
+        Self::with_max_dynamic_bytes(DEFAULT_MAX_DYNAMIC_RESOURCE_BYTES)
+    }
+
+    /// Construct a registry with a custom LRU byte limit for dynamic resources.
+    pub fn with_max_dynamic_bytes(max_dynamic_bytes: usize) -> Self {
         Self {
             by_id: HashMap::new(),
             path_to_id: HashMap::new(),
             next_dynamic_id: 1,
+            dynamic_bytes: 0,
+            max_dynamic_bytes,
+            lru_clock: 0,
+            lru_order: VecDeque::new(),
+        }
+    }
+
+    /// Current total byte size of cached dynamic resources.
+    #[inline]
+    pub fn dynamic_bytes(&self) -> usize {
+        self.dynamic_bytes
+    }
+
+    fn next_lru_stamp(&mut self) -> u64 {
+        self.lru_clock = self.lru_clock.wrapping_add(1);
+        self.lru_clock
+    }
+
+    fn record_dynamic_use(&mut self, id: u32, stamp: u64) {
+        self.lru_order.push_back((id, stamp));
+        let compact_threshold = self.by_id.len().saturating_mul(4).max(64);
+        if self.lru_order.len() > compact_threshold {
+            self.lru_order.retain(|&(entry_id, entry_stamp)| {
+                self.by_id
+                    .get(&entry_id)
+                    .is_some_and(|e| e.is_dynamic && e.last_used == entry_stamp)
+            });
+        }
+    }
+
+    fn evict_dynamic_lru(&mut self, protected_id: Option<u32>) {
+        while self.dynamic_bytes > self.max_dynamic_bytes {
+            let Some((candidate_id, stamp)) = self.lru_order.pop_front() else {
+                break;
+            };
+            if Some(candidate_id) == protected_id {
+                // Keep the just-inserted/updated entry valid even if it exceeds max_dynamic_bytes alone.
+                if self.by_id.get(&candidate_id).is_some_and(|e| e.is_dynamic && e.last_used == stamp) {
+                    self.lru_order.push_back((candidate_id, stamp));
+                }
+                // Check whether any other dynamic entries remain to evict.
+                let protected_bytes = self
+                    .by_id
+                    .get(&candidate_id)
+                    .filter(|e| e.is_dynamic)
+                    .map_or(0, |e| e.bytes.len());
+                if self.dynamic_bytes <= protected_bytes {
+                    break;
+                }
+                continue;
+            }
+            let is_live_match = self
+                .by_id
+                .get(&candidate_id)
+                .is_some_and(|e| e.is_dynamic && e.last_used == stamp);
+            if !is_live_match {
+                continue;
+            }
+            if let Some(removed) = self.by_id.remove(&candidate_id) {
+                self.dynamic_bytes = self.dynamic_bytes.saturating_sub(removed.bytes.len());
+                if let Some(key) = removed.path_key {
+                    if self.path_to_id.get(&key) == Some(&candidate_id) {
+                        self.path_to_id.remove(&key);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Mark an existing dynamic resource as recently used (e.g. when served to a client).
+    pub fn touch_dynamic(&mut self, id: u32) {
+        if self.by_id.get(&id).is_some_and(|e| e.is_dynamic) {
+            let stamp = self.next_lru_stamp();
+            if let Some(entry) = self.by_id.get_mut(&id) {
+                entry.last_used = stamp;
+            }
+            self.record_dynamic_use(id, stamp);
         }
     }
 
@@ -104,10 +299,23 @@ impl ResourceRegistry {
         if id == 0 {
             return;
         }
-        self.by_id.insert(id, bytes);
         let key = normalize_resource_lookup_key(path);
-        if !key.is_empty() {
-            self.path_to_id.insert(key, id);
+        let path_key = (!key.is_empty()).then_some(key);
+        if let Some(prev) = self.by_id.insert(
+            id,
+            ResourceEntry {
+                bytes,
+                path_key: path_key.clone(),
+                is_dynamic: false,
+                last_used: 0,
+            },
+        ) {
+            if prev.is_dynamic {
+                self.dynamic_bytes = self.dynamic_bytes.saturating_sub(prev.bytes.len());
+            }
+        }
+        if let Some(k) = path_key {
+            self.path_to_id.insert(k, id);
         }
         if id >= self.next_dynamic_id {
             self.next_dynamic_id = id.saturating_add(1);
@@ -118,18 +326,46 @@ impl ResourceRegistry {
     /// deduplicating by normalized `path` if already present.
     pub fn register_dynamic(&mut self, path: Option<&str>, bytes: Vec<u8>) -> u32 {
         let key = path.map(normalize_resource_lookup_key).filter(|k| !k.is_empty());
+        let shared: Arc<[u8]> = Arc::from(bytes);
         if let Some(ref k) = key {
             if let Some(&existing) = self.path_to_id.get(k) {
-                self.by_id.insert(existing, Arc::from(bytes));
-                return existing;
+                if let Some(entry) = self.by_id.get_mut(&existing) {
+                    let old_len = entry.bytes.len();
+                    let new_len = shared.len();
+                    let is_dyn = entry.is_dynamic;
+                    entry.bytes = shared;
+                    if is_dyn {
+                        self.dynamic_bytes =
+                            self.dynamic_bytes.saturating_sub(old_len).saturating_add(new_len);
+                        let stamp = self.next_lru_stamp();
+                        if let Some(e) = self.by_id.get_mut(&existing) {
+                            e.last_used = stamp;
+                        }
+                        self.record_dynamic_use(existing, stamp);
+                        self.evict_dynamic_lru(Some(existing));
+                    }
+                    return existing;
+                }
             }
         }
         let id = self.next_dynamic_id.max(1);
         self.next_dynamic_id = id.checked_add(1).expect("SS14 resource ID space exhausted");
-        self.by_id.insert(id, Arc::from(bytes));
+        let stamp = self.next_lru_stamp();
+        self.dynamic_bytes = self.dynamic_bytes.saturating_add(shared.len());
+        self.by_id.insert(
+            id,
+            ResourceEntry {
+                bytes: shared,
+                path_key: key.clone(),
+                is_dynamic: true,
+                last_used: stamp,
+            },
+        );
         if let Some(k) = key {
             self.path_to_id.insert(k, id);
         }
+        self.record_dynamic_use(id, stamp);
+        self.evict_dynamic_lru(Some(id));
         id
     }
 
@@ -138,7 +374,101 @@ impl ResourceRegistry {
         if id == 0 {
             return false;
         }
-        self.by_id.insert(id, Arc::from(bytes)).is_some()
+        let shared: Arc<[u8]> = Arc::from(bytes);
+        if let Some(entry) = self.by_id.get_mut(&id) {
+            let old_len = entry.bytes.len();
+            let new_len = shared.len();
+            let is_dyn = entry.is_dynamic;
+            entry.bytes = shared;
+            if is_dyn {
+                self.dynamic_bytes =
+                    self.dynamic_bytes.saturating_sub(old_len).saturating_add(new_len);
+                let stamp = self.next_lru_stamp();
+                if let Some(e) = self.by_id.get_mut(&id) {
+                    e.last_used = stamp;
+                }
+                self.record_dynamic_use(id, stamp);
+                self.evict_dynamic_lru(Some(id));
+            }
+            return true;
+        }
+        let stamp = self.next_lru_stamp();
+        self.dynamic_bytes = self.dynamic_bytes.saturating_add(shared.len());
+        self.by_id.insert(
+            id,
+            ResourceEntry {
+                bytes: shared,
+                path_key: None,
+                is_dynamic: true,
+                last_used: stamp,
+            },
+        );
+        self.record_dynamic_use(id, stamp);
+        self.evict_dynamic_lru(Some(id));
+        false
+    }
+
+    /// Inserts or updates a dynamic resource keyed by `key`, returning `(res_id, changed)`.
+    ///
+    /// - If `key` does not exist yet, allocates a new non-zero ID, inserts `bytes`, and returns
+    ///   `(new_id, false)` (no existing clients can have cached this ID yet).
+    /// - If `key` already exists with identical content, leaves it untouched and returns
+    ///   `(existing_id, false)`.
+    /// - If `key` already exists with different bytes, updates the stored bytes and returns
+    ///   `(existing_id, true)` so callers can broadcast `MsgNotifyResourceUpdate`.
+    pub fn upsert_dynamic_bytes(&mut self, key: &str, bytes: Arc<[u8]>) -> (i32, bool) {
+        let norm = normalize_resource_lookup_key(key);
+        if !norm.is_empty() {
+            if let Some(&existing_id) = self.path_to_id.get(&norm) {
+                if let Some(entry) = self.by_id.get(&existing_id) {
+                    let unchanged =
+                        Arc::ptr_eq(&entry.bytes, &bytes) || entry.bytes.as_ref() == bytes.as_ref();
+                    let is_dyn = entry.is_dynamic;
+                    if unchanged {
+                        if is_dyn {
+                            self.touch_dynamic(existing_id);
+                        }
+                        return (existing_id as i32, false);
+                    }
+                    let old_len = entry.bytes.len();
+                    let new_len = bytes.len();
+                    if let Some(entry_mut) = self.by_id.get_mut(&existing_id) {
+                        entry_mut.bytes = bytes;
+                    }
+                    if is_dyn {
+                        self.dynamic_bytes =
+                            self.dynamic_bytes.saturating_sub(old_len).saturating_add(new_len);
+                        let stamp = self.next_lru_stamp();
+                        if let Some(entry_mut) = self.by_id.get_mut(&existing_id) {
+                            entry_mut.last_used = stamp;
+                        }
+                        self.record_dynamic_use(existing_id, stamp);
+                        self.evict_dynamic_lru(Some(existing_id));
+                    }
+                    return (existing_id as i32, true);
+                }
+            }
+        }
+        let id = self.next_dynamic_id.max(1);
+        self.next_dynamic_id = id.checked_add(1).expect("SS14 resource ID space exhausted");
+        let stamp = self.next_lru_stamp();
+        let path_key = (!norm.is_empty()).then_some(norm.clone());
+        self.dynamic_bytes = self.dynamic_bytes.saturating_add(bytes.len());
+        self.by_id.insert(
+            id,
+            ResourceEntry {
+                bytes,
+                path_key,
+                is_dynamic: true,
+                last_used: stamp,
+            },
+        );
+        if !norm.is_empty() {
+            self.path_to_id.insert(norm, id);
+        }
+        self.record_dynamic_use(id, stamp);
+        self.evict_dynamic_lru(Some(id));
+        (id as i32, false)
     }
 
     /// Look up resource ID by path.
@@ -149,7 +479,7 @@ impl ResourceRegistry {
 
     /// Retrieve raw resource bytes by ID.
     pub fn get_bytes(&self, id: u32) -> Option<Arc<[u8]>> {
-        self.by_id.get(&id).cloned()
+        self.by_id.get(&id).map(|e| Arc::clone(&e.bytes))
     }
 
     /// Number of registered resources.
@@ -159,6 +489,102 @@ impl ResourceRegistry {
 
     pub fn is_empty(&self) -> bool {
         self.by_id.is_empty()
+    }
+}
+
+#[derive(Debug)]
+struct BrowseCacheEntry {
+    bytes: Arc<[u8]>,
+    hash: [u8; 32],
+    stamp: u64,
+}
+
+/// Byte-bounded LRU cache for `browse_rsc` payloads.
+#[derive(Debug)]
+struct BrowseCache {
+    entries: HashMap<String, BrowseCacheEntry>,
+    total_bytes: usize,
+    max_bytes: usize,
+    clock: u64,
+    lru: VecDeque<(String, u64)>,
+}
+
+impl BrowseCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            max_bytes,
+            clock: 0,
+            lru: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, filename: &str) -> Option<(&Arc<[u8]>, [u8; 32])> {
+        self.entries.get(filename).map(|e| (&e.bytes, e.hash))
+    }
+
+    fn remove(&mut self, filename: &str) -> Option<(Arc<[u8]>, [u8; 32])> {
+        let entry = self.entries.remove(filename)?;
+        self.total_bytes = self.total_bytes.saturating_sub(entry.bytes.len());
+        Some((entry.bytes, entry.hash))
+    }
+
+    /// Insert or replace `filename` and evict least-recently-inserted entries beyond `max_bytes`.
+    /// Returns the filenames evicted to satisfy the byte budget.
+    fn insert(&mut self, filename: String, data: Arc<[u8]>, hash: [u8; 32]) -> Vec<String> {
+        let new_len = data.len();
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
+        if let Some(old) = self.entries.insert(
+            filename.clone(),
+            BrowseCacheEntry {
+                bytes: data,
+                hash,
+                stamp,
+            },
+        ) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes.len());
+        }
+        self.total_bytes = self.total_bytes.saturating_add(new_len);
+        self.lru.push_back((filename.clone(), stamp));
+        let compact_threshold = self.entries.len().saturating_mul(4).max(64);
+        if self.lru.len() > compact_threshold {
+            self.lru
+                .retain(|(k, s)| self.entries.get(k).is_some_and(|e| e.stamp == *s));
+        }
+
+        let mut evicted = Vec::new();
+        while self.total_bytes > self.max_bytes {
+            let Some((cand, cand_stamp)) = self.lru.pop_front() else {
+                break;
+            };
+            if cand == filename {
+                if self
+                    .entries
+                    .get(&cand)
+                    .is_some_and(|e| e.stamp == cand_stamp)
+                {
+                    self.lru.push_back((cand, cand_stamp));
+                }
+                if self.total_bytes <= new_len {
+                    break;
+                }
+                continue;
+            }
+            let is_live = self
+                .entries
+                .get(&cand)
+                .is_some_and(|e| e.stamp == cand_stamp);
+            if !is_live {
+                continue;
+            }
+            if let Some(old) = self.entries.remove(&cand) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.bytes.len());
+                evicted.push(cand);
+            }
+        }
+        evicted
     }
 }
 
@@ -347,12 +773,41 @@ enum PeerLifecycle {
     InGame,
 }
 
+/// Lightweight performance & bandwidth counters reported by [`Ss14Server::perf_stats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ss14PerfStats {
+    /// Total peer state ticks flushed (`full_states_sent + delta_states_sent + empty_heartbeat_ticks`).
+    pub ticks_flushed: u64,
+    /// Number of full `MsgState` snapshots transmitted (`from_sequence = 0`).
+    pub full_states_sent: u64,
+    /// Number of non-empty incremental delta `MsgState` packets transmitted.
+    pub delta_states_sent: u64,
+    /// Number of zero-change idle heartbeat `MsgState` packets transmitted via fast path.
+    pub empty_heartbeat_ticks: u64,
+    /// Number of newly interned unique appearances (intern cache misses, excluding pinned `id = 0`).
+    pub appearances_interned: u64,
+    /// Number of `intern_appearance` calls satisfied from the interner cache.
+    pub appearance_cache_hits: u64,
+    /// Number of `MsgBrowseResource` notifications sent to peers.
+    pub browse_rsc_sent: u64,
+    /// Number of `send_browse_resource*` calls skipped because `(filename, hash)` was already sent.
+    pub browse_rsc_deduped: u64,
+    /// Number of `MsgResource` responses sent to peers.
+    pub resources_sent: u64,
+    /// Total UDP datagrams transmitted by the underlying Lidgren server.
+    pub datagrams_sent: u64,
+    /// Total UDP datagram payload bytes transmitted by the underlying Lidgren server.
+    pub bytes_sent: u64,
+}
+
 /// Per-connection SS14 / OpenDream session state managed by [`Ss14Server`].
 #[derive(Debug)]
 pub struct Ss14Peer {
     peer_id: PeerId,
     addr: SocketAddr,
     lifecycle: PeerLifecycle,
+    connected_at: Instant,
+    lifecycle_entered_at: Instant,
     username: String,
     user_id: Uuid,
     patron_tier: Option<String>,
@@ -362,10 +817,12 @@ pub struct Ss14Peer {
     scene: Ss14PlayerScene,
     last_acked_tick: u32,
     force_full_state: bool,
+    last_full_state_request: Option<Instant>,
     entity_event_seq: u32,
     last_processed_input: u32,
     client_info: MsgUpdateClientInfo,
-    browse_cache: HashMap<String, Arc<[u8]>>,
+    browse_cache: BrowseCache,
+    sent_browse_hashes: HashMap<String, [u8; 32]>,
     verb_ids: Vec<i32>,
 }
 
@@ -376,12 +833,15 @@ impl Ss14Peer {
         icon_size: i32,
         default_view: (i32, i32),
         initial_verb_count: usize,
+        now: Instant,
     ) -> Self {
         let placeholder_uid = Uuid::nil();
         Self {
             peer_id,
             addr,
             lifecycle: PeerLifecycle::AwaitingLoginStart,
+            connected_at: now,
+            lifecycle_entered_at: now,
             username: String::new(),
             user_id: placeholder_uid,
             patron_tier: None,
@@ -391,12 +851,20 @@ impl Ss14Peer {
             scene: Ss14PlayerScene::new(placeholder_uid, "", 1),
             last_acked_tick: 0,
             force_full_state: true,
+            last_full_state_request: None,
             entity_event_seq: 1,
             last_processed_input: 0,
             client_info: MsgUpdateClientInfo::new(icon_size, default_view.0, default_view.1),
-            browse_cache: HashMap::new(),
+            browse_cache: BrowseCache::new(DEFAULT_MAX_PEER_BROWSE_CACHE_BYTES),
+            sent_browse_hashes: HashMap::new(),
             verb_ids: (0..initial_verb_count as i32).collect(),
         }
+    }
+
+    #[inline]
+    fn set_lifecycle(&mut self, next: PeerLifecycle, now: Instant) {
+        self.lifecycle = next;
+        self.lifecycle_entered_at = now;
     }
 
     #[inline]
@@ -468,6 +936,13 @@ impl Ss14Peer {
     }
 }
 
+struct AuthVerifyRequest {
+    peer_id: PeerId,
+    user_id: Uuid,
+    auth_hash: String,
+    server_url: Option<String>,
+}
+
 struct AuthVerifyOutcome {
     peer_id: PeerId,
     result: Result<VerifiedSs14User, String>,
@@ -478,13 +953,12 @@ pub struct Ss14Server {
     schema: &'static ProtocolSchema,
     keypair: ServerKeyPair,
     auth_mode: AuthMode,
-    auth_client: AuthClient,
     public_address: Option<String>,
     tick_rate: u16,
     max_peers: usize,
     icon_size: i32,
     default_view: (i32, i32),
-    dmf_source: Option<String>,
+    cached_load_interface_wire: Vec<u8>,
 
     start_time: Instant,
     current_tick: u32,
@@ -497,15 +971,21 @@ pub struct Ss14Server {
     local_addr: SocketAddr,
 
     resources: ResourceRegistry,
-    global_browse_cache: HashMap<String, Arc<[u8]>>,
+    global_browse_cache: BrowseCache,
     appearances: AppearanceInterner,
+    state_compressor: zstd::bulk::Compressor<'static>,
     verbs: Vec<VerbInfo>,
     verb_index: HashMap<String, i32>,
+    initial_verb_count: usize,
     base_hidden_verb_ids: Vec<i32>,
     peers: HashMap<PeerId, Ss14Peer>,
+    pending_events: Vec<Ss14ClientEvent>,
+    perf: Ss14PerfStats,
 
-    auth_tx: Sender<AuthVerifyOutcome>,
+    auth_req_tx: Option<SyncSender<AuthVerifyRequest>>,
     auth_rx: Receiver<AuthVerifyOutcome>,
+    auth_workers: Vec<thread::JoinHandle<()>>,
+    auth_done_state: Arc<(Mutex<usize>, Condvar)>,
 }
 
 impl Ss14Server {
@@ -593,6 +1073,8 @@ impl Ss14Server {
             verbs.push(info);
         }
 
+        let initial_verb_count = verbs.len();
+
         // 7. Build deterministic MappedStrings dictionary
         let mut seed_strings: Vec<String> = vec![
             "Map 1".into(),
@@ -622,20 +1104,101 @@ impl Ss14Server {
         seed_strings.extend(config.extra_mapped_strings);
         let mapped_strings = MappedStrings::from_strings(seed_strings);
 
-        let (auth_tx, auth_rx) = mpsc::channel();
-        let auth_client = AuthClient::new(config.auth_server_url);
+        // 8. Pre-encode MsgLoadInterface once at startup and initialize reusable Zstd compressor
+        let cached_load_interface_wire = MsgLoadInterface::from_dmf(config.dmf_source.as_deref())
+            .encode(schema)
+            .context("failed to pre-encode MsgLoadInterface")?;
+        let state_compressor = zstd::bulk::Compressor::new(0)
+            .context("failed to initialize MsgState zstd compressor")?;
+
+        // 9. Bounded background auth worker pool (only spawned when authentication is enabled)
+        let (auth_tx, auth_rx) = mpsc::channel::<AuthVerifyOutcome>();
+        let auth_done_state = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let mut auth_workers = Vec::new();
+        let auth_req_tx = if config.auth_mode != AuthMode::Disabled {
+            let auth_client = AuthClient::new(config.auth_server_url);
+            let (req_tx, req_rx) = mpsc::sync_channel::<AuthVerifyRequest>(AUTH_QUEUE_CAPACITY);
+            let shared_req_rx = Arc::new(Mutex::new(req_rx));
+            for idx in 0..AUTH_WORKER_COUNT {
+                let worker_rx = Arc::clone(&shared_req_rx);
+                let worker_tx = auth_tx.clone();
+                let worker_client = auth_client.clone();
+                let done_state = Arc::clone(&auth_done_state);
+                {
+                    let (lock, _) = &*auth_done_state;
+                    let mut rem = match lock.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    *rem = rem.saturating_add(1);
+                }
+                let spawn_res = thread::Builder::new()
+                    .name(format!("ss14-auth-worker-{idx}"))
+                    .spawn(move || {
+                        loop {
+                            let req = {
+                                let guard = match worker_rx.lock() {
+                                    Ok(g) => g,
+                                    Err(poisoned) => poisoned.into_inner(),
+                                };
+                                guard.recv()
+                            };
+                            let Ok(req) = req else {
+                                break;
+                            };
+                            let result = worker_client
+                                .verify_has_joined(
+                                    req.user_id,
+                                    &req.auth_hash,
+                                    req.server_url.as_deref(),
+                                )
+                                .map_err(|e| e.to_string());
+                            let _ = worker_tx.send(AuthVerifyOutcome {
+                                peer_id: req.peer_id,
+                                result,
+                            });
+                        }
+                        let (lock, cvar) = &*done_state;
+                        let mut rem = match lock.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        *rem = rem.saturating_sub(1);
+                        if *rem == 0 {
+                            cvar.notify_all();
+                        }
+                    });
+                match spawn_res {
+                    Ok(handle) => auth_workers.push(handle),
+                    Err(err) => {
+                        let (lock, cvar) = &*auth_done_state;
+                        let mut rem = match lock.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        *rem = rem.saturating_sub(1);
+                        if *rem == 0 {
+                            cvar.notify_all();
+                        }
+                        return Err(err).context("failed to spawn SS14 auth worker thread");
+                    }
+                }
+            }
+            Some(req_tx)
+        } else {
+            None
+        };
 
         Ok(Self {
             schema,
             keypair,
             auth_mode: config.auth_mode,
-            auth_client,
             public_address: config.public_address,
             tick_rate: config.tick_rate.max(1),
             max_peers: config.max_peers.max(1),
             icon_size: config.icon_size.max(1),
             default_view: config.default_view,
-            dmf_source: config.dmf_source,
+            cached_load_interface_wire,
             start_time: Instant::now(),
             current_tick: 1,
             mapped_strings,
@@ -646,15 +1209,32 @@ impl Ss14Server {
             lidgren,
             local_addr,
             resources,
-            global_browse_cache: HashMap::new(),
+            global_browse_cache: BrowseCache::new(DEFAULT_MAX_GLOBAL_BROWSE_CACHE_BYTES),
             appearances: AppearanceInterner::new(),
+            state_compressor,
             verbs,
             verb_index,
+            initial_verb_count,
             base_hidden_verb_ids,
             peers: HashMap::new(),
-            auth_tx,
+            pending_events: Vec::new(),
+            perf: Ss14PerfStats::default(),
+            auth_req_tx,
             auth_rx,
+            auth_workers,
+            auth_done_state,
         })
+    }
+
+    /// Snapshot of cumulative performance and bandwidth counters.
+    #[inline]
+    pub fn perf_stats(&self) -> Ss14PerfStats {
+        let mut stats = self.perf;
+        stats.appearances_interned = self.appearances.interned_count();
+        stats.appearance_cache_hits = self.appearances.cache_hits();
+        stats.datagrams_sent = self.lidgren.datagrams_sent();
+        stats.bytes_sent = self.lidgren.bytes_sent();
+        stats
     }
 
     /// Bound shared TCP+UDP socket address.
@@ -727,11 +1307,14 @@ impl Ss14Server {
         self.resources.register_dynamic(path, bytes)
     }
 
-    /// Update an existing dynamic resource and notify all `InGame` peers via `MsgNotifyResourceUpdate`.
-    pub fn notify_resource_update(&mut self, resource_id: u32, bytes: Vec<u8>) -> Result<()> {
-        self.resources.update_bytes(resource_id, bytes);
+    /// Broadcast `MsgNotifyResourceUpdate` for `res_id` to all `InGame` peers so clients
+    /// that cached `res_id` re-fetch the updated bytes via `MsgRequestResource`.
+    pub fn notify_resource_update(&mut self, res_id: i32) -> Result<()> {
+        if res_id <= 0 {
+            return Ok(());
+        }
         let wire = MsgNotifyResourceUpdate {
-            resource_id: resource_id as i32,
+            resource_id: res_id,
         }
         .encode(self.schema)?;
         let targets: Vec<PeerId> = self
@@ -744,6 +1327,24 @@ impl Ss14Server {
             let _ = self.send_reliable(peer_id, &wire);
         }
         Ok(())
+    }
+
+    /// Update raw bytes for an existing dynamic resource ID and broadcast
+    /// `MsgNotifyResourceUpdate` to all `InGame` peers.
+    pub fn update_and_notify_resource(&mut self, resource_id: u32, bytes: Vec<u8>) -> Result<()> {
+        self.resources.update_bytes(resource_id, bytes);
+        self.notify_resource_update(resource_id as i32)
+    }
+
+    /// Upsert a dynamic resource keyed by `key` via [`ResourceRegistry::upsert_dynamic_bytes`],
+    /// automatically broadcasting `MsgNotifyResourceUpdate` to all `InGame` peers when an
+    /// existing resource's content changed. Returns `(res_id, changed)`.
+    pub fn upsert_dynamic_resource(&mut self, key: &str, bytes: Arc<[u8]>) -> Result<(i32, bool)> {
+        let (res_id, changed) = self.resources.upsert_dynamic_bytes(key, bytes);
+        if changed {
+            self.notify_resource_update(res_id)?;
+        }
+        Ok((res_id, changed))
     }
 
     /// Intern an appearance in the server's content-addressed [`AppearanceInterner`].
@@ -778,6 +1379,7 @@ impl Ss14Server {
         let ev = RemoveAppearancesEvent {
             appearances: removed,
         };
+        let payload = ev.encode_payload(self.schema, &self.mapped_strings);
         let tick = self.current_tick;
         let targets: Vec<PeerId> = self
             .peers
@@ -786,11 +1388,19 @@ impl Ss14Server {
             .map(|p| p.peer_id)
             .collect();
         for peer_id in targets {
-            if let Some(peer) = self.peers.get_mut(&peer_id) {
+            let wire_res = {
+                let Some(peer) = self.peers.get_mut(&peer_id) else {
+                    continue;
+                };
                 let seq = peer.next_event_seq();
-                let msg = ev.into_msg_entity(tick, seq, self.schema, &self.mapped_strings);
-                let wire = msg.encode(self.schema)?;
-                let _ = self.send_reliable(peer_id, &wire);
+                MsgEntity::system_message(tick, seq, payload.clone()).encode(self.schema)
+            };
+            if let Err(err) = wire_res.and_then(|wire| self.send_reliable(peer_id, &wire)) {
+                eprintln!(
+                    "[dmrun-ss14] peer {} RemoveAppearancesEvent failed, disconnecting: {err:#}",
+                    peer_id.0
+                );
+                self.disconnect_peer_internal(peer_id, "Appearance sync error", true);
             }
         }
         Ok(count)
@@ -857,9 +1467,6 @@ impl Ss14Server {
         }
         let verb_id = self.verbs.len() as i32;
         self.verb_index.insert(key, verb_id);
-        if info.hidden_attribute {
-            self.base_hidden_verb_ids.push(verb_id);
-        }
         self.verbs.push(info.clone());
 
         let ev = RegisterVerbEvent {
@@ -875,11 +1482,19 @@ impl Ss14Server {
             .map(|p| p.peer_id)
             .collect();
         for peer_id in targets {
-            if let Some(peer) = self.peers.get_mut(&peer_id) {
+            let wire_res = {
+                let Some(peer) = self.peers.get_mut(&peer_id) else {
+                    continue;
+                };
                 let seq = peer.next_event_seq();
-                let wire = MsgEntity::system_message(tick, seq, payload.clone())
-                    .encode(self.schema)?;
-                let _ = self.send_reliable(peer_id, &wire);
+                MsgEntity::system_message(tick, seq, payload.clone()).encode(self.schema)
+            };
+            if let Err(err) = wire_res.and_then(|wire| self.send_reliable(peer_id, &wire)) {
+                eprintln!(
+                    "[dmrun-ss14] peer {} RegisterVerbEvent failed, disconnecting: {err:#}",
+                    peer_id.0
+                );
+                self.disconnect_peer_internal(peer_id, "Verb sync error", true);
             }
         }
         Ok(verb_id)
@@ -912,10 +1527,36 @@ impl Ss14Server {
 
     /// Disconnect a peer with `reason` and remove its session state.
     pub fn disconnect_peer(&mut self, peer_id: PeerId, reason: &str) {
+        self.disconnect_peer_internal(peer_id, reason, false);
+    }
+
+    fn disconnect_peer_internal(&mut self, peer_id: PeerId, reason: &str, emit_event: bool) {
         let _ = self.lidgren.disconnect(peer_id, reason);
         self.appearances.remove_client(peer_id.0);
-        self.peers.remove(&peer_id);
-        self.sync_player_count();
+        if let Some(peer) = self.peers.remove(&peer_id) {
+            self.sync_player_count();
+            if emit_event && peer.joined_emitted {
+                self.pending_events.push(Ss14ClientEvent::Disconnected {
+                    peer_id,
+                    reason: reason.to_string(),
+                });
+            }
+        }
+    }
+
+    fn kick_duplicate_user_id(&mut self, incoming_peer_id: PeerId, user_id: Uuid) {
+        if user_id.is_nil() {
+            return;
+        }
+        let duplicates: Vec<PeerId> = self
+            .peers
+            .values()
+            .filter(|p| p.peer_id != incoming_peer_id && p.user_id == user_id)
+            .map(|p| p.peer_id)
+            .collect();
+        for dup_id in duplicates {
+            self.disconnect_peer_internal(dup_id, "Logged in from another location", true);
+        }
     }
 
     /// Advance the server's network loop, process incoming UDP packets and completed
@@ -926,11 +1567,11 @@ impl Ss14Server {
 
     /// Deterministic-clock variant of [`Self::poll`].
     pub fn poll_at(&mut self, now: Instant) -> Vec<Ss14ClientEvent> {
-        let mut events = Vec::new();
+        let mut events = std::mem::take(&mut self.pending_events);
 
         // 1. Drain completed background auth server verifications without blocking UDP.
         while let Ok(outcome) = self.auth_rx.try_recv() {
-            self.handle_auth_verify_outcome(outcome);
+            self.handle_auth_verify_outcome(outcome, now);
         }
 
         // 2. Poll Lidgren UDP transport (receives datagrams, sends ACKs/Pongs/retransmits, handles timeouts).
@@ -943,14 +1584,15 @@ impl Ss14Server {
                         addr,
                         self.icon_size,
                         self.default_view,
-                        self.verbs.len(),
+                        self.initial_verb_count,
+                        now,
                     );
                     self.peers.insert(peer_id, peer);
                 }
                 LidgrenEvent::Data {
                     peer_id, payload, ..
                 } => {
-                    self.handle_peer_data(peer_id, &payload, &mut events);
+                    self.handle_peer_data(peer_id, &payload, now, &mut events);
                 }
                 LidgrenEvent::Disconnected { peer_id, reason } => {
                     self.appearances.remove_client(peer_id.0);
@@ -964,16 +1606,38 @@ impl Ss14Server {
             }
         }
 
+        // 3. Disconnect non-InGame peers that stall in handshake stages beyond timeout.
+        let timed_out: Vec<PeerId> = self
+            .peers
+            .values()
+            .filter(|p| {
+                !p.is_in_game()
+                    && (now.saturating_duration_since(p.lifecycle_entered_at) >= HANDSHAKE_TIMEOUT
+                        || now.saturating_duration_since(p.connected_at)
+                            >= MAX_TOTAL_HANDSHAKE_TIME)
+            })
+            .map(|p| p.peer_id)
+            .collect();
+        for peer_id in timed_out {
+            self.disconnect_peer_internal(peer_id, "Handshake timed out", true);
+        }
+
+        if !self.pending_events.is_empty() {
+            events.append(&mut self.pending_events);
+        }
+
         events
     }
 
-    /// Flush `MsgState` (plus `NewAppearancesEvent` / screen overlay events when
-    /// changed) for a single `InGame` peer on the current tick.
+    /// Flush `MsgState` (plus `NewAppearancesEvent`, screen overlay, and client image
+    /// events when changed) for a single `InGame` peer on the current tick.
     ///
-    /// Always emits a `MsgState` for every `InGame` peer — sending a minimal empty
-    /// delta heartbeat when the scene has no pending changes so `Robust.Client`'s
+    /// Always emits a `MsgState` for every `InGame` peer — using a zero-allocation
+    /// stack-buffer fast path for idle delta heartbeats so `Robust.Client`'s
     /// `ClientGameStateManager` fills its jitter buffer and continuously advances
-    /// `CurTick` even on static maps. Returns `true` if a `MsgState` was transmitted.
+    /// `CurTick` even on static maps. All sub-messages for a tick are queued onto the
+    /// Lidgren peer and flushed together in one batched UDP send. Returns `true` if a
+    /// `MsgState` was transmitted.
     pub fn flush_peer_state(&mut self, peer_id: PeerId) -> Result<bool> {
         let Some(peer) = self.peers.get(&peer_id) else {
             return Ok(false);
@@ -982,33 +1646,64 @@ impl Ss14Server {
             return Ok(false);
         }
         let tick = self.current_tick;
+        let ping_ms = self
+            .lidgren
+            .peer(peer_id)
+            .map(|p| p.rtt().as_millis().min(i16::MAX as u128) as i16)
+            .unwrap_or(0);
+        if let Some(peer) = self.peers.get_mut(&peer_id) {
+            peer.scene.set_ping_ms(ping_ms);
+        }
+        let peer = self.peers.get(&peer_id).unwrap();
         let force_full = peer.force_full_state || !peer.scene.has_sent_initial();
         if !force_full && !peer.scene.has_pending_changes() {
-            let empty_state = {
+            let (from_seq, to_seq, last_input) = {
                 let peer = self.peers.get_mut(&peer_id).unwrap();
-                peer.scene.build_empty_tick(tick, peer.last_processed_input)
+                let (from_seq, to_seq) = peer.scene.advance_empty_tick(tick);
+                (from_seq, to_seq, peer.last_processed_input)
             };
-            let state_wire =
-                MsgState::new(empty_state).encode(self.schema, &self.mapped_strings)?;
-            self.send_reliable(peer_id, &state_wire)?;
+            let mut stack_buf = [0u8; 32];
+            let len = MsgState::encode_empty_delta_into(
+                from_seq,
+                to_seq,
+                last_input,
+                self.schema,
+                &mut stack_buf,
+            )?;
+            self.send_reliable(peer_id, &stack_buf[..len])?;
+            self.perf.ticks_flushed = self.perf.ticks_flushed.saturating_add(1);
+            self.perf.empty_heartbeat_ticks = self.perf.empty_heartbeat_ticks.saturating_add(1);
             return Ok(true);
         }
 
-        let required_ids = peer.scene.referenced_appearance_ids(force_full);
+        // Incremental dirty appearance lookup on delta ticks vs full scene scan on force_full.
+        let required_ids = {
+            let peer = self.peers.get_mut(&peer_id).unwrap();
+            if force_full {
+                peer.scene.clear_dirty_appearance_ids();
+                peer.scene.referenced_appearance_ids(true)
+            } else {
+                peer.scene.take_dirty_appearance_ids()
+            }
+        };
 
-        // 1. Send NewAppearancesEvent strictly BEFORE MsgState referencing new appearance IDs!
-        if let Some(new_apps) = self
-            .appearances
-            .drain_new_for_client(peer_id.0, required_ids)?
-        {
-            let seq = self.peers.get_mut(&peer_id).unwrap().next_event_seq();
-            let wire = new_apps
-                .into_msg_entity(tick, seq, self.schema, &self.mapped_strings)
-                .encode(self.schema)?;
-            self.send_reliable(peer_id, &wire)?;
+        // 1. Queue NewAppearancesEvent with source_tick = 0 (GameTick.Zero) so
+        //    ClientAppearanceSystem processes it immediately before ApplyGameState!
+        if !required_ids.is_empty() {
+            if let Some(new_apps) = self
+                .appearances
+                .drain_new_for_client(peer_id.0, required_ids)?
+            {
+                let seq = self.peers.get_mut(&peer_id).unwrap().next_event_seq();
+                let wire = new_apps
+                    .into_msg_entity(0, seq, self.schema, &self.mapped_strings)
+                    .encode(self.schema)?;
+                self.queue_reliable(peer_id, &wire)?;
+            }
         }
 
-        // 2. Build full or incremental GameState + screen overlay events
+        // 2. Build full or incremental GameState + screen & client image overlay events
+        let remove_tick = tick.saturating_sub(1);
         let (diff, remove_wires, add_wires) = {
             let peer = self.peers.get_mut(&peer_id).unwrap();
             let diff = peer.scene.build_tick_diff(
@@ -1019,17 +1714,33 @@ impl Ss14Server {
             );
             peer.force_full_state = false;
 
-            let mut rem_wires = Vec::with_capacity(diff.screen_removes.len());
+            let mut rem_wires =
+                Vec::with_capacity(diff.screen_removes.len() + diff.client_image_removes.len());
             for rem in &diff.screen_removes {
                 let seq = peer.next_event_seq();
                 rem_wires.push(
-                    rem.into_msg_entity(tick, seq, self.schema, &self.mapped_strings)
+                    rem.into_msg_entity(remove_tick, seq, self.schema, &self.mapped_strings)
+                        .encode(self.schema)?,
+                );
+            }
+            for rem in &diff.client_image_removes {
+                let seq = peer.next_event_seq();
+                rem_wires.push(
+                    rem.into_msg_entity(remove_tick, seq, self.schema, &self.mapped_strings)
                         .encode(self.schema)?,
                 );
             }
 
-            let mut add_wires = Vec::with_capacity(diff.screen_adds.len());
+            let mut add_wires =
+                Vec::with_capacity(diff.screen_adds.len() + diff.client_image_adds.len());
             for add in &diff.screen_adds {
+                let seq = peer.next_event_seq();
+                add_wires.push(
+                    add.into_msg_entity(tick, seq, self.schema, &self.mapped_strings)
+                        .encode(self.schema)?,
+                );
+            }
+            for add in &diff.client_image_adds {
                 let seq = peer.next_event_seq();
                 add_wires.push(
                     add.into_msg_entity(tick, seq, self.schema, &self.mapped_strings)
@@ -1039,19 +1750,33 @@ impl Ss14Server {
             (diff, rem_wires, add_wires)
         };
 
-        // 3. Emit screen removals BEFORE deleting their entities in MsgState
+        // 3. Queue screen & client image removals BEFORE deleting their entities in MsgState
         for wire in remove_wires {
-            self.send_reliable(peer_id, &wire)?;
+            self.queue_reliable(peer_id, &wire)?;
         }
 
-        // 4. Emit MsgState (ReliableOrdered ch 0 guarantees strict ordering after NewAppearancesEvent
-        //    and prevents silent delta baseline gaps on UDP packet loss)
-        let state_wire = MsgState::new(diff.game_state).encode(self.schema, &self.mapped_strings)?;
-        self.send_reliable(peer_id, &state_wire)?;
+        // 4. Queue MsgState (ReliableOrdered ch 0 guarantees strict ordering after NewAppearancesEvent
+        //    and prevents silent delta baseline gaps on UDP packet loss), reusing server Compressor
+        let state_wire = MsgState::new(diff.game_state).encode_with_compressor(
+            self.schema,
+            &self.mapped_strings,
+            &mut self.state_compressor,
+        )?;
+        self.queue_reliable(peer_id, &state_wire)?;
 
-        // 5. Emit screen additions AFTER spawning their entities in MsgState
+        // 5. Queue screen & client image additions AFTER spawning their entities in MsgState
         for wire in add_wires {
-            self.send_reliable(peer_id, &wire)?;
+            self.queue_reliable(peer_id, &wire)?;
+        }
+
+        // 6. Flush all queued tick frames into minimal MTU-packed UDP datagrams in one call!
+        self.lidgren.flush_peer_now(peer_id);
+
+        self.perf.ticks_flushed = self.perf.ticks_flushed.saturating_add(1);
+        if force_full {
+            self.perf.full_states_sent = self.perf.full_states_sent.saturating_add(1);
+        } else {
+            self.perf.delta_states_sent = self.perf.delta_states_sent.saturating_add(1);
         }
 
         Ok(true)
@@ -1059,6 +1784,9 @@ impl Ss14Server {
 
     /// Advance the server tick counter and emit a `MsgState` (full, delta, or empty
     /// heartbeat) for every `InGame` peer. Returns the number of peers flushed.
+    ///
+    /// Per-peer encode/send errors are isolated: a failing peer is logged and disconnected
+    /// without aborting state flushes for remaining peers.
     pub fn flush_all_states(&mut self) -> Result<usize> {
         let peer_ids: Vec<PeerId> = self
             .peers
@@ -1072,8 +1800,16 @@ impl Ss14Server {
         self.current_tick = self.current_tick.wrapping_add(1).max(1);
         let mut sent = 0usize;
         for peer_id in peer_ids {
-            if self.flush_peer_state(peer_id)? {
-                sent += 1;
+            match self.flush_peer_state(peer_id) {
+                Ok(true) => sent += 1,
+                Ok(false) => {}
+                Err(err) => {
+                    eprintln!(
+                        "[dmrun-ss14] peer {} state flush failed, disconnecting: {err:#}",
+                        peer_id.0
+                    );
+                    self.disconnect_peer_internal(peer_id, "State transmission error", true);
+                }
             }
         }
         Ok(sent)
@@ -1093,28 +1829,107 @@ impl Ss14Server {
         self.send_reliable(peer_id, &wire)
     }
 
-    /// Cache a `browse_rsc` file for `peer_id` and notify `OpenDreamClient` via `MsgBrowseResource`.
+    /// Cache a `browse_rsc` file with a precomputed BLAKE2b-256 `hash` for `peer_id`
+    /// and notify `OpenDreamClient` via `MsgBrowseResource` ONLY if `(filename, hash)`
+    /// differs from what was already sent to this peer.
+    ///
+    /// Returns `Ok(true)` if `MsgBrowseResource` was transmitted, or `Ok(false)` if
+    /// deduplicated as a 0-byte no-op.
+    pub fn send_browse_resource_shared(
+        &mut self,
+        peer_id: PeerId,
+        filename: String,
+        data: Arc<[u8]>,
+        hash: [u8; 32],
+    ) -> Result<bool> {
+        let max_browse_payload = crate::lidgren::MAX_FRAGMENTED_BYTES.saturating_sub(1024);
+        if data.len() > max_browse_payload {
+            eprintln!(
+                "[ss14] skipping oversized browse_rsc \"{filename}\" ({} bytes > {} byte limit)",
+                data.len(),
+                max_browse_payload
+            );
+            return Ok(false);
+        }
+        if let Some(peer) = self.peers.get_mut(&peer_id) {
+            if peer.sent_browse_hashes.get(&filename) == Some(&hash) {
+                self.perf.browse_rsc_deduped = self.perf.browse_rsc_deduped.saturating_add(1);
+                return Ok(false);
+            }
+            let evicted = peer
+                .browse_cache
+                .insert(filename.clone(), Arc::clone(&data), hash);
+            for old_name in evicted {
+                peer.sent_browse_hashes.remove(&old_name);
+            }
+            if peer.sent_browse_hashes.len() >= MAX_SENT_BROWSE_HASHES_PER_PEER
+                && !peer.sent_browse_hashes.contains_key(&filename)
+            {
+                peer.sent_browse_hashes.clear();
+            }
+            peer.sent_browse_hashes.insert(filename.clone(), hash);
+        }
+        // Mirror an `Arc` handle (zero payload copy) in the shared fallback cache so a single
+        // large asset never orphans earlier pending requests on the same peer.
+        let _ = self
+            .global_browse_cache
+            .insert(filename.clone(), Arc::clone(&data), hash);
+        let wire = MsgBrowseResource {
+            filename,
+            data_hash: hash,
+        }
+        .encode(self.schema)?;
+        self.send_reliable(peer_id, &wire)?;
+        self.perf.browse_rsc_sent = self.perf.browse_rsc_sent.saturating_add(1);
+        Ok(true)
+    }
+
+    /// Cache a `browse_rsc` file for `peer_id` and notify `OpenDreamClient` via `MsgBrowseResource`,
+    /// deduplicating unchanged `(filename, hash)` notifications and reusing cached hashes when
+    /// the same `Arc<[u8]>` buffer is shared across peers.
     pub fn send_browse_resource(
         &mut self,
         peer_id: PeerId,
         filename: String,
         data: Arc<[u8]>,
     ) -> Result<()> {
-        let data_hash = blake2b_256_bytes(&data);
-        if let Some(peer) = self.peers.get_mut(&peer_id) {
-            peer.browse_cache.insert(filename.clone(), Arc::clone(&data));
-        }
-        let wire = MsgBrowseResource {
-            filename,
-            data_hash,
-        }
-        .encode(self.schema)?;
-        self.send_reliable(peer_id, &wire)
+        let cached_hash = self
+            .peers
+            .get(&peer_id)
+            .and_then(|p| p.browse_cache.get(&filename))
+            .filter(|(cached, _)| Arc::ptr_eq(cached, &data))
+            .map(|(_, h)| h)
+            .or_else(|| {
+                self.global_browse_cache
+                    .get(&filename)
+                    .filter(|(cached, _)| Arc::ptr_eq(cached, &data))
+                    .map(|(_, h)| h)
+            });
+        let data_hash = cached_hash.unwrap_or_else(|| blake2b_256_bytes(&data));
+        let _ = self.send_browse_resource_shared(peer_id, filename, data, data_hash)?;
+        Ok(())
     }
 
-    /// Store a file in the server-wide fallback `browse_rsc` cache.
+    /// Store a file in the server-wide fallback `browse_rsc` cache (computing and caching its
+    /// BLAKE2b-256 hash once).
     pub fn register_global_browse_resource(&mut self, filename: String, data: Arc<[u8]>) {
-        self.global_browse_cache.insert(filename, data);
+        if let Some((existing, _)) = self.global_browse_cache.get(&filename) {
+            if Arc::ptr_eq(existing, &data) {
+                return;
+            }
+        }
+        let hash = blake2b_256_bytes(&data);
+        let _ = self.global_browse_cache.insert(filename, data, hash);
+    }
+
+    /// Store a file with a precomputed BLAKE2b-256 hash in the server-wide fallback `browse_rsc` cache.
+    pub fn register_global_browse_resource_with_hash(
+        &mut self,
+        filename: String,
+        data: Arc<[u8]>,
+        hash: [u8; 32],
+    ) {
+        let _ = self.global_browse_cache.insert(filename, data, hash);
     }
 
     pub fn send_sound(&mut self, peer_id: PeerId, msg: &MsgSound) -> Result<()> {
@@ -1203,7 +2018,7 @@ impl Ss14Server {
 
     pub fn send_link(&mut self, peer_id: PeerId, url: String) -> Result<()> {
         let wire = MsgLink { url }.encode(self.schema)?;
-        self.send_reliable(peer_id, &wire)
+        self.send_reliable_unordered(peer_id, &wire)
     }
 
     pub fn send_ftp(
@@ -1217,6 +2032,43 @@ impl Ss14Server {
             suggested_name,
         }
         .encode(self.schema)?;
+        self.send_reliable_unordered(peer_id, &wire)
+    }
+
+    pub fn send_add_client_image(
+        &mut self,
+        peer_id: PeerId,
+        event: &AddClientImageEvent,
+    ) -> Result<()> {
+        let Some(peer) = self.peers.get_mut(&peer_id) else {
+            return Ok(());
+        };
+        if !peer.is_in_game() {
+            return Ok(());
+        }
+        let seq = peer.next_event_seq();
+        let wire = event
+            .into_msg_entity(self.current_tick, seq, self.schema, &self.mapped_strings)
+            .encode(self.schema)?;
+        self.send_reliable(peer_id, &wire)
+    }
+
+    pub fn send_remove_client_image(
+        &mut self,
+        peer_id: PeerId,
+        event: &RemoveClientImageEvent,
+    ) -> Result<()> {
+        let Some(peer) = self.peers.get_mut(&peer_id) else {
+            return Ok(());
+        };
+        if !peer.is_in_game() {
+            return Ok(());
+        }
+        let seq = peer.next_event_seq();
+        let remove_tick = self.current_tick.saturating_sub(1);
+        let wire = event
+            .into_msg_entity(remove_tick, seq, self.schema, &self.mapped_strings)
+            .encode(self.schema)?;
         self.send_reliable(peer_id, &wire)
     }
 
@@ -1233,16 +2085,44 @@ impl Ss14Server {
         self.send_reliable(peer_id, &wire)
     }
 
+    /// Send an `AnimationEvent` to `peer_id`, ensuring `event.target_appearance_id` (and any
+    /// recursively referenced overlay/underlay appearance IDs) is transmitted via
+    /// `NewAppearancesEvent` strictly beforehand on `ReliableOrdered` channel 0, coalescing
+    /// both frames into a single UDP flush when possible.
     pub fn send_animation(&mut self, peer_id: PeerId, event: &AnimationEvent) -> Result<()> {
-        let Some(peer) = self.peers.get_mut(&peer_id) else {
+        let Some(peer) = self.peers.get(&peer_id) else {
             return Ok(());
         };
         if !peer.is_in_game() {
             return Ok(());
         }
-        let seq = peer.next_event_seq();
+        let tick = self.current_tick;
+        let new_apps = self
+            .appearances
+            .drain_new_for_client(peer_id.0, [event.target_appearance_id])?;
+
+        if let Some(new_apps) = new_apps {
+            let (apps_seq, anim_seq) = {
+                let peer = self.peers.get_mut(&peer_id).unwrap();
+                let s1 = peer.next_event_seq();
+                let s2 = peer.next_event_seq();
+                (s1, s2)
+            };
+            let apps_wire = new_apps
+                .into_msg_entity(0, apps_seq, self.schema, &self.mapped_strings)
+                .encode(self.schema)?;
+            let anim_payload = event.encode_payload(self.schema, &self.mapped_strings);
+            let anim_wire =
+                MsgEntity::system_message(tick, anim_seq, anim_payload).encode(self.schema)?;
+            self.queue_reliable(peer_id, &apps_wire)?;
+            self.queue_reliable(peer_id, &anim_wire)?;
+            self.lidgren.flush_peer_now(peer_id);
+            return Ok(());
+        }
+
+        let seq = self.peers.get_mut(&peer_id).unwrap().next_event_seq();
         let payload = event.encode_payload(self.schema, &self.mapped_strings);
-        let wire = MsgEntity::system_message(self.current_tick, seq, payload).encode(self.schema)?;
+        let wire = MsgEntity::system_message(tick, seq, payload).encode(self.schema)?;
         self.send_reliable(peer_id, &wire)
     }
 
@@ -1277,6 +2157,38 @@ impl Ss14Server {
             let _ = self.lidgren.disconnect(peer_id, "Server shutting down");
         }
         self.peers.clear();
+        // Close auth worker channel and wait bounded before detaching any stalled HTTP checks.
+        let _ = self.auth_req_tx.take();
+        if !self.auth_workers.is_empty() {
+            let (lock, cvar) = &*self.auth_done_state;
+            let deadline = Instant::now() + AUTH_SHUTDOWN_WAIT;
+            let mut rem = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            while *rem > 0 {
+                let Some(wait) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if wait.is_zero() {
+                    break;
+                }
+                let (next_rem, _) = match cvar.wait_timeout(rem, wait) {
+                    Ok(res) => res,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                rem = next_rem;
+            }
+            let all_exited = *rem == 0;
+            drop(rem);
+            if all_exited {
+                for handle in self.auth_workers.drain(..) {
+                    let _ = handle.join();
+                }
+            } else {
+                self.auth_workers.clear();
+            }
+        }
         if let Some(hub) = self.hub.take() {
             hub.stop();
         }
@@ -1290,8 +2202,27 @@ impl Ss14Server {
     // ------------------------------------------------------------------------
 
     fn send_reliable(&mut self, peer_id: PeerId, payload: &[u8]) -> Result<()> {
+        self.send_reliable_channel(peer_id, 0, payload)
+    }
+
+    fn send_reliable_channel(
+        &mut self,
+        peer_id: PeerId,
+        channel: u8,
+        payload: &[u8],
+    ) -> Result<()> {
         self.lidgren
-            .send_bytes(peer_id, NetDeliveryMethod::ReliableOrdered, 0, payload)
+            .send_bytes(peer_id, NetDeliveryMethod::ReliableOrdered, channel, payload)
+    }
+
+    fn queue_reliable(&mut self, peer_id: PeerId, payload: &[u8]) -> Result<()> {
+        self.lidgren
+            .queue_bytes(peer_id, NetDeliveryMethod::ReliableOrdered, 0, payload)
+    }
+
+    fn send_reliable_unordered(&mut self, peer_id: PeerId, payload: &[u8]) -> Result<()> {
+        self.lidgren
+            .send_bytes(peer_id, NetDeliveryMethod::ReliableUnordered, 0, payload)
     }
 
     fn current_time_ticks_100ns(&self) -> i64 {
@@ -1312,6 +2243,7 @@ impl Ss14Server {
         &mut self,
         peer_id: PeerId,
         payload: &[u8],
+        now: Instant,
         out_events: &mut Vec<Ss14ClientEvent>,
     ) {
         let state_tag = match self.peers.get(&peer_id).map(|p| &p.lifecycle) {
@@ -1325,21 +2257,21 @@ impl Ss14Server {
         };
 
         match state_tag {
-            0 => self.handle_login_start(peer_id, payload),
-            1 => self.handle_encryption_response(peer_id, payload),
+            0 => self.handle_login_start(peer_id, payload, now),
+            1 => self.handle_encryption_response(peer_id, payload, now),
             2 => {
                 // Ignore spurious packets until background auth verification completes.
             }
-            3..=5 => self.handle_post_login_message(peer_id, payload, out_events),
+            3..=5 => self.handle_post_login_message(peer_id, payload, now, out_events),
             _ => {}
         }
     }
 
-    fn handle_login_start(&mut self, peer_id: PeerId, payload: &[u8]) {
+    fn handle_login_start(&mut self, peer_id: PeerId, payload: &[u8], now: Instant) {
         let login = match MsgLoginStart::decode(payload) {
             Ok(m) => m,
             Err(e) => {
-                self.disconnect_peer(peer_id, &format!("Malformed MsgLoginStart: {e}"));
+                self.disconnect_peer_internal(peer_id, &format!("Malformed MsgLoginStart: {e}"), false);
                 return;
             }
         };
@@ -1357,31 +2289,38 @@ impl Ss14Server {
             };
             let wire = enc_req.encode();
             if self.send_reliable(peer_id, &wire).is_err() {
-                self.disconnect_peer(peer_id, "Failed to send MsgEncryptionRequest");
+                self.disconnect_peer_internal(peer_id, "Failed to send MsgEncryptionRequest", false);
                 return;
             }
             if let Some(peer) = self.peers.get_mut(&peer_id) {
-                peer.lifecycle = PeerLifecycle::AwaitingEncryptionResponse {
-                    login,
-                    verify_token,
-                };
+                peer.set_lifecycle(
+                    PeerLifecycle::AwaitingEncryptionResponse {
+                        login,
+                        verify_token,
+                    },
+                    now,
+                );
             }
             return;
         }
 
         if self.auth_mode == AuthMode::Required {
-            self.disconnect_peer(peer_id, "SS14 account authentication is required");
+            self.disconnect_peer_internal(
+                peer_id,
+                "SS14 account authentication is required",
+                false,
+            );
             return;
         }
 
-        // Guest login path
-        let raw_name = login.user_name.trim();
-        let guest_name = if raw_name.is_empty() {
-            format!("guest@{}", peer_id.0)
-        } else {
-            raw_name.to_string()
-        };
+        // Guest login path: sanitize username & enforce guest@ prefix under AuthMode::Optional
+        let guest_name = sanitize_guest_username(
+            &login.user_name,
+            peer_id,
+            self.auth_mode == AuthMode::Optional,
+        );
         let guest_uid = Uuid::new_v4();
+        self.kick_duplicate_user_id(peer_id, guest_uid);
 
         let success = MsgLoginSuccess {
             is_guest_branch: true,
@@ -1391,7 +2330,7 @@ impl Ss14Server {
             login_type: LoginType::Guest,
         };
         if self.send_reliable(peer_id, &success.encode()).is_err() {
-            self.disconnect_peer(peer_id, "Failed to send MsgLoginSuccess");
+            self.disconnect_peer_internal(peer_id, "Failed to send MsgLoginSuccess", false);
             return;
         }
 
@@ -1404,14 +2343,18 @@ impl Ss14Server {
             peer.scene = Ss14PlayerScene::new(guest_uid, guest_name, 1);
         }
 
-        self.send_post_login_bootstrap(peer_id);
+        self.send_post_login_bootstrap(peer_id, now);
     }
 
-    fn handle_encryption_response(&mut self, peer_id: PeerId, payload: &[u8]) {
+    fn handle_encryption_response(&mut self, peer_id: PeerId, payload: &[u8], now: Instant) {
         let resp = match MsgEncryptionResponse::decode(payload) {
             Ok(r) => r,
             Err(e) => {
-                self.disconnect_peer(peer_id, &format!("Malformed MsgEncryptionResponse: {e}"));
+                self.disconnect_peer_internal(
+                    peer_id,
+                    &format!("Malformed MsgEncryptionResponse: {e}"),
+                    false,
+                );
                 return;
             }
         };
@@ -1430,7 +2373,13 @@ impl Ss14Server {
         {
             Ok(s) => s,
             Err(e) => {
-                self.disconnect_peer(peer_id, &format!("Encryption handshake failed: {e}"));
+                // Structured redial JSON tells SS14 Launcher to refresh `/info` (new X25519 key) and reconnect.
+                let redial_json = serde_json::json!({
+                    "reason": format!("Encryption handshake failed: {e}"),
+                    "redial": true,
+                })
+                .to_string();
+                self.disconnect_peer_internal(peer_id, &redial_json, false);
                 return;
             }
         };
@@ -1438,31 +2387,46 @@ impl Ss14Server {
         let auth_hash = auth_hash_b64url(&shared_secret, &self.keypair.public_key_bytes());
         let user_id = resp.user_id;
 
-        if let Some(peer) = self.peers.get_mut(&peer_id) {
-            peer.lifecycle = PeerLifecycle::AwaitingAuthVerify {
-                login,
-                shared_secret,
-                requested_user_id: user_id,
-            };
-        }
-
-        let auth_client = self.auth_client.clone();
-        let server_url = self.public_address.clone();
-        let tx = self.auth_tx.clone();
-        let spawn_res = thread::Builder::new()
-            .name(format!("ss14-auth-{}", peer_id.0))
-            .spawn(move || {
-                let result = auth_client
-                    .verify_has_joined(user_id, &auth_hash, server_url.as_deref())
-                    .map_err(|e| e.to_string());
-                let _ = tx.send(AuthVerifyOutcome { peer_id, result });
-            });
-        if let Err(e) = spawn_res {
-            self.disconnect_peer(peer_id, &format!("Failed to start auth verification: {e}"));
+        let req = AuthVerifyRequest {
+            peer_id,
+            user_id,
+            auth_hash,
+            server_url: self.public_address.clone(),
+        };
+        let enqueue_res = match &self.auth_req_tx {
+            Some(tx) => tx.try_send(req),
+            None => {
+                self.disconnect_peer_internal(peer_id, "Authentication service unavailable", false);
+                return;
+            }
+        };
+        match enqueue_res {
+            Ok(()) => {
+                if let Some(peer) = self.peers.get_mut(&peer_id) {
+                    peer.set_lifecycle(
+                        PeerLifecycle::AwaitingAuthVerify {
+                            login,
+                            shared_secret,
+                            requested_user_id: user_id,
+                        },
+                        now,
+                    );
+                }
+            }
+            Err(mpsc::TrySendError::Full(_)) => {
+                self.disconnect_peer_internal(
+                    peer_id,
+                    "Server auth queue busy, please retry",
+                    false,
+                );
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.disconnect_peer_internal(peer_id, "Authentication service unavailable", false);
+            }
         }
     }
 
-    fn handle_auth_verify_outcome(&mut self, outcome: AuthVerifyOutcome) {
+    fn handle_auth_verify_outcome(&mut self, outcome: AuthVerifyOutcome, now: Instant) {
         let peer_id = outcome.peer_id;
         let (login, shared_secret, requested_user_id) =
             match self.peers.get(&peer_id).map(|p| &p.lifecycle) {
@@ -1477,14 +2441,21 @@ impl Ss14Server {
         let verified = match outcome.result {
             Ok(v) if v.user_id == requested_user_id => v,
             Ok(_) => {
-                self.disconnect_peer(peer_id, "Authentication userId mismatch");
+                self.disconnect_peer_internal(peer_id, "Authentication userId mismatch", false);
                 return;
             }
             Err(err) => {
-                self.disconnect_peer(peer_id, &format!("Authentication failed: {err}"));
+                self.disconnect_peer_internal(
+                    peer_id,
+                    &format!("Authentication failed: {err}"),
+                    false,
+                );
                 return;
             }
         };
+
+        // Kick any previously logged-in session sharing this SS14 user_id before completing login.
+        self.kick_duplicate_user_id(peer_id, verified.user_id);
 
         // Enable XChaCha20-Poly1305 AEAD transport BEFORE sending MsgLoginSuccess when requested!
         if login.encrypt {
@@ -1492,73 +2463,90 @@ impl Ss14Server {
                 .lidgren
                 .enable_encryption(peer_id, NetEncryption::new_server(&shared_secret))
             {
-                self.disconnect_peer(peer_id, &format!("Failed to enable transport encryption: {e}"));
+                self.disconnect_peer_internal(
+                    peer_id,
+                    &format!("Failed to enable transport encryption: {e}"),
+                    false,
+                );
                 return;
             }
         }
 
+        let clean_username = sanitize_verified_username(&verified.user_name, verified.user_id);
         let success = MsgLoginSuccess {
             is_guest_branch: false,
-            user_name: verified.user_name.clone(),
+            user_name: clean_username.clone(),
             user_id: verified.user_id,
             patron_tier: verified.patron_tier.clone(),
             login_type: LoginType::LoggedIn,
         };
         if self.send_reliable(peer_id, &success.encode()).is_err() {
-            self.disconnect_peer(peer_id, "Failed to send MsgLoginSuccess");
+            self.disconnect_peer_internal(peer_id, "Failed to send MsgLoginSuccess", false);
             return;
         }
 
         if let Some(peer) = self.peers.get_mut(&peer_id) {
-            peer.username = verified.user_name.clone();
+            peer.username = clean_username.clone();
             peer.user_id = verified.user_id;
             peer.patron_tier = verified.patron_tier;
             peer.auth_verified = true;
             peer.hwids = verified.hwids;
-            peer.scene = Ss14PlayerScene::new(verified.user_id, verified.user_name, 1);
+            peer.scene = Ss14PlayerScene::new(verified.user_id, clean_username, 1);
         }
 
-        self.send_post_login_bootstrap(peer_id);
+        self.send_post_login_bootstrap(peer_id, now);
     }
 
-    fn send_post_login_bootstrap(&mut self, peer_id: PeerId) {
+    fn send_post_login_bootstrap(&mut self, peer_id: PeerId, now: Instant) {
         let st_wire = MsgStringTableEntries::from_schema(self.schema).encode();
         let mapstr_wire = match MsgMapStrServerHandshake::from_dict(&self.mapped_strings)
             .encode(self.schema)
         {
             Ok(w) => w,
             Err(e) => {
-                self.disconnect_peer(peer_id, &format!("Encode MsgMapStrServerHandshake failed: {e}"));
+                self.disconnect_peer_internal(
+                    peer_id,
+                    &format!("Encode MsgMapStrServerHandshake failed: {e}"),
+                    false,
+                );
                 return;
             }
         };
         let transfer_wire = match MsgTransferInit::disabled().encode(self.schema) {
             Ok(w) => w,
             Err(e) => {
-                self.disconnect_peer(peer_id, &format!("Encode MsgTransferInit failed: {e}"));
+                self.disconnect_peer_internal(
+                    peer_id,
+                    &format!("Encode MsgTransferInit failed: {e}"),
+                    false,
+                );
                 return;
             }
         };
 
-        if self.send_reliable(peer_id, &st_wire).is_err()
-            || self.send_reliable(peer_id, &mapstr_wire).is_err()
-            || self.send_reliable(peer_id, &transfer_wire).is_err()
+        if self.queue_reliable(peer_id, &st_wire).is_err()
+            || self.queue_reliable(peer_id, &mapstr_wire).is_err()
+            || self.queue_reliable(peer_id, &transfer_wire).is_err()
         {
-            self.disconnect_peer(peer_id, "Failed to send bootstrap messages");
+            self.disconnect_peer_internal(peer_id, "Failed to send bootstrap messages", false);
             return;
         }
+        self.lidgren.flush_peer_now(peer_id);
 
         if let Some(peer) = self.peers.get_mut(&peer_id) {
-            peer.lifecycle = PeerLifecycle::Bootstrapping {
-                mapstr_done: false,
-                transfer_done: false,
-                bootstrap_sent: false,
-                player_list_requested: false,
-            };
+            peer.set_lifecycle(
+                PeerLifecycle::Bootstrapping {
+                    mapstr_done: false,
+                    transfer_done: false,
+                    bootstrap_sent: false,
+                    player_list_requested: false,
+                },
+                now,
+            );
         }
     }
 
-    fn maybe_finish_bootstrap(&mut self, peer_id: PeerId) {
+    fn maybe_finish_bootstrap(&mut self, peer_id: PeerId, now: Instant) {
         let (should_send_sync, should_send_player_list) =
             match self.peers.get_mut(&peer_id).map(|p| &mut p.lifecycle) {
                 Some(PeerLifecycle::Bootstrapping {
@@ -1612,19 +2600,20 @@ impl Ss14Server {
             Ok(w) => w,
             Err(_) => return,
         };
-        if self.send_reliable(peer_id, &sync_wire).is_err()
-            || self.send_reliable(peer_id, &cvar_wire).is_err()
+        if self.queue_reliable(peer_id, &sync_wire).is_err()
+            || self.queue_reliable(peer_id, &cvar_wire).is_err()
         {
-            self.disconnect_peer(peer_id, "Failed to send timebase/convars");
+            self.disconnect_peer_internal(peer_id, "Failed to send timebase/convars", false);
             return;
         }
+        self.lidgren.flush_peer_now(peer_id);
 
         if should_send_player_list {
-            self.send_player_list_and_interface(peer_id);
+            self.send_player_list_and_interface(peer_id, now);
         }
     }
 
-    fn send_player_list_and_interface(&mut self, peer_id: PeerId) {
+    fn send_player_list_and_interface(&mut self, peer_id: PeerId, now: Instant) {
         let players: Vec<PlayerListEntry> = self
             .peers
             .values()
@@ -1651,28 +2640,32 @@ impl Ss14Server {
             Ok(w) => w,
             Err(_) => return,
         };
-        let iface_wire = match MsgLoadInterface::from_dmf(self.dmf_source.as_deref())
-            .encode(self.schema)
-        {
-            Ok(w) => w,
-            Err(_) => return,
-        };
 
-        if self.send_reliable(peer_id, &plist_wire).is_err()
-            || self.send_reliable(peer_id, &iface_wire).is_err()
+        if self.queue_reliable(peer_id, &plist_wire).is_err()
+            || self
+                .lidgren
+                .queue_bytes(
+                    peer_id,
+                    NetDeliveryMethod::ReliableOrdered,
+                    0,
+                    &self.cached_load_interface_wire,
+                )
+                .is_err()
         {
-            self.disconnect_peer(peer_id, "Failed to send player list or interface");
+            self.disconnect_peer_internal(peer_id, "Failed to send player list or interface", false);
             return;
         }
+        self.lidgren.flush_peer_now(peer_id);
 
         if let Some(peer) = self.peers.get_mut(&peer_id) {
-            peer.lifecycle = PeerLifecycle::AwaitingInterfaceAck;
+            peer.set_lifecycle(PeerLifecycle::AwaitingInterfaceAck, now);
         }
     }
 
     fn handle_ack_load_interface(
         &mut self,
         peer_id: PeerId,
+        now: Instant,
         out_events: &mut Vec<Ss14ClientEvent>,
     ) {
         if !matches!(
@@ -1682,8 +2675,7 @@ impl Ss14Server {
             return;
         }
 
-        let all_apps = self.appearances.snapshot_for_client(peer_id.0);
-        let apps_wire = match all_apps.encode(self.schema) {
+        let apps_wire = match self.appearances.encode_all_for_client(peer_id.0, self.schema) {
             Ok(w) => w,
             Err(_) => return,
         };
@@ -1709,7 +2701,9 @@ impl Ss14Server {
                 Err(_) => return,
             };
 
-            let verb_ids: Vec<i32> = (0..self.verbs.len() as i32).collect();
+            // Grant ONLY initial startup verbs (movement + initial world catalog), never
+            // dynamically registered admin/item verbs from other players!
+            let verb_ids: Vec<i32> = (0..self.initial_verb_count as i32).collect();
             peer.verb_ids = verb_ids.clone();
             let seq2 = peer.next_event_seq();
             let update_verbs_wire = match (UpdateClientVerbsEvent { verb_ids })
@@ -1720,7 +2714,7 @@ impl Ss14Server {
                 Err(_) => return,
             };
 
-            peer.lifecycle = PeerLifecycle::InGame;
+            peer.set_lifecycle(PeerLifecycle::InGame, now);
             peer.joined_emitted = true;
             peer.force_full_state = true;
 
@@ -1735,14 +2729,15 @@ impl Ss14Server {
             (info_wire, verbs_wire, update_verbs_wire, ev)
         };
 
-        if self.send_reliable(peer_id, &apps_wire).is_err()
-            || self.send_reliable(peer_id, &info_wire).is_err()
-            || self.send_reliable(peer_id, &verbs_wire).is_err()
-            || self.send_reliable(peer_id, &update_verbs_wire).is_err()
+        if self.queue_reliable(peer_id, &apps_wire).is_err()
+            || self.queue_reliable(peer_id, &info_wire).is_err()
+            || self.queue_reliable(peer_id, &verbs_wire).is_err()
+            || self.queue_reliable(peer_id, &update_verbs_wire).is_err()
         {
-            self.disconnect_peer(peer_id, "Failed to send initial OpenDream game data");
+            self.disconnect_peer_internal(peer_id, "Failed to send initial OpenDream game data", false);
             return;
         }
+        self.lidgren.flush_peer_now(peer_id);
 
         self.sync_player_count();
         out_events.push(joined_ev);
@@ -1752,6 +2747,7 @@ impl Ss14Server {
         &mut self,
         peer_id: PeerId,
         payload: &[u8],
+        now: Instant,
         out_events: &mut Vec<Ss14ClientEvent>,
     ) {
         let Some(&msg_id) = payload.first() else {
@@ -1766,6 +2762,17 @@ impl Ss14Server {
                 let Ok(msg) = MsgMapStrClientHandshake::decode(payload, self.schema) else {
                     return;
                 };
+                // Only process/reply ONCE during initial bootstrap to prevent string-table amplification.
+                let first_handshake = match self.peers.get_mut(&peer_id).map(|p| &mut p.lifecycle) {
+                    Some(PeerLifecycle::Bootstrapping { mapstr_done, .. }) if !*mapstr_done => {
+                        *mapstr_done = true;
+                        true
+                    }
+                    _ => false,
+                };
+                if !first_handshake {
+                    return;
+                }
                 if msg.needs_strings {
                     if let Ok(wire) =
                         MsgMapStrStrings::from_dict(&self.mapped_strings).encode(self.schema)
@@ -1773,12 +2780,7 @@ impl Ss14Server {
                         let _ = self.send_reliable(peer_id, &wire);
                     }
                 }
-                if let Some(peer) = self.peers.get_mut(&peer_id) {
-                    if let PeerLifecycle::Bootstrapping { mapstr_done, .. } = &mut peer.lifecycle {
-                        *mapstr_done = true;
-                    }
-                }
-                self.maybe_finish_bootstrap(peer_id);
+                self.maybe_finish_bootstrap(peer_id, now);
             }
             "MsgTransferAckInit" => {
                 if MsgTransferAckInit::decode(payload, self.schema).is_err() {
@@ -1790,7 +2792,7 @@ impl Ss14Server {
                         *transfer_done = true;
                     }
                 }
-                self.maybe_finish_bootstrap(peer_id);
+                self.maybe_finish_bootstrap(peer_id, now);
             }
             "MsgPlayerListReq" => {
                 if MsgPlayerListReq::decode(payload, self.schema).is_err() {
@@ -1808,12 +2810,12 @@ impl Ss14Server {
                     _ => false,
                 };
                 if ready_now {
-                    self.send_player_list_and_interface(peer_id);
+                    self.send_player_list_and_interface(peer_id, now);
                 }
             }
             "MsgAckLoadInterface" => {
                 if MsgAckLoadInterface::decode(payload, self.schema).is_ok() {
-                    self.handle_ack_load_interface(peer_id, out_events);
+                    self.handle_ack_load_interface(peer_id, now, out_events);
                 }
             }
             "MsgStateAck" => {
@@ -1826,20 +2828,32 @@ impl Ss14Server {
             "MsgStateRequestFull" => {
                 if MsgStateRequestFull::decode(payload, self.schema).is_ok() {
                     if let Some(peer) = self.peers.get_mut(&peer_id) {
-                        peer.force_full_state = true;
+                        if peer.is_in_game()
+                            && peer.last_full_state_request.is_none_or(|prev| {
+                                now.saturating_duration_since(prev) >= FULL_STATE_REQUEST_COOLDOWN
+                            })
+                        {
+                            peer.force_full_state = true;
+                            peer.last_full_state_request = Some(now);
+                        }
                     }
                 }
             }
             "MsgRequestResource" => {
                 if let Ok(req) = MsgRequestResource::decode(payload, self.schema) {
                     if req.resource_id > 0 {
-                        if let Some(bytes) = self.resources.get_bytes(req.resource_id as u32) {
+                        let res_id = req.resource_id as u32;
+                        self.resources.touch_dynamic(res_id);
+                        if let Some(bytes) = self.resources.get_bytes(res_id) {
                             let resp = MsgResource {
                                 resource_id: req.resource_id,
                                 resource_data: bytes.to_vec(),
                             };
                             if let Ok(wire) = resp.encode(self.schema) {
-                                let _ = self.send_reliable(peer_id, &wire);
+                                if self.send_reliable_unordered(peer_id, &wire).is_ok() {
+                                    self.perf.resources_sent =
+                                        self.perf.resources_sent.saturating_add(1);
+                                }
                             }
                         }
                     }
@@ -1854,32 +2868,64 @@ impl Ss14Server {
                         success: found.is_some(),
                     };
                     if let Ok(wire) = resp.encode(self.schema) {
-                        let _ = self.send_reliable(peer_id, &wire);
+                        let _ = self.send_reliable_unordered(peer_id, &wire);
                     }
                 }
             }
             "MsgBrowseResourceRequest" => {
                 if let Ok(req) = MsgBrowseResourceRequest::decode(payload, self.schema) {
+                    // Pop from per-peer browse_cache once served (falling back to global_browse_cache),
+                    // keeping sent_browse_hashes intact so future identical sends stay deduplicated.
                     let data = self
                         .peers
-                        .get(&peer_id)
-                        .and_then(|p| p.browse_cache.get(&req.filename).cloned())
-                        .or_else(|| self.global_browse_cache.get(&req.filename).cloned())
+                        .get_mut(&peer_id)
+                        .and_then(|p| p.browse_cache.remove(&req.filename).map(|(b, _)| b))
+                        .or_else(|| {
+                            self.global_browse_cache
+                                .get(&req.filename)
+                                .map(|(b, _)| Arc::clone(b))
+                        })
                         .or_else(|| {
                             let base = req.filename.rsplit(['/', '\\']).next()?;
                             self.peers
-                                .get(&peer_id)
-                                .and_then(|p| p.browse_cache.get(base).cloned())
-                                .or_else(|| self.global_browse_cache.get(base).cloned())
+                                .get_mut(&peer_id)
+                                .and_then(|p| p.browse_cache.remove(base).map(|(b, _)| b))
+                                .or_else(|| {
+                                    self.global_browse_cache
+                                        .get(base)
+                                        .map(|(b, _)| Arc::clone(b))
+                                })
                         });
                     if let Some(bytes) = data {
+                        let resp_name = req.filename.clone();
+                        let resp_len = bytes.len();
                         let resp = MsgBrowseResourceResponse {
                             filename: req.filename,
                             data: bytes.to_vec(),
                         };
-                        if let Ok(wire) = resp.encode(self.schema) {
-                            let _ = self.send_reliable(peer_id, &wire);
+                        match resp.encode(self.schema) {
+                            Ok(wire) => {
+                                if let Err(e) = self.send_reliable_channel(
+                                    peer_id,
+                                    BROWSE_RESOURCE_CHANNEL,
+                                    &wire,
+                                ) {
+                                    eprintln!(
+                                        "[ss14] failed to send MsgBrowseResourceResponse \"{resp_name}\" ({resp_len} bytes): {e:#}"
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "[ss14] failed to encode MsgBrowseResourceResponse \"{resp_name}\": {e:#}"
+                                );
+                            }
                         }
+                    } else {
+                        eprintln!(
+                            "[ss14] MsgBrowseResourceRequest cache miss for \"{}\" (peer {:?})",
+                            req.filename, peer_id
+                        );
                     }
                 }
             }
@@ -2106,4 +3152,103 @@ fn bind_shared_http_and_udp(
     }
 
     Err(last_err.unwrap_or_else(|| anyhow!("failed to bind shared SS14 TCP+UDP port {port}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guest_username_sanitization_enforces_prefix_bounds_and_strips_unsafe_chars() {
+        let p = PeerId(42);
+        assert_eq!(
+            sanitize_guest_username("GuestAssistant", p, true),
+            "guest@GuestAssistant"
+        );
+        // No double guest@ prefix
+        assert_eq!(
+            sanitize_guest_username("guest@GuestAssistant", p, true),
+            "guest@GuestAssistant"
+        );
+        assert_eq!(sanitize_guest_username("GUEST@Bob", p, true), "guest@Bob");
+        // HTML/control/newline stripping
+        let dirty = sanitize_guest_username("<script>\r\n\t\"Bob\"</script>", p, true);
+        assert!(dirty.starts_with("guest@"));
+        assert!(!dirty.contains(['<', '>', '\r', '\n', '\t', '"', '/']));
+        assert!(dirty.chars().count() <= 32);
+        // Too short or only unsafe chars falls back cleanly
+        assert_eq!(sanitize_guest_username("a", p, true), "guest@player42");
+        assert_eq!(
+            sanitize_guest_username("<>\r\n", p, true),
+            "guest@player42"
+        );
+        // Length capped to 32 chars including guest@ prefix
+        let long = sanitize_guest_username(&"X".repeat(80), p, true);
+        assert_eq!(long.chars().count(), 32);
+        assert!(long.starts_with("guest@"));
+        // Multibyte UTF-8 safety (must never panic on prefix check)
+        let utf8 = sanitize_guest_username("你好空间站测试名", p, true);
+        assert_eq!(utf8, "guest@你好空间站测试名");
+        // AuthMode::Disabled preserves clean non-prefixed names
+        assert_eq!(sanitize_guest_username("Crew_01", p, false), "Crew_01");
+    }
+
+    #[test]
+    fn resource_registry_dynamic_lru_evicts_oldest_dynamic_without_touching_static() {
+        let mut reg = ResourceRegistry::with_max_dynamic_bytes(20);
+        reg.insert_static(1, "icons/static.dmi", Arc::from(&b"STATIC-PERMANENT-DATA-12345"[..]));
+        assert_eq!(reg.dynamic_bytes(), 0);
+
+        let d1 = reg.register_dynamic(Some("dyn/1.dmi"), vec![1u8; 10]);
+        let d2 = reg.register_dynamic(Some("dyn/2.dmi"), vec![2u8; 10]);
+        assert_eq!(reg.dynamic_bytes(), 20);
+        assert!(reg.get_bytes(d1).is_some());
+        assert!(reg.get_bytes(d2).is_some());
+
+        // Touch d1 so d2 becomes the least-recently-used dynamic entry
+        reg.touch_dynamic(d1);
+
+        // Inserting d3 (10 bytes) exceeds 20B cap -> evicts d2, keeps d1, d3, and static 1!
+        let d3 = reg.register_dynamic(Some("dyn/3.dmi"), vec![3u8; 10]);
+        assert_eq!(reg.dynamic_bytes(), 20);
+        assert!(reg.get_bytes(1).is_some(), "static entry must never be evicted");
+        assert!(reg.get_bytes(d1).is_some(), "touched d1 must survive");
+        assert!(reg.get_bytes(d2).is_none(), "LRU d2 must be evicted");
+        assert!(reg.lookup_path("dyn/2.dmi").is_none());
+        assert!(reg.get_bytes(d3).is_some());
+    }
+
+    #[test]
+    fn browse_cache_evicts_lru_entries_over_budget() {
+        let mut cache = BrowseCache::new(16);
+        let h = [0u8; 32];
+        assert!(cache.insert("a.js".into(), Arc::from(&[1u8; 8][..]), h).is_empty());
+        assert!(cache.insert("b.js".into(), Arc::from(&[2u8; 8][..]), h).is_empty());
+        let evicted = cache.insert("c.js".into(), Arc::from(&[3u8; 8][..]), h);
+        assert_eq!(evicted, vec!["a.js".to_string()]);
+        assert!(cache.get("a.js").is_none());
+        assert!(cache.get("b.js").is_some());
+        assert!(cache.get("c.js").is_some());
+    }
+
+    #[test]
+    fn oversized_browse_rsc_above_fragment_cap_is_skipped_cleanly() {
+        let pack = std::env::temp_dir().join(format!(
+            "dmrun_ss14_oversized_browse_test_{}_{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(pack.join("dummy.txt"), b"ok").unwrap();
+        let cfg = Ss14ServerConfig::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0, &pack);
+        let mut server = Ss14Server::start(cfg).unwrap();
+        let oversized: Arc<[u8]> = Arc::from(vec![0u8; crate::lidgren::MAX_FRAGMENTED_BYTES]);
+        let sent = server
+            .send_browse_resource_shared(PeerId(999), "huge.bin".into(), oversized, [7u8; 32])
+            .unwrap();
+        assert!(!sent, "files exceeding MAX_FRAGMENTED_BYTES must not emit MsgBrowseResource");
+        assert!(server.global_browse_cache.get("huge.bin").is_none());
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&pack);
+    }
 }

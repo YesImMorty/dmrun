@@ -7,8 +7,10 @@ pub mod peer;
 pub use fragment::{
     fragment_payload, needs_fragmentation, next_fragment_group_id, EncodedFragment,
     FragmentReassembler, ReassembledMessage, DEFAULT_FRAGMENT_TTL, DEFAULT_IPV4_MTU,
-    DEFAULT_IPV6_MTU, DEFAULT_MAX_PENDING_BYTES, DEFAULT_MAX_PENDING_GROUPS, MAX_FRAGMENTED_BITS,
-    MAX_FRAGMENTED_BYTES, MAX_FRAGMENT_GROUP_ID,
+    DEFAULT_IPV6_MTU, DEFAULT_MAX_PENDING_BYTES, DEFAULT_MAX_PENDING_GROUPS,
+    DEFAULT_MAX_SERVER_PENDING_FRAGMENT_BYTES, MAX_FRAGMENTED_BITS, MAX_FRAGMENTED_BYTES,
+    MAX_FRAGMENT_CHUNK_BYTES, MAX_FRAGMENT_GROUP_ID, MAX_INCOMING_FRAGMENTED_BITS,
+    MAX_INCOMING_FRAGMENTED_BYTES, MIN_MULTI_CHUNK_BYTE_SIZE,
 };
 pub use packet::{
     decode_datagram, encode_datagrams, relative_sequence_number, LidgrenFrame, NetDeliveryMethod,

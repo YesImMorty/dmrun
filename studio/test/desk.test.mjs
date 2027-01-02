@@ -1354,3 +1354,80 @@ test("settingsDock renders BYOND Hub controls, write-only password UX, clear pay
     life.abort();
   });
 });
+
+test("SS14 settings section renders fields, placeholders, header badge, and saves edits", async () => {
+  await withDom(async ({ dom, services }) => {
+    const savedPayloads = [];
+    services.withBrowse = (_ctx, f) => f;
+    services.saveInstance = async (_path, body) => { savedPayloads.push(body); };
+    services.tags = (values, change) => {
+      const box = services.el("div");
+      const inp = services.input(values.join(", "));
+      inp.oninput = () => change(inp.value.split(",").map((s) => s.trim()).filter(Boolean));
+      box.append(inp);
+      return box;
+    };
+    services.area = (v = "") => { const a = services.el("textarea"); a.value = v; return a; };
+    services.numeric = (v = "", min, max) => {
+      const i = services.input(String(v), "number");
+      if (min != null) i.min = String(min);
+      if (max != null) i.max = String(max);
+      return i;
+    };
+    services.action = (text, fn, cls = "") => {
+      const b = services.el("button", cls, text);
+      b.type = "button";
+      b.onclick = fn;
+      return b;
+    };
+    services.copy = () => {};
+
+    const mod = await import(bundleModule('export { settingsDock } from "./server-dock"; export { ServerEdits } from "./server-settings";', "../src/desk/") + "#ss14-dock");
+    const inst = {
+      id: "ss14one", name: "SS14One", repo_url: "https://example.org/a.git", branch: "master", dme_path: "a.dme",
+      auto_pull_interval_mins: 0, auto_deploy_mode: "manual", webhook_secret: "sec", http_port: 8380,
+      bind_addr: "127.0.0.1", byond_native_port: 8382, byond_topic_port: 8382,
+      ss14_port: 12121, ss14_client_pack: "Content.Client.zip", ss14_auth: "optional",
+      ss14_public_address: "ss14://play.example.org:12121",
+      ss14_hub_urls: ["https://hub.spacestation14.com/"],
+      ss14_tags: ["lang:zh", "rp:med"], ss14_desc: "Station on SS14",
+      lenient: true, fast_init: true, no_cache: false, hot_reload: true, hot_reload_watch: true,
+      defines: [], auth_mode: "legacy", server_name: "", server_desc: "", server_region: "", server_tags: [],
+      public_url: "", hub_url: "", hub_public_key: "", admin_token: "", auto_start: false, auto_restart: false,
+      extra_args: [], extra_env: {}, test_merges: [], resolved_worktree_dir: "/srv/ss14one", webhook_path: "/wh",
+      runtime: { state: "running", git_dirty: false, pending_deploy: false, crash_count: 0 },
+    };
+    const life = new dom.window.AbortController();
+    const edits = new mod.ServerEdits();
+    const layout = { right: 320, rightOpen: true, sections: { "server:ss14": true } };
+    const desk = { layout, saveLayout: (p) => Object.assign(layout, p), edits: () => edits, changed: () => {}, editLive: () => {}, sampled: () => {} };
+    const ctx = {
+      root: dom.window.document.body, signal: life.signal, instances: [inst], info: {}, selected: "ss14one", embedded: false,
+      can: () => true, navigate: () => {}, refresh: async () => {}, sampleFleet: async () => [inst], create: () => {},
+    };
+    const dock = mod.settingsDock({ ctx, instance: inst, path: "instances/ss14one", desk, edits, sync: async () => ({}) });
+    edits.changed = () => dock.redraw();
+    dom.window.document.body.append(...dock.nodes);
+
+    const ss14Sec = [...dom.window.document.querySelectorAll("section.dk-sec")].find((s) => s.textContent.includes("srv_sec_ss14"));
+    assert.ok(ss14Sec, "expected ss14 section");
+    assert.match(ss14Sec.querySelector(".dk-count").textContent, /:12121 · Hub/);
+
+    const packInput = dom.window.document.querySelector('input[aria-label="srv_f_ss14_client_pack"]');
+    const addrInput = dom.window.document.querySelector('input[aria-label="srv_f_ss14_public_address"]');
+    const hubsArea = dom.window.document.querySelector('textarea[aria-label="srv_f_ss14_hub_urls"]');
+    assert.equal(packInput.placeholder, "Content.Client.zip");
+    assert.equal(addrInput.placeholder, "ss14://play.example.org:1212");
+    assert.equal(hubsArea.placeholder, "https://hub.spacestation14.com/");
+
+    hubsArea.value = "https://hub.spacestation14.com/\nhttps://custom.hub/";
+    hubsArea.oninput();
+    const saveBtn = dom.window.document.querySelector("button.primary");
+    saveBtn.click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(savedPayloads.at(-1), {
+      ss14_hub_urls: ["https://hub.spacestation14.com/", "https://custom.hub/"],
+    });
+    life.abort();
+  });
+});

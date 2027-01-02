@@ -3513,3 +3513,186 @@ fn byond_hub_settings_secret_hygiene_permissions_and_rbac() {
     let persisted_raw = fs::read_to_string(&state_file).unwrap();
     assert!(!persisted_raw.contains(secret_pw));
 }
+
+#[test]
+fn ss14_settings_crud_validation_persistence_and_rbac() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("studio-data");
+    let handle = spawn_for_test(StudioConfig {
+        http_port: 0,
+        data_dir: data.clone(),
+        workspace_root: workspace_root_dir(),
+        token: Some("owner-secret-token".into()),
+        no_auth: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let api = format!("{}/api/v1", handle.base_url());
+    let owner = Some("owner-secret-token");
+
+    let (st, tok_resp) = http_json(
+        "POST",
+        &format!("{api}/access/tokens"),
+        owner,
+        &[],
+        Some(&json!({
+            "label": "Operator Carol",
+            "role": "operator",
+            "allowed_instances": [],
+        })),
+    );
+    assert_eq!(st, 201, "{tok_resp}");
+    let op_tok = tok_resp["token"].as_str().unwrap().to_string();
+
+    // 1. Owner creates an instance with full SS14 hosting & Hub settings.
+    let (st, created) = http_json(
+        "POST",
+        &format!("{api}/instances"),
+        owner,
+        &[],
+        Some(&json!({
+            "id": "ss14-station",
+            "name": "SS14 Station",
+            "http_port": 18420,
+            "byond_native_port": 18421,
+            "ss14_port": 12121,
+            "ss14_client_pack": "data/ss14/Content.Client.zip",
+            "ss14_auth": "Required",
+            "ss14_public_address": "ss14://play.station.example:12121",
+            "ss14_hub_urls": ["https://hub.spacestation14.com/"],
+            "ss14_tags": ["lang:zh", "region:asia_e", "rp:med"],
+            "ss14_desc": "Classic SS13 on DMRun",
+        })),
+    );
+    assert_eq!(st, 201, "{created}");
+    assert_eq!(created["instance"]["ss14_port"], 12121);
+    assert_eq!(
+        created["instance"]["ss14_client_pack"],
+        "data/ss14/Content.Client.zip"
+    );
+    assert_eq!(created["instance"]["ss14_auth"], "required");
+    assert_eq!(
+        created["instance"]["ss14_public_address"],
+        "ss14://play.station.example:12121"
+    );
+    assert_eq!(
+        created["instance"]["ss14_hub_urls"],
+        json!(["https://hub.spacestation14.com/"])
+    );
+    assert_eq!(
+        created["instance"]["ss14_tags"],
+        json!(["lang:zh", "region:asia_e", "rp:med"])
+    );
+    assert_eq!(created["instance"]["ss14_desc"], "Classic SS13 on DMRun");
+
+    // 2. Non-owner operator is rejected (403) from editing any ss14_* setting.
+    for payload in [
+        json!({"ss14_port": 12122}),
+        json!({"ss14_client_pack": "/etc/passwd"}),
+        json!({"ss14_auth": "disabled"}),
+        json!({"ss14_public_address": "ss14://evil.example:12121"}),
+        json!({"ss14_hub_urls": ["https://evil.hub/"]}),
+        json!({"ss14_tags": ["rp:low"]}),
+        json!({"ss14_desc": "hijacked"}),
+    ] {
+        let (st, denied) = http_json(
+            "PATCH",
+            &format!("{api}/instances/ss14-station"),
+            Some(&op_tok),
+            &[],
+            Some(&payload),
+        );
+        assert_eq!(
+            st, 403,
+            "expected 403 for non-owner SS14 payload {payload}: {denied}"
+        );
+    }
+
+    // 3. Invalid auth mode, control chars, and port collision return 400.
+    for bad in [
+        json!({"ss14_auth": "strict"}),
+        json!({"ss14_desc": "bad\nline"}),
+        json!({"ss14_port": 18420}),
+        json!({"ss14_port": 18421}),
+    ] {
+        let (st, resp) = http_json(
+            "PATCH",
+            &format!("{api}/instances/ss14-station"),
+            owner,
+            &[],
+            Some(&bad),
+        );
+        assert_eq!(st, 400, "expected 400 for invalid SS14 payload {bad}: {resp}");
+    }
+
+    // 4. Patch via owner succeeds and persists across Studio restart.
+    let (st, patched) = http_json(
+        "PATCH",
+        &format!("{api}/instances/ss14-station"),
+        owner,
+        &[],
+        Some(&json!({
+            "ss14_auth": "optional",
+            "ss14_hub_urls": "https://hub.spacestation14.com/\nhttps://custom.hub.example/",
+            "ss14_tags": "lang:zh, rp:high",
+        })),
+    );
+    assert_eq!(st, 200, "{patched}");
+    assert_eq!(patched["instance"]["ss14_auth"], "optional");
+    assert_eq!(
+        patched["instance"]["ss14_hub_urls"],
+        json!([
+            "https://hub.spacestation14.com/",
+            "https://custom.hub.example/"
+        ])
+    );
+    assert_eq!(
+        patched["instance"]["ss14_tags"],
+        json!(["lang:zh", "rp:high"])
+    );
+
+    drop(handle);
+    let handle2 = spawn_for_test(StudioConfig {
+        http_port: 0,
+        data_dir: data.clone(),
+        workspace_root: workspace_root_dir(),
+        token: Some("owner-secret-token".into()),
+        no_auth: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let api2 = format!("{}/api/v1", handle2.base_url());
+    let (st, reloaded) = http_json(
+        "GET",
+        &format!("{api2}/instances/ss14-station"),
+        owner,
+        &[],
+        None,
+    );
+    assert_eq!(st, 200, "{reloaded}");
+    assert_eq!(reloaded["instance"]["ss14_port"], 12121);
+    assert_eq!(reloaded["instance"]["ss14_auth"], "optional");
+    assert_eq!(
+        reloaded["instance"]["ss14_hub_urls"],
+        json!([
+            "https://hub.spacestation14.com/",
+            "https://custom.hub.example/"
+        ])
+    );
+    assert_eq!(
+        reloaded["instance"]["ss14_tags"],
+        json!(["lang:zh", "rp:high"])
+    );
+
+    // 5. Clearing ss14_port with null disables SS14 cleanly.
+    let (st, cleared) = http_json(
+        "PATCH",
+        &format!("{api2}/instances/ss14-station"),
+        owner,
+        &[],
+        Some(&json!({"ss14_port": null, "ss14_desc": ""})),
+    );
+    assert_eq!(st, 200, "{cleared}");
+    assert!(cleared["instance"]["ss14_port"].is_null());
+    assert!(cleared["instance"]["ss14_desc"].is_null());
+}

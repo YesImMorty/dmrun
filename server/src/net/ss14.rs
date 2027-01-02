@@ -21,8 +21,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -32,12 +32,14 @@ use dmrun_ss14::hub::DEFAULT_AUTH_URL;
 use dmrun_ss14::lidgren::PeerId;
 use dmrun_ss14::netser::NetSerWriter;
 use dmrun_ss14::opendream::{
-    dream_value_type, sight_flags, ClickParams, ClientObjectRefType, ClientObjectReference,
-    DreamAppearance, DreamMobSightComponentState, FlickEvent, HorizontalAnchor, MsgAlert,
-    MsgBrowse, MsgOutput, MsgPrompt, MsgPromptList, MsgSound, MsgUpdateClientInfo,
-    MsgUpdateStatPanels, PromptValue, SceneAtom, SceneScreenObject, ScreenLocation, SoundFormat,
-    StatPanelLine, VerbAccessibility, VerbArg, VerbArgValue, VerbInfo, VerticalAnchor,
-    FIRST_DYNAMIC_NET_ENTITY, IDENTITY_COLOR_MATRIX, IDENTITY_TRANSFORM, MAX_VIEW_DIMENSION,
+    dream_value_type, sight_flags, AnimationEvent, ClickParams, ClientImageTarget,
+    ClientObjectRefType, ClientObjectReference, DreamAppearance, DreamMobSightComponentState,
+    FlickEvent, GeneratorDistribution, GeneratorNum, HorizontalAnchor, MsgAlert, MsgBrowse,
+    MsgOutput, MsgPrompt, MsgPromptList, MsgSound, MsgUpdateClientInfo, MsgUpdateStatPanels,
+    ParticleData, ParticleVectorGenerator, PromptValue, SceneAtom, SceneClientImage,
+    SceneScreenObject, ScreenLocation, SoundFormat, StatPanelLine, VerbAccessibility, VerbArg,
+    VerbArgValue, VerbInfo, VerticalAnchor, FIRST_DYNAMIC_NET_ENTITY, IDENTITY_COLOR_MATRIX,
+    IDENTITY_TRANSFORM, MAX_VIEW_DIMENSION,
 };
 use dmrun_ss14::robust::Tile;
 use dmrun_ss14::server::{
@@ -59,10 +61,43 @@ const MAX_STATIC_RSC_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_DYNAMIC_RSC_BYTES: u64 = 16 * 1024 * 1024;
 /// Interval between background appearance refcount GC sweeps.
 const APPEARANCE_GC_INTERVAL: Duration = Duration::from_secs(5);
-/// Idle poll sleep inside the SS14 I/O thread.
-const LOOP_IDLE_SLEEP: Duration = Duration::from_millis(5);
+/// Maximum idle sleep cap inside the SS14 bridge loop (bounded by next tick deadline).
+const LOOP_IDLE_SLEEP: Duration = Duration::from_millis(1);
+/// Revalidation TTL for bridge-local dynamic icon cache entries (eliminates per-tick I/O & lock contention).
+const DYNAMIC_ICON_CACHE_TTL: Duration = Duration::from_millis(250);
+/// Maximum entries kept in the bridge-local dynamic icon cache.
+const MAX_DYNAMIC_ICON_CACHE_ENTRIES: usize = 8192;
+/// Maximum entries kept in the cross-peer static appearance conversion cache.
+const MAX_SHARED_APPEARANCE_CACHE_ENTRIES: usize = 4096;
+/// Debounce window for background atomic persistence of `ss14_accounts.json`.
+const ACCOUNT_PERSIST_DEBOUNCE: Duration = Duration::from_secs(1);
+/// Maximum inter-click interval for synthesizing BYOND `DblClick`.
+const DBLCLICK_WINDOW: Duration = Duration::from_millis(250);
+/// Bounded queue depth for background MP3/FLAC -> PCM WAV transcoding.
+const MAX_AUDIO_TRANSCODE_QUEUE: usize = 32;
+/// Maximum distinct in-flight audio paths coalesced concurrently.
+const MAX_AUDIO_TRANSCODE_INFLIGHT_KEYS: usize = 64;
+/// Maximum queued peer deliveries waiting on a single in-flight audio transcode.
+const MAX_AUDIO_TRANSCODE_WAITERS_PER_KEY: usize = 256;
+/// Sentinel unrenderable turf coordinate used to house nullspace `vis_contents` child entities.
+const VIS_CONTENT_NULLSPACE_TARGET: ClientImageTarget = ClientImageTarget::Turf {
+    x: -1_000_000,
+    y: -1_000_000,
+    z: -1,
+};
 /// Default open-browser window dimensions when `browse()` omits `size=WxH`.
 const DEFAULT_BROWSE_SIZE: (u16, u16) = (640, 480);
+/// Maximum sound channel supported by stock `OpenDreamClient` (`_channels[channel - 1]`).
+const MAX_OPENDREAM_SOUND_CHANNEL: u16 = 1024;
+/// Maximum entries kept in the shared `browse_rsc` BLAKE2b-256 hash dedup cache.
+const MAX_BROWSE_RSC_CACHE_ENTRIES: usize = 2048;
+/// Raw byte threshold above which oversized PNG `browse_rsc` assets (such as 10,000x5,588 lobby
+/// banners) are automatically downscaled to fit cleanly within RobustToolbox's 16 MiB Lidgren
+/// fragmented-message limit.
+const OVERSIZED_BROWSE_PNG_THRESHOLD_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum width/height when downscaling oversized `browse_rsc` PNG assets.
+const OVERSIZED_BROWSE_PNG_MAX_WIDTH: usize = 1920;
+const OVERSIZED_BROWSE_PNG_MAX_HEIGHT: usize = 1080;
 
 // ============================================================================
 // Configuration & CLI Helpers
@@ -83,6 +118,28 @@ pub(crate) struct Ss14CliConfig {
     pub desc: String,
 }
 
+type RscCache =
+    Arc<Mutex<crate::fast::HashMap<String, crate::fast::HashMap<String, CachedFile>>>>;
+type WebIcons = Arc<crate::fast::HashMap<String, String>>;
+struct BrowseRscCacheEntry {
+    wire_data: Arc<[u8]>,
+    wire_hash: [u8; 32],
+    /// When `wire_data` was produced by downscaling an oversized raw payload, stores
+    /// `(raw_len, raw_blake2b)` so subsequent peers reuse `wire_data` without re-decoding
+    /// or retaining the raw multi-megabyte buffer in memory.
+    raw_source: Option<(usize, [u8; 32])>,
+}
+
+type BrowseRscCache = HashMap<String, BrowseRscCacheEntry>;
+
+/// Shared read-only resource lookup sources for icons, sounds, and dynamic cache entries.
+struct ResourceLookupCtx<'a> {
+    rsc_root: &'a Path,
+    dme_dir: &'a Path,
+    rsc_cache: &'a RscCache,
+    web_icons: &'a WebIcons,
+}
+
 /// Extracted verb metadata catalog for a DM world so dynamic `"verbs"` updates
 /// preserve full typed parameter signatures (e.g. TianGuan13's 5-arg `keyDown` /
 /// `keyUp`), categories, visibility flags, and permanently retained hidden
@@ -98,6 +155,19 @@ pub(crate) struct WorldVerbCatalog {
     /// Full catalog across `/client`, `/mob`, all subtypes, and other verb-declaring
     /// types, keyed by normalized command name (`spaces`/`_` -> `-`, lowercase).
     pub by_key: HashMap<String, VerbInfo>,
+    /// Normalized verb command/display key -> exact DM proc identifier (used for
+    /// right-click `invoke_obj_verb` dispatch on atoms and turfs).
+    pub proc_by_key: HashMap<String, String>,
+}
+
+impl WorldVerbCatalog {
+    fn proc_name_for(&self, name: &str) -> String {
+        let key = normalize_dm_verb_key(name);
+        if let Some(proc_name) = self.proc_by_key.get(&key) {
+            return proc_name.clone();
+        }
+        name.trim().replace([' ', '-'], "_")
+    }
 }
 
 /// Full runtime bootstrap parameters passed to [`spawn`].
@@ -118,7 +188,8 @@ pub(crate) struct Ss14RuntimeConfig {
     pub dmf_source: Option<String>,
     pub verb_catalog: WorldVerbCatalog,
     pub declared_resources: Vec<String>,
-    pub rsc_cache: Arc<Mutex<crate::fast::HashMap<String, crate::fast::HashMap<String, CachedFile>>>>,
+    pub rsc_cache: RscCache,
+    pub web_icons: WebIcons,
 }
 
 /// Parse `--ss14-auth` / `DMRUN_SS14_AUTH` (`optional` | `required` | `disabled`).
@@ -239,24 +310,32 @@ pub(crate) fn extract_world_verbs(vm: &Vm) -> WorldVerbCatalog {
         if !display_key.is_empty() {
             catalog
                 .by_key
-                .entry(display_key)
+                .entry(display_key.clone())
                 .and_modify(|existing| {
                     if existing.arguments.is_empty() && !info.arguments.is_empty() {
                         *existing = info.clone();
                     }
                 })
                 .or_insert_with(|| info.clone());
+            catalog
+                .proc_by_key
+                .entry(display_key)
+                .or_insert_with(|| proc_name.to_string());
         }
         if !proc_key.is_empty() {
             catalog
                 .by_key
-                .entry(proc_key)
+                .entry(proc_key.clone())
                 .and_modify(|existing| {
                     if existing.arguments.is_empty() && !info.arguments.is_empty() {
                         *existing = info.clone();
                     }
                 })
                 .or_insert_with(|| info.clone());
+            catalog
+                .proc_by_key
+                .entry(proc_key)
+                .or_insert_with(|| proc_name.to_string());
         }
     };
 
@@ -469,17 +548,53 @@ struct PersistedAccountFile {
     accounts: BTreeMap<String, PersistedAccountEntry>,
 }
 
+#[derive(Default)]
+struct AccountWriterState {
+    pending: Option<PersistedAccountFile>,
+    dirty_since: Option<Instant>,
+    flush_now: bool,
+    shutdown: bool,
+}
+
+fn write_account_file_atomic(path: &Path, doc: &PersistedAccountFile, save_seq: u64) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create SS14 data dir {}", parent.display()))?;
+    }
+    let tmp_name = format!(".ss14_accounts.json.tmp.{}.{save_seq}", std::process::id());
+    let tmp_path = path.parent().unwrap_or_else(|| Path::new(".")).join(tmp_name);
+    let payload = serde_json::to_vec_pretty(doc)?;
+    std::fs::write(&tmp_path, payload)
+        .with_context(|| format!("write temporary account store {}", tmp_path.display()))?;
+    std::fs::rename(&tmp_path, path).with_context(|| {
+        format!(
+            "atomically rename {} -> {}",
+            tmp_path.display(),
+            path.display()
+        )
+    })?;
+    Ok(())
+}
+
 /// Persistent mapping from SS14 account UUIDs to stable BYOND `ckey`s and
-/// 10-digit `computer_id`s, written atomically via temp file + rename.
+/// 10-digit `computer_id`s, written atomically via a debounced background
+/// temp-file + rename writer thread (and flushed synchronously on drop).
 struct Ss14AccountStore {
     path: PathBuf,
+    auth_mode: AuthMode,
     entries: BTreeMap<String, PersistedAccountEntry>,
     ckey_owners: HashMap<String, String>,
-    save_seq: u64,
+    writer_state: Arc<(Mutex<AccountWriterState>, Condvar)>,
+    writer_join: Option<JoinHandle<()>>,
 }
 
 impl Ss14AccountStore {
+    #[cfg(test)]
     fn open(data_dir: &Path) -> Result<Self> {
+        Self::open_with_mode(data_dir, AuthMode::Optional)
+    }
+
+    fn open_with_mode(data_dir: &Path, auth_mode: AuthMode) -> Result<Self> {
         let path = data_dir.join("ss14_accounts.json");
         let mut entries = BTreeMap::new();
         let mut ckey_owners = HashMap::new();
@@ -495,17 +610,80 @@ impl Ss14AccountStore {
                 }
             }
         }
+        let writer_state = Arc::new((Mutex::new(AccountWriterState::default()), Condvar::new()));
+        let bg_state = Arc::clone(&writer_state);
+        let bg_path = path.clone();
+        let writer_join = thread::Builder::new()
+            .name("dmrun-ss14-accounts".into())
+            .spawn(move || {
+                let (lock, cv) = &*bg_state;
+                let mut save_seq = 0u64;
+                loop {
+                    let doc_to_write = {
+                        let mut st = match lock.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        loop {
+                            if let Some(since) = st.dirty_since {
+                                let elapsed = since.elapsed();
+                                if st.shutdown || st.flush_now || elapsed >= ACCOUNT_PERSIST_DEBOUNCE
+                                {
+                                    st.dirty_since = None;
+                                    st.flush_now = false;
+                                    break st.pending.take();
+                                }
+                                let wait = ACCOUNT_PERSIST_DEBOUNCE.saturating_sub(elapsed);
+                                let (g, _) = match cv.wait_timeout(st, wait) {
+                                    Ok(r) => r,
+                                    Err(poisoned) => poisoned.into_inner(),
+                                };
+                                st = g;
+                            } else if st.shutdown {
+                                break st.pending.take();
+                            } else {
+                                st = match cv.wait(st) {
+                                    Ok(g) => g,
+                                    Err(poisoned) => poisoned.into_inner(),
+                                };
+                            }
+                        }
+                    };
+                    if let Some(doc) = doc_to_write {
+                        save_seq = save_seq.wrapping_add(1);
+                        if let Err(e) = write_account_file_atomic(&bg_path, &doc, save_seq) {
+                            eprintln!(
+                                "[ss14] warning: failed to save account store {}: {e:#}",
+                                bg_path.display()
+                            );
+                        }
+                    }
+                    let should_exit = {
+                        let st = match lock.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        st.shutdown && st.pending.is_none()
+                    };
+                    if should_exit {
+                        break;
+                    }
+                }
+            })
+            .ok();
         Ok(Self {
             path,
+            auth_mode,
             entries,
             ckey_owners,
-            save_seq: 0,
+            writer_state,
+            writer_join,
         })
     }
 
     /// Resolve `(display_key, ckey, computer_id)` for a joining SS14 session.
     /// Authenticated accounts are persisted atomically; guest sessions receive
-    /// deterministic ephemeral identities without polluting the store.
+    /// deterministic ephemeral identities quarantined from registered/admin ckeys.
     fn resolve_identity(
         &mut self,
         user_id: Uuid,
@@ -516,13 +694,49 @@ impl Ss14AccountStore {
         let uid_str = user_id.to_string();
 
         if !auth_verified {
-            let base = sanitize_ckey(username);
-            let ckey = if base.is_empty() {
-                format!("guest{}", &user_id.simple().to_string()[..8])
-            } else {
-                base
+            let raw_base = sanitize_ckey(username);
+            // Under AuthMode::Disabled, allow clean raw usernames when no registered
+            // account owns that ckey (preserves dev/test ergonomics).
+            if self.auth_mode == AuthMode::Disabled
+                && !raw_base.is_empty()
+                && !self.ckey_owners.contains_key(&raw_base)
+            {
+                let display_key = sanitize_display_key(username, &raw_base);
+                return (display_key, raw_base, cid);
+            }
+
+            // Quarantine unauthenticated guests so they can NEVER impersonate or collide
+            // with registered/admin ckeys in `ckey_owners`, `admins.txt`, or `accounts.json`.
+            // Keep display_key <= 24 chars with spaces (no underscores) so `world::clean_key`
+            // preserves it verbatim and `world::ckey(&display_key) == ckey`.
+            let uid_hex = user_id.simple().to_string();
+            let uid4 = &uid_hex[..4];
+            let uid8 = &uid_hex[..8];
+            let stripped = raw_base.strip_prefix("guest").unwrap_or(&raw_base);
+            let short_base: String = stripped.chars().take(12).collect();
+
+            let make_guest = |suffix: Option<u32>| -> (String, String) {
+                let display = match (short_base.is_empty(), suffix) {
+                    (true, None) => format!("Guest {uid8}"),
+                    (true, Some(n)) => format!("Guest {} {n}", &uid_hex[..6]),
+                    (false, None) => format!("Guest {short_base} {uid4}"),
+                    (false, Some(n)) => {
+                        let trimmed: String = short_base.chars().take(9).collect();
+                        format!("Guest {trimmed} {uid4}{n}")
+                    }
+                };
+                let ckey = sanitize_ckey(&display);
+                (display, ckey)
             };
-            let display_key = sanitize_display_key(username, &ckey);
+
+            let (mut display_key, mut ckey) = make_guest(None);
+            let mut suffix = 2u32;
+            while self.ckey_owners.contains_key(&ckey) {
+                let (d, c) = make_guest(Some(suffix));
+                display_key = d;
+                ckey = c;
+                suffix = suffix.saturating_add(1);
+            }
             return (display_key, ckey, cid);
         }
 
@@ -538,7 +752,7 @@ impl Ss14AccountStore {
                 existing.computer_id.clone(),
             );
             if dirty {
-                let _ = self.save_atomic();
+                self.schedule_save();
             }
             return out;
         }
@@ -571,43 +785,50 @@ impl Ss14AccountStore {
         };
         self.ckey_owners.insert(ckey.clone(), uid_str.clone());
         self.entries.insert(uid_str, entry);
-        if let Err(e) = self.save_atomic() {
-            eprintln!("[ss14] warning: failed to save account store {}: {e:#}", self.path.display());
-        }
+        self.schedule_save();
         (display_key, ckey, cid)
     }
 
-    fn save_atomic(&mut self) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("create SS14 data dir {}", parent.display()))?;
-        }
-        self.save_seq = self.save_seq.wrapping_add(1);
-        let tmp_name = format!(
-            ".ss14_accounts.json.tmp.{}.{}",
-            std::process::id(),
-            self.save_seq
-        );
-        let tmp_path = self
-            .path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(tmp_name);
+    fn schedule_save(&mut self) {
         let doc = PersistedAccountFile {
             version: 1,
             accounts: self.entries.clone(),
         };
-        let payload = serde_json::to_vec_pretty(&doc)?;
-        std::fs::write(&tmp_path, payload)
-            .with_context(|| format!("write temporary account store {}", tmp_path.display()))?;
-        std::fs::rename(&tmp_path, &self.path).with_context(|| {
-            format!(
-                "atomically rename {} -> {}",
-                tmp_path.display(),
-                self.path.display()
-            )
-        })?;
-        Ok(())
+        if self.writer_join.is_none() {
+            if let Err(e) = write_account_file_atomic(&self.path, &doc, 1) {
+                eprintln!(
+                    "[ss14] warning: failed to save account store {}: {e:#}",
+                    self.path.display()
+                );
+            }
+            return;
+        }
+        let (lock, cv) = &*self.writer_state;
+        let mut st = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        st.pending = Some(doc);
+        st.dirty_since.get_or_insert_with(Instant::now);
+        cv.notify_one();
+    }
+}
+
+impl Drop for Ss14AccountStore {
+    fn drop(&mut self) {
+        {
+            let (lock, cv) = &*self.writer_state;
+            let mut st = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            st.shutdown = true;
+            st.flush_now = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.writer_join.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -782,22 +1003,88 @@ fn normalize_dm_asset_path(raw: &str) -> String {
     s
 }
 
-fn read_rsc_bytes(rsc_root: &Path, rel: &str) -> Option<Vec<u8>> {
-    let path = crate::net::safe_join(rsc_root, rel, true)
+fn decode_url_component(s: &str, plus_is_space: bool) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'%' && i + 3 <= b.len() {
+            let hex = |c: u8| (c as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if plus_is_space && b[i] == b'+' { b' ' } else { b[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// True for dynamic runtime resource paths (cached browse/icon/sound entries,
+/// GAGS / `/icon` outputs, resource refs) that may be populated lazily after an
+/// earlier probe and must therefore never permanently poison `missing`.
+fn is_dynamic_resource_path(norm: &str) -> bool {
+    norm.starts_with("cache/")
+        || norm.starts_with("data/dmrun-rsc/")
+        || norm.starts_with("tmp/")
+        || norm.starts_with("data/")
+        || norm.starts_with("[0x")
+}
+
+fn is_safe_runtime_rel(rel: &str) -> bool {
+    !rel.is_empty()
+        && !Path::new(rel).is_absolute()
+        && !rel.split('/').any(|seg| seg == "..")
+        && (rel.starts_with("data/dmrun-rsc/")
+            || rel.starts_with("tmp/")
+            || rel.starts_with("data/")
+            || rel.starts_with("cache/"))
+}
+
+fn resolve_rsc_disk_path(rsc_root: &Path, dme_dir: &Path, rel: &str) -> Option<PathBuf> {
+    crate::net::safe_join(rsc_root, rel, true)
         .or_else(|| {
-            let joined = rsc_root.join(rel);
-            (joined.is_file() && joined.starts_with(rsc_root)).then_some(joined)
+            if !rel.contains("..") {
+                let joined = rsc_root.join(rel);
+                (joined.is_file() && joined.starts_with(rsc_root)).then_some(joined)
+            } else {
+                None
+            }
         })
         .or_else(|| {
-            // Runtime-generated `/icon` DMI files are written under `data/dmrun-rsc/`
-            // relative to the process working directory.
-            if rel.starts_with("data/dmrun-rsc/") && !rel.contains("..") {
+            (dme_dir != rsc_root)
+                .then(|| crate::net::safe_join(dme_dir, rel, true))
+                .flatten()
+        })
+        .or_else(|| {
+            // Runtime-generated `/icon`, GAGS, and sound snapshot files are written
+            // under `data/dmrun-rsc/` (or `tmp/`/`data/`/`cache/`) relative to CWD.
+            if is_safe_runtime_rel(rel) {
                 let p = PathBuf::from(rel);
                 p.is_file().then_some(p)
             } else {
                 None
             }
-        })?;
+        })
+}
+
+fn resolve_rsc_disk_path_preserving_case(
+    rsc_root: &Path,
+    dme_dir: &Path,
+    raw_rel: &str,
+    norm: &str,
+) -> Option<PathBuf> {
+    resolve_rsc_disk_path(rsc_root, dme_dir, raw_rel).or_else(|| {
+        (raw_rel != norm)
+            .then(|| resolve_rsc_disk_path(rsc_root, dme_dir, norm))
+            .flatten()
+    })
+}
+
+fn read_rsc_bytes(rsc_root: &Path, dme_dir: &Path, rel: &str) -> Option<Vec<u8>> {
+    let path = resolve_rsc_disk_path(rsc_root, dme_dir, rel)?;
     let meta = std::fs::metadata(&path).ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_DYNAMIC_RSC_BYTES {
         return None;
@@ -805,15 +1092,174 @@ fn read_rsc_bytes(rsc_root: &Path, rel: &str) -> Option<Vec<u8>> {
     std::fs::read(&path).ok()
 }
 
-fn read_rsc_bytes_preserving_case(rsc_root: &Path, raw_rel: &str, norm: &str) -> Option<Vec<u8>> {
-    read_rsc_bytes(rsc_root, raw_rel)
-        .or_else(|| (raw_rel != norm).then(|| read_rsc_bytes(rsc_root, norm)).flatten())
+fn read_rsc_bytes_preserving_case(
+    rsc_root: &Path,
+    dme_dir: &Path,
+    raw_rel: &str,
+    norm: &str,
+) -> Option<Vec<u8>> {
+    read_rsc_bytes(rsc_root, dme_dir, raw_rel).or_else(|| {
+        (raw_rel != norm)
+            .then(|| read_rsc_bytes(rsc_root, dme_dir, norm))
+            .flatten()
+    })
+}
+
+/// Bridge-local TTL cache for dynamic icon resources (`/cache/...`, `data/dmrun-rsc/...`,
+/// `tmp/...`, `[0x...]`) eliminating per-tick `fs::read` and `rsc_cache` mutex contention
+/// while still picking up live GAGS/dynamic icon mutations within `ttl` (250 ms).
+#[derive(Clone, Debug)]
+struct DynamicIconEntry {
+    res_id: i32,
+    last_checked: Instant,
+    file_sig: Option<(SystemTime, u64)>,
+    rsc_ptr: Option<usize>,
+}
+
+struct DynamicIconCache {
+    entries: HashMap<String, DynamicIconEntry>,
+    ttl: Duration,
+}
+
+impl Default for DynamicIconCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DynamicIconCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            ttl: DYNAMIC_ICON_CACHE_TTL,
+        }
+    }
+
+    #[cfg(test)]
+    fn expire_all(&mut self) {
+        let old = Instant::now() - self.ttl - Duration::from_secs(1);
+        for entry in self.entries.values_mut() {
+            entry.last_checked = old;
+        }
+    }
+
+    fn insert(&mut self, norm: String, entry: DynamicIconEntry) {
+        if self.entries.len() >= MAX_DYNAMIC_ICON_CACHE_ENTRIES && !self.entries.contains_key(&norm)
+        {
+            self.entries.clear();
+        }
+        self.entries.insert(norm, entry);
+    }
+}
+
+/// Resolve a `/cache/<scope>/<alias>` entry from DMRun's `rsc_cache` (or `web_icons`
+/// fallback, matching `CacheFiles::open`), returning either direct bytes (plus cheap
+/// pointer/file signature metadata) or a mapped static resource path from `web_icons`.
+enum CacheResolve {
+    Bytes {
+        bytes: Vec<u8>,
+        file_sig: Option<(SystemTime, u64)>,
+        rsc_ptr: Option<usize>,
+    },
+    Unchanged,
+    MappedPath(String),
+}
+
+fn cached_file_signature(file: &CachedFile) -> (Option<(SystemTime, u64)>, Option<usize>) {
+    match file {
+        CachedFile::Bytes(arc) => (None, Some(Arc::as_ptr(arc) as usize)),
+        CachedFile::Path(p) => {
+            let sig = std::fs::metadata(p)
+                .ok()
+                .filter(|m| m.is_file())
+                .and_then(|m| Some((m.modified().ok()?, m.len())));
+            (sig, None)
+        }
+        CachedFile::Archive(_) => (None, None),
+    }
+}
+
+type DynamicIconSig = (Option<(SystemTime, u64)>, Option<usize>);
+
+fn lookup_cache_or_web_icon(
+    rsc_ctx: &ResourceLookupCtx<'_>,
+    raw_rel: &str,
+    norm: &str,
+    prev_sig: Option<DynamicIconSig>,
+) -> Option<CacheResolve> {
+    // 1. Direct `web_icons` resource reference (e.g. `"[0xc000001]"`).
+    if let Some(mapped) = rsc_ctx
+        .web_icons
+        .get(raw_rel)
+        .or_else(|| (raw_rel != norm).then(|| rsc_ctx.web_icons.get(norm)).flatten())
+    {
+        return Some(CacheResolve::MappedPath(mapped.clone()));
+    }
+
+    // 2. Scoped `/cache/<scope>/<alias>` (case-insensitive `cache/` prefix).
+    let rest = if raw_rel.len() >= 6 && raw_rel[..6].eq_ignore_ascii_case("cache/") {
+        &raw_rel[6..]
+    } else {
+        return None;
+    };
+    let (scope, raw_alias) = rest.split_once('/')?;
+    if scope.is_empty() || raw_alias.is_empty() {
+        return None;
+    }
+    let decoded = decode_url_component(raw_alias, false);
+    let form_decoded = raw_alias
+        .contains('+')
+        .then(|| decode_url_component(raw_alias, true));
+
+    let cached_file = {
+        #[cfg(test)]
+        TEST_RSC_CACHE_LOCKS.with(|c| c.set(c.get().saturating_add(1)));
+        let guard = rsc_ctx.rsc_cache.lock().ok()?;
+        guard.get(scope).and_then(|entries| {
+            entries
+                .get(&decoded)
+                .or_else(|| form_decoded.as_deref().and_then(|f| entries.get(f)))
+                .or_else(|| entries.get(raw_alias))
+                .cloned()
+        })
+    };
+    if let Some(file) = cached_file {
+        let (file_sig, rsc_ptr) = cached_file_signature(&file);
+        if let Some((prev_fsig, prev_ptr)) = prev_sig {
+            let ptr_match = prev_ptr.is_some() && prev_ptr == rsc_ptr;
+            let file_match = prev_fsig.is_some() && prev_fsig == file_sig;
+            if ptr_match || file_match {
+                return Some(CacheResolve::Unchanged);
+            }
+        }
+        if let Ok(bytes) = file.read_vec(MAX_DYNAMIC_RSC_BYTES as usize) {
+            if !bytes.is_empty() {
+                return Some(CacheResolve::Bytes {
+                    bytes,
+                    file_sig,
+                    rsc_ptr,
+                });
+            }
+        }
+    }
+
+    if let Some(mapped) = rsc_ctx
+        .web_icons
+        .get(&decoded)
+        .or_else(|| form_decoded.as_deref().and_then(|f| rsc_ctx.web_icons.get(f)))
+        .or_else(|| rsc_ctx.web_icons.get(raw_alias))
+    {
+        return Some(CacheResolve::MappedPath(mapped.clone()));
+    }
+
+    None
 }
 
 fn resolve_icon_resource(
     server: &mut Ss14Server,
-    rsc_root: &Path,
+    rsc_ctx: &ResourceLookupCtx<'_>,
     missing: &mut HashSet<String>,
+    dyn_cache: &mut DynamicIconCache,
     raw_path: &str,
 ) -> Option<i32> {
     let raw_rel = sanitize_dm_asset_rel_path(raw_path);
@@ -821,31 +1267,393 @@ fn resolve_icon_resource(
     if norm.is_empty() {
         return None;
     }
-    if let Some(id) = server.resources().lookup_path(&norm) {
-        return Some(id as i32);
+    let dynamic = is_dynamic_resource_path(&norm);
+    let now = Instant::now();
+    if !dynamic {
+        if let Some(id) = server.resources().lookup_path(&norm) {
+            return Some(id as i32);
+        }
+        if missing.contains(&norm) {
+            return None;
+        }
+    } else if let Some(entry) = dyn_cache.entries.get(&norm) {
+        // Steady-state O(1) hit: ZERO fs::read and ZERO rsc_cache mutex contention!
+        if now.saturating_duration_since(entry.last_checked) < dyn_cache.ttl {
+            return Some(entry.res_id);
+        }
     }
-    if missing.contains(&norm) {
-        return None;
+
+    let prev_sig = dynamic
+        .then(|| dyn_cache.entries.get(&norm).map(|e| (e.file_sig, e.rsc_ptr)))
+        .flatten();
+
+    if let Some(resolved) = lookup_cache_or_web_icon(rsc_ctx, &raw_rel, &norm, prev_sig) {
+        match resolved {
+            CacheResolve::Unchanged => {
+                if let Some(entry) = dyn_cache.entries.get_mut(&norm) {
+                    entry.last_checked = now;
+                    return Some(entry.res_id);
+                }
+            }
+            CacheResolve::Bytes {
+                bytes,
+                file_sig,
+                rsc_ptr,
+            } => {
+                if dynamic {
+                    match server.upsert_dynamic_resource(&norm, Arc::from(bytes)) {
+                        Ok((id, _)) => {
+                            dyn_cache.insert(
+                                norm,
+                                DynamicIconEntry {
+                                    res_id: id,
+                                    last_checked: now,
+                                    file_sig,
+                                    rsc_ptr,
+                                },
+                            );
+                            return Some(id);
+                        }
+                        Err(e) => {
+                            eprintln!("[ss14] upsert_dynamic_resource error for '{norm}': {e:#}");
+                            return server.resources().lookup_path(&norm).map(|id| id as i32);
+                        }
+                    }
+                }
+                let id = server.register_dynamic_resource(Some(&norm), bytes);
+                return Some(id as i32);
+            }
+            CacheResolve::MappedPath(mapped) => {
+                if mapped != raw_path {
+                    return resolve_icon_resource(server, rsc_ctx, missing, dyn_cache, &mapped);
+                }
+            }
+        }
     }
-    if let Some(bytes) = read_rsc_bytes_preserving_case(rsc_root, &raw_rel, &norm) {
-        let id = server.register_dynamic_resource(Some(&norm), bytes);
-        return Some(id as i32);
+
+    if let Some(disk_path) =
+        resolve_rsc_disk_path_preserving_case(rsc_ctx.rsc_root, rsc_ctx.dme_dir, &raw_rel, &norm)
+    {
+        if let Ok(meta) = std::fs::metadata(&disk_path) {
+            if meta.is_file() && meta.len() > 0 && meta.len() <= MAX_DYNAMIC_RSC_BYTES {
+                let file_sig = meta.modified().ok().map(|m| (m, meta.len()));
+                if dynamic {
+                    if let Some((Some(prev_fsig), _)) = prev_sig {
+                        if file_sig == Some(prev_fsig) {
+                            if let Some(entry) = dyn_cache.entries.get_mut(&norm) {
+                                entry.last_checked = now;
+                                return Some(entry.res_id);
+                            }
+                        }
+                    }
+                }
+                #[cfg(test)]
+                TEST_DISK_ICON_READS.with(|c| c.set(c.get().saturating_add(1)));
+                if let Ok(bytes) = std::fs::read(&disk_path) {
+                    if dynamic {
+                        match server.upsert_dynamic_resource(&norm, Arc::from(bytes)) {
+                            Ok((id, _)) => {
+                                dyn_cache.insert(
+                                    norm,
+                                    DynamicIconEntry {
+                                        res_id: id,
+                                        last_checked: now,
+                                        file_sig,
+                                        rsc_ptr: None,
+                                    },
+                                );
+                                return Some(id);
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "[ss14] upsert_dynamic_resource error for '{norm}': {e:#}"
+                                );
+                                return server.resources().lookup_path(&norm).map(|id| id as i32);
+                            }
+                        }
+                    }
+                    let id = server.register_dynamic_resource(Some(&norm), bytes);
+                    return Some(id as i32);
+                }
+            }
+        }
     }
-    missing.insert(norm);
+
+    if dynamic {
+        // If a previously registered dynamic resource was later evicted from `rsc_cache`
+        // or temp storage, keep serving its last registered ID instead of returning None.
+        if let Some(id) = server.resources().lookup_path(&norm) {
+            dyn_cache.insert(
+                norm,
+                DynamicIconEntry {
+                    res_id: id as i32,
+                    last_checked: now,
+                    file_sig: None,
+                    rsc_ptr: None,
+                },
+            );
+            return Some(id as i32);
+        }
+    } else {
+        missing.insert(norm);
+    }
     None
 }
 
-fn resolve_sound_resource(
+fn sniff_sound_format(bytes: &[u8]) -> Option<SoundFormat> {
+    if bytes.len() >= 4 && &bytes[..4] == b"OggS" {
+        return Some(SoundFormat::Ogg);
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return Some(SoundFormat::Wav);
+    }
+    None
+}
+
+fn read_sound_bytes(
+    rsc_ctx: &ResourceLookupCtx<'_>,
+    raw_rel: &str,
+    norm: &str,
+) -> Option<Vec<u8>> {
+    if let Some(resolved) = lookup_cache_or_web_icon(rsc_ctx, raw_rel, norm, None) {
+        match resolved {
+            CacheResolve::Bytes { bytes, .. } => return Some(bytes),
+            CacheResolve::MappedPath(mapped) => {
+                let m_rel = sanitize_dm_asset_rel_path(&mapped);
+                let m_norm = normalize_dm_asset_path(&mapped);
+                if let Some(bytes) = read_rsc_bytes_preserving_case(
+                    rsc_ctx.rsc_root,
+                    rsc_ctx.dme_dir,
+                    &m_rel,
+                    &m_norm,
+                ) {
+                    return Some(bytes);
+                }
+            }
+            CacheResolve::Unchanged => {}
+        }
+    }
+    read_rsc_bytes_preserving_case(rsc_ctx.rsc_root, rsc_ctx.dme_dir, raw_rel, norm)
+}
+
+#[derive(Clone, Debug)]
+struct PendingSoundDelivery {
+    peer_id: PeerId,
+    channel: u16,
+    channel_gen: u64,
+    raw_volume: f32,
+    eff_volume: f32,
+    offset: f32,
+    repeat: u8,
+    file: String,
+    x: f32,
+    y: f32,
+    z: f32,
+    falloff: f32,
+    status: i32,
+}
+
+struct TranscodeJob {
+    cache_key: String,
+    norm: String,
+    ext: Option<String>,
+    dynamic: bool,
+    raw_bytes: Vec<u8>,
+}
+
+struct TranscodeResult {
+    cache_key: String,
+    norm: String,
+    dynamic: bool,
+    outcome: std::result::Result<Vec<u8>, String>,
+}
+
+enum SoundResolveOutcome {
+    Ready(i32, SoundFormat),
+    Deferred,
+    Unavailable,
+}
+
+/// Bounded single-thread background MP3/FLAC -> PCM WAV transcoder with duplicate
+/// path coalescing and decoded-payload size capping against [`MAX_DYNAMIC_RSC_BYTES`].
+struct AudioTranscodeWorker {
+    job_tx: Option<SyncSender<TranscodeJob>>,
+    res_rx: Receiver<TranscodeResult>,
+    in_flight: HashMap<String, Vec<PendingSoundDelivery>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl AudioTranscodeWorker {
+    fn spawn() -> Self {
+        let (job_tx, job_rx) = sync_channel::<TranscodeJob>(MAX_AUDIO_TRANSCODE_QUEUE);
+        let (res_tx, res_rx) = channel::<TranscodeResult>();
+        let join = thread::Builder::new()
+            .name("dmrun-ss14-audio".into())
+            .spawn(move || {
+                while let Ok(job) = job_rx.recv() {
+                    let outcome =
+                        crate::rustg_sound::decode_to_pcm_wav(&job.raw_bytes, job.ext.as_deref())
+                            .and_then(|wav| {
+                                if wav.len() as u64 > MAX_DYNAMIC_RSC_BYTES {
+                                    Err(format!(
+                                        "decoded WAV ({} bytes) exceeds {} MiB limit",
+                                        wav.len(),
+                                        MAX_DYNAMIC_RSC_BYTES / (1024 * 1024)
+                                    ))
+                                } else {
+                                    Ok(wav)
+                                }
+                            });
+                    let _ = res_tx.send(TranscodeResult {
+                        cache_key: job.cache_key,
+                        norm: job.norm,
+                        dynamic: job.dynamic,
+                        outcome,
+                    });
+                }
+            })
+            .ok();
+        Self {
+            job_tx: join.as_ref().map(|_| job_tx),
+            res_rx,
+            in_flight: HashMap::new(),
+            join,
+        }
+    }
+
+    fn enqueue(
+        &mut self,
+        cache_key: String,
+        norm: String,
+        ext: Option<String>,
+        dynamic: bool,
+        raw_bytes: Vec<u8>,
+        delivery: PendingSoundDelivery,
+    ) -> bool {
+        if let Some(waiters) = self.in_flight.get_mut(&cache_key) {
+            if waiters.len() < MAX_AUDIO_TRANSCODE_WAITERS_PER_KEY {
+                waiters.push(delivery);
+            }
+            return true;
+        }
+        if self.in_flight.len() >= MAX_AUDIO_TRANSCODE_INFLIGHT_KEYS {
+            return false;
+        }
+        let Some(tx) = self.job_tx.as_ref() else {
+            return false;
+        };
+        let job = TranscodeJob {
+            cache_key: cache_key.clone(),
+            norm,
+            ext,
+            dynamic,
+            raw_bytes,
+        };
+        match tx.try_send(job) {
+            Ok(()) => {
+                self.in_flight.insert(cache_key, vec![delivery]);
+                true
+            }
+            Err(TrySendError::Full(_)) => {
+                eprintln!("[ss14] audio transcode queue full; dropping '{cache_key}'");
+                false
+            }
+            Err(TrySendError::Disconnected(_)) => false,
+        }
+    }
+
+    fn drain_completed(
+        &mut self,
+        server: &mut Ss14Server,
+        sessions: &mut HashMap<PeerId, ClientSession>,
+        missing: &mut HashSet<String>,
+    ) -> usize {
+        let mut completed = 0usize;
+        while let Ok(res) = self.res_rx.try_recv() {
+            completed += 1;
+            let waiters = self.in_flight.remove(&res.cache_key).unwrap_or_default();
+            match res.outcome {
+                Ok(wav) => {
+                    let res_id = server.register_dynamic_resource(Some(&res.cache_key), wav) as i32;
+                    for d in waiters {
+                        let Some(session) = sessions.get_mut(&d.peer_id) else {
+                            continue;
+                        };
+                        if d.channel != 0
+                            && session.sound_channel_gen.get(&d.channel).copied()
+                                != Some(d.channel_gen)
+                        {
+                            // Channel was stopped or superseded while transcoding.
+                            continue;
+                        }
+                        let sound = MsgSound::play_byond(
+                            d.channel,
+                            d.eff_volume,
+                            d.offset,
+                            0.0,
+                            d.repeat,
+                            d.file.clone(),
+                            res_id,
+                            SoundFormat::Wav,
+                        );
+                        let _ = server.send_sound(d.peer_id, &sound);
+                        if (1..=MAX_OPENDREAM_SOUND_CHANNEL).contains(&d.channel) {
+                            session.active_sound_channels.insert(
+                                d.channel,
+                                ActiveSoundChannel {
+                                    file: d.file,
+                                    res_id,
+                                    format: SoundFormat::Wav,
+                                    volume: d.raw_volume,
+                                    last_sent_eff_volume: d.eff_volume,
+                                    offset: d.offset,
+                                    started_at: Instant::now(),
+                                    repeat: d.repeat,
+                                    x: d.x,
+                                    y: d.y,
+                                    z: d.z,
+                                    falloff: d.falloff,
+                                    status: d.status,
+                                },
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[ss14] async sound transcode failed for '{}': {e}", res.norm);
+                    if !res.dynamic {
+                        missing.insert(res.cache_key);
+                    }
+                }
+            }
+        }
+        completed
+    }
+}
+
+impl Drop for AudioTranscodeWorker {
+    fn drop(&mut self) {
+        self.job_tx.take();
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn resolve_sound_resource_async(
     server: &mut Ss14Server,
-    rsc_root: &Path,
+    rsc_ctx: &ResourceLookupCtx<'_>,
     missing: &mut HashSet<String>,
+    audio_worker: Option<&mut AudioTranscodeWorker>,
+    pending_delivery: Option<PendingSoundDelivery>,
     raw_path: &str,
-) -> Option<(i32, SoundFormat)> {
+) -> SoundResolveOutcome {
     let raw_rel = sanitize_dm_asset_rel_path(raw_path);
     let norm = normalize_dm_asset_path(raw_path);
     if norm.is_empty() {
-        return None;
+        return SoundResolveOutcome::Unavailable;
     }
+    let dynamic = is_dynamic_resource_path(&norm);
     let ext = norm
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
@@ -854,58 +1662,127 @@ fn resolve_sound_resource(
     match ext.as_str() {
         "ogg" => {
             if let Some(id) = server.resources().lookup_path(&norm) {
-                return Some((id as i32, SoundFormat::Ogg));
+                return SoundResolveOutcome::Ready(id as i32, SoundFormat::Ogg);
             }
-            if missing.contains(&norm) {
-                return None;
+            if !dynamic && missing.contains(&norm) {
+                return SoundResolveOutcome::Unavailable;
             }
-            let Some(bytes) = read_rsc_bytes_preserving_case(rsc_root, &raw_rel, &norm) else {
-                missing.insert(norm);
-                return None;
+            let Some(bytes) = read_sound_bytes(rsc_ctx, &raw_rel, &norm) else {
+                if !dynamic {
+                    missing.insert(norm);
+                }
+                return SoundResolveOutcome::Unavailable;
             };
             let id = server.register_dynamic_resource(Some(&norm), bytes);
-            Some((id as i32, SoundFormat::Ogg))
+            SoundResolveOutcome::Ready(id as i32, SoundFormat::Ogg)
         }
         "wav" => {
             if let Some(id) = server.resources().lookup_path(&norm) {
-                return Some((id as i32, SoundFormat::Wav));
+                return SoundResolveOutcome::Ready(id as i32, SoundFormat::Wav);
             }
-            if missing.contains(&norm) {
-                return None;
+            if !dynamic && missing.contains(&norm) {
+                return SoundResolveOutcome::Unavailable;
             }
-            let Some(bytes) = read_rsc_bytes_preserving_case(rsc_root, &raw_rel, &norm) else {
-                missing.insert(norm);
-                return None;
+            let Some(bytes) = read_sound_bytes(rsc_ctx, &raw_rel, &norm) else {
+                if !dynamic {
+                    missing.insert(norm);
+                }
+                return SoundResolveOutcome::Unavailable;
             };
             let id = server.register_dynamic_resource(Some(&norm), bytes);
-            Some((id as i32, SoundFormat::Wav))
+            SoundResolveOutcome::Ready(id as i32, SoundFormat::Wav)
         }
         _ => {
-            // Transcode MP3 / FLAC / other Symphonia-supported audio once to PCM WAV.
+            // Check already-registered raw Ogg/Wav (for extensionless cache keys) or transcoded WAV.
             let cache_key = format!("__wav__/{norm}");
             if let Some(id) = server.resources().lookup_path(&cache_key) {
-                return Some((id as i32, SoundFormat::Wav));
+                return SoundResolveOutcome::Ready(id as i32, SoundFormat::Wav);
             }
-            if missing.contains(&cache_key) {
-                return None;
+            if let Some(id) = server.resources().lookup_path(&norm) {
+                if let Some(bytes) = server.resources().get_bytes(id) {
+                    if let Some(fmt) = sniff_sound_format(&bytes) {
+                        return SoundResolveOutcome::Ready(id as i32, fmt);
+                    }
+                }
             }
-            let Some(raw_bytes) = read_rsc_bytes_preserving_case(rsc_root, &raw_rel, &norm) else {
-                missing.insert(cache_key);
-                return None;
+            if !dynamic && missing.contains(&cache_key) {
+                return SoundResolveOutcome::Unavailable;
+            }
+            // If already in-flight on the background transcoder, coalesce immediately without disk I/O!
+            if let (Some(worker), Some(delivery)) = (audio_worker, pending_delivery) {
+                if let Some(waiters) = worker.in_flight.get_mut(&cache_key) {
+                    if waiters.len() < MAX_AUDIO_TRANSCODE_WAITERS_PER_KEY {
+                        waiters.push(delivery);
+                    }
+                    return SoundResolveOutcome::Deferred;
+                }
+                let Some(raw_bytes) = read_sound_bytes(rsc_ctx, &raw_rel, &norm) else {
+                    if !dynamic {
+                        missing.insert(cache_key);
+                    }
+                    return SoundResolveOutcome::Unavailable;
+                };
+                if let Some(fmt) = sniff_sound_format(&raw_bytes) {
+                    let id = server.register_dynamic_resource(Some(&norm), raw_bytes);
+                    return SoundResolveOutcome::Ready(id as i32, fmt);
+                }
+                let ext_opt = (!ext.is_empty()).then_some(ext);
+                if worker.enqueue(cache_key, norm, ext_opt, dynamic, raw_bytes, delivery) {
+                    return SoundResolveOutcome::Deferred;
+                }
+                return SoundResolveOutcome::Unavailable;
+            }
+
+            let Some(raw_bytes) = read_sound_bytes(rsc_ctx, &raw_rel, &norm) else {
+                if !dynamic {
+                    missing.insert(cache_key);
+                }
+                return SoundResolveOutcome::Unavailable;
             };
+            if let Some(fmt) = sniff_sound_format(&raw_bytes) {
+                let id = server.register_dynamic_resource(Some(&norm), raw_bytes);
+                return SoundResolveOutcome::Ready(id as i32, fmt);
+            }
+            // Synchronous fallback (unit tests without background worker).
             let hint = (!ext.is_empty()).then_some(ext.as_str());
             match crate::rustg_sound::decode_to_pcm_wav(&raw_bytes, hint) {
-                Ok(wav) => {
+                Ok(wav) if (wav.len() as u64) <= MAX_DYNAMIC_RSC_BYTES => {
                     let id = server.register_dynamic_resource(Some(&cache_key), wav);
-                    Some((id as i32, SoundFormat::Wav))
+                    SoundResolveOutcome::Ready(id as i32, SoundFormat::Wav)
+                }
+                Ok(wav) => {
+                    eprintln!(
+                        "[ss14] sound transcode for '{norm}' exceeded {} MiB cap ({} bytes)",
+                        MAX_DYNAMIC_RSC_BYTES / (1024 * 1024),
+                        wav.len()
+                    );
+                    if !dynamic {
+                        missing.insert(cache_key);
+                    }
+                    SoundResolveOutcome::Unavailable
                 }
                 Err(e) => {
                     eprintln!("[ss14] sound transcode failed for '{norm}': {e}");
-                    missing.insert(cache_key);
-                    None
+                    if !dynamic {
+                        missing.insert(cache_key);
+                    }
+                    SoundResolveOutcome::Unavailable
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+fn resolve_sound_resource(
+    server: &mut Ss14Server,
+    rsc_ctx: &ResourceLookupCtx<'_>,
+    missing: &mut HashSet<String>,
+    raw_path: &str,
+) -> Option<(i32, SoundFormat)> {
+    match resolve_sound_resource_async(server, rsc_ctx, missing, None, None, raw_path) {
+        SoundResolveOutcome::Ready(id, fmt) => Some((id, fmt)),
+        SoundResolveOutcome::Deferred | SoundResolveOutcome::Unavailable => None,
     }
 }
 
@@ -915,18 +1792,25 @@ fn resolve_sound_resource(
 
 /// Parse a BYOND `screen_loc` string (e.g. `"WEST+1:4,SOUTH+2:-3"`, `"CENTER"`,
 /// `"SOUTH,WEST"`, `"WEST+0.5,SOUTH+0.5"`, `"1,1 to 15,15"`, `"map:CENTER"`)
-/// into an OpenDream [`ScreenLocation`].
+/// into an OpenDream [`ScreenLocation`] using default 32×32 icon dimensions.
+#[cfg(test)]
 pub(crate) fn parse_screen_loc(raw: &str) -> Option<ScreenLocation> {
+    parse_screen_loc_with_icon_size(raw, (32, 32))
+}
+
+/// Parse a BYOND `screen_loc` string into an OpenDream [`ScreenLocation`],
+/// converting fractional tile offsets using the world's `(icon_w, icon_h)`.
+fn parse_screen_loc_with_icon_size(raw: &str, icon_size: (i32, i32)) -> Option<ScreenLocation> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     let (map_control, body) = split_screen_map_prefix(trimmed);
     let (start_str, end_str) = split_screen_to(body);
-    let mut loc = parse_screen_point(start_str)?;
+    let mut loc = parse_screen_point(start_str, icon_size)?;
     loc.map_control = map_control.map(ToOwned::to_owned);
     if let Some(end) = end_str {
-        if let Some(mut end_loc) = parse_screen_point(end) {
+        if let Some(mut end_loc) = parse_screen_point(end, icon_size) {
             end_loc.map_control = loc.map_control.clone();
             loc.range = Some(Box::new(end_loc));
         }
@@ -1020,14 +1904,14 @@ fn split_screen_to(s: &str) -> (&str, Option<&str>) {
     (s, None)
 }
 
-fn parse_screen_point(s: &str) -> Option<ScreenLocation> {
+fn parse_screen_point(s: &str, icon_size: (i32, i32)) -> Option<ScreenLocation> {
     if let Some((raw_first, raw_second)) = s.split_once(',') {
         if raw_second.contains(',') {
             return None;
         }
         let mut loc = ScreenLocation::default();
-        let swapped_axis = parse_screen_loc_coordinate(&mut loc, raw_first, true)?;
-        parse_screen_loc_coordinate(&mut loc, raw_second, swapped_axis)?;
+        let swapped_axis = parse_screen_loc_coordinate(&mut loc, raw_first, true, icon_size)?;
+        parse_screen_loc_coordinate(&mut loc, raw_second, swapped_axis, icon_size)?;
         return Some(loc);
     }
 
@@ -1047,13 +1931,14 @@ fn parse_screen_point(s: &str) -> Option<ScreenLocation> {
 /// Parse one comma-separated axis coordinate, matching `OpenDreamShared/Dream/ScreenLocation.cs`:
 /// - Axis keywords (`NORTH`/`SOUTH`/`TOP`/`BOTTOM` and `WEST`/`EAST`/`LEFT`/`RIGHT`) force their
 ///   respective axis even when X and Y are swapped (e.g. `"SOUTH,WEST"`, `"NORTH-1,EAST-2"`).
-/// - Fractional tile offsets are split into floor tile + `((total - floor) * 32.0) as i32` pixels.
+/// - Fractional tile offsets are split into floor tile + `((total - floor) * icon_axis_px) as i32` pixels.
 ///
 /// Returns `Some(true)` if the coordinate wrote to the opposite axis from `is_horizontal`.
 fn parse_screen_loc_coordinate(
     loc: &mut ScreenLocation,
     coordinate: &str,
     is_horizontal: bool,
+    icon_size: (i32, i32),
 ) -> Option<bool> {
     let mut pieces: Vec<String> = Vec::new();
     let mut current = String::new();
@@ -1148,7 +2033,12 @@ fn parse_screen_loc_coordinate(
     }
 
     let tile = coordinate_result.floor() as i32;
-    let extra_px = ((coordinate_result - coordinate_result.floor()) * 32.0) as i32;
+    let axis_px = f64::from(if setting_horizontal {
+        icon_size.0.max(1)
+    } else {
+        icon_size.1.max(1)
+    });
+    let extra_px = ((coordinate_result - coordinate_result.floor()) * axis_px) as i32;
     pixel_offset_result = pixel_offset_result.saturating_add(extra_px);
 
     if setting_horizontal {
@@ -1221,23 +2111,48 @@ fn resolve_screen_loc_for_view(mut loc: ScreenLocation, view_dims: (i32, i32)) -
             let x2 = h_base(end.horizontal_anchor).saturating_add(end.x);
             let y2 = v_base(end.vertical_anchor).saturating_add(end.y);
 
-            let (min_x, max_x) = if x1 <= x2 { (x1, x2) } else { (x2, x1) };
-            let (min_y, max_y) = if y1 <= y2 { (y1, y2) } else { (y2, y1) };
+            let (min_x, min_px_x, max_x, max_px_x) = if x1 <= x2 {
+                (x1, loc.pixel_offset_x, x2, end.pixel_offset_x)
+            } else {
+                (x2, end.pixel_offset_x, x1, loc.pixel_offset_x)
+            };
+            let (min_y, min_px_y, max_y, max_px_y) = if y1 <= y2 {
+                (y1, loc.pixel_offset_y, y2, end.pixel_offset_y)
+            } else {
+                (y2, end.pixel_offset_y, y1, loc.pixel_offset_y)
+            };
 
             loc.horizontal_anchor = HorizontalAnchor::West;
             loc.vertical_anchor = VerticalAnchor::South;
             loc.x = min_x;
             loc.y = min_y;
+            loc.pixel_offset_x = min_px_x;
+            loc.pixel_offset_y = min_px_y;
 
             end.horizontal_anchor = HorizontalAnchor::West;
             end.vertical_anchor = VerticalAnchor::South;
             end.x = max_x;
             end.y = max_y;
+            end.pixel_offset_x = max_px_x;
+            end.pixel_offset_y = max_px_y;
         }
     }
     loc
 }
 
+/// Format an OpenDream click/drag/hover [`ScreenLocation`] into BYOND's 1-indexed
+/// numeric `screen-loc` parameter string (e.g. `"8:16,8:16"`).
+fn format_click_screen_loc(loc: &ScreenLocation) -> String {
+    format!(
+        "{}:{},{}:{}",
+        loc.x + 1,
+        loc.pixel_offset_x,
+        loc.y + 1,
+        loc.pixel_offset_y
+    )
+}
+
+#[allow(dead_code)]
 fn format_screen_loc(loc: &ScreenLocation) -> String {
     let h = match loc.horizontal_anchor {
         HorizontalAnchor::West => "WEST",
@@ -1502,8 +2417,9 @@ fn parse_filter_color_matrix(val: Option<&Json>) -> [f32; 20] {
 /// OpenDream `NetSerializer` `DreamFilter` payload matching `opendream_299.2.2.json`.
 fn encode_dream_filter_json(
     server: &mut Ss14Server,
-    rsc_root: &Path,
+    rsc_ctx: &ResourceLookupCtx<'_>,
     missing: &mut HashSet<String>,
+    dyn_cache: &mut DynamicIconCache,
     filter_val: &Json,
 ) -> Option<Vec<u8>> {
     let map = filter_val.as_object()?;
@@ -1530,7 +2446,7 @@ fn encode_dream_filter_json(
     let icon_id = map
         .get("icon")
         .and_then(Json::as_str)
-        .and_then(|p| resolve_icon_resource(server, rsc_root, missing, p))
+        .and_then(|p| resolve_icon_resource(server, rsc_ctx, missing, dyn_cache, p))
         .unwrap_or(0);
 
     let schema = server.schema();
@@ -1617,8 +2533,9 @@ fn encode_dream_filter_json(
                 .and_then(Json::as_array)
                 .filter(|a| a.len() == 6)
                 .map(|a| {
+                    // BYOND 6-element affine [a, b, c, d, e, f] -> OpenDream Matrix3x2(A, D, B, E, C, F).
                     let tf = |i: usize| json_num_f32(a.get(i)).unwrap_or(0.0);
-                    [tf(0), -tf(1), -tf(3), tf(4), tf(2), tf(5)]
+                    [tf(0), tf(3), tf(1), tf(4), tf(2), tf(5)]
                 })
                 .unwrap_or(IDENTITY_TRANSFORM);
             w.write_f32(json_num_f32(map.get("blend_mode")).unwrap_or(0.0));
@@ -1698,25 +2615,512 @@ fn empty_grid_placeholder_appearance() -> DreamAppearance {
     }
 }
 
+/// `OpenDreamShared.Dream.AtomMouseEvents` bitflags.
+#[allow(dead_code)]
+mod atom_mouse_events {
+    pub const DOWN: u8 = 1 << 0;
+    pub const UP: u8 = 1 << 1;
+    pub const DRAG: u8 = 1 << 2;
+    pub const ENTER: u8 = 1 << 3;
+    pub const EXIT: u8 = 1 << 4;
+    pub const MOVE: u8 = 1 << 5;
+    pub const WHEEL: u8 = 1 << 6;
+    pub const HOVER: u8 = ENTER | EXIT;
+}
+
+/// BYOND `/sound.status` bitflags.
+mod byond_sound_status {
+    pub const MUTE: i32 = 1;
+    pub const PAUSED: i32 = 2;
+    pub const UPDATE: i32 = 16;
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CONVERT_APPEARANCE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_PARSE_PARTICLES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_BROWSE_HASH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_RSC_CACHE_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_DISK_ICON_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_convert_appearance_calls() {
+    TEST_CONVERT_APPEARANCE_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn get_convert_appearance_calls() -> usize {
+    TEST_CONVERT_APPEARANCE_CALLS.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn reset_parse_particles_calls() {
+    TEST_PARSE_PARTICLES_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn get_parse_particles_calls() -> usize {
+    TEST_PARSE_PARTICLES_CALLS.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn reset_browse_hash_calls() {
+    TEST_BROWSE_HASH_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn get_browse_hash_calls() -> usize {
+    TEST_BROWSE_HASH_CALLS.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn reset_dyn_icon_io_counters() {
+    TEST_RSC_CACHE_LOCKS.with(|c| c.set(0));
+    TEST_DISK_ICON_READS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn get_dyn_icon_io_counters() -> (usize, usize) {
+    (
+        TEST_RSC_CACHE_LOCKS.with(|c| c.get()),
+        TEST_DISK_ICON_READS.with(|c| c.get()),
+    )
+}
+
+/// Downscale an oversized PNG `browse_rsc` asset (e.g. a 31 MiB 10,000x5,588 lobby banner)
+/// into a crisp `<= max_w x max_h` PNG that fits safely within RobustToolbox's 16 MiB Lidgren
+/// fragmented message limit.
+fn downscale_oversized_browse_png(
+    raw: &[u8],
+    max_w: usize,
+    max_h: usize,
+) -> Option<(Vec<u8>, (usize, usize), (usize, usize))> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if raw.len() < PNG_SIG.len() || &raw[..8] != PNG_SIG {
+        return None;
+    }
+    let decoded = lodepng::decode32(raw).ok()?;
+    let src_w = decoded.width;
+    let src_h = decoded.height;
+    if src_w == 0 || src_h == 0 || decoded.buffer.len() < src_w * src_h {
+        return None;
+    }
+
+    let (dst_w, dst_h) = if src_w > max_w || src_h > max_h {
+        let scale_w = max_w as f64 / src_w as f64;
+        let scale_h = max_h as f64 / src_h as f64;
+        let scale = scale_w.min(scale_h);
+        (
+            ((src_w as f64 * scale).round() as usize).clamp(1, max_w),
+            ((src_h as f64 * scale).round() as usize).clamp(1, max_h),
+        )
+    } else {
+        (src_w, src_h)
+    };
+
+    let mut downsampled = Vec::with_capacity(dst_w * dst_h);
+    let mut all_opaque = true;
+    for dy in 0..dst_h {
+        let sy0 = (dy * src_h) / dst_h;
+        let sy1 = (((dy + 1) * src_h) / dst_h).max(sy0 + 1).min(src_h);
+        for dx in 0..dst_w {
+            let sx0 = (dx * src_w) / dst_w;
+            let sx1 = (((dx + 1) * src_w) / dst_w).max(sx0 + 1).min(src_w);
+            let mut r_acc: u64 = 0;
+            let mut g_acc: u64 = 0;
+            let mut b_acc: u64 = 0;
+            let mut a_acc: u64 = 0;
+            let mut count: u64 = 0;
+            for sy in sy0..sy1 {
+                let row_off = sy * src_w;
+                for sx in sx0..sx1 {
+                    let px = decoded.buffer[row_off + sx];
+                    r_acc += u64::from(px.r);
+                    g_acc += u64::from(px.g);
+                    b_acc += u64::from(px.b);
+                    a_acc += u64::from(px.a);
+                    count += 1;
+                }
+            }
+            let r = (r_acc / count) as u8;
+            let g = (g_acc / count) as u8;
+            let b = (b_acc / count) as u8;
+            let a = (a_acc / count) as u8;
+            if a != 255 {
+                all_opaque = false;
+            }
+            downsampled.push(lodepng::RGBA::new(r, g, b, a));
+        }
+    }
+
+    let encoded = if all_opaque {
+        let rgb: Vec<lodepng::RGB<u8>> = downsampled
+            .iter()
+            .map(|p| lodepng::RGB::new(p.r, p.g, p.b))
+            .collect();
+        lodepng::encode24(&rgb, dst_w, dst_h).ok()?
+    } else {
+        lodepng::encode32(&downsampled, dst_w, dst_h).ok()?
+    };
+
+    if encoded.len() >= raw.len() {
+        return None;
+    }
+    Some((encoded, (src_w, src_h), (dst_w, dst_h)))
+}
+
+fn send_deduped_browse_resource(
+    server: &mut Ss14Server,
+    peer_id: PeerId,
+    filename: String,
+    data: Arc<[u8]>,
+    browse_cache: &mut BrowseRscCache,
+) -> Result<bool> {
+    if data.len() > OVERSIZED_BROWSE_PNG_THRESHOLD_BYTES {
+        let raw_hash = blake2b_256_bytes(&data);
+        if let Some(entry) = browse_cache.get(&filename) {
+            if entry.raw_source == Some((data.len(), raw_hash)) {
+                return server.send_browse_resource_shared(
+                    peer_id,
+                    filename,
+                    Arc::clone(&entry.wire_data),
+                    entry.wire_hash,
+                );
+            }
+        }
+        if let Some((optimized, (sw, sh), (dw, dh))) = downscale_oversized_browse_png(
+            &data,
+            OVERSIZED_BROWSE_PNG_MAX_WIDTH,
+            OVERSIZED_BROWSE_PNG_MAX_HEIGHT,
+        ) {
+            eprintln!(
+                "[ss14] downscaled oversized browse_rsc PNG \"{filename}\" ({sw}x{sh}, {:.2} MiB -> {dw}x{dh}, {:.2} MiB)",
+                data.len() as f64 / (1024.0 * 1024.0),
+                optimized.len() as f64 / (1024.0 * 1024.0),
+            );
+            let wire_hash = blake2b_256_bytes(&optimized);
+            let wire_data: Arc<[u8]> = Arc::from(optimized);
+            if browse_cache.len() >= MAX_BROWSE_RSC_CACHE_ENTRIES {
+                browse_cache.clear();
+            }
+            browse_cache.insert(
+                filename.clone(),
+                BrowseRscCacheEntry {
+                    wire_data: Arc::clone(&wire_data),
+                    wire_hash,
+                    raw_source: Some((data.len(), raw_hash)),
+                },
+            );
+            return server.send_browse_resource_shared(peer_id, filename, wire_data, wire_hash);
+        }
+    }
+
+    let (shared_data, hash) = if let Some(entry) = browse_cache.get(&filename) {
+        if entry.raw_source.is_none()
+            && (Arc::ptr_eq(&entry.wire_data, &data) || entry.wire_data.as_ref() == data.as_ref())
+        {
+            (Arc::clone(&entry.wire_data), entry.wire_hash)
+        } else {
+            #[cfg(test)]
+            TEST_BROWSE_HASH_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+            let hash = blake2b_256_bytes(&data);
+            browse_cache.insert(
+                filename.clone(),
+                BrowseRscCacheEntry {
+                    wire_data: Arc::clone(&data),
+                    wire_hash: hash,
+                    raw_source: None,
+                },
+            );
+            (data, hash)
+        }
+    } else {
+        #[cfg(test)]
+        TEST_BROWSE_HASH_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+        let hash = blake2b_256_bytes(&data);
+        if browse_cache.len() >= MAX_BROWSE_RSC_CACHE_ENTRIES {
+            browse_cache.clear();
+        }
+        browse_cache.insert(
+            filename.clone(),
+            BrowseRscCacheEntry {
+                wire_data: Arc::clone(&data),
+                wire_hash: hash,
+                raw_source: None,
+            },
+        );
+        (data, hash)
+    };
+    server.send_browse_resource_shared(peer_id, filename, shared_data, hash)
+}
+
+/// Clickable `vis_contents` child entity spawned in nullspace for an `"o"`/`"u"` layer
+/// carrying `"vi": child_dm_id`.
+#[derive(Clone, Debug)]
+struct VisChildEntry {
+    key: SceneEntityKey,
+    net_entity: i32,
+    app_id: u32,
+    name: String,
+}
+
+/// Allocates/reuses nullspace `NetEntity` IDs for clickable `"vi"` `vis_contents` children
+/// belonging to a single parent row during `convert_appearance_json`.
+struct VisChildCollector<'a> {
+    owner_id: u32,
+    owner_is_screen: bool,
+    entity_key_to_net: &'a mut HashMap<SceneEntityKey, i32>,
+    net_entity_to_obj: &'a mut HashMap<i32, u32>,
+    next_net_entity: &'a mut i32,
+    ordinals: HashMap<u32, u16>,
+    entries: Vec<VisChildEntry>,
+}
+
+impl<'a> VisChildCollector<'a> {
+    fn alloc_vis_child(&mut self, child_dm_id: u32, app_id: u32, name: String) -> i32 {
+        let ord = self.ordinals.entry(child_dm_id).or_insert(0);
+        let ordinal = *ord;
+        *ord = ord.saturating_add(1);
+        let key = SceneEntityKey::VisChild {
+            owner_id: self.owner_id,
+            child_dm_id,
+            ordinal,
+            is_screen: self.owner_is_screen,
+        };
+        let net_entity = if let Some(&existing) = self.entity_key_to_net.get(&key) {
+            self.net_entity_to_obj.insert(existing, child_dm_id);
+            existing
+        } else {
+            let id = *self.next_net_entity;
+            *self.next_net_entity = self
+                .next_net_entity
+                .saturating_add(1)
+                .max(FIRST_DYNAMIC_NET_ENTITY);
+            self.entity_key_to_net.insert(key, id);
+            self.net_entity_to_obj.insert(id, child_dm_id);
+            id
+        };
+        self.entries.push(VisChildEntry {
+            key,
+            net_entity,
+            app_id,
+            name,
+        });
+        net_entity
+    }
+}
+
+/// Fast-check whether a DMRun appearance JSON tree contains clickable `"vi"` children,
+/// animations (`"an"`), particles (`"particles"`), or dynamic icon paths that must bypass
+/// the cross-peer static appearance reuse cache.
+fn appearance_json_is_static_cacheable(obj: &Json, depth: u8) -> bool {
+    let Some(map) = obj.as_object() else {
+        return true;
+    };
+    if depth == 0 && (map.contains_key("an") || map.contains_key("particles")) {
+        return false;
+    }
+    if depth > 0 && map.contains_key("vi") {
+        return false;
+    }
+    if let Some(icon_path) = map.get("i").and_then(Json::as_str) {
+        let norm = normalize_dm_asset_path(icon_path);
+        if is_dynamic_resource_path(&norm) {
+            return false;
+        }
+    }
+    if let Some(filters) = map
+        .get("filters")
+        .or_else(|| map.get("flt"))
+        .and_then(Json::as_array)
+    {
+        for flt in filters {
+            if let Some(icon_path) = flt.get("icon").and_then(Json::as_str) {
+                let norm = normalize_dm_asset_path(icon_path);
+                if is_dynamic_resource_path(&norm) {
+                    return false;
+                }
+            }
+        }
+    }
+    if depth < 4 {
+        for key in ["o", "u", "vc"] {
+            if let Some(arr) = map.get(key).and_then(Json::as_array) {
+                for child in arr {
+                    if !appearance_json_is_static_cacheable(child, depth + 1) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SharedAppearanceCacheEntry {
+    name: String,
+    glide_bits: u32,
+    flags: u8,
+    image_loc_plane: Option<i32>,
+    image_mouse: Option<u8>,
+    icon_size: (i32, i32),
+    app_json: Json,
+    app_id: u32,
+    held_ids: Vec<u32>,
+}
+
+/// Bounded cross-peer static appearance conversion cache.
+/// Holds ZERO appearance refcounts of its own; on lookup, acquires every held ID via
+/// `server.acquire_appearance(id)` (rolling back & evicting if any ID was GC-swept) so
+/// 50–100 peers viewing shared turfs/mobs convert each appearance ONCE with zero refcount leaks.
+#[derive(Default)]
+struct SharedAppearanceCache {
+    entries: HashMap<u64, SharedAppearanceCacheEntry>,
+}
+
+impl SharedAppearanceCache {
+    fn compute_key_hash(
+        name: &str,
+        glide_bits: u32,
+        flags: u8,
+        image_loc_plane: Option<i32>,
+        image_mouse: Option<u8>,
+        icon_size: (i32, i32),
+        app_json: &Json,
+    ) -> u64 {
+        let mut h = FNV1A_OFFSET_BASIS;
+        fnv_write_bytes(&mut h, &(name.len() as u64).to_le_bytes());
+        fnv_write_bytes(&mut h, name.as_bytes());
+        fnv_write_bytes(&mut h, &glide_bits.to_le_bytes());
+        fnv_write_bytes(&mut h, &[flags]);
+        match image_loc_plane {
+            Some(p) => {
+                fnv_write_bytes(&mut h, &[1]);
+                fnv_write_bytes(&mut h, &p.to_le_bytes());
+            }
+            None => fnv_write_bytes(&mut h, &[0]),
+        }
+        match image_mouse {
+            Some(m) => fnv_write_bytes(&mut h, &[1, m]),
+            None => fnv_write_bytes(&mut h, &[0]),
+        }
+        fnv_write_bytes(&mut h, &icon_size.0.to_le_bytes());
+        fnv_write_bytes(&mut h, &icon_size.1.to_le_bytes());
+        hash_json_deterministic(&mut h, app_json);
+        h
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_acquire(
+        &mut self,
+        server: &mut Ss14Server,
+        key_hash: u64,
+        name: &str,
+        glide_bits: u32,
+        flags: u8,
+        image_loc_plane: Option<i32>,
+        image_mouse: Option<u8>,
+        icon_size: (i32, i32),
+        app_json: &Json,
+    ) -> Option<(u32, Vec<u32>)> {
+        let hit_ids = {
+            let entry = self.entries.get(&key_hash)?;
+            if entry.name != name
+                || entry.glide_bits != glide_bits
+                || entry.flags != flags
+                || entry.image_loc_plane != image_loc_plane
+                || entry.image_mouse != image_mouse
+                || entry.icon_size != icon_size
+                || &entry.app_json != app_json
+            {
+                return None;
+            }
+            (entry.app_id, entry.held_ids.clone())
+        };
+        let (app_id, held_ids) = hit_ids;
+        let mut acquired = 0usize;
+        for &id in &held_ids {
+            if server.acquire_appearance(id) {
+                acquired += 1;
+            } else {
+                for &prev in &held_ids[..acquired] {
+                    server.release_appearance(prev);
+                }
+                self.entries.remove(&key_hash);
+                return None;
+            }
+        }
+        Some((app_id, held_ids))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert(
+        &mut self,
+        key_hash: u64,
+        name: &str,
+        glide_bits: u32,
+        flags: u8,
+        image_loc_plane: Option<i32>,
+        image_mouse: Option<u8>,
+        icon_size: (i32, i32),
+        app_json: &Json,
+        app_id: u32,
+        held_ids: &[u32],
+    ) {
+        if self.entries.len() >= MAX_SHARED_APPEARANCE_CACHE_ENTRIES
+            && !self.entries.contains_key(&key_hash)
+        {
+            self.entries.clear();
+        }
+        self.entries.insert(
+            key_hash,
+            SharedAppearanceCacheEntry {
+                name: name.to_string(),
+                glide_bits,
+                flags,
+                image_loc_plane,
+                image_mouse,
+                icon_size,
+                app_json: app_json.clone(),
+                app_id,
+                held_ids: held_ids.to_vec(),
+            },
+        );
+    }
+}
+
 /// Recursively convert a DMRun JSON appearance object into an OpenDream [`DreamAppearance`],
 /// interning nested overlays and underlays first and recording all interned IDs in `held`.
 #[allow(clippy::too_many_arguments)]
 fn convert_appearance_json(
     server: &mut Ss14Server,
-    rsc_root: &Path,
+    rsc_ctx: &ResourceLookupCtx<'_>,
+    verb_catalog: &WorldVerbCatalog,
     missing: &mut HashSet<String>,
+    dyn_cache: &mut DynamicIconCache,
     held: &mut Vec<u32>,
+    mut vis_collector: Option<&mut VisChildCollector<'_>>,
     name: &str,
     obj: &Json,
     glide_20hz: f32,
+    icon_size: (i32, i32),
+    is_screen: bool,
+    is_image: bool,
+    image_mouse: Option<u8>,
     depth: u8,
 ) -> DreamAppearance {
+    #[cfg(test)]
+    TEST_CONVERT_APPEARANCE_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+
     let mut app = DreamAppearance {
         name: name.to_string(),
         glide_size: if glide_20hz > 0.0 { glide_20hz } else { 0.0 },
-        // `appearance.rs` omits `"p"` when `plane == 0.0` at `depth == 0`, while at
-        // `depth > 0` it emits `"p": 0` explicitly and omits `"p"` for `FLOAT_PLANE`.
-        plane: if depth == 0 { 0 } else { -32767 },
+        // `appearance.rs` omits `"p"` when `plane == 0.0` at `depth == 0` for non-images,
+        // while `client.images` and child layers (`depth > 0`) default to `FLOAT_PLANE`
+        // (`-32767`) so `image_loc_plane` (`arr[11]`) or parent plane inheritance applies.
+        plane: if depth == 0 && !is_image { 0 } else { -32767 },
         ..DreamAppearance::default()
     };
     let Some(map) = obj.as_object() else {
@@ -1724,7 +3128,7 @@ fn convert_appearance_json(
     };
 
     if let Some(icon_path) = map.get("i").and_then(Json::as_str) {
-        app.icon = resolve_icon_resource(server, rsc_root, missing, icon_path);
+        app.icon = resolve_icon_resource(server, rsc_ctx, missing, dyn_cache, icon_path);
     }
     if let Some(state) = map.get("s").and_then(Json::as_str) {
         app.icon_state = Some(state.to_string());
@@ -1739,9 +3143,33 @@ fn convert_appearance_json(
     }
     if let Some(mo) = json_num_u8(map.get("m")) {
         app.mouse_opacity = mo.min(2);
+    } else if depth == 0 && is_image {
+        if let Some(mo) = image_mouse {
+            app.mouse_opacity = mo.min(2);
+        }
     }
     if let Some(dp) = json_num_i32(map.get("dp")) {
         app.mouse_drag_pointer = dp;
+    }
+    if json_truthy(map.get("dz").or_else(|| map.get("mouse_drop_zone"))) {
+        app.mouse_drop_zone = true;
+    }
+    if let Some(mop) = json_num_i32(map.get("mouse_over_pointer")) {
+        app.mouse_over_pointer = mop;
+    }
+    if let Some(mdp) = json_num_i32(map.get("mouse_drop_pointer")) {
+        app.mouse_drop_pointer = mdp;
+    }
+    if depth == 0 {
+        if let Some(me) = json_num_u8(map.get("me").or_else(|| map.get("mouse_events"))) {
+            app.enabled_mouse_events = me;
+        } else if app.mouse_opacity != 0
+            && (is_screen || app.mouse_drag_pointer != 0 || app.mouse_drop_zone)
+        {
+            // Enable hover Enter/Exit events on interactive HUD screen controls and
+            // draggable/drop-zone world atoms without enabling per-pixel Move spam.
+            app.enabled_mouse_events = atom_mouse_events::HOVER;
+        }
     }
     if let Some(layer) = json_num_f32(map.get("l")) {
         app.layer = layer;
@@ -1807,8 +3235,8 @@ fn convert_appearance_json(
             app.maptext = Some(mt.to_string());
         }
     }
-    let mw = json_num_i32(map.get("mw")).unwrap_or(32);
-    let mh = json_num_i32(map.get("mh")).unwrap_or(32);
+    let mw = json_num_i32(map.get("mw")).unwrap_or(icon_size.0.max(1));
+    let mh = json_num_i32(map.get("mh")).unwrap_or(icon_size.1.max(1));
     app.maptext_size = (mw, mh);
     let mx = json_num_i32(map.get("mx")).unwrap_or(0);
     let my = json_num_i32(map.get("my")).unwrap_or(0);
@@ -1825,6 +3253,40 @@ fn convert_appearance_json(
         }
     }
 
+    if depth == 0 {
+        if let Some(verbs_arr) = map.get("verbs").and_then(Json::as_array) {
+            app.verbs.reserve(verbs_arr.len());
+            for v in verbs_arr {
+                let Some(raw_name) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let key = normalize_dm_verb_key(raw_name);
+                if key.is_empty() {
+                    continue;
+                }
+                let info = verb_catalog
+                    .by_key
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| VerbInfo {
+                        accessibility: VerbAccessibility::View,
+                        arguments: Vec::new(),
+                        category: Some("Object".into()),
+                        hidden_attribute: false,
+                        invisibility: 0,
+                        name: Some(raw_name.replace('_', " ")),
+                        range: 0,
+                        show_in_popup_attribute: true,
+                    });
+                if let Ok(vid) = server.register_verb(info) {
+                    if !app.verbs.contains(&vid) {
+                        app.verbs.push(vid);
+                    }
+                }
+            }
+        }
+    }
+
     if let Some(filters) = map
         .get("filters")
         .or_else(|| map.get("flt"))
@@ -1832,7 +3294,7 @@ fn convert_appearance_json(
     {
         app.filters.reserve(filters.len());
         for flt in filters {
-            if let Some(blob) = encode_dream_filter_json(server, rsc_root, missing, flt) {
+            if let Some(blob) = encode_dream_filter_json(server, rsc_ctx, missing, dyn_cache, flt) {
                 app.filters.push(blob);
             }
         }
@@ -1842,37 +3304,109 @@ fn convert_appearance_json(
         if let Some(overlays) = map.get("o").and_then(Json::as_array) {
             app.overlays.reserve(overlays.len());
             for child in overlays {
-                let child_app = convert_appearance_json(
+                let child_vi = child
+                    .get("vi")
+                    .and_then(Json::as_u64)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n != 0);
+                let child_name = child
+                    .get("n")
+                    .or_else(|| child.get("name"))
+                    .and_then(Json::as_str)
+                    .unwrap_or("");
+                let mut child_app = convert_appearance_json(
                     server,
-                    rsc_root,
+                    rsc_ctx,
+                    verb_catalog,
                     missing,
+                    dyn_cache,
                     held,
-                    "",
+                    vis_collector.as_deref_mut(),
+                    child_name,
                     child,
                     0.0,
+                    icon_size,
+                    is_screen,
+                    false,
+                    None,
                     depth + 1,
                 );
-                let id = server.intern_appearance(child_app);
-                held.push(id);
-                app.overlays.push(id);
+                if let (Some(child_dm_id), Some(vc)) = (child_vi, vis_collector.as_deref_mut()) {
+                    // Overlay vis_contents child: ensure VIS_UNDERLAY (0x40) is cleared,
+                    // enable hover events on interactive HUD/draggable children, spawn a
+                    // dedicated nullspace NetEntity mapped to `child_dm_id`, and reference
+                    // it in `app.vis_contents` so clicks route straight to `child_dm_id`.
+                    child_app.vis_flags &= !0x40;
+                    if child_app.mouse_opacity != 0
+                        && child_app.enabled_mouse_events == 0
+                        && (is_screen
+                            || child_app.mouse_drag_pointer != 0
+                            || child_app.mouse_drop_zone)
+                    {
+                        child_app.enabled_mouse_events = atom_mouse_events::HOVER;
+                    }
+                    let id = server.intern_appearance(child_app);
+                    held.push(id);
+                    let net_id = vc.alloc_vis_child(child_dm_id, id, child_name.to_string());
+                    app.vis_contents.push(net_id);
+                } else {
+                    let id = server.intern_appearance(child_app);
+                    held.push(id);
+                    app.overlays.push(id);
+                }
             }
         }
         if let Some(underlays) = map.get("u").and_then(Json::as_array) {
             app.underlays.reserve(underlays.len());
             for child in underlays {
-                let child_app = convert_appearance_json(
+                let child_vi = child
+                    .get("vi")
+                    .and_then(Json::as_u64)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n != 0);
+                let child_name = child
+                    .get("n")
+                    .or_else(|| child.get("name"))
+                    .and_then(Json::as_str)
+                    .unwrap_or("");
+                let mut child_app = convert_appearance_json(
                     server,
-                    rsc_root,
+                    rsc_ctx,
+                    verb_catalog,
                     missing,
+                    dyn_cache,
                     held,
-                    "",
+                    vis_collector.as_deref_mut(),
+                    child_name,
                     child,
                     0.0,
+                    icon_size,
+                    is_screen,
+                    false,
+                    None,
                     depth + 1,
                 );
-                let id = server.intern_appearance(child_app);
-                held.push(id);
-                app.underlays.push(id);
+                if let (Some(child_dm_id), Some(vc)) = (child_vi, vis_collector.as_deref_mut()) {
+                    // Underlay vis_contents child: set VIS_UNDERLAY (0x40) so OpenDreamClient
+                    // renders it behind parent underlays while routing clicks to `child_dm_id`.
+                    child_app.vis_flags |= 0x40;
+                    if child_app.mouse_opacity != 0
+                        && child_app.enabled_mouse_events == 0
+                        && (is_screen
+                            || child_app.mouse_drag_pointer != 0
+                            || child_app.mouse_drop_zone)
+                    {
+                        child_app.enabled_mouse_events = atom_mouse_events::HOVER;
+                    }
+                    let id = server.intern_appearance(child_app);
+                    held.push(id);
+                    let net_id = vc.alloc_vis_child(child_dm_id, id, child_name.to_string());
+                    app.vis_contents.push(net_id);
+                } else {
+                    let id = server.intern_appearance(child_app);
+                    held.push(id);
+                    app.underlays.push(id);
+                }
             }
         }
         // DMRun normally flattens `vis_contents` into `"o"` / `"u"`, but if an explicit
@@ -1883,12 +3417,19 @@ fn convert_appearance_json(
                 if item.is_object() {
                     let child_app = convert_appearance_json(
                         server,
-                        rsc_root,
+                        rsc_ctx,
+                        verb_catalog,
                         missing,
+                        dyn_cache,
                         held,
+                        vis_collector.as_deref_mut(),
                         "",
                         item,
                         0.0,
+                        icon_size,
+                        is_screen,
+                        false,
+                        None,
                         depth + 1,
                     );
                     let is_underlay = (child_app.vis_flags & 0x40) != 0;
@@ -1919,33 +3460,1153 @@ fn extract_step_xy(app_obj: &Json) -> (f32, f32) {
 }
 
 // ============================================================================
+// BYOND `animate()` ("an") -> OpenDream `AnimationEvent` Translation
+// ============================================================================
+
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+#[inline]
+fn fnv_write_bytes(h: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *h ^= u64::from(b);
+        *h = h.wrapping_mul(FNV1A_PRIME);
+    }
+}
+
+fn hash_json_deterministic(h: &mut u64, v: &Json) {
+    match v {
+        Json::Null => fnv_write_bytes(h, b"N"),
+        Json::Bool(b) => fnv_write_bytes(h, if *b { b"T" } else { b"F" }),
+        Json::Number(n) => {
+            fnv_write_bytes(h, b"#");
+            if let Some(f) = n.as_f64() {
+                let normalized = if f == 0.0 { 0.0f64 } else { f };
+                fnv_write_bytes(h, &normalized.to_bits().to_le_bytes());
+            }
+        }
+        Json::String(s) => {
+            fnv_write_bytes(h, b"S");
+            fnv_write_bytes(h, &(s.len() as u64).to_le_bytes());
+            fnv_write_bytes(h, s.as_bytes());
+        }
+        Json::Array(arr) => {
+            fnv_write_bytes(h, b"[");
+            fnv_write_bytes(h, &(arr.len() as u64).to_le_bytes());
+            for item in arr {
+                hash_json_deterministic(h, item);
+            }
+            fnv_write_bytes(h, b"]");
+        }
+        Json::Object(map) => {
+            fnv_write_bytes(h, b"{");
+            fnv_write_bytes(h, &(map.len() as u64).to_le_bytes());
+            // `serde_json::Map` preserves insertion order; sort keys only if needed for determinism.
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            for k in keys {
+                fnv_write_bytes(h, &(k.len() as u64).to_le_bytes());
+                fnv_write_bytes(h, k.as_bytes());
+                if let Some(val) = map.get(k) {
+                    hash_json_deterministic(h, val);
+                }
+            }
+            fnv_write_bytes(h, b"}");
+        }
+    }
+}
+
+/// Compute a deterministic signature for an appearance's `"an"` animation tracks array.
+/// Returns `None` when no active animation steps exist.
+fn compute_anim_signature(app_obj: &Json) -> Option<u64> {
+    let tracks = app_obj.get("an").and_then(Json::as_array)?;
+    let has_steps = tracks.iter().any(|tr| {
+        tr.get("st")
+            .and_then(Json::as_array)
+            .is_some_and(|st| !st.is_empty())
+    });
+    if !has_steps {
+        return None;
+    }
+    let mut h = FNV1A_OFFSET_BASIS;
+    hash_json_deterministic(&mut h, app_obj.get("an")?);
+    Some(h)
+}
+
+/// Compute a deterministic signature for an appearance's `"particles"` JSON object.
+/// Returns `None` when `"particles"` is absent or not an object.
+fn compute_particles_signature(app_obj: &Json) -> Option<u64> {
+    let particles = app_obj.get("particles").filter(|v| v.is_object())?;
+    let mut h = FNV1A_OFFSET_BASIS;
+    hash_json_deterministic(&mut h, particles);
+    Some(h)
+}
+
+// ============================================================================
+// BYOND `particles` ("particles") -> OpenDream `ParticleData` Translation
+// ============================================================================
+
+/// Map DMRun `generator.rs` `"rand"` values (`0=UNIFORM`, `1=NORMAL`, `2=LINEAR`, `3=SQUARE`)
+/// or string distribution names onto OpenDream's [`GeneratorDistribution`].
+fn parse_particle_distribution(val: Option<&Json>) -> GeneratorDistribution {
+    if let Some(s) = val.and_then(Json::as_str) {
+        return match s.trim().to_ascii_lowercase().as_str() {
+            "constant" => GeneratorDistribution::Constant,
+            "uniform" | "uniform_rand" => GeneratorDistribution::Uniform,
+            "normal" | "normal_rand" => GeneratorDistribution::Normal,
+            "linear" | "linear_rand" => GeneratorDistribution::Linear,
+            "square" | "square_rand" => GeneratorDistribution::Square,
+            _ => GeneratorDistribution::Uniform,
+        };
+    }
+    match val.and_then(Json::as_i64) {
+        Some(0) | None => GeneratorDistribution::Uniform,
+        Some(1) => GeneratorDistribution::Normal,
+        Some(2) => GeneratorDistribution::Linear,
+        Some(3) => GeneratorDistribution::Square,
+        Some(_) => GeneratorDistribution::Uniform,
+    }
+}
+
+fn parse_particle_vec2(val: Option<&Json>, default: [f32; 2]) -> [f32; 2] {
+    let Some(v) = val else {
+        return default;
+    };
+    if let Some(arr) = v.as_array() {
+        let x = json_num_f32(arr.first()).unwrap_or(default[0]);
+        let y = json_num_f32(arr.get(1)).unwrap_or(default[1]);
+        return [x, y];
+    }
+    if let Some(n) = json_num_f32(Some(v)) {
+        return [n, n];
+    }
+    default
+}
+
+fn parse_particle_vec3(val: Option<&Json>, default: [f32; 3]) -> [f32; 3] {
+    let Some(v) = val else {
+        return default;
+    };
+    if let Some(arr) = v.as_array() {
+        let x = json_num_f32(arr.first()).unwrap_or(default[0]);
+        let y = json_num_f32(arr.get(1)).unwrap_or(default[1]);
+        let z = json_num_f32(arr.get(2)).unwrap_or(default[2]);
+        return [x, y, z];
+    }
+    if let Some(n) = json_num_f32(Some(v)) {
+        return [n, n, n];
+    }
+    default
+}
+
+fn apply_num_op(g: GeneratorNum, op: &str, x: f32) -> GeneratorNum {
+    let (low, high) = match op {
+        "+" => (g.low + x, g.high + x),
+        "-" => (g.low - x, g.high - x),
+        "*" => {
+            if x >= 0.0 {
+                (g.low * x, g.high * x)
+            } else {
+                (g.high * x, g.low * x)
+            }
+        }
+        "/" if x != 0.0 => {
+            if x > 0.0 {
+                (g.low / x, g.high / x)
+            } else {
+                (g.high / x, g.low / x)
+            }
+        }
+        _ => (g.low, g.high),
+    };
+    GeneratorNum { low, high, ..g }
+}
+
+fn parse_generator_num(val: &Json) -> Option<GeneratorNum> {
+    if let Some(n) = json_num_f32(Some(val)) {
+        return Some(GeneratorNum::constant(n));
+    }
+    let obj = val.as_object()?;
+    if let Some(op) = obj.get("op").and_then(Json::as_str) {
+        let inner = obj.get("of").and_then(parse_generator_num)?;
+        let rhs = json_num_f32(obj.get("x")).unwrap_or(0.0);
+        return Some(apply_num_op(inner, op, rhs));
+    }
+    let kind = obj
+        .get("gen")
+        .or_else(|| obj.get("type"))
+        .and_then(Json::as_str)?
+        .trim()
+        .to_ascii_lowercase();
+    if kind != "num" {
+        return None;
+    }
+    let low = json_num_f32(obj.get("a")).unwrap_or(0.0);
+    let high = json_num_f32(obj.get("b")).unwrap_or(low);
+    let dist = parse_particle_distribution(obj.get("rand"));
+    Some(GeneratorNum::new(low, high, dist))
+}
+
+fn apply_vec2_op(low: [f32; 2], high: [f32; 2], op: &str, rhs: [f32; 2]) -> ([f32; 2], [f32; 2]) {
+    let apply = |a: f32, b: f32, c: f32| match op {
+        "+" => (a + c, b + c),
+        "-" => (a - c, b - c),
+        "*" => {
+            if c >= 0.0 {
+                (a * c, b * c)
+            } else {
+                (b * c, a * c)
+            }
+        }
+        "/" if c != 0.0 => {
+            if c > 0.0 {
+                (a / c, b / c)
+            } else {
+                (b / c, a / c)
+            }
+        }
+        _ => (a, b),
+    };
+    let (lx, hx) = apply(low[0], high[0], rhs[0]);
+    let (ly, hy) = apply(low[1], high[1], rhs[1]);
+    ([lx, ly], [hx, hy])
+}
+
+fn apply_vec3_op(low: [f32; 3], high: [f32; 3], op: &str, rhs: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let apply = |a: f32, b: f32, c: f32| match op {
+        "+" => (a + c, b + c),
+        "-" => (a - c, b - c),
+        "*" => {
+            if c >= 0.0 {
+                (a * c, b * c)
+            } else {
+                (b * c, a * c)
+            }
+        }
+        "/" if c != 0.0 => {
+            if c > 0.0 {
+                (a / c, b / c)
+            } else {
+                (b / c, a / c)
+            }
+        }
+        _ => (a, b),
+    };
+    let (lx, hx) = apply(low[0], high[0], rhs[0]);
+    let (ly, hy) = apply(low[1], high[1], rhs[1]);
+    let (lz, hz) = apply(low[2], high[2], rhs[2]);
+    ([lx, ly, lz], [hx, hy, hz])
+}
+
+fn rotate_vec2_cw_deg(v: [f32; 2], angle_deg: f32) -> [f32; 2] {
+    let rad = angle_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    [v[0] * c + v[1] * s, -v[0] * s + v[1] * c]
+}
+
+fn parse_particle_vector_generator(val: &Json) -> Option<ParticleVectorGenerator> {
+    if let Some(n) = json_num_f32(Some(val)) {
+        return Some(ParticleVectorGenerator::constant_num(n));
+    }
+    if let Some(arr) = val.as_array() {
+        return match arr.len() {
+            0 => None,
+            1 => Some(ParticleVectorGenerator::constant_num(
+                json_num_f32(arr.first()).unwrap_or(0.0),
+            )),
+            2 => Some(ParticleVectorGenerator::constant_vec2([
+                json_num_f32(arr.first()).unwrap_or(0.0),
+                json_num_f32(arr.get(1)).unwrap_or(0.0),
+            ])),
+            _ => Some(ParticleVectorGenerator::constant_vec3([
+                json_num_f32(arr.first()).unwrap_or(0.0),
+                json_num_f32(arr.get(1)).unwrap_or(0.0),
+                json_num_f32(arr.get(2)).unwrap_or(0.0),
+            ])),
+        };
+    }
+    let obj = val.as_object()?;
+    if let Some(angle) = json_num_f32(obj.get("turn")) {
+        let inner = obj.get("of").and_then(parse_particle_vector_generator)?;
+        return Some(match inner {
+            ParticleVectorGenerator::Vector2 {
+                low,
+                high,
+                distribution,
+                prefers_vector3,
+            } => ParticleVectorGenerator::Vector2 {
+                low: rotate_vec2_cw_deg(low, angle),
+                high: rotate_vec2_cw_deg(high, angle),
+                distribution,
+                prefers_vector3,
+            },
+            ParticleVectorGenerator::Box2 {
+                low,
+                high,
+                distribution,
+                prefers_vector3,
+            } => ParticleVectorGenerator::Box2 {
+                low: rotate_vec2_cw_deg(low, angle),
+                high: rotate_vec2_cw_deg(high, angle),
+                distribution,
+                prefers_vector3,
+            },
+            ParticleVectorGenerator::Square {
+                low,
+                high,
+                distribution,
+                prefers_vector3,
+            } => ParticleVectorGenerator::Square {
+                low: rotate_vec2_cw_deg(low, angle),
+                high: rotate_vec2_cw_deg(high, angle),
+                distribution,
+                prefers_vector3,
+            },
+            other => other,
+        });
+    }
+    if let Some(op) = obj.get("op").and_then(Json::as_str) {
+        let inner = obj.get("of").and_then(parse_particle_vector_generator)?;
+        let rhs_val = obj.get("x");
+        return Some(match inner {
+            ParticleVectorGenerator::Num(n) => {
+                if let Some(s) = json_num_f32(rhs_val) {
+                    ParticleVectorGenerator::Num(apply_num_op(n, op, s))
+                } else {
+                    ParticleVectorGenerator::Num(n)
+                }
+            }
+            ParticleVectorGenerator::Vector2 {
+                low,
+                high,
+                distribution,
+                prefers_vector3,
+            } => {
+                let rhs = parse_particle_vec2(rhs_val, [0.0, 0.0]);
+                let (low, high) = apply_vec2_op(low, high, op, rhs);
+                ParticleVectorGenerator::Vector2 {
+                    low,
+                    high,
+                    distribution,
+                    prefers_vector3,
+                }
+            }
+            ParticleVectorGenerator::Vector3 {
+                low,
+                high,
+                distribution,
+                prefers_vector3,
+            } => {
+                let rhs = parse_particle_vec3(rhs_val, [0.0, 0.0, 0.0]);
+                let (low, high) = apply_vec3_op(low, high, op, rhs);
+                ParticleVectorGenerator::Vector3 {
+                    low,
+                    high,
+                    distribution,
+                    prefers_vector3,
+                }
+            }
+            ParticleVectorGenerator::Box2 {
+                low,
+                high,
+                distribution,
+                prefers_vector3,
+            } => {
+                let rhs = parse_particle_vec2(rhs_val, [0.0, 0.0]);
+                let (low, high) = apply_vec2_op(low, high, op, rhs);
+                ParticleVectorGenerator::Box2 {
+                    low,
+                    high,
+                    distribution,
+                    prefers_vector3,
+                }
+            }
+            ParticleVectorGenerator::Box3 {
+                low,
+                high,
+                distribution,
+                prefers_vector3,
+            } => {
+                let rhs = parse_particle_vec3(rhs_val, [0.0, 0.0, 0.0]);
+                let (low, high) = apply_vec3_op(low, high, op, rhs);
+                ParticleVectorGenerator::Box3 {
+                    low,
+                    high,
+                    distribution,
+                    prefers_vector3,
+                }
+            }
+            ParticleVectorGenerator::Square {
+                low,
+                high,
+                distribution,
+                prefers_vector3,
+            } => {
+                let rhs = parse_particle_vec2(rhs_val, [0.0, 0.0]);
+                let (low, high) = apply_vec2_op(low, high, op, rhs);
+                ParticleVectorGenerator::Square {
+                    low,
+                    high,
+                    distribution,
+                    prefers_vector3,
+                }
+            }
+            ParticleVectorGenerator::Cube {
+                low,
+                high,
+                distribution,
+                prefers_vector3,
+            } => {
+                let rhs = parse_particle_vec3(rhs_val, [0.0, 0.0, 0.0]);
+                let (low, high) = apply_vec3_op(low, high, op, rhs);
+                ParticleVectorGenerator::Cube {
+                    low,
+                    high,
+                    distribution,
+                    prefers_vector3,
+                }
+            }
+            ParticleVectorGenerator::Circle {
+                low,
+                high,
+                distribution,
+                prefers_vector3,
+            } => {
+                if let Some(s) = json_num_f32(rhs_val) {
+                    let scaled = apply_num_op(GeneratorNum::new(low, high, distribution), op, s);
+                    ParticleVectorGenerator::Circle {
+                        low: scaled.low,
+                        high: scaled.high,
+                        distribution,
+                        prefers_vector3,
+                    }
+                } else {
+                    ParticleVectorGenerator::Circle {
+                        low,
+                        high,
+                        distribution,
+                        prefers_vector3,
+                    }
+                }
+            }
+            ParticleVectorGenerator::Sphere {
+                low,
+                high,
+                distribution,
+                prefers_vector3,
+            } => {
+                if let Some(s) = json_num_f32(rhs_val) {
+                    let scaled = apply_num_op(GeneratorNum::new(low, high, distribution), op, s);
+                    ParticleVectorGenerator::Sphere {
+                        low: scaled.low,
+                        high: scaled.high,
+                        distribution,
+                        prefers_vector3,
+                    }
+                } else {
+                    ParticleVectorGenerator::Sphere {
+                        low,
+                        high,
+                        distribution,
+                        prefers_vector3,
+                    }
+                }
+            }
+        });
+    }
+
+    let kind = obj
+        .get("gen")
+        .or_else(|| obj.get("type"))
+        .and_then(Json::as_str)?
+        .trim()
+        .to_ascii_lowercase();
+    let dist = parse_particle_distribution(obj.get("rand"));
+    let a = obj.get("a");
+    let b = obj.get("b");
+    let is_vec3 = |v: Option<&Json>| v.and_then(Json::as_array).is_some_and(|arr| arr.len() >= 3);
+
+    match kind.as_str() {
+        "num" => {
+            let low = json_num_f32(a).unwrap_or(0.0);
+            let high = json_num_f32(b).unwrap_or(low);
+            Some(ParticleVectorGenerator::Num(GeneratorNum::new(
+                low, high, dist,
+            )))
+        }
+        "vector" => {
+            if is_vec3(a) || is_vec3(b) {
+                let low = parse_particle_vec3(a, [0.0, 0.0, 0.0]);
+                let high = parse_particle_vec3(b, low);
+                Some(ParticleVectorGenerator::vector3(low, high, dist))
+            } else {
+                let low = parse_particle_vec2(a, [0.0, 0.0]);
+                let high = parse_particle_vec2(b, low);
+                Some(ParticleVectorGenerator::vector2(low, high, dist))
+            }
+        }
+        "box" => {
+            if is_vec3(a) || is_vec3(b) {
+                let low = parse_particle_vec3(a, [0.0, 0.0, 0.0]);
+                let high = parse_particle_vec3(b, low);
+                Some(ParticleVectorGenerator::box3(low, high, dist))
+            } else {
+                let low = parse_particle_vec2(a, [0.0, 0.0]);
+                let high = parse_particle_vec2(b, low);
+                Some(ParticleVectorGenerator::box2(low, high, dist))
+            }
+        }
+        "square" => {
+            let low = parse_particle_vec2(a, [0.0, 0.0]);
+            let high = parse_particle_vec2(b, low);
+            Some(ParticleVectorGenerator::square(low, high, dist))
+        }
+        "cube" => {
+            let low = parse_particle_vec3(a, [0.0, 0.0, 0.0]);
+            let high = parse_particle_vec3(b, low);
+            Some(ParticleVectorGenerator::cube(low, high, dist))
+        }
+        "circle" => {
+            let low = json_num_f32(a).unwrap_or(0.0);
+            let high = json_num_f32(b).unwrap_or(low);
+            Some(ParticleVectorGenerator::circle(low, high, dist))
+        }
+        "sphere" => {
+            let low = json_num_f32(a).unwrap_or(0.0);
+            let high = json_num_f32(b).unwrap_or(low);
+            Some(ParticleVectorGenerator::sphere(low, high, dist))
+        }
+        _ => None,
+    }
+}
+
+fn extract_particle_string_choices(val: Option<&Json>) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(v) = val else {
+        return out;
+    };
+    match v {
+        Json::String(s) if !s.is_empty() => out.push(s.clone()),
+        Json::Array(arr) => {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if !s.is_empty() {
+                        out.push(s.to_string());
+                    }
+                }
+            }
+        }
+        Json::Object(obj) => {
+            if let Some(choices) = obj.get("choices").and_then(Json::as_array) {
+                for entry in choices {
+                    if let Some(pair) = entry.as_array() {
+                        let weight = json_num_f32(pair.get(1)).unwrap_or(1.0);
+                        if weight <= 0.0 {
+                            continue;
+                        }
+                        if let Some(s) = pair.first().and_then(Json::as_str) {
+                            if !s.is_empty() {
+                                out.push(s.to_string());
+                            }
+                        }
+                    } else if let Some(s) = entry.as_str() {
+                        if !s.is_empty() {
+                            out.push(s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn extract_particle_gradient(val: Option<&Json>, color_fallback: Option<&Json>) -> Vec<[f32; 4]> {
+    let mut out = Vec::new();
+    let push_color_str = |s: &str, dst: &mut Vec<[f32; 4]>| {
+        if let Some([r, g, b, a]) = parse_byond_color_str(s) {
+            dst.push([
+                f32::from(r) / 255.0,
+                f32::from(g) / 255.0,
+                f32::from(b) / 255.0,
+                f32::from(a) / 255.0,
+            ]);
+        }
+    };
+    if let Some(v) = val {
+        match v {
+            Json::String(s) => push_color_str(s, &mut out),
+            Json::Array(arr) => {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        push_color_str(s, &mut out);
+                    }
+                }
+            }
+            Json::Object(obj) => {
+                if let Some(stops) = obj.get("stops").and_then(Json::as_array) {
+                    for item in stops {
+                        if let Some(s) = item.as_str() {
+                            push_color_str(s, &mut out);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if out.is_empty() {
+        if let Some(s) = color_fallback.and_then(Json::as_str) {
+            push_color_str(s, &mut out);
+        }
+    }
+    out
+}
+
+/// Convert DMRun's `"particles"` JSON object into an OpenDream [`ParticleData`],
+/// interning any `icon` / `icon_state` particle textures and recording their
+/// refcounted IDs into `particle_held_ids`.
+fn parse_particles_json(
+    server: &mut Ss14Server,
+    rsc_ctx: &ResourceLookupCtx<'_>,
+    missing: &mut HashSet<String>,
+    dyn_cache: &mut DynamicIconCache,
+    particle_held_ids: &mut Vec<u32>,
+    particles_val: &Json,
+) -> Option<ParticleData> {
+    let map = particles_val.as_object()?;
+    #[cfg(test)]
+    TEST_PARSE_PARTICLES_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+
+    let mut data = ParticleData::default();
+
+    if let Some(w) = json_num_i32(map.get("width")) {
+        data.width = w.max(0);
+    }
+    if let Some(h) = json_num_i32(map.get("height")) {
+        data.height = h.max(0);
+    }
+    if let Some(cnt) = json_num_i32(map.get("count")) {
+        data.count = cnt.max(0);
+    }
+    if let Some(sp) = json_num_f32(map.get("spawning")) {
+        data.spawning = sp;
+    }
+    if map.contains_key("bound1") {
+        data.bound1 = parse_particle_vec3(map.get("bound1"), data.bound1);
+    }
+    if map.contains_key("bound2") {
+        data.bound2 = parse_particle_vec3(map.get("bound2"), data.bound2);
+    }
+    if map.contains_key("gravity") {
+        data.gravity = parse_particle_vec3(map.get("gravity"), data.gravity);
+    }
+
+    data.gradient = extract_particle_gradient(map.get("gradient"), map.get("color"));
+
+    if let Some(tr) = map.get("transform").and_then(Json::as_array) {
+        let tf = |i: usize| json_num_f32(tr.get(i)).unwrap_or(0.0);
+        if tr.len() == 6 {
+            // 6-element BYOND 2D affine [a, b, c, d, e, f] -> OpenDream Matrix3x2(A, D, B, E, C, F).
+            data.transform = [tf(0), tf(3), tf(1), tf(4), tf(2), tf(5)];
+        } else if tr.len() == 16 {
+            // 16-element BYOND 4x4 row-vector particle matrix -> 2D Matrix3x2 [m00, m01, m10, m11, m30, m31]
+            data.transform = [tf(0), tf(1), tf(4), tf(5), tf(12), tf(13)];
+        }
+    }
+
+    data.lifespan = map.get("lifespan").and_then(parse_generator_num);
+    data.fade_in = map
+        .get("fadein")
+        .or_else(|| map.get("fade_in"))
+        .and_then(parse_generator_num);
+    data.fade_out = map
+        .get("fade")
+        .or_else(|| map.get("fade_out"))
+        .and_then(parse_generator_num);
+    data.spawn_position = map
+        .get("position")
+        .or_else(|| map.get("spawn_position"))
+        .and_then(parse_particle_vector_generator);
+    data.spawn_velocity = map
+        .get("velocity")
+        .or_else(|| map.get("spawn_velocity"))
+        .and_then(parse_particle_vector_generator);
+    data.friction = map.get("friction").and_then(parse_particle_vector_generator);
+    if let Some(scale) = map.get("scale").and_then(parse_particle_vector_generator) {
+        data.scale = Some(scale);
+    }
+    data.rotation = map.get("rotation").and_then(parse_generator_num);
+    data.growth = map
+        .get("grow")
+        .or_else(|| map.get("growth"))
+        .and_then(parse_particle_vector_generator);
+    data.spin = map.get("spin").and_then(parse_generator_num);
+    data.drift = map.get("drift").and_then(parse_particle_vector_generator);
+
+    // Intern particle `icon` / `icon_state` choices into `texture_list` & `particle_held_ids`.
+    const MAX_PARTICLE_TEXTURES: usize = 64;
+    let icons = extract_particle_string_choices(map.get("icon"));
+    if !icons.is_empty() {
+        let states = extract_particle_string_choices(map.get("icon_state"));
+        'outer: for icon_path in &icons {
+            let Some(icon_id) =
+                resolve_icon_resource(server, rsc_ctx, missing, dyn_cache, icon_path)
+            else {
+                continue;
+            };
+            if states.is_empty() {
+                if data.texture_list.len() >= MAX_PARTICLE_TEXTURES {
+                    break;
+                }
+                let tex_id = server.intern_appearance(DreamAppearance {
+                    icon: Some(icon_id),
+                    ..DreamAppearance::default()
+                });
+                particle_held_ids.push(tex_id);
+                data.texture_list.push(tex_id);
+            } else {
+                for state in &states {
+                    if data.texture_list.len() >= MAX_PARTICLE_TEXTURES {
+                        break 'outer;
+                    }
+                    let tex_id = server.intern_appearance(DreamAppearance {
+                        icon: Some(icon_id),
+                        icon_state: Some(state.clone()),
+                        ..DreamAppearance::default()
+                    });
+                    particle_held_ids.push(tex_id);
+                    data.texture_list.push(tex_id);
+                }
+            }
+        }
+    }
+
+    Some(data)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PixelParts {
+    px: f32,
+    py: f32,
+    pw: f32,
+    pz: f32,
+}
+
+impl PixelParts {
+    fn from_app_json(app_obj: &Json, step_xy: (f32, f32)) -> Self {
+        let Some(map) = app_obj.as_object() else {
+            return Self {
+                px: 0.0,
+                py: 0.0,
+                pw: 0.0,
+                pz: 0.0,
+            };
+        };
+        Self {
+            px: json_num_f32(map.get("x")).unwrap_or(0.0) - step_xy.0,
+            py: json_num_f32(map.get("y")).unwrap_or(0.0) - step_xy.1,
+            pw: json_num_f32(map.get("w")).unwrap_or(0.0),
+            pz: json_num_f32(map.get("z")).unwrap_or(0.0),
+        }
+    }
+
+    fn combined(self) -> (i32, i32) {
+        (
+            (self.px + self.pw).round() as i32,
+            (self.py + self.pz).round() as i32,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_anim_var_to_appearance(
+    server: &mut Ss14Server,
+    rsc_ctx: &ResourceLookupCtx<'_>,
+    missing: &mut HashSet<String>,
+    dyn_cache: &mut DynamicIconCache,
+    app: &mut DreamAppearance,
+    pixels: &mut PixelParts,
+    key: &str,
+    val: &Json,
+) {
+    match key {
+        "a" => {
+            if let Some(alpha) = json_num_u8(Some(val)) {
+                app.alpha = alpha;
+            }
+        }
+        "x" => {
+            if let Some(v) = json_num_f32(Some(val)) {
+                pixels.px = v;
+                app.pixel_offset = pixels.combined();
+            }
+        }
+        "y" => {
+            if let Some(v) = json_num_f32(Some(val)) {
+                pixels.py = v;
+                app.pixel_offset = pixels.combined();
+            }
+        }
+        "w" => {
+            if let Some(v) = json_num_f32(Some(val)) {
+                pixels.pw = v;
+                app.pixel_offset = pixels.combined();
+            }
+        }
+        "z" => {
+            if let Some(v) = json_num_f32(Some(val)) {
+                pixels.pz = v;
+                app.pixel_offset = pixels.combined();
+            }
+        }
+        "c" => {
+            if val.is_null() {
+                app.color = [255, 255, 255, 255];
+                app.color_matrix = IDENTITY_COLOR_MATRIX;
+            } else if let Some(s) = val.as_str() {
+                if let Some(rgba) = parse_byond_color_str(s) {
+                    app.color = rgba;
+                    app.color_matrix = IDENTITY_COLOR_MATRIX;
+                }
+            } else if let Some(arr) = val.as_array() {
+                app.color = [255, 255, 255, 255];
+                app.color_matrix = parse_color_matrix(arr);
+            }
+        }
+        "tr" => {
+            if let Some(tr) = val.as_array() {
+                if tr.len() == 6 {
+                    let tf = |i: usize| json_num_f32(tr.get(i)).unwrap_or(0.0);
+                    app.transform = [tf(0), tf(3), tf(1), tf(4), tf(2), tf(5)];
+                }
+            } else if val.is_null() {
+                app.transform = IDENTITY_TRANSFORM;
+            }
+        }
+        "l" => {
+            if let Some(layer) = json_num_f32(Some(val)) {
+                app.layer = layer;
+            }
+        }
+        "p" => {
+            if let Some(plane) = json_num_i32(Some(val)) {
+                app.plane = plane;
+            }
+        }
+        "is" | "s" => {
+            if val.is_null() {
+                app.icon_state = None;
+            } else if let Some(s) = val.as_str() {
+                app.icon_state = Some(s.to_string());
+            }
+        }
+        "i" => {
+            if val.is_null() {
+                app.icon = None;
+            } else if let Some(path) = val.as_str() {
+                app.icon = resolve_icon_resource(server, rsc_ctx, missing, dyn_cache, path);
+            }
+        }
+        "d" => {
+            if let Some(dir) = json_num_u8(Some(val)) {
+                app.direction = dir;
+            }
+        }
+        "mx" => {
+            if let Some(mx) = json_num_i32(Some(val)) {
+                app.maptext_offset.0 = mx;
+            }
+        }
+        "my" => {
+            if let Some(my) = json_num_i32(Some(val)) {
+                app.maptext_offset.1 = my;
+            }
+        }
+        "mw" => {
+            if let Some(mw) = json_num_i32(Some(val)) {
+                app.maptext_size.0 = mw;
+            }
+        }
+        "mh" => {
+            if let Some(mh) = json_num_i32(Some(val)) {
+                app.maptext_size.1 = mh;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Build an animated row's starting appearance (`from` values of step 0) and, when
+/// `emit_events` is `true`, intern every step's target `DreamAppearance` and produce
+/// chained `AnimationEvent` specs (with placeholder `entity = 0, turf_id = None` to
+/// be filled with the target entity/turf ID by the caller).
+#[allow(clippy::too_many_arguments)]
+fn build_row_animations(
+    server: &mut Ss14Server,
+    rsc_ctx: &ResourceLookupCtx<'_>,
+    missing: &mut HashSet<String>,
+    dyn_cache: &mut DynamicIconCache,
+    base_app: &DreamAppearance,
+    app_obj: &Json,
+    step_xy: (f32, f32),
+    world_time: Option<f32>,
+    emit_events: bool,
+    anim_held_out: &mut Vec<u32>,
+    events_out: &mut Vec<AnimationEvent>,
+) -> DreamAppearance {
+    let Some(tracks) = app_obj.get("an").and_then(Json::as_array) else {
+        return base_app.clone();
+    };
+
+    let base_pixels = PixelParts::from_app_json(app_obj, step_xy);
+
+    // 1. Reconstruct initial starting appearance from the first `from` value per key
+    //    (because DMRun immediately writes final vars to the atom's JSON row).
+    let mut start_app = base_app.clone();
+    let mut start_pixels = base_pixels;
+    let mut seen_start_keys: HashSet<&str> = HashSet::new();
+    for track in tracks {
+        let Some(steps) = track.get("st").and_then(Json::as_array) else {
+            continue;
+        };
+        for step in steps {
+            let Some(vars) = step.get("v").and_then(Json::as_array) else {
+                continue;
+            };
+            for entry in vars {
+                let Some(arr) = entry.as_array() else {
+                    continue;
+                };
+                let Some(k) = arr.first().and_then(Json::as_str) else {
+                    continue;
+                };
+                if seen_start_keys.insert(k) {
+                    if let Some(from_val) = arr.get(1) {
+                        apply_anim_var_to_appearance(
+                            server,
+                            rsc_ctx,
+                            missing,
+                            dyn_cache,
+                            &mut start_app,
+                            &mut start_pixels,
+                            k,
+                            from_val,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if !emit_events {
+        return start_app;
+    }
+
+    // 2. For each track and step, mutate a stepping appearance, intern its target ID,
+    //    hold its refcount in `anim_held_out`, and construct `AnimationEvent`.
+    let mut emitted_tracks = 0usize;
+    for track in tracks {
+        let Some(steps) = track.get("st").and_then(Json::as_array) else {
+            continue;
+        };
+        if steps.is_empty() {
+            continue;
+        }
+        let raw_loops = json_num_i32(track.get("l")).unwrap_or(1);
+        // BYOND `loop = 1` plays once, `2` plays twice, `-1` loops infinitely.
+        // OpenDreamClient `loops = 0` plays once, `1` plays twice, `-1` loops infinitely.
+        let loop_count = if raw_loops < 0 {
+            -1
+        } else {
+            raw_loops.saturating_sub(1)
+        };
+        let parallel = json_truthy(track.get("parallel"));
+        let track_delay_ds = json_num_i32(track.get("d")).unwrap_or_else(|| {
+            match (world_time, json_num_f32(track.get("s"))) {
+                (Some(wt), Some(s)) if s > wt => (s - wt).round() as i32,
+                _ => 0,
+            }
+        });
+
+        let mut cur_app = start_app.clone();
+        let mut cur_pixels = start_pixels;
+
+        for (step_idx, step) in steps.iter().enumerate() {
+            if let Some(vars) = step.get("v").and_then(Json::as_array) {
+                for entry in vars {
+                    let Some(arr) = entry.as_array() else {
+                        continue;
+                    };
+                    if let (Some(k), Some(to_val)) = (arr.first().and_then(Json::as_str), arr.get(2))
+                    {
+                        apply_anim_var_to_appearance(
+                            server,
+                            rsc_ctx,
+                            missing,
+                            dyn_cache,
+                            &mut cur_app,
+                            &mut cur_pixels,
+                            k,
+                            to_val,
+                        );
+                    }
+                }
+            }
+
+            let target_id = server.intern_appearance(cur_app.clone());
+            anim_held_out.push(target_id);
+
+            let time_ds = json_num_f32(step.get("t")).unwrap_or(0.0).max(0.0);
+            // Clamp strictly >= 1 tick (100ns) so zero-duration steps never trigger 0/0 = NaN on client.
+            let duration_ticks_100ns = ((f64::from(time_ds) * 1_000_000.0).round() as i64).max(1);
+            let easing = json_num_i32(step.get("e")).unwrap_or(0);
+            let mut flags = json_num_i32(step.get("f")).unwrap_or(0);
+            if parallel && step_idx == 0 {
+                flags |= 4; // AnimationFlags.AnimationParallel (start step 0 in parallel with prior track)
+            }
+            let delay = json_num_i32(step.get("d"))
+                .unwrap_or(if step_idx == 0 { track_delay_ds } else { 0 })
+                .max(0);
+
+            events_out.push(AnimationEvent {
+                chain_anim: step_idx > 0 || (emitted_tracks > 0 && parallel),
+                delay,
+                duration_ticks_100ns,
+                easing,
+                entity: 0,
+                flags,
+                loop_count,
+                target_appearance_id: target_id,
+                turf_id: None,
+            });
+        }
+        emitted_tracks += 1;
+    }
+
+    start_app
+}
+
+// ============================================================================
 // Per-Client View & Session State
 // ============================================================================
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
+struct CachedAppearance {
+    /// Interned appearance ID for this row (also present in `held_ids`).
+    app_id: u32,
+    /// All interned appearance IDs held by this row's base appearance tree (including `vis_children`).
+    held_ids: Vec<u32>,
+    /// All interned target appearance IDs held by this row's active `"an"` animation.
+    anim_held_ids: Vec<u32>,
+    /// All interned texture appearance IDs held by this row's active `"particles"` emitter.
+    particle_held_ids: Vec<u32>,
+    /// Dedicated nullspace entities spawned for clickable `"vi"` `vis_contents` children of this row.
+    vis_children: Vec<VisChildEntry>,
+    /// Sub-tile `(step_x, step_y)` extracted from `app["step"]`.
+    step_xy: (f32, f32),
+    /// Deterministic signature of active `"an"` tracks, if any.
+    anim_sig: Option<u64>,
+    /// Deterministic signature of active `"particles"` JSON, if any.
+    particles_sig: Option<u64>,
+    /// Cached OpenDream `ParticleData` parsed from `"particles"`, if any.
+    particles: Option<ParticleData>,
+}
+
+impl CachedAppearance {
+    fn drain_held_into(&mut self, out: &mut Vec<u32>) {
+        out.append(&mut self.held_ids);
+        out.append(&mut self.anim_held_ids);
+        out.append(&mut self.particle_held_ids);
+    }
+}
+
+#[derive(Debug)]
 struct RawAtomRow {
     id: u32,
     x: i32,
     y: i32,
     rank: u8,
     name: String,
-    app: Json,
-    glide: f32,
     is_image: bool,
+    image_loc_id: Option<u32>,
+    image_anchor_x: f32,
+    image_anchor_y: f32,
+    /// Standalone-safe fallback appearance ID when an image with `plane = -32767`
+    /// and omitted `arr[11]` renders without a live parent entity/turf.
+    standalone_app_id: Option<u32>,
+    cached: CachedAppearance,
+}
+
+impl RawAtomRow {
+    #[inline]
+    fn is_turf(&self) -> bool {
+        self.rank == 0 && !self.is_image
+    }
+
+    #[inline]
+    fn is_movable(&self) -> bool {
+        !self.is_turf() && !self.is_image
+    }
+
+    fn drain_all_held_into(&mut self, out: &mut Vec<u32>) {
+        self.cached.drain_held_into(out);
+        if let Some(id) = self.standalone_app_id.take() {
+            out.push(id);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RawScreenRow {
+    id: u32,
+    name: String,
+    /// Raw parsed `ScreenLocation` prior to viewport-relative cross-anchor expansion.
+    parsed_screen_loc: Option<ScreenLocation>,
+    /// True when `parsed_screen_loc` uses a cross-anchor range whose coordinates depend on `view_dims`.
+    depends_on_view_dims: bool,
+    cached: CachedAppearance,
 }
 
 #[derive(Clone, Debug)]
-struct RawScreenRow {
-    id: u32,
-    screen_loc: String,
-    name: String,
-    app: Json,
+struct ActiveSoundChannel {
+    file: String,
+    res_id: i32,
+    format: SoundFormat,
+    volume: f32,
+    last_sent_eff_volume: f32,
+    offset: f32,
+    started_at: Instant,
+    repeat: u8,
+    x: f32,
+    y: f32,
+    z: f32,
+    falloff: f32,
+    status: i32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum SceneEntityKey {
     Atom(u32),
+    ClientImage(u32),
+    /// Standalone `SceneAtom` fallback for overriding `client.images` on hidden turfs/movables.
+    StandaloneImage(u32),
     Screen(u32),
+    /// Dedicated nullspace entity for a clickable `"vi"` `vis_contents` child layer.
+    VisChild {
+        owner_id: u32,
+        child_dm_id: u32,
+        ordinal: u16,
+        is_screen: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct PendingFlick {
+    dm_id: u32,
+    icon_id: i32,
+    icon_state: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1953,6 +4614,7 @@ enum PendingPromptKind {
     Prompt {
         dm_id: u64,
         kind: String,
+        choices: Vec<String>,
     },
     WinGet {
         dm_id: u64,
@@ -1969,30 +4631,67 @@ struct ClientSession {
     rx: Receiver<WsPayload>,
 
     atoms: HashMap<u32, RawAtomRow>,
-    atom_order: Vec<u32>,
     screen: HashMap<u32, RawScreenRow>,
-    screen_order: Vec<u32>,
 
+    /// Currently placed real turfs `(x, y) -> (dm_id, app_id)` on the active Z-level.
+    active_turfs: HashMap<(i32, i32), (u32, u32)>,
     turf_coords_to_obj: HashMap<(i32, i32, i32), u32>,
     active_turf_coords: HashSet<(i32, i32)>,
+    /// Active transparent placeholder tile `(x, y, app_id)` placed under eye when no real turf exists.
+    placeholder_tile: Option<(i32, i32, u32)>,
+    /// Currently attached BYOND `client.images`: `dm_img_id -> (net_entity, target)`.
+    active_client_images: HashMap<u32, (i32, ClientImageTarget)>,
+    /// Overriding/unattached `client.images` spawned as standalone `SceneAtom`s: `dm_img_id -> net_entity`.
+    active_standalone_images: HashMap<u32, i32>,
+    /// Active nullspace `NetEntity` IDs spawned for clickable `"vi"` `vis_contents` children.
+    active_vis_entities: HashSet<i32>,
 
     entity_key_to_net: HashMap<SceneEntityKey, i32>,
     net_entity_to_obj: HashMap<i32, u32>,
     next_net_entity: i32,
 
-    held_appearances: Vec<u32>,
+    last_cx: i32,
+    last_cy: i32,
     last_cz: i32,
     last_eye_dm_id: u32,
+    /// True when `eye_entity (3)` directly carries `last_eye_dm_id`'s sprite (i.e. no `eyePixel` offset).
+    last_eye_rendered_as_entity3: bool,
     icon_size: (i32, i32),
     last_view: (i32, i32),
     show_popup_menus: bool,
+    cursor_resource: i32,
+
+    /// Queued `AnimationEvent`s emitted after the next `flush_all_states()` / `flush_peer_state()`.
+    /// Each entry holds an acquired refcount on `ev.target_appearance_id` until flushed or cleaned up.
+    pending_animations: Vec<AnimationEvent>,
+    /// Queued `flick()` requests emitted strictly after the next `flush_all_states()`.
+    pending_flicks: Vec<PendingFlick>,
+
+    /// Tracked non-zero playing sound channels for `SOUND_UPDATE` and stop-all.
+    active_sound_channels: HashMap<u16, ActiveSoundChannel>,
+    /// Monotonic generation per sound channel to cancel stale async transcodes after stop/overwrite.
+    sound_channel_gen: HashMap<u16, u64>,
+    next_sound_gen: u64,
 
     pending_prompts: HashMap<i32, PendingPromptKind>,
     next_prompt_id: i32,
 
-    repeating_verbs: HashMap<i32, String>,
+    /// Most recent click `(dm_id, button_code, timestamp)` for 250ms `DblClick` synthesis.
+    last_click: Option<(u32, u8, Instant)>,
+
+    repeating_verbs: HashMap<i32, (String, ClientObjectReference)>,
     repeating_commands: HashSet<String>,
     skipped_winset_controls: HashSet<String>,
+    /// Dynamically opened windows/cloned windows/created macros for safe DMF `winset` filtering.
+    dynamic_winset_controls: HashSet<String>,
+
+    /// Reusable per-tick scratch buffers to avoid steady-state allocations on delta ticks.
+    scratch_keep_ids: HashSet<u32>,
+    scratch_dirty_turfs: HashSet<(i32, i32)>,
+    scratch_dirty_movables: Vec<(u32, bool)>,
+    scratch_dirty_client_images: Vec<u32>,
+    scratch_dirty_screens: Vec<u32>,
+    scratch_release_ids: Vec<u32>,
 }
 
 impl ClientSession {
@@ -2006,26 +4705,59 @@ impl ClientSession {
             conn,
             rx,
             atoms: HashMap::new(),
-            atom_order: Vec::new(),
             screen: HashMap::new(),
-            screen_order: Vec::new(),
+            active_turfs: HashMap::new(),
             turf_coords_to_obj: HashMap::new(),
             active_turf_coords: HashSet::new(),
+            placeholder_tile: None,
+            active_client_images: HashMap::new(),
+            active_standalone_images: HashMap::new(),
+            active_vis_entities: HashSet::new(),
             entity_key_to_net: HashMap::new(),
             net_entity_to_obj: HashMap::new(),
             next_net_entity: FIRST_DYNAMIC_NET_ENTITY, // 1..9999 reserved for Map/Grid/Eye infra entities
-            held_appearances: Vec::new(),
+            last_cx: 1,
+            last_cy: 1,
             last_cz: 1,
             last_eye_dm_id: 0,
+            last_eye_rendered_as_entity3: false,
             icon_size,
             last_view: default_view,
             show_popup_menus: true,
+            cursor_resource: 0,
+            pending_animations: Vec::new(),
+            pending_flicks: Vec::new(),
+            active_sound_channels: HashMap::new(),
+            sound_channel_gen: HashMap::new(),
+            next_sound_gen: 1,
             pending_prompts: HashMap::new(),
             next_prompt_id: 1,
+            last_click: None,
             repeating_verbs: HashMap::new(),
             repeating_commands: HashSet::new(),
             skipped_winset_controls: HashSet::new(),
+            dynamic_winset_controls: HashSet::new(),
+            scratch_keep_ids: HashSet::new(),
+            scratch_dirty_turfs: HashSet::new(),
+            scratch_dirty_movables: Vec::new(),
+            scratch_dirty_client_images: Vec::new(),
+            scratch_dirty_screens: Vec::new(),
+            scratch_release_ids: Vec::new(),
         }
+    }
+
+    fn bump_sound_channel_gen(&mut self, channel: u16) -> u64 {
+        let g = self.next_sound_gen;
+        self.next_sound_gen = self.next_sound_gen.wrapping_add(1).max(1);
+        if channel != 0 {
+            self.sound_channel_gen.insert(channel, g);
+        }
+        g
+    }
+
+    fn invalidate_all_sound_channels(&mut self) {
+        self.next_sound_gen = self.next_sound_gen.wrapping_add(1).max(1);
+        self.sound_channel_gen.clear();
     }
 
     fn alloc_net_entity(&mut self, key: SceneEntityKey, dm_id: u32) -> i32 {
@@ -2052,7 +4784,7 @@ impl ClientSession {
     fn resolve_client_ref(&self, r: &ClientObjectReference) -> Option<u32> {
         match r.ref_type {
             ClientObjectRefType::Entity => {
-                if r.entity == 3 && self.last_eye_dm_id != 0 {
+                if r.entity == 3 && self.last_eye_rendered_as_entity3 && self.last_eye_dm_id != 0 {
                     return Some(self.last_eye_dm_id);
                 }
                 self.net_entity_to_obj.get(&r.entity).copied()
@@ -2067,9 +4799,59 @@ impl ClientSession {
             ClientObjectRefType::Client => None,
         }
     }
+
+    fn resolve_dm_id_to_client_ref(&self, dm_id: u32) -> Option<ClientObjectReference> {
+        if dm_id == 0 {
+            return None;
+        }
+        if let Some(&net_id) = self.entity_key_to_net.get(&SceneEntityKey::Atom(dm_id)) {
+            return Some(ClientObjectReference::entity(net_id));
+        }
+        if dm_id == self.last_eye_dm_id && self.last_eye_rendered_as_entity3 {
+            return Some(ClientObjectReference::entity(3));
+        }
+        if let Some(&net_id) = self
+            .entity_key_to_net
+            .get(&SceneEntityKey::ClientImage(dm_id))
+        {
+            return Some(ClientObjectReference::entity(net_id));
+        }
+        if let Some(&net_id) = self
+            .entity_key_to_net
+            .get(&SceneEntityKey::StandaloneImage(dm_id))
+        {
+            return Some(ClientObjectReference::entity(net_id));
+        }
+        if let Some(&net_id) = self.entity_key_to_net.get(&SceneEntityKey::Screen(dm_id)) {
+            return Some(ClientObjectReference::entity(net_id));
+        }
+        self.turf_coords_to_obj
+            .iter()
+            .find_map(|(&(x, y, z), &tid)| {
+                (tid == dm_id).then_some(ClientObjectReference::turf(x, y, z))
+            })
+    }
 }
 
-fn parse_atom_row(val: &Json) -> Option<RawAtomRow> {
+/// Borrowed view over a wire atom row `[id, x, y, rank, name, app_json, (glide), (loc, anchor_x, anchor_y, mouse, [loc_plane])]`
+/// with zero `serde_json::Value` cloning.
+struct BorrowedAtomRow<'a> {
+    id: u32,
+    x: i32,
+    y: i32,
+    rank: u8,
+    name: &'a str,
+    app: &'a Json,
+    glide: f32,
+    is_image: bool,
+    image_loc_id: Option<u32>,
+    image_anchor_x: f32,
+    image_anchor_y: f32,
+    image_mouse: Option<u8>,
+    image_loc_plane: Option<i32>,
+}
+
+fn borrow_atom_row(val: &Json) -> Option<BorrowedAtomRow<'_>> {
     let arr = val.as_array()?;
     if arr.len() < 6 {
         return None;
@@ -2078,11 +4860,32 @@ fn parse_atom_row(val: &Json) -> Option<RawAtomRow> {
     let x = arr[1].as_i64()? as i32;
     let y = arr[2].as_i64()? as i32;
     let rank = arr[3].as_u64().unwrap_or(1) as u8;
-    let name = arr[4].as_str().unwrap_or("").to_string();
-    let app = arr[5].clone();
+    let name = arr[4].as_str().unwrap_or("");
+    let app = &arr[5];
     let glide = arr.get(6).and_then(Json::as_f64).unwrap_or(0.0) as f32;
-    let is_image = arr.len() >= 8;
-    Some(RawAtomRow {
+    let (is_image, image_loc_id, image_anchor_x, image_anchor_y, image_mouse, image_loc_plane) =
+        if arr.len() >= 8 {
+            let loc_id = arr
+                .get(7)
+                .and_then(Json::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n != 0);
+            let anchor_x = json_num_f32(arr.get(8)).unwrap_or(0.0);
+            let anchor_y = json_num_f32(arr.get(9)).unwrap_or(0.0);
+            let mouse = json_num_u8(arr.get(10)).map(|m| m.min(2));
+            let loc_plane = json_num_i32(arr.get(11));
+            (true, loc_id, anchor_x, anchor_y, mouse, loc_plane)
+        } else if json_truthy(app.get("img")) {
+            let loc_id = app
+                .get("loc")
+                .and_then(Json::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n != 0);
+            (true, loc_id, 0.0, 0.0, None, None)
+        } else {
+            (false, None, 0.0, 0.0, None, None)
+        };
+    Some(BorrowedAtomRow {
         id,
         x,
         y,
@@ -2091,23 +4894,44 @@ fn parse_atom_row(val: &Json) -> Option<RawAtomRow> {
         app,
         glide,
         is_image,
+        image_loc_id,
+        image_anchor_x,
+        image_anchor_y,
+        image_mouse,
+        image_loc_plane,
     })
 }
 
-fn parse_screen_row(val: &Json) -> Option<RawScreenRow> {
+/// Borrowed view over a wire screen row `[id, screen_loc, name, app_json]`
+/// with zero `serde_json::Value` cloning.
+struct BorrowedScreenRow<'a> {
+    id: u32,
+    screen_loc: &'a str,
+    name: &'a str,
+    app: &'a Json,
+}
+
+fn borrow_screen_row(val: &Json) -> Option<BorrowedScreenRow<'_>> {
     let arr = val.as_array()?;
     if arr.len() < 4 {
         return None;
     }
     let id = u32::try_from(arr[0].as_u64()?).ok()?;
-    let screen_loc = arr[1].as_str().unwrap_or("").to_string();
-    let name = arr[2].as_str().unwrap_or("").to_string();
-    let app = arr[3].clone();
-    Some(RawScreenRow {
+    let screen_loc = arr[1].as_str().unwrap_or("");
+    let name = arr[2].as_str().unwrap_or("");
+    let app = &arr[3];
+    Some(BorrowedScreenRow {
         id,
         screen_loc,
         name,
         app,
+    })
+}
+
+fn screen_loc_depends_on_view_dims(loc: &ScreenLocation) -> bool {
+    loc.range.as_ref().is_some_and(|end| {
+        loc.horizontal_anchor != end.horizontal_anchor
+            || loc.vertical_anchor != end.vertical_anchor
     })
 }
 
@@ -2205,7 +5029,7 @@ pub(crate) fn spawn(
         .data_dir
         .clone()
         .unwrap_or_else(|| cfg.dme_dir.join("data").join("ss14"));
-    let account_store = Ss14AccountStore::open(&data_dir)?;
+    let account_store = Ss14AccountStore::open_with_mode(&data_dir, cfg.cli.auth_mode)?;
 
     let static_resources = if cfg.cli.preload_rsc {
         let scanned = scan_static_resources(&cfg.rsc_root, &cfg.declared_resources);
@@ -2273,7 +5097,10 @@ pub(crate) fn spawn(
     let stop_flag = Arc::clone(&stop);
 
     let rsc_root = cfg.rsc_root;
+    let dme_dir = cfg.dme_dir;
     let rsc_cache = cfg.rsc_cache;
+    let web_icons = cfg.web_icons;
+    let dmf_controls = extract_dmf_controls(cfg.dmf_source.as_deref());
     let verb_catalog = cfg.verb_catalog;
     let icon_size = (cfg.icon_size.0.max(1), cfg.icon_size.1.max(1));
     let tick_interval = Duration::from_secs_f64(1.0 / f64::from(cfg.tick_rate.max(1)));
@@ -2285,7 +5112,10 @@ pub(crate) fn spawn(
                 server,
                 account_store,
                 rsc_root,
+                dme_dir,
                 rsc_cache,
+                web_icons,
+                dmf_controls,
                 verb_catalog,
                 icon_size,
                 default_view,
@@ -2308,12 +5138,54 @@ pub(crate) fn spawn(
     })
 }
 
+/// Extract all lowercased window, control, macro-set, macro-elem, and menu IDs
+/// declared in a parsed BYOND `.dmf` skin so `sanitize_winset` can safely filter
+/// phantom TG theme targets (`info.*`, `emotes.*`, `chat.*`, `character.*`) that
+/// are absent from the active DMF skin.
+fn extract_dmf_controls(dmf_source: Option<&str>) -> Option<HashSet<String>> {
+    let raw = dmf_source?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let parsed = crate::skin::parse(raw).ok()?;
+    let mut controls: HashSet<String> = crate::skin::collect_controls(&parsed)
+        .into_keys()
+        .collect();
+    for section_key in ["macros", "menus"] {
+        if let Some(sections) = parsed.get(section_key).and_then(Json::as_object) {
+            for (sec_name, sec_val) in sections {
+                let sec_lower = sec_name.to_ascii_lowercase();
+                if !sec_lower.is_empty() {
+                    controls.insert(sec_lower.clone());
+                }
+                if let Some(elems) = sec_val.get("elems").and_then(Json::as_array) {
+                    for elem in elems {
+                        if let Some(id) = elem.get("id").and_then(Json::as_str) {
+                            let id_lower = id.to_ascii_lowercase();
+                            if !id_lower.is_empty() {
+                                controls.insert(id_lower.clone());
+                                if !sec_lower.is_empty() {
+                                    controls.insert(format!("{sec_lower}.{id_lower}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (!controls.is_empty()).then_some(controls)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_bridge_loop(
     mut server: Ss14Server,
     mut account_store: Ss14AccountStore,
     rsc_root: PathBuf,
-    rsc_cache: Arc<Mutex<crate::fast::HashMap<String, crate::fast::HashMap<String, CachedFile>>>>,
+    dme_dir: PathBuf,
+    rsc_cache: RscCache,
+    web_icons: WebIcons,
+    dmf_controls: Option<HashSet<String>>,
     verb_catalog: WorldVerbCatalog,
     icon_size: (i32, i32),
     default_view: (i32, i32),
@@ -2324,11 +5196,26 @@ fn run_bridge_loop(
 ) {
     let mut sessions: HashMap<PeerId, ClientSession> = HashMap::new();
     let mut missing_resources: HashSet<String> = HashSet::new();
-    let mut last_tick = Instant::now();
+    let mut dyn_icon_cache = DynamicIconCache::new();
+    let mut shared_app_cache = SharedAppearanceCache::default();
+    let mut browse_rsc_cache: BrowseRscCache = HashMap::new();
+    let mut audio_worker = AudioTranscodeWorker::spawn();
+    let mut next_tick = Instant::now() + tick_interval;
     let mut last_gc = Instant::now();
+    let rsc_ctx = ResourceLookupCtx {
+        rsc_root: &rsc_root,
+        dme_dir: &dme_dir,
+        rsc_cache: &rsc_cache,
+        web_icons: &web_icons,
+    };
 
     while !stop.load(Ordering::Acquire) {
         let mut did_work = false;
+
+        // 0. Drain any completed async audio transcodes
+        if audio_worker.drain_completed(&mut server, &mut sessions, &mut missing_resources) > 0 {
+            did_work = true;
+        }
 
         // 1. Poll Lidgren UDP packets & completed auth verifications
         let events = server.poll();
@@ -2340,6 +5227,7 @@ fn run_bridge_loop(
                     &mut server,
                     &mut account_store,
                     &mut sessions,
+                    &verb_catalog,
                     &net_tx,
                     &next_conn,
                     icon_size,
@@ -2374,11 +5262,15 @@ fn run_bridge_loop(
                         payload,
                         &mut server,
                         &mut sessions,
-                        &rsc_root,
-                        &rsc_cache,
+                        &rsc_ctx,
+                        dmf_controls.as_ref(),
                         &verb_catalog,
                         &net_tx,
                         &mut missing_resources,
+                        &mut dyn_icon_cache,
+                        &mut shared_app_cache,
+                        &mut browse_rsc_cache,
+                        Some(&mut audio_worker),
                     );
                     if should_close {
                         closed = true;
@@ -2396,13 +5288,17 @@ fn run_bridge_loop(
             server.disconnect_peer(peer_id, reason);
         }
 
-        // 3. Emit repeating held commands & flush ECS MsgState diffs at tick cadence
+        // 3. Emit repeating held commands, flush ECS MsgState diffs, animations, flicks, and GC at fixed-step tick cadence
         let now = Instant::now();
-        if now.saturating_duration_since(last_tick) >= tick_interval {
-            last_tick = now;
+        if now >= next_tick {
+            if now.saturating_duration_since(next_tick) > tick_interval.saturating_mul(2) {
+                next_tick = now + tick_interval;
+            } else {
+                next_tick += tick_interval;
+            }
             for session in sessions.values() {
-                for name in session.repeating_verbs.values() {
-                    emit_verb_to_dmrun(session.conn, name, &[], &net_tx);
+                for (name, src) in session.repeating_verbs.values() {
+                    dispatch_verb_to_dmrun(session, src, name, &[], &verb_catalog, &net_tx);
                 }
                 for cmd in &session.repeating_commands {
                     emit_command_text_to_dmrun(session.conn, cmd, &net_tx);
@@ -2413,18 +5309,32 @@ fn run_bridge_loop(
                 Ok(_) => {}
                 Err(e) => eprintln!("[ss14] flush_all_states error: {e:#}"),
             }
-        }
-
-        // 4. Periodic appearance refcount GC sweep
-        if now.saturating_duration_since(last_gc) >= APPEARANCE_GC_INTERVAL {
-            last_gc = now;
-            if let Err(e) = server.sweep_unused_appearances() {
-                eprintln!("[ss14] sweep_unused_appearances error: {e:#}");
+            // Emit queued BYOND `animate()` & `flick()` events strictly AFTER `MsgState`
+            // so all newly spawned target entities/screen objects exist on the client first.
+            if flush_all_pending_animations(&mut server, &mut sessions) > 0 {
+                did_work = true;
+            }
+            if flush_all_pending_flicks(&mut server, &mut sessions) > 0 {
+                did_work = true;
+            }
+            // 4. Periodic appearance refcount GC sweep strictly INSIDE the tick block
+            //    after `flush_all_states()`, `flush_all_pending_animations()`, and `flush_all_pending_flicks()`
+            //    so newly interned appearances are never raced against un-flushed state!
+            if now.saturating_duration_since(last_gc) >= APPEARANCE_GC_INTERVAL {
+                last_gc = now;
+                if let Err(e) = server.sweep_unused_appearances() {
+                    eprintln!("[ss14] sweep_unused_appearances error: {e:#}");
+                }
             }
         }
 
         if !did_work {
-            thread::sleep(LOOP_IDLE_SLEEP);
+            let sleep_dur = next_tick
+                .saturating_duration_since(Instant::now())
+                .min(LOOP_IDLE_SLEEP);
+            if !sleep_dur.is_zero() {
+                thread::sleep(sleep_dur);
+            }
         }
     }
 
@@ -2433,7 +5343,102 @@ fn run_bridge_loop(
     for peer_id in remaining {
         cleanup_session(peer_id, &mut server, &mut sessions, &net_tx, true);
     }
+    drop(audio_worker);
+    drop(account_store);
     server.shutdown();
+}
+
+fn flush_peer_animations(
+    peer_id: PeerId,
+    server: &mut Ss14Server,
+    sessions: &mut HashMap<PeerId, ClientSession>,
+) -> usize {
+    let Some(session) = sessions.get_mut(&peer_id) else {
+        return 0;
+    };
+    if session.pending_animations.is_empty() {
+        return 0;
+    }
+    let queued = std::mem::take(&mut session.pending_animations);
+    let mut sent = 0usize;
+    for ev in queued {
+        // Skip animations targeting an entity that was already evicted before flush.
+        let target_alive = ev.turf_id.is_some()
+            || (ev.entity == 3 && session.last_eye_rendered_as_entity3)
+            || session.net_entity_to_obj.contains_key(&ev.entity);
+        if target_alive && server.send_animation(peer_id, &ev).is_ok() {
+            sent += 1;
+        }
+        // Release the queue pin acquired when pushing onto `pending_animations`.
+        server.release_appearance(ev.target_appearance_id);
+    }
+    sent
+}
+
+fn flush_all_pending_animations(
+    server: &mut Ss14Server,
+    sessions: &mut HashMap<PeerId, ClientSession>,
+) -> usize {
+    let peer_ids: Vec<PeerId> = sessions
+        .iter()
+        .filter(|(_, s)| !s.pending_animations.is_empty())
+        .map(|(&pid, _)| pid)
+        .collect();
+    let mut total = 0usize;
+    for peer_id in peer_ids {
+        total += flush_peer_animations(peer_id, server, sessions);
+    }
+    total
+}
+
+fn flush_peer_flicks(
+    peer_id: PeerId,
+    server: &mut Ss14Server,
+    sessions: &mut HashMap<PeerId, ClientSession>,
+) -> usize {
+    let Some(session) = sessions.get_mut(&peer_id) else {
+        return 0;
+    };
+    if session.pending_flicks.is_empty() {
+        return 0;
+    }
+    let queued = std::mem::take(&mut session.pending_flicks);
+    let mut sent = 0usize;
+    for flick in queued {
+        let Some(client_ref) = session.resolve_dm_id_to_client_ref(flick.dm_id) else {
+            continue;
+        };
+        if server
+            .send_flick(
+                peer_id,
+                &FlickEvent {
+                    client_ref,
+                    icon_id: flick.icon_id,
+                    icon_state: flick.icon_state,
+                },
+            )
+            .is_ok()
+        {
+            sent += 1;
+        }
+    }
+    sent
+}
+
+fn flush_all_pending_flicks(
+    server: &mut Ss14Server,
+    sessions: &mut HashMap<PeerId, ClientSession>,
+) -> usize {
+    let peer_ids: Vec<PeerId> = sessions
+        .iter()
+        .filter(|(_, s)| !s.pending_flicks.is_empty())
+        .map(|(&pid, _)| pid)
+        .collect();
+    let mut total = 0usize;
+    for peer_id in peer_ids {
+        total += flush_peer_flicks(peer_id, server, sessions);
+    }
+    total
 }
 
 fn cleanup_session(
@@ -2444,8 +5449,36 @@ fn cleanup_session(
     send_disconnect_to_vm: bool,
 ) {
     if let Some(session) = sessions.remove(&peer_id) {
-        for id in session.held_appearances {
-            server.release_appearance(id);
+        for (_, row) in session.atoms {
+            for id in row.cached.held_ids {
+                server.release_appearance(id);
+            }
+            for id in row.cached.anim_held_ids {
+                server.release_appearance(id);
+            }
+            for id in row.cached.particle_held_ids {
+                server.release_appearance(id);
+            }
+            if let Some(id) = row.standalone_app_id {
+                server.release_appearance(id);
+            }
+        }
+        for (_, row) in session.screen {
+            for id in row.cached.held_ids {
+                server.release_appearance(id);
+            }
+            for id in row.cached.anim_held_ids {
+                server.release_appearance(id);
+            }
+            for id in row.cached.particle_held_ids {
+                server.release_appearance(id);
+            }
+        }
+        for ev in session.pending_animations {
+            server.release_appearance(ev.target_appearance_id);
+        }
+        if let Some((_, _, pid)) = session.placeholder_tile {
+            server.release_appearance(pid);
         }
         if send_disconnect_to_vm {
             let _ = net_tx.send(NetEvent::Disconnect { conn: session.conn });
@@ -2463,6 +5496,7 @@ fn handle_ss14_client_event(
     server: &mut Ss14Server,
     account_store: &mut Ss14AccountStore,
     sessions: &mut HashMap<PeerId, ClientSession>,
+    verb_catalog: &WorldVerbCatalog,
     net_tx: &Sender<NetEvent>,
     next_conn: &Arc<AtomicU64>,
     icon_size: (i32, i32),
@@ -2481,7 +5515,7 @@ fn handle_ss14_client_event(
                 account_store.resolve_identity(user_id, &username, auth_verified);
             let conn = next_conn.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = channel();
-            let out = WsOut::from_ss14(tx, true);
+            let out = WsOut::from_ss14(tx, auth_verified);
             sessions.insert(
                 peer_id,
                 ClientSession::new(conn, rx, icon_size, default_view),
@@ -2532,8 +5566,29 @@ fn handle_ss14_client_event(
                 return;
             };
             match pending {
-                PendingPromptKind::Prompt { dm_id, kind } => {
-                    let json_val = prompt_value_to_dmrun_json(&value, &kind);
+                PendingPromptKind::Prompt {
+                    dm_id,
+                    kind,
+                    choices,
+                } => {
+                    let json_val = if kind == "list" {
+                        match &value {
+                            PromptValue::Num(n) if n.is_finite() && *n >= 0.0 => {
+                                let idx = n.round() as usize;
+                                choices
+                                    .get(idx)
+                                    .cloned()
+                                    .map(Json::String)
+                                    .unwrap_or(Json::Null)
+                            }
+                            PromptValue::Text(s) | PromptValue::Message(s) => {
+                                Json::String(s.clone())
+                            }
+                            _ => Json::Null,
+                        }
+                    } else {
+                        prompt_value_to_dmrun_json(&value, &kind)
+                    };
                     let text = json!({
                         "t": "prompt_reply",
                         "id": dm_id,
@@ -2627,12 +5682,36 @@ fn handle_ss14_client_event(
             });
         }
         Ss14ClientEvent::AtomClicked { peer_id, event } => {
-            let Some(session) = sessions.get(&peer_id) else {
+            let Some(session) = sessions.get_mut(&peer_id) else {
                 return;
             };
             let Some(dm_id) = session.resolve_client_ref(&event.clicked_atom) else {
                 return;
             };
+            let now = Instant::now();
+            let btn = if event.params.right {
+                2u8
+            } else if event.params.middle {
+                1u8
+            } else {
+                0u8
+            };
+            let is_double = session.last_click.is_some_and(|(prev_id, prev_btn, prev_at)| {
+                prev_id == dm_id
+                    && prev_btn == btn
+                    && now.saturating_duration_since(prev_at) <= DBLCLICK_WINDOW
+            });
+            if is_double {
+                session.last_click = None;
+                let mut dbl = build_mouse_json("click", dm_id, &event.params);
+                dbl["double"] = Json::Bool(true);
+                let _ = net_tx.send(NetEvent::Input {
+                    conn: session.conn,
+                    text: dbl.to_string(),
+                });
+            } else {
+                session.last_click = Some((dm_id, btn, now));
+            }
             let text = build_mouse_json("click", dm_id, &event.params).to_string();
             let _ = net_tx.send(NetEvent::Input {
                 conn: session.conn,
@@ -2652,9 +5731,11 @@ fn handle_ss14_client_event(
                 .and_then(|o| session.resolve_client_ref(o))
                 .unwrap_or(0);
             let params = &event.params;
-            // DMRun's `mouse_drop` requires an established `mouse_down` record on the client.
+            // DMRun's `mouse_drop` requires an established `mouse_down` record on the client,
+            // and `mouse_up` releases `vm.mouse_down` immediately after drop so it never leaks.
             let down = build_mouse_json("mouse_down", src_id, params).to_string();
             let drop_msg = build_mouse_json("mouse_drop", over_id, params).to_string();
+            let up_msg = build_mouse_json("mouse_up", over_id, params).to_string();
             let _ = net_tx.send(NetEvent::Input {
                 conn: session.conn,
                 text: down,
@@ -2663,13 +5744,34 @@ fn handle_ss14_client_event(
                 conn: session.conn,
                 text: drop_msg,
             });
+            let _ = net_tx.send(NetEvent::Input {
+                conn: session.conn,
+                text: up_msg,
+            });
         }
         Ss14ClientEvent::StatClicked { peer_id, event } => {
             let Some(session) = sessions.get(&peer_id) else {
                 return;
             };
             if let Some(dm_id) = parse_atom_ref_id(&event.atom_ref) {
-                let text = json!({ "t": "stat_click", "id": dm_id }).to_string();
+                let button = if event.params.right {
+                    "right"
+                } else if event.params.middle {
+                    "middle"
+                } else {
+                    "left"
+                };
+                let text = json!({
+                    "t": "stat_click",
+                    "id": dm_id,
+                    "button": button,
+                    "right": event.params.right,
+                    "middle": event.params.middle,
+                    "shift": event.params.shift,
+                    "ctrl": event.params.ctrl,
+                    "alt": event.params.alt,
+                })
+                .to_string();
                 let _ = net_tx.send(NetEvent::Input {
                     conn: session.conn,
                     text,
@@ -2718,7 +5820,14 @@ fn handle_ss14_client_event(
                 return;
             };
             if let Some(name) = verb_name {
-                emit_verb_to_dmrun(session.conn, &name, &event.arguments, net_tx);
+                dispatch_verb_to_dmrun(
+                    session,
+                    &event.src,
+                    &name,
+                    &event.arguments,
+                    verb_catalog,
+                    net_tx,
+                );
             }
         }
         Ss14ClientEvent::RegisterRepeatVerb {
@@ -2727,8 +5836,9 @@ fn handle_ss14_client_event(
             verb_name,
         } => {
             if let (Some(session), Some(name)) = (sessions.get_mut(&peer_id), verb_name) {
-                emit_verb_to_dmrun(session.conn, &name, &[], net_tx);
-                session.repeating_verbs.insert(event.verb_id, name);
+                // OpenDreamClient already sends `ExecuteVerb` on initial keypress; only
+                // register `(name, src)` for subsequent ticks so keypresses never double-fire.
+                session.repeating_verbs.insert(event.verb_id, (name, event.src));
             }
         }
         Ss14ClientEvent::UnregisterRepeatVerb { peer_id, event, .. } => {
@@ -2776,7 +5886,7 @@ fn build_mouse_json(kind: &str, dm_id: u32, params: &ClickParams) -> Json {
         "control": "mapwindow.map",
     });
     if let Some(sl) = &params.screen_loc {
-        obj["sl"] = Json::String(format_screen_loc(sl));
+        obj["sl"] = Json::String(format_click_screen_loc(sl));
     }
     obj
 }
@@ -2795,8 +5905,41 @@ fn direction_for_verb(verb: &str) -> Option<i32> {
     }
 }
 
+fn dispatch_verb_to_dmrun(
+    session: &ClientSession,
+    src: &ClientObjectReference,
+    verb_name: &str,
+    args: &[VerbArgValue],
+    verb_catalog: &WorldVerbCatalog,
+    net_tx: &Sender<NetEvent>,
+) {
+    if src.ref_type != ClientObjectRefType::Client {
+        if let Some(dm_id) = session.resolve_client_ref(src) {
+            let proc_name = verb_catalog.proc_name_for(verb_name);
+            let mut payload = json!({
+                "t": "invoke_obj_verb",
+                "id": dm_id,
+                "proc": proc_name,
+            });
+            if !args.is_empty() {
+                let raw_args: Vec<String> = args
+                    .iter()
+                    .map(|a| format_verb_arg_raw(session, a))
+                    .collect();
+                payload["args"] = json!(raw_args);
+            }
+            let _ = net_tx.send(NetEvent::Input {
+                conn: session.conn,
+                text: payload.to_string(),
+            });
+            return;
+        }
+    }
+    emit_verb_to_dmrun(session, verb_name, args, net_tx);
+}
+
 fn emit_verb_to_dmrun(
-    conn: u64,
+    session: &ClientSession,
     verb_name: &str,
     args: &[VerbArgValue],
     net_tx: &Sender<NetEvent>,
@@ -2805,17 +5948,20 @@ fn emit_verb_to_dmrun(
     if args.is_empty() {
         if let Some(dir) = direction_for_verb(&cmd_name) {
             let text = json!({ "t": "move", "dir": dir }).to_string();
-            let _ = net_tx.send(NetEvent::Input { conn, text });
+            let _ = net_tx.send(NetEvent::Input {
+                conn: session.conn,
+                text,
+            });
             return;
         }
     }
     let mut line = cmd_name;
     for arg in args {
-        let formatted = format_verb_arg(arg);
+        let formatted = format_verb_arg(session, arg);
         line.push(' ');
         line.push_str(&formatted);
     }
-    emit_command_text_to_dmrun(conn, &line, net_tx);
+    emit_command_text_to_dmrun(session.conn, &line, net_tx);
 }
 
 fn emit_command_text_to_dmrun(conn: u64, command: &str, net_tx: &Sender<NetEvent>) {
@@ -2834,7 +5980,7 @@ fn emit_command_text_to_dmrun(conn: u64, command: &str, net_tx: &Sender<NetEvent
     let _ = net_tx.send(NetEvent::Input { conn, text });
 }
 
-fn format_verb_arg(arg: &VerbArgValue) -> String {
+fn format_verb_arg(session: &ClientSession, arg: &VerbArgValue) -> String {
     match arg {
         VerbArgValue::Null => "\"\"".to_string(),
         VerbArgValue::String(s) => {
@@ -2861,7 +6007,36 @@ fn format_verb_arg(arg: &VerbArgValue) -> String {
             (g.clamp(0.0, 1.0) * 255.0).round() as u8,
             (b.clamp(0.0, 1.0) * 255.0).round() as u8,
         ),
-        VerbArgValue::ObjectRef(r) => format!("[0x{:x}]", r.entity as u32),
+        VerbArgValue::ObjectRef(r) => session
+            .resolve_client_ref(r)
+            .map(|id| format!("[0x{id:x}]"))
+            .unwrap_or_else(|| "\"\"".to_string()),
+    }
+}
+
+/// Unquoted argument formatting for structured JSON `"args"` arrays on `"invoke_obj_verb"`.
+fn format_verb_arg_raw(session: &ClientSession, arg: &VerbArgValue) -> String {
+    match arg {
+        VerbArgValue::Null => String::new(),
+        VerbArgValue::String(s) => s
+            .strip_prefix('"')
+            .and_then(|r| r.strip_suffix('"'))
+            .unwrap_or(s)
+            .to_string(),
+        VerbArgValue::Int(v) => v.to_string(),
+        VerbArgValue::Float(v) => format_f32_compact(*v),
+        VerbArgValue::Double(v) => format_f64_compact(*v),
+        VerbArgValue::Bool(v) => if *v { "1" } else { "0" }.to_string(),
+        VerbArgValue::Color([r, g, b, _]) => format!(
+            "#{:02x}{:02x}{:02x}",
+            (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        ),
+        VerbArgValue::ObjectRef(r) => session
+            .resolve_client_ref(r)
+            .map(|id| format!("[0x{id:x}]"))
+            .unwrap_or_default(),
     }
 }
 
@@ -2896,11 +6071,22 @@ fn parse_winget_response_map(
     raw: &str,
 ) -> serde_json::Map<String, Json> {
     let mut map = serde_json::Map::new();
-    if controls.len() == 1 && props.len() == 1 && !raw.contains('=') {
-        map.insert(
-            format!("{}.{}", controls[0], props[0]),
-            Json::String(raw.to_string()),
-        );
+    if controls.len() == 1
+        && props.len() == 1
+        && !controls[0].contains('*')
+        && !controls[0].contains('?')
+    {
+        let expected_key = format!("{}.{}", controls[0], props[0]);
+        if let Some((k, v)) = raw.split_once('=') {
+            let kt = k.trim();
+            if kt.eq_ignore_ascii_case(&props[0])
+                || (!controls[0].is_empty() && kt.eq_ignore_ascii_case(&expected_key))
+            {
+                map.insert(expected_key, Json::String(v.trim().to_string()));
+                return map;
+            }
+        }
+        map.insert(expected_key, Json::String(raw.to_string()));
         return map;
     }
     for part in raw.split(';') {
@@ -2916,6 +6102,157 @@ fn parse_winget_response_map(
         }
     }
     map
+}
+
+fn parse_css_font_size_px(css: &str) -> Option<f32> {
+    let lower = css.to_ascii_lowercase();
+    let idx = lower.find("font-size")?;
+    let after = &lower[idx + "font-size".len()..];
+    let (_, val_part) = after.split_once(':')?;
+    let token = val_part
+        .split([';', '"', '\'', '}', '<', '>'])
+        .next()?
+        .trim();
+    if let Some(num) = token.strip_suffix("px") {
+        let n = num.trim().parse::<f32>().ok()?;
+        return (n.is_finite() && n > 0.0).then_some(n.clamp(4.0, 128.0));
+    }
+    if let Some(num) = token.strip_suffix("pt") {
+        let n = num.trim().parse::<f32>().ok()?;
+        return (n.is_finite() && n > 0.0).then_some((n * 1.333_333_4).clamp(4.0, 128.0));
+    }
+    let n = token.parse::<f32>().ok()?;
+    (n.is_finite() && n > 0.0).then_some(n.clamp(4.0, 128.0))
+}
+
+/// Fast server-side text bounding box estimator for `client.MeasureText(text, style, width)`
+/// (used heavily by TG/TianGuan13 runechat), eliminating 5.1s DM coroutine stalls on SS14.
+fn estimate_measure_text_size(text: &str, style: &str, max_width: f32) -> String {
+    let font_px = parse_css_font_size_px(style)
+        .or_else(|| parse_css_font_size_px(text))
+        .unwrap_or(11.0);
+    let line_height = (font_px * 1.25).ceil().max(1.0);
+
+    // Strip HTML markup while preserving `<br>` / `<p>` line breaks and decoding common entities.
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '<' {
+            let mut tag = String::new();
+            for tc in chars.by_ref() {
+                if tc == '>' {
+                    break;
+                }
+                if tag.len() < 16 {
+                    tag.push(tc.to_ascii_lowercase());
+                }
+            }
+            let t = tag.trim();
+            if t == "br"
+                || t.starts_with("br ")
+                || t.starts_with("br/")
+                || t == "/p"
+                || t == "/div"
+            {
+                plain.push('\n');
+            }
+        } else if ch == '&' {
+            let mut ent = String::new();
+            let mut found_semi = false;
+            while let Some(&ec) = chars.peek() {
+                if ec == ';' {
+                    chars.next();
+                    found_semi = true;
+                    break;
+                }
+                if ec.is_whitespace() || ec == '<' || ent.len() >= 10 {
+                    break;
+                }
+                ent.push(ec);
+                chars.next();
+            }
+            if found_semi {
+                match ent.as_str() {
+                    "amp" => plain.push('&'),
+                    "lt" => plain.push('<'),
+                    "gt" => plain.push('>'),
+                    "quot" => plain.push('"'),
+                    "apos" | "#39" | "#x27" => plain.push('\''),
+                    "nbsp" => plain.push(' '),
+                    _ => plain.push(' '),
+                }
+            } else {
+                plain.push('&');
+                plain.push_str(&ent);
+            }
+        } else if ch != '\r' {
+            plain.push(ch);
+        }
+    }
+
+    if plain.trim().is_empty() {
+        return "0x0".to_string();
+    }
+
+    let char_width = |c: char| -> f32 {
+        if c == ' ' || c == '\t' {
+            font_px * 0.35
+        } else if c as u32 >= 0x1100 {
+            // Full-width / CJK / emoji glyphs
+            font_px * 1.05
+        } else if matches!(c, 'i' | 'l' | 'I' | '1' | '.' | ',' | ':' | ';' | '\'' | '!' | '|') {
+            font_px * 0.40
+        } else {
+            font_px * 0.58
+        }
+    };
+
+    let wrap_w = if max_width.is_finite() && max_width > 0.0 {
+        Some(max_width)
+    } else {
+        None
+    };
+
+    let mut max_line_w = 0.0f32;
+    let mut line_count = 0usize;
+    for raw_line in plain.split('\n') {
+        line_count += 1;
+        let mut cur_w = 0.0f32;
+        if let Some(limit) = wrap_w {
+            for word in raw_line.split_inclusive(|c: char| c.is_whitespace()) {
+                let word_w: f32 = word.chars().map(char_width).sum();
+                if cur_w > 0.0 && cur_w + word_w > limit {
+                    max_line_w = max_line_w.max(cur_w);
+                    line_count += 1;
+                    cur_w = 0.0;
+                }
+                if word_w > limit {
+                    for c in word.chars() {
+                        let cw = char_width(c);
+                        if cur_w > 0.0 && cur_w + cw > limit {
+                            max_line_w = max_line_w.max(cur_w);
+                            line_count += 1;
+                            cur_w = cw;
+                        } else {
+                            cur_w += cw;
+                        }
+                    }
+                } else {
+                    cur_w += word_w;
+                }
+            }
+        } else {
+            cur_w = raw_line.chars().map(char_width).sum();
+        }
+        max_line_w = max_line_w.max(cur_w);
+    }
+
+    let final_w = match wrap_w {
+        Some(limit) => max_line_w.min(limit).ceil().max(1.0) as i32,
+        None => max_line_w.ceil().max(1.0) as i32,
+    };
+    let final_h = ((line_count.max(1) as f32) * line_height).ceil().max(1.0) as i32;
+    format!("{final_w}x{final_h}")
 }
 
 fn parse_atom_ref_id(raw: &str) -> Option<u32> {
@@ -2935,6 +6272,20 @@ fn parse_atom_ref_id(raw: &str) -> Option<u32> {
 // Outbound DMRun WsPayload -> OpenDream SS14 Protocol Translation
 // ============================================================================
 
+/// Fast-path prefix check for high-frequency DMRun JSON payloads that have no
+/// SS14 equivalent, skipping `serde_json::from_str` allocations completely.
+fn is_ignored_dmrun_json(raw: &str) -> bool {
+    let s = raw.trim_start();
+    s.starts_with("{\"t\":\"clock\"")
+        || s.starts_with("{\"t\":\"stats\"")
+        || s.starts_with("{\"t\":\"preload\"")
+        || s.starts_with("{\"t\":\"map_format\"")
+        || s.starts_with("{\"t\": \"clock\"")
+        || s.starts_with("{\"t\": \"stats\"")
+        || s.starts_with("{\"t\": \"preload\"")
+        || s.starts_with("{\"t\": \"map_format\"")
+}
+
 /// Returns `true` if this peer should be disconnected.
 #[allow(clippy::too_many_arguments)]
 fn handle_dmrun_outbound_payload(
@@ -2942,22 +6293,31 @@ fn handle_dmrun_outbound_payload(
     payload: WsPayload,
     server: &mut Ss14Server,
     sessions: &mut HashMap<PeerId, ClientSession>,
-    rsc_root: &Path,
-    rsc_cache: &Arc<Mutex<crate::fast::HashMap<String, crate::fast::HashMap<String, CachedFile>>>>,
+    rsc_ctx: &ResourceLookupCtx<'_>,
+    dmf_controls: Option<&HashSet<String>>,
     verb_catalog: &WorldVerbCatalog,
     net_tx: &Sender<NetEvent>,
     missing_resources: &mut HashSet<String>,
+    dyn_icon_cache: &mut DynamicIconCache,
+    shared_app_cache: &mut SharedAppearanceCache,
+    browse_rsc_cache: &mut BrowseRscCache,
+    audio_worker: Option<&mut AudioTranscodeWorker>,
 ) -> bool {
     match payload {
         WsPayload::Ss14BrowseResource { filename, data } => {
-            if let Err(e) = server.send_browse_resource(peer_id, filename, data) {
-                eprintln!("[ss14] send_browse_resource error: {e:#}");
+            if let Err(e) =
+                send_deduped_browse_resource(server, peer_id, filename, data, browse_rsc_cache)
+            {
+                eprintln!("[ss14] send_browse_resource_shared error: {e:#}");
             }
             false
         }
         WsPayload::Json(raw) => {
             if raw == CLOSE {
                 return true;
+            }
+            if is_ignored_dmrun_json(&raw) {
+                return false;
             }
             let Ok(msg) = serde_json::from_str::<Json>(&raw) else {
                 return false;
@@ -2967,11 +6327,15 @@ fn handle_dmrun_outbound_payload(
                 &msg,
                 server,
                 sessions,
-                rsc_root,
-                rsc_cache,
+                rsc_ctx,
+                dmf_controls,
                 verb_catalog,
                 net_tx,
                 missing_resources,
+                dyn_icon_cache,
+                shared_app_cache,
+                browse_rsc_cache,
+                audio_worker,
             )
         }
         WsPayload::Native(_, _)
@@ -2981,27 +6345,93 @@ fn handle_dmrun_outbound_payload(
     }
 }
 
+/// Compute BYOND inverse-distance spatial attenuation (`falloff` default `1.0`).
+///
+/// In BYOND `/sound`, `(x, y, z)` are relative 3D tile offsets from the listener
+/// (`x` east/west, `y` vertical/Z-level, `z` north/south). Within `falloff` tiles,
+/// attenuation is `1.0`; beyond `falloff`, volume scales by `falloff / distance`.
+fn compute_spatial_sound_volume(
+    base_volume: f32,
+    x: f32,
+    y: f32,
+    z: f32,
+    falloff: f32,
+    status: i32,
+) -> f32 {
+    if (status & (byond_sound_status::MUTE | byond_sound_status::PAUSED)) != 0 {
+        return 0.0;
+    }
+    let vol = base_volume.clamp(0.0, 100.0);
+    if vol <= 0.0 {
+        return 0.0;
+    }
+    if x == 0.0 && y == 0.0 && z == 0.0 {
+        return vol;
+    }
+    let dist = (x * x + y * y + z * z).sqrt();
+    if !dist.is_finite() || dist <= 0.0 {
+        return vol;
+    }
+    let ref_dist = if falloff.is_finite() && falloff > 0.0 {
+        falloff.max(0.1)
+    } else {
+        0.1
+    };
+    let atten = if dist <= ref_dist {
+        1.0
+    } else {
+        (ref_dist / dist).clamp(0.0, 1.0)
+    };
+    (vol * atten).clamp(0.0, 100.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_dmrun_json(
     peer_id: PeerId,
     msg: &Json,
     server: &mut Ss14Server,
     sessions: &mut HashMap<PeerId, ClientSession>,
-    rsc_root: &Path,
-    rsc_cache: &Arc<Mutex<crate::fast::HashMap<String, crate::fast::HashMap<String, CachedFile>>>>,
+    rsc_ctx: &ResourceLookupCtx<'_>,
+    dmf_controls: Option<&HashSet<String>>,
     verb_catalog: &WorldVerbCatalog,
     net_tx: &Sender<NetEvent>,
     missing_resources: &mut HashSet<String>,
+    dyn_icon_cache: &mut DynamicIconCache,
+    shared_app_cache: &mut SharedAppearanceCache,
+    browse_rsc_cache: &mut BrowseRscCache,
+    audio_worker: Option<&mut AudioTranscodeWorker>,
 ) -> bool {
     let Some(kind) = msg.get("t").and_then(Json::as_str) else {
         return false;
     };
     match kind {
         "view" => {
-            apply_view_message(peer_id, msg, false, server, sessions, rsc_root, missing_resources);
+            apply_view_message(
+                peer_id,
+                msg,
+                false,
+                server,
+                sessions,
+                rsc_ctx,
+                verb_catalog,
+                missing_resources,
+                dyn_icon_cache,
+                shared_app_cache,
+            );
         }
         "view_delta" | "vdelta" => {
-            apply_view_message(peer_id, msg, true, server, sessions, rsc_root, missing_resources);
+            apply_view_message(
+                peer_id,
+                msg,
+                true,
+                server,
+                sessions,
+                rsc_ctx,
+                verb_catalog,
+                missing_resources,
+                dyn_icon_cache,
+                shared_app_cache,
+            );
         }
         "msg" => {
             let text = msg.get("text").and_then(Json::as_str).unwrap_or("");
@@ -3037,13 +6467,32 @@ fn handle_dmrun_json(
             if parsed.display_zero {
                 if let Some(filename) = parsed.file {
                     let bytes: Arc<[u8]> = Arc::from(html.unwrap_or("").as_bytes());
-                    if let Err(e) = server.send_browse_resource(peer_id, filename, bytes) {
-                        eprintln!("[ss14] send_browse_resource (browse display=0) error: {e:#}");
+                    if let Err(e) = send_deduped_browse_resource(
+                        server,
+                        peer_id,
+                        filename,
+                        bytes,
+                        browse_rsc_cache,
+                    ) {
+                        eprintln!(
+                            "[ss14] send_browse_resource_shared (browse display=0) error: {e:#}"
+                        );
                     }
                 }
                 return false;
             }
             let html_source = html.filter(|s| !s.is_empty()).map(ToOwned::to_owned);
+            if let (Some(win), Some(session)) = (parsed.window.as_deref(), sessions.get_mut(&peer_id)) {
+                let win_lower = win.trim().to_ascii_lowercase();
+                if !win_lower.is_empty() {
+                    session.dynamic_winset_controls.insert(win_lower.clone());
+                    if let Some((prefix, _)) = win_lower.split_once('.') {
+                        if !prefix.is_empty() {
+                            session.dynamic_winset_controls.insert(prefix.to_string());
+                        }
+                    }
+                }
+            }
             let _ = server.send_browse(
                 peer_id,
                 &MsgBrowse {
@@ -3060,40 +6509,243 @@ fn handle_dmrun_json(
                 .and_then(Json::as_f64)
                 .unwrap_or(0.0)
                 .clamp(0.0, f64::from(u16::MAX)) as u16;
-            if file.is_empty() {
-                let _ = server.send_sound(peer_id, &MsgSound::stop_channel(channel));
-            } else if let Some((res_id, fmt)) =
-                resolve_sound_resource(server, rsc_root, missing_resources, file)
-            {
-                let volume = msg.get("volume").and_then(Json::as_f64).unwrap_or(100.0) as f32;
+            let status = json_num_i32(msg.get("status")).unwrap_or(0);
+            let is_update = (status & byond_sound_status::UPDATE) != 0;
+
+            if is_update {
+                let explicit_offset = json_num_f32(msg.get("offset"));
+                let now = Instant::now();
+                let updated_channels: Vec<(u16, f32, ActiveSoundChannel)> =
+                    if let Some(session) = sessions.get_mut(&peer_id) {
+                        let apply_update = |entry: &mut ActiveSoundChannel| -> Option<f32> {
+                            let prev_muted = (entry.status
+                                & (byond_sound_status::MUTE | byond_sound_status::PAUSED))
+                                != 0;
+                            let prev_repeat = entry.repeat;
+                            if let Some(v) = json_num_f32(msg.get("volume")) {
+                                entry.volume = v;
+                            }
+                            if let Some(v) = json_num_f32(msg.get("x")) {
+                                entry.x = v;
+                            }
+                            if let Some(v) = json_num_f32(msg.get("y")) {
+                                entry.y = v;
+                            }
+                            if let Some(v) = json_num_f32(msg.get("z")) {
+                                entry.z = v;
+                            }
+                            if let Some(v) = json_num_f32(msg.get("falloff")) {
+                                entry.falloff = v;
+                            }
+                            if let Some(rep) = msg.get("repeat").and_then(Json::as_f64) {
+                                entry.repeat = if rep != 0.0 { 1 } else { 0 };
+                            }
+                            entry.status = status;
+
+                            let new_muted = (entry.status
+                                & (byond_sound_status::MUTE | byond_sound_status::PAUSED))
+                                != 0;
+                            if let Some(off) = explicit_offset {
+                                entry.offset = off.max(0.0);
+                            } else if !prev_muted {
+                                entry.offset +=
+                                    now.saturating_duration_since(entry.started_at).as_secs_f32();
+                            }
+                            entry.started_at = now;
+
+                            let new_eff_vol = compute_spatial_sound_volume(
+                                entry.volume,
+                                entry.x,
+                                entry.y,
+                                entry.z,
+                                entry.falloff,
+                                entry.status,
+                            );
+                            let repeat_changed = entry.repeat != prev_repeat;
+                            let mute_changed = new_muted != prev_muted;
+                            let vol_changed =
+                                (new_eff_vol - entry.last_sent_eff_volume).abs() >= 1.0;
+                            if explicit_offset.is_none()
+                                && !repeat_changed
+                                && !mute_changed
+                                && !vol_changed
+                            {
+                                return None;
+                            }
+                            entry.last_sent_eff_volume = new_eff_vol;
+                            Some(new_eff_vol)
+                        };
+                        if channel != 0 {
+                            if let Some(entry) = session.active_sound_channels.get_mut(&channel) {
+                                if let Some(eff_vol) = apply_update(entry) {
+                                    vec![(channel, eff_vol, entry.clone())]
+                                } else {
+                                    Vec::new()
+                                }
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            let mut out = Vec::with_capacity(session.active_sound_channels.len());
+                            for (&ch, entry) in &mut session.active_sound_channels {
+                                if let Some(eff_vol) = apply_update(entry) {
+                                    out.push((ch, eff_vol, entry.clone()));
+                                }
+                            }
+                            out
+                        }
+                    } else {
+                        Vec::new()
+                    };
+
+                for (ch, eff_vol, entry) in updated_channels {
+                    let sound = MsgSound::play_byond(
+                        ch,
+                        eff_vol,
+                        entry.offset,
+                        0.0,
+                        entry.repeat,
+                        entry.file,
+                        entry.res_id,
+                        entry.format,
+                    );
+                    let _ = server.send_sound(peer_id, &sound);
+                }
+            } else if file.is_empty() {
+                if channel == 0 {
+                    // BYOND stop-all: stop every tracked active channel in `1..=1024`.
+                    // NEVER emit `MsgSound::stop_channel(0)` because unpatched `OpenDreamClient`
+                    // indexes `_channels[channel - 1]` and throws `IndexOutOfRangeException`.
+                    let mut active_chs: Vec<u16> = sessions
+                        .get_mut(&peer_id)
+                        .map(|s| {
+                            s.invalidate_all_sound_channels();
+                            s.active_sound_channels
+                                .drain()
+                                .map(|(ch, _)| ch)
+                                .filter(|&ch| (1..=MAX_OPENDREAM_SOUND_CHANNEL).contains(&ch))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    active_chs.sort_unstable();
+                    for ch in active_chs {
+                        let _ = server.send_sound(peer_id, &MsgSound::stop_channel(ch));
+                    }
+                } else {
+                    if let Some(session) = sessions.get_mut(&peer_id) {
+                        session.bump_sound_channel_gen(channel);
+                        session.active_sound_channels.remove(&channel);
+                    }
+                    if (1..=MAX_OPENDREAM_SOUND_CHANNEL).contains(&channel) {
+                        let _ = server.send_sound(peer_id, &MsgSound::stop_channel(channel));
+                    }
+                }
+            } else {
+                let raw_volume = msg.get("volume").and_then(Json::as_f64).unwrap_or(100.0) as f32;
                 let offset = msg.get("offset").and_then(Json::as_f64).unwrap_or(0.0) as f32;
                 let repeat = if msg.get("repeat").and_then(Json::as_f64).unwrap_or(0.0) != 0.0 {
                     1
                 } else {
                     0
                 };
-                let sound = MsgSound::play_byond(
-                    channel,
-                    volume,
+                let sx = json_num_f32(msg.get("x")).unwrap_or(0.0);
+                let sy = json_num_f32(msg.get("y")).unwrap_or(0.0);
+                let sz = json_num_f32(msg.get("z")).unwrap_or(0.0);
+                let falloff = json_num_f32(msg.get("falloff")).unwrap_or(1.0);
+                let eff_volume =
+                    compute_spatial_sound_volume(raw_volume, sx, sy, sz, falloff, status);
+                let wire_channel = if channel <= MAX_OPENDREAM_SOUND_CHANNEL {
+                    channel
+                } else {
+                    0
+                };
+
+                // Skip completely silent ephemeral one-shot sounds (no UDP or resource churn).
+                if eff_volume <= 0.0 && wire_channel == 0 && repeat == 0 {
+                    return false;
+                }
+
+                let channel_gen = sessions
+                    .get_mut(&peer_id)
+                    .map(|s| s.bump_sound_channel_gen(wire_channel))
+                    .unwrap_or(0);
+                let delivery = PendingSoundDelivery {
+                    peer_id,
+                    channel: wire_channel,
+                    channel_gen,
+                    raw_volume,
+                    eff_volume,
                     offset,
-                    0.0,
                     repeat,
-                    file.to_string(),
-                    res_id,
-                    fmt,
-                );
-                let _ = server.send_sound(peer_id, &sound);
+                    file: file.to_string(),
+                    x: sx,
+                    y: sy,
+                    z: sz,
+                    falloff,
+                    status,
+                };
+                match resolve_sound_resource_async(
+                    server,
+                    rsc_ctx,
+                    missing_resources,
+                    audio_worker,
+                    Some(delivery),
+                    file,
+                ) {
+                    SoundResolveOutcome::Ready(res_id, fmt) => {
+                        let sound = MsgSound::play_byond(
+                            wire_channel,
+                            eff_volume,
+                            offset,
+                            0.0,
+                            repeat,
+                            file.to_string(),
+                            res_id,
+                            fmt,
+                        );
+                        let _ = server.send_sound(peer_id, &sound);
+                        if (1..=MAX_OPENDREAM_SOUND_CHANNEL).contains(&wire_channel) {
+                            if let Some(session) = sessions.get_mut(&peer_id) {
+                                session.active_sound_channels.insert(
+                                    wire_channel,
+                                    ActiveSoundChannel {
+                                        file: file.to_string(),
+                                        res_id,
+                                        format: fmt,
+                                        volume: raw_volume,
+                                        last_sent_eff_volume: eff_volume,
+                                        offset,
+                                        started_at: Instant::now(),
+                                        repeat,
+                                        x: sx,
+                                        y: sy,
+                                        z: sz,
+                                        falloff,
+                                        status,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    SoundResolveOutcome::Deferred | SoundResolveOutcome::Unavailable => {}
+                }
             }
         }
         "winset" => {
             let control_id = msg.get("control").and_then(Json::as_str).unwrap_or("");
             let params = msg.get("params").and_then(Json::as_str).unwrap_or("");
-            let mut skipped_ref = sessions
-                .get_mut(&peer_id)
-                .map(|s| &mut s.skipped_winset_controls);
-            if let Some((clean_ctrl, clean_params)) =
-                sanitize_winset(control_id, params, skipped_ref.as_deref_mut())
-            {
+            let cleaned = if let Some(session) = sessions.get_mut(&peer_id) {
+                sanitize_winset_with_allowlist(
+                    control_id,
+                    params,
+                    Some(&mut session.skipped_winset_controls),
+                    dmf_controls,
+                    Some(&mut session.dynamic_winset_controls),
+                )
+            } else {
+                sanitize_winset_with_allowlist(control_id, params, None, dmf_controls, None)
+            };
+            if let Some((clean_ctrl, clean_params)) = cleaned {
                 let _ = server.send_winset(peer_id, clean_ctrl, clean_params);
             }
         }
@@ -3108,6 +6760,23 @@ fn handle_dmrun_json(
                 .and_then(Json::as_str)
                 .unwrap_or("")
                 .to_string();
+            if let Some(session) = sessions.get_mut(&peer_id) {
+                let clone_lower = clone_id.trim().to_ascii_lowercase();
+                let src_lower = control_id.trim().to_ascii_lowercase();
+                if !clone_lower.is_empty() {
+                    session.dynamic_winset_controls.insert(clone_lower.clone());
+                    if let Some(dmf) = dmf_controls {
+                        let prefix = format!("{src_lower}.");
+                        for key in dmf {
+                            if let Some(suffix) = key.strip_prefix(&prefix) {
+                                session
+                                    .dynamic_winset_controls
+                                    .insert(format!("{clone_lower}.{suffix}"));
+                            }
+                        }
+                    }
+                }
+            }
             let _ = server.send_winclone(peer_id, control_id, clone_id);
         }
         "winget" => {
@@ -3131,6 +6800,8 @@ fn handle_dmrun_json(
             };
             // Server-side fast path for `winget(src, "", "focus")`: unimplemented in
             // stock OpenDreamClient and avoids a roundtrip stall on every focus poll.
+            // Key MUST be `".focus"` because `natives/client.rs` looks up `format!("{c}.{p}")`
+            // with `c = ""`, `p = "focus"`.
             if controls.iter().all(|c| c.trim().is_empty())
                 && props.len() == 1
                 && props[0].trim().eq_ignore_ascii_case("focus")
@@ -3138,7 +6809,7 @@ fn handle_dmrun_json(
                 let text = json!({
                     "t": "winget_reply",
                     "id": dm_id,
-                    "values": { "focus": "mapwindow.map" },
+                    "values": { ".focus": "mapwindow.map" },
                 })
                 .to_string();
                 let _ = net_tx.send(NetEvent::Input {
@@ -3176,7 +6847,46 @@ fn handle_dmrun_json(
                 .insert(prompt_id, PendingPromptKind::WinExists { dm_id });
             let _ = server.send_winexists(peer_id, prompt_id, control_id);
         }
-        "sound_query" => {
+        "measure" => {
+            // Immediate server-side `client.MeasureText(text, style, width)` estimate so
+            // TG/TianGuan13 runechat never stalls for 5.1s waiting on an unsupported SS14 query.
+            let dm_id = msg.get("id").and_then(Json::as_u64).unwrap_or(0);
+            let Some(session) = sessions.get(&peer_id) else {
+                return false;
+            };
+            let raw_text = msg.get("text").and_then(Json::as_str).unwrap_or("");
+            let style = msg.get("style").and_then(Json::as_str).unwrap_or("");
+            let width = json_num_f32(msg.get("width")).unwrap_or(0.0);
+            let size = estimate_measure_text_size(raw_text, style, width);
+            let reply = json!({
+                "t": "winget_reply",
+                "id": dm_id,
+                "values": { "size": size },
+            })
+            .to_string();
+            let _ = net_tx.send(NetEvent::Input {
+                conn: session.conn,
+                text: reply,
+            });
+        }
+        "render_icon" => {
+            // Immediate empty reply for unsupported `client.RenderIcon()` (avoids 5.1s DM stall).
+            let dm_id = msg.get("id").and_then(Json::as_u64).unwrap_or(0);
+            let Some(session) = sessions.get(&peer_id) else {
+                return false;
+            };
+            let reply = json!({
+                "t": "winget_reply",
+                "id": dm_id,
+                "values": {},
+            })
+            .to_string();
+            let _ = net_tx.send(NetEvent::Input {
+                conn: session.conn,
+                text: reply,
+            });
+        }
+        "sound_query" | "soundquery" => {
             let dm_id = msg.get("id").and_then(Json::as_u64).unwrap_or(0);
             let Some(session) = sessions.get_mut(&peer_id) else {
                 return false;
@@ -3224,12 +6934,32 @@ fn handle_dmrun_json(
             let Some(session) = sessions.get_mut(&peer_id) else {
                 return false;
             };
+            // Empty choice list cannot select anything (and crashes/deadlocks ListPrompt);
+            // reply `null` immediately without emitting `MsgPromptList`.
+            if prompt_kind == "list" && choices.is_empty() {
+                let text = json!({
+                    "t": "prompt_reply",
+                    "id": dm_id,
+                    "value": null,
+                })
+                .to_string();
+                let _ = net_tx.send(NetEvent::Input {
+                    conn: session.conn,
+                    text,
+                });
+                return false;
+            }
             let prompt_id = session.alloc_prompt_id();
             session.pending_prompts.insert(
                 prompt_id,
                 PendingPromptKind::Prompt {
                     dm_id,
                     kind: prompt_kind.to_string(),
+                    choices: if prompt_kind == "list" {
+                        choices.clone()
+                    } else {
+                        Vec::new()
+                    },
                 },
             );
             match prompt_kind {
@@ -3386,41 +7116,28 @@ fn handle_dmrun_json(
             } else {
                 msg.get("icon").and_then(Json::as_str).unwrap_or("")
             };
-            let Some(icon_id) =
-                resolve_icon_resource(server, rsc_root, missing_resources, icon_path)
-            else {
+            let Some(icon_id) = resolve_icon_resource(
+                server,
+                rsc_ctx,
+                missing_resources,
+                dyn_icon_cache,
+                icon_path,
+            ) else {
                 return false;
             };
-            let client_ref = sessions.get(&peer_id).and_then(|s| {
-                if dm_id == s.last_eye_dm_id && dm_id != 0 {
-                    return Some(ClientObjectReference::entity(3));
-                }
-                if let Some(&net_id) = s.entity_key_to_net.get(&SceneEntityKey::Atom(dm_id)) {
-                    return Some(ClientObjectReference::entity(net_id));
-                }
-                if let Some(&net_id) = s.entity_key_to_net.get(&SceneEntityKey::Screen(dm_id)) {
-                    return Some(ClientObjectReference::entity(net_id));
-                }
-                s.turf_coords_to_obj
-                    .iter()
-                    .find_map(|(&(x, y, z), &tid)| {
-                        (tid == dm_id).then_some(ClientObjectReference::turf(x, y, z))
-                    })
-            });
-            if let Some(client_ref) = client_ref {
-                let icon_state = if flick_kind == "state" {
-                    Some(value.to_string())
-                } else {
-                    None
-                };
-                let _ = server.send_flick(
-                    peer_id,
-                    &FlickEvent {
-                        client_ref,
-                        icon_id,
-                        icon_state,
-                    },
-                );
+            let icon_state = if flick_kind == "state" {
+                Some(value.to_string())
+            } else {
+                None
+            };
+            // Queue flick strictly after the next `flush_all_states()` so `new /obj/effect(); flick(...)`
+            // never delivers `FlickEvent` before the entity exists on the client.
+            if let Some(session) = sessions.get_mut(&peer_id) {
+                session.pending_flicks.push(PendingFlick {
+                    dm_id,
+                    icon_id,
+                    icon_state,
+                });
             }
         }
         "link" => {
@@ -3435,9 +7152,32 @@ fn handle_dmrun_json(
                 .unwrap_or("download.dat")
                 .to_string();
             if let Some(url) = msg.get("url").and_then(Json::as_str) {
-                if let Some(bytes) = load_cached_ftp_bytes(url, rsc_cache) {
+                if let Some(bytes) = load_cached_ftp_bytes(url, rsc_ctx.rsc_cache) {
                     let res_id = server.register_dynamic_resource(None, bytes);
                     let _ = server.send_ftp(peer_id, res_id as i32, suggested_name);
+                }
+            }
+        }
+        "map_cursor" => {
+            let cursor_id = msg
+                .get("cursor")
+                .and_then(Json::as_str)
+                .filter(|s| !s.is_empty())
+                .and_then(|p| {
+                    resolve_icon_resource(server, rsc_ctx, missing_resources, dyn_icon_cache, p)
+                })
+                .unwrap_or(0);
+            if let Some(session) = sessions.get_mut(&peer_id) {
+                if session.cursor_resource != cursor_id {
+                    session.cursor_resource = cursor_id;
+                    let info = MsgUpdateClientInfo {
+                        icon_size: session.icon_size.0,
+                        view_x: session.last_view.0,
+                        view_y: session.last_view.1,
+                        show_popup_menus: session.show_popup_menus,
+                        cursor_resource: cursor_id,
+                    };
+                    let _ = server.update_client_info(peer_id, info);
                 }
             }
         }
@@ -3451,7 +7191,7 @@ fn handle_dmrun_json(
                             view_x: session.last_view.0,
                             view_y: session.last_view.1,
                             show_popup_menus: enabled,
-                            cursor_resource: 0,
+                            cursor_resource: session.cursor_resource,
                         };
                         let _ = server.update_client_info(peer_id, info);
                     }
@@ -3622,6 +7362,72 @@ fn matches_skipped_control(elem_lower: &str, skipped: &HashSet<String>) -> bool 
     false
 }
 
+fn is_builtin_winset_target(elem_lower: &str) -> bool {
+    matches!(
+        elem_lower,
+        "mainwindow"
+            | "mapwindow"
+            | "mapwindow.map"
+            | "browserwindow"
+            | "statwindow"
+            | "output"
+            | "input"
+            | "default"
+            | "macro"
+            | "status"
+    )
+}
+
+fn is_known_winset_target(
+    elem_lower: &str,
+    dmf_controls: Option<&HashSet<String>>,
+    dynamic_controls: Option<&HashSet<String>>,
+) -> bool {
+    let Some(dmf) = dmf_controls else {
+        return true;
+    };
+    if elem_lower.is_empty() {
+        return true;
+    }
+    if dmf.contains(elem_lower) || is_builtin_winset_target(elem_lower) {
+        return true;
+    }
+    if let Some(dyn_c) = dynamic_controls {
+        if dyn_c.contains(elem_lower) {
+            return true;
+        }
+        if let Some((prefix, _)) = elem_lower.split_once('.') {
+            if dyn_c.contains(prefix) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_non_empty_parent_value(raw_val: &str) -> Option<String> {
+    let cleaned = raw_val.trim().trim_matches('"').trim_matches('\'').trim();
+    if cleaned.is_empty()
+        || cleaned.eq_ignore_ascii_case("null")
+        || cleaned.eq_ignore_ascii_case("none")
+    {
+        None
+    } else {
+        Some(cleaned.to_ascii_lowercase())
+    }
+}
+
+/// Sanitize outbound DM `winset(control_id, params)` for `OpenDreamClient`
+/// (without DMF control allowlist filtering).
+#[cfg(test)]
+fn sanitize_winset(
+    control_id: &str,
+    params: &str,
+    skipped_controls: Option<&mut HashSet<String>>,
+) -> Option<(String, String)> {
+    sanitize_winset_with_allowlist(control_id, params, skipped_controls, None, None)
+}
+
 /// Sanitize outbound DM `winset(control_id, params)` for `OpenDreamClient`:
 /// - Drops empty/whitespace-only `params` (including `winset("", "")`) or anything
 ///   that becomes empty after stripping unsupported attributes.
@@ -3633,12 +7439,18 @@ fn matches_skipped_control(elem_lower: &str, skipped: &HashSet<String>) -> bool 
 /// - Rewrites legacy TG `info.info_child` -> `infowindow.info_child`.
 /// - Strips unsupported `inner-background-color=...` properties so stock
 ///   `OpenDreamClient` never triggers `PopulateElementDescriptor` errors.
+/// - When a parsed DMF control set is supplied, skips phantom targets not declared
+///   in the DMF skin (such as TG theme targets `info.*`, `emotes.*`, `chat.*`,
+///   `character.*`) while always allowing built-ins, `browse()`/`winclone()` dynamic
+///   windows, and dynamically created controls/macros (`parent=...`).
 ///
 /// Returns `None` if nothing remains to send.
-fn sanitize_winset(
+fn sanitize_winset_with_allowlist(
     control_id: &str,
     params: &str,
     mut skipped_controls: Option<&mut HashSet<String>>,
+    dmf_controls: Option<&HashSet<String>>,
+    mut dynamic_controls: Option<&mut HashSet<String>>,
 ) -> Option<(String, String)> {
     if params.trim().is_empty() {
         return None;
@@ -3678,6 +7490,27 @@ fn sanitize_winset(
                 return None;
             }
         }
+
+        // Check for dynamic control/macro creation (`winset("new_id", "parent=default;...")`).
+        let creating_parent = segments.iter().find_map(|(seg, _)| {
+            let (k, v) = seg.split_once('=')?;
+            k.trim()
+                .eq_ignore_ascii_case("parent")
+                .then(|| is_non_empty_parent_value(v))
+                .flatten()
+        });
+        if let Some(parent_lower) = creating_parent {
+            if is_known_winset_target(&parent_lower, dmf_controls, dynamic_controls.as_deref()) {
+                if let Some(dyn_c) = dynamic_controls.as_deref_mut() {
+                    dyn_c.insert(ctrl_lower.clone());
+                    dyn_c.insert(format!("{parent_lower}.{ctrl_lower}"));
+                }
+            } else if dmf_controls.is_some() {
+                return None;
+            }
+        } else if !is_known_winset_target(&ctrl_lower, dmf_controls, dynamic_controls.as_deref()) {
+            return None;
+        }
     }
 
     let mut kept: Vec<(String, Option<char>)> = Vec::with_capacity(segments.len());
@@ -3686,7 +7519,8 @@ fn sanitize_winset(
         if seg.is_empty() {
             continue;
         }
-        if let Some((k, _v)) = seg.split_once('=') {
+        let rewritten_seg = rewrite_info_child_tokens(seg);
+        if let Some((k, v)) = rewritten_seg.split_once('=') {
             let key = k.trim();
             if key.is_empty() {
                 continue;
@@ -3695,8 +7529,9 @@ fn sanitize_winset(
                 if key.eq_ignore_ascii_case("browser-options") {
                     continue;
                 }
-                if let Some((elem_raw, _attr)) = key.rsplit_once('.') {
+                if let Some((elem_raw, attr_raw)) = key.rsplit_once('.') {
                     let elem_lower = elem_raw.trim().to_ascii_lowercase();
+                    let attr_trimmed = attr_raw.trim();
                     if elem_lower.is_empty() || is_ime_release_element(&elem_lower) {
                         continue;
                     }
@@ -3705,6 +7540,34 @@ fn sanitize_winset(
                             continue;
                         }
                     }
+                    if attr_trimmed.eq_ignore_ascii_case("parent") {
+                        if let Some(parent_lower) = is_non_empty_parent_value(v) {
+                            if is_known_winset_target(
+                                &parent_lower,
+                                dmf_controls,
+                                dynamic_controls.as_deref(),
+                            ) {
+                                if let Some(dyn_c) = dynamic_controls.as_deref_mut() {
+                                    dyn_c.insert(elem_lower.clone());
+                                    dyn_c.insert(format!("{parent_lower}.{elem_lower}"));
+                                }
+                            } else if dmf_controls.is_some() {
+                                continue;
+                            }
+                        } else if !is_known_winset_target(
+                            &elem_lower,
+                            dmf_controls,
+                            dynamic_controls.as_deref(),
+                        ) {
+                            continue;
+                        }
+                    } else if !is_known_winset_target(
+                        &elem_lower,
+                        dmf_controls,
+                        dynamic_controls.as_deref(),
+                    ) {
+                        continue;
+                    }
                 }
             }
             let attr = key.rsplit('.').next().unwrap_or(key).trim();
@@ -3712,7 +7575,7 @@ fn sanitize_winset(
                 continue;
             }
         }
-        kept.push((rewrite_info_child_tokens(seg), sep));
+        kept.push((rewritten_seg, sep));
     }
 
     if kept.is_empty() {
@@ -3733,21 +7596,88 @@ fn sanitize_winset(
     Some((ctrl, rebuilt))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResolvedImagePlacement {
+    Attached(ClientImageTarget),
+    Standalone,
+}
+
+fn resolve_client_image_placement(
+    session: &ClientSession,
+    row: &RawAtomRow,
+    eye_id: u32,
+    eye_on_ent3: bool,
+    cz: i32,
+) -> ResolvedImagePlacement {
+    if let Some(loc_id) = row.image_loc_id.filter(|&id| id != 0) {
+        if loc_id == eye_id && eye_id != 0 && eye_on_ent3 {
+            return ResolvedImagePlacement::Attached(ClientImageTarget::Entity(3));
+        }
+        if let Some(&attached_net) = session.entity_key_to_net.get(&SceneEntityKey::Atom(loc_id)) {
+            return ResolvedImagePlacement::Attached(ClientImageTarget::Entity(attached_net));
+        }
+    }
+    if let Some(&(turf_dm_id, turf_app_id)) = session.active_turfs.get(&(row.x, row.y)) {
+        if turf_app_id != 0 && row.image_loc_id.is_none_or(|lid| lid == turf_dm_id) {
+            return ResolvedImagePlacement::Attached(ClientImageTarget::Turf {
+                x: row.x,
+                y: row.y,
+                z: cz,
+            });
+        }
+    }
+    ResolvedImagePlacement::Standalone
+}
+
+fn queue_pending_animation(
+    server: &mut Ss14Server,
+    session: &mut ClientSession,
+    ev: AnimationEvent,
+) {
+    server.acquire_appearance(ev.target_appearance_id);
+    session.pending_animations.push(ev);
+}
+
+fn release_stale_vis_children(
+    session: &mut ClientSession,
+    old_vis: &[VisChildEntry],
+    keep_vis: &[VisChildEntry],
+    removed_vis_nets: &mut Vec<i32>,
+) {
+    for entry in old_vis {
+        if !keep_vis.iter().any(|k| k.net_entity == entry.net_entity) {
+            session.entity_key_to_net.remove(&entry.key);
+            session.net_entity_to_obj.remove(&entry.net_entity);
+            session.active_vis_entities.remove(&entry.net_entity);
+            removed_vis_nets.push(entry.net_entity);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn apply_view_message(
     peer_id: PeerId,
     msg: &Json,
     is_delta: bool,
     server: &mut Ss14Server,
     sessions: &mut HashMap<PeerId, ClientSession>,
-    rsc_root: &Path,
+    rsc_ctx: &ResourceLookupCtx<'_>,
+    verb_catalog: &WorldVerbCatalog,
     missing_resources: &mut HashSet<String>,
+    dyn_icon_cache: &mut DynamicIconCache,
+    shared_app_cache: &mut SharedAppearanceCache,
 ) {
+    let Some(session) = sessions.get_mut(&peer_id) else {
+        return;
+    };
+
     let cx = msg.get("cx").and_then(Json::as_i64).unwrap_or(1) as i32;
     let cy = msg.get("cy").and_then(Json::as_i64).unwrap_or(1) as i32;
     let cz = msg.get("cz").and_then(Json::as_i64).unwrap_or(1).max(1) as i32;
     let rx = msg.get("rx").and_then(Json::as_i64).unwrap_or(7) as i32;
     let ry = msg.get("ry").and_then(Json::as_i64).unwrap_or(7) as i32;
     let tick_lag = msg.get("tl").and_then(Json::as_f64).unwrap_or(0.5) as f32;
+    let world_time = json_num_f32(msg.get("wt"));
     let eye_id = msg.get("eyeId").and_then(Json::as_u64).unwrap_or(0) as u32;
     let sight_flags = json_num_i32(msg.get("sightFlags")).unwrap_or(0);
 
@@ -3772,316 +7702,1410 @@ fn apply_view_message(
         })
         .unwrap_or((0.0, 0.0));
 
+    let has_eye_pixel_offset = eye_px.abs() > f32::EPSILON || eye_py.abs() > f32::EPSILON;
+    let cur_eye_on_ent3 = eye_id != 0 && !has_eye_pixel_offset;
+
     let view_dims = (
         (rx.saturating_mul(2).saturating_add(1)).clamp(1, MAX_VIEW_DIMENSION),
         (ry.saturating_mul(2).saturating_add(1)).clamp(1, MAX_VIEW_DIMENSION),
     );
     let glide_scale_20hz = if tick_lag > 0.01 { 0.5 / tick_lag } else { 1.0 };
 
-    // 1. Update ClientSession raw row state (full replace or delta merge)
-    let (icon_size, old_held, need_client_info_update, popup_menus, z_changed, old_turfs) = {
-        let Some(session) = sessions.get_mut(&peer_id) else {
-            return;
-        };
-        if !is_delta {
-            session.atoms.clear();
-            session.atom_order.clear();
-            session.screen.clear();
-            session.screen_order.clear();
-        }
-        if let Some(arr) = msg.get("atoms").and_then(Json::as_array) {
-            for row_val in arr {
-                if let Some(row) = parse_atom_row(row_val) {
-                    if !is_delta {
-                        session.atom_order.push(row.id);
-                    }
-                    session.atoms.insert(row.id, row);
-                }
-            }
-        }
-        if is_delta {
-            if let Some(order_arr) = msg.get("atom_order").and_then(Json::as_array) {
-                let mut order = Vec::with_capacity(order_arr.len());
-                let mut keep: HashSet<u32> = HashSet::with_capacity(order_arr.len());
-                for v in order_arr {
-                    if let Some(id) = v.as_u64().and_then(|n| u32::try_from(n).ok()) {
-                        order.push(id);
-                        keep.insert(id);
-                    }
-                }
-                session.atom_order = order;
-                session.atoms.retain(|id, _| keep.contains(id));
-            }
-        }
-        if let Some(arr) = msg.get("screen").and_then(Json::as_array) {
-            for row_val in arr {
-                if let Some(row) = parse_screen_row(row_val) {
-                    if !is_delta {
-                        session.screen_order.push(row.id);
-                    }
-                    session.screen.insert(row.id, row);
-                }
-            }
-        }
-        if is_delta {
-            if let Some(order_arr) = msg.get("screen_order").and_then(Json::as_array) {
-                let mut order = Vec::with_capacity(order_arr.len());
-                let mut keep: HashSet<u32> = HashSet::with_capacity(order_arr.len());
-                for v in order_arr {
-                    if let Some(id) = v.as_u64().and_then(|n| u32::try_from(n).ok()) {
-                        order.push(id);
-                        keep.insert(id);
-                    }
-                }
-                session.screen_order = order;
-                session.screen.retain(|id, _| keep.contains(id));
-            }
-        }
+    let icon_size = session.icon_size;
+    let icon_w = (icon_size.0.max(1)) as f32;
+    let icon_h = (icon_size.1.max(1)) as f32;
 
-        let need_info = session.last_view != view_dims;
-        session.last_view = view_dims;
-        let z_changed = session.last_cz != cz;
-        session.last_cz = cz;
-        session.last_eye_dm_id = eye_id;
+    let view_dims_changed = session.last_view != view_dims;
+    let prev_cz = session.last_cz;
+    let z_changed = prev_cz != cz;
+    let prev_eye_dm_id = session.last_eye_dm_id;
+    let prev_eye_on_ent3 = session.last_eye_rendered_as_entity3;
+    let eye_mode_changed = prev_eye_dm_id != eye_id || prev_eye_on_ent3 != cur_eye_on_ent3;
 
-        let old_held = std::mem::take(&mut session.held_appearances);
-        let old_turfs = std::mem::take(&mut session.active_turf_coords);
-        (
-            session.icon_size,
-            old_held,
-            need_info,
-            session.show_popup_menus,
-            z_changed,
-            old_turfs,
-        )
-    };
+    session.last_view = view_dims;
+    session.last_cx = cx;
+    session.last_cy = cy;
+    session.last_cz = cz;
+    session.last_eye_dm_id = eye_id;
+    session.last_eye_rendered_as_entity3 = cur_eye_on_ent3;
 
-    if need_client_info_update {
+    if view_dims_changed {
         let info = MsgUpdateClientInfo {
             icon_size: icon_size.0,
             view_x: view_dims.0,
             view_y: view_dims.1,
-            show_popup_menus: popup_menus,
-            cursor_resource: 0,
+            show_popup_menus: session.show_popup_menus,
+            cursor_resource: session.cursor_resource,
         };
         let _ = server.update_client_info(peer_id, info);
     }
 
-    let icon_w = (icon_size.0.max(1)) as f32;
-    let icon_h = (icon_size.1.max(1)) as f32;
+    session.scratch_dirty_turfs.clear();
+    session.scratch_dirty_movables.clear();
+    session.scratch_dirty_client_images.clear();
+    session.scratch_dirty_screens.clear();
+    session.scratch_release_ids.clear();
 
-    // 2. Snapshot rows to intern appearances & build scene mutations cleanly without borrow conflict
-    let (atom_rows, screen_rows): (Vec<RawAtomRow>, Vec<RawScreenRow>) = {
-        let Some(session) = sessions.get(&peer_id) else {
-            return;
+    let mut removed_atom_nets: Vec<i32> = Vec::new();
+    let mut removed_client_image_nets: Vec<i32> = Vec::new();
+    let mut removed_screen_nets: Vec<i32> = Vec::new();
+    let mut removed_vis_nets: Vec<i32> = Vec::new();
+    let mut dirty_vis_children: Vec<VisChildEntry> = Vec::new();
+    let mut row_anim_events: Vec<AnimationEvent> = Vec::new();
+    let mut deferred_image_anims: Vec<(u32, AnimationEvent)> = Vec::new();
+    let mut eye_particles_dirty = !is_delta || eye_mode_changed;
+    let mut movables_topology_changed = !is_delta || eye_mode_changed;
+    let mut turfs_topology_changed = !is_delta || z_changed;
+
+    // Helper: convert & intern one atom/screen row without cloning `serde_json::Value`.
+    #[allow(clippy::too_many_arguments)]
+    fn build_cached_appearance(
+        server: &mut Ss14Server,
+        rsc_ctx: &ResourceLookupCtx<'_>,
+        verb_catalog: &WorldVerbCatalog,
+        missing_resources: &mut HashSet<String>,
+        dyn_icon_cache: &mut DynamicIconCache,
+        shared_app_cache: &mut SharedAppearanceCache,
+        entity_key_to_net: &mut HashMap<SceneEntityKey, i32>,
+        net_entity_to_obj: &mut HashMap<i32, u32>,
+        next_net_entity: &mut i32,
+        owner_id: u32,
+        name: &str,
+        app_json: &Json,
+        glide_20hz: f32,
+        icon_size: (i32, i32),
+        is_screen: bool,
+        is_image: bool,
+        image_loc_plane: Option<i32>,
+        image_mouse: Option<u8>,
+        world_time: Option<f32>,
+        prev_anim_sig: Option<u64>,
+        prev_particles_sig: Option<u64>,
+        can_reuse_particles: bool,
+        events_out: &mut Vec<AnimationEvent>,
+    ) -> CachedAppearance {
+        events_out.clear();
+        let step_xy = if is_screen {
+            (0.0, 0.0)
+        } else {
+            extract_step_xy(app_json)
         };
-        let atoms = session
-            .atom_order
-            .iter()
-            .filter_map(|id| session.atoms.get(id).cloned())
-            .collect();
-        let screen = session
-            .screen_order
-            .iter()
-            .filter_map(|id| session.screen.get(id).cloned())
-            .collect();
-        (atoms, screen)
-    };
 
-    let mut new_held: Vec<u32> = Vec::with_capacity(atom_rows.len() + screen_rows.len());
-    let mut new_turfs: Vec<(i32, i32, u32, u32)> = Vec::new(); // (x, y, dm_id, app_id)
-    let mut new_movables: Vec<(u32, String, [f32; 2], u32)> = Vec::new();
-    let mut eye_override: Option<(String, [f32; 2], u32)> = None;
+        // Fast cross-peer static appearance reuse path (turfs, mobs, HUD buttons without
+        // animations, particles, dynamic icons, or clickable `"vi"` vis_contents children).
+        let cacheable = appearance_json_is_static_cacheable(app_json, 0);
+        let cache_flags = (u8::from(is_screen)) | (u8::from(is_image) << 1);
+        let glide_bits = if glide_20hz > 0.0 {
+            glide_20hz.to_bits()
+        } else {
+            0.0f32.to_bits()
+        };
+        let eff_image_mouse = if is_image { image_mouse } else { None };
+        let eff_image_plane = if is_image { image_loc_plane } else { None };
 
-    for row in atom_rows {
-        let glide_20hz = (row.glide * glide_scale_20hz).max(0.0);
-        let appearance = convert_appearance_json(
+        let cache_hash = if cacheable {
+            let h = SharedAppearanceCache::compute_key_hash(
+                name,
+                glide_bits,
+                cache_flags,
+                eff_image_plane,
+                eff_image_mouse,
+                icon_size,
+                app_json,
+            );
+            if let Some((app_id, held_ids)) = shared_app_cache.try_acquire(
+                server,
+                h,
+                name,
+                glide_bits,
+                cache_flags,
+                eff_image_plane,
+                eff_image_mouse,
+                icon_size,
+                app_json,
+            ) {
+                return CachedAppearance {
+                    app_id,
+                    held_ids,
+                    anim_held_ids: Vec::new(),
+                    particle_held_ids: Vec::new(),
+                    vis_children: Vec::new(),
+                    step_xy,
+                    anim_sig: None,
+                    particles_sig: None,
+                    particles: None,
+                };
+            }
+            Some(h)
+        } else {
+            None
+        };
+
+        let mut held_ids: Vec<u32> = Vec::with_capacity(4);
+        let mut vis_collector = VisChildCollector {
+            owner_id,
+            owner_is_screen: is_screen,
+            entity_key_to_net,
+            net_entity_to_obj,
+            next_net_entity,
+            ordinals: HashMap::new(),
+            entries: Vec::new(),
+        };
+        let mut base_app = convert_appearance_json(
             server,
-            rsc_root,
+            rsc_ctx,
+            verb_catalog,
             missing_resources,
-            &mut new_held,
-            &row.name,
-            &row.app,
+            dyn_icon_cache,
+            &mut held_ids,
+            Some(&mut vis_collector),
+            name,
+            app_json,
             glide_20hz,
+            icon_size,
+            is_screen,
+            is_image,
+            image_mouse,
             0,
         );
-        let app_id = server.intern_appearance(appearance);
-        new_held.push(app_id);
-
-        if row.rank == 0 && !row.is_image {
-            new_turfs.push((row.x, row.y, row.id, app_id));
+        let vis_children = vis_collector.entries;
+        if is_image && base_app.plane == -32767 {
+            if let Some(lp) = image_loc_plane {
+                base_app.plane = lp;
+            }
+        }
+        let anim_sig = compute_anim_signature(app_json);
+        let mut anim_held_ids: Vec<u32> = Vec::new();
+        let final_app = if let Some(sig) = anim_sig {
+            let is_new_anim = prev_anim_sig != Some(sig);
+            build_row_animations(
+                server,
+                rsc_ctx,
+                missing_resources,
+                dyn_icon_cache,
+                &base_app,
+                app_json,
+                step_xy,
+                world_time,
+                is_new_anim,
+                &mut anim_held_ids,
+                events_out,
+            )
         } else {
-            let (step_x, step_y) = extract_step_xy(&row.app);
-            let pos = [row.x as f32 + step_x / icon_w, row.y as f32 + step_y / icon_h];
-            if row.id == eye_id && eye_id != 0 && !row.is_image {
-                eye_override = Some((row.name, pos, app_id));
+            base_app
+        };
+        let app_id = server.intern_appearance(final_app);
+        held_ids.push(app_id);
+
+        if let Some(h) = cache_hash {
+            if vis_children.is_empty() && anim_sig.is_none() {
+                shared_app_cache.insert(
+                    h,
+                    name,
+                    glide_bits,
+                    cache_flags,
+                    eff_image_plane,
+                    eff_image_mouse,
+                    icon_size,
+                    app_json,
+                    app_id,
+                    &held_ids,
+                );
+            }
+        }
+
+        let particles_sig = if is_screen {
+            None
+        } else {
+            compute_particles_signature(app_json)
+        };
+        let mut particle_held_ids: Vec<u32> = Vec::new();
+        let particles = if let Some(sig) = particles_sig {
+            if can_reuse_particles && prev_particles_sig == Some(sig) {
+                None
             } else {
-                new_movables.push((row.id, row.name, pos, app_id));
+                app_json.get("particles").and_then(|pv| {
+                    parse_particles_json(
+                        server,
+                        rsc_ctx,
+                        missing_resources,
+                        dyn_icon_cache,
+                        &mut particle_held_ids,
+                        pv,
+                    )
+                })
+            }
+        } else {
+            None
+        };
+
+        CachedAppearance {
+            app_id,
+            held_ids,
+            anim_held_ids,
+            particle_held_ids,
+            vis_children,
+            step_xy,
+            anim_sig,
+            particles_sig,
+            particles,
+        }
+    }
+
+    if !is_delta {
+        // Full `view`: rebuild row caches while preserving existing net_entity IDs and
+        // reusing unchanged animation/particle signatures; release old held appearances at the end.
+        let mut old_atoms = std::mem::take(&mut session.atoms);
+        let mut old_screen = std::mem::take(&mut session.screen);
+        let old_active_turfs = std::mem::take(&mut session.active_turfs);
+        if z_changed {
+            session.turf_coords_to_obj.clear();
+            session.active_turf_coords.clear();
+        }
+
+        if let Some(arr) = msg.get("atoms").and_then(Json::as_array) {
+            for row_val in arr {
+                let Some(raw) = borrow_atom_row(row_val) else {
+                    continue;
+                };
+                let (prev_anim_sig, prev_particles_sig, can_reuse_particles, was_movable) =
+                    match old_atoms.get(&raw.id) {
+                        Some(old_r) => (
+                            old_r.cached.anim_sig,
+                            old_r.cached.particles_sig,
+                            old_r.cached.particles.is_some(),
+                            old_r.is_movable()
+                                && !(old_r.id == prev_eye_dm_id && prev_eye_on_ent3),
+                        ),
+                        None => (None, None, false, false),
+                    };
+                let glide_20hz = (raw.glide * glide_scale_20hz).max(0.0);
+                let mut cached = build_cached_appearance(
+                    server,
+                    rsc_ctx,
+                    verb_catalog,
+                    missing_resources,
+                    dyn_icon_cache,
+                    shared_app_cache,
+                    &mut session.entity_key_to_net,
+                    &mut session.net_entity_to_obj,
+                    &mut session.next_net_entity,
+                    raw.id,
+                    raw.name,
+                    raw.app,
+                    glide_20hz,
+                    icon_size,
+                    false,
+                    raw.is_image,
+                    raw.image_loc_plane,
+                    raw.image_mouse,
+                    world_time,
+                    prev_anim_sig,
+                    prev_particles_sig,
+                    can_reuse_particles,
+                    &mut row_anim_events,
+                );
+                if cached.anim_sig.is_some() && cached.anim_sig == prev_anim_sig {
+                    if let Some(old_row) = old_atoms.get_mut(&raw.id) {
+                        cached.anim_held_ids = std::mem::take(&mut old_row.cached.anim_held_ids);
+                    }
+                }
+                if can_reuse_particles
+                    && cached.particles_sig.is_some()
+                    && cached.particles_sig == prev_particles_sig
+                {
+                    if let Some(old_row) = old_atoms.get_mut(&raw.id) {
+                        cached.particles = std::mem::take(&mut old_row.cached.particles);
+                        cached.particle_held_ids =
+                            std::mem::take(&mut old_row.cached.particle_held_ids);
+                        old_row.cached.particles_sig = None;
+                    }
+                }
+                let particles_changed = cached.particles_sig != prev_particles_sig;
+                let has_particles = cached.particles.is_some();
+                let app_id = cached.app_id;
+                if !cached.vis_children.is_empty() {
+                    dirty_vis_children.extend(cached.vis_children.iter().cloned());
+                }
+                let row = RawAtomRow {
+                    id: raw.id,
+                    x: raw.x,
+                    y: raw.y,
+                    rank: raw.rank,
+                    name: raw.name.to_string(),
+                    is_image: raw.is_image,
+                    image_loc_id: raw.image_loc_id,
+                    image_anchor_x: raw.image_anchor_x,
+                    image_anchor_y: raw.image_anchor_y,
+                    standalone_app_id: None,
+                    cached,
+                };
+                let is_turf = row.is_turf();
+                let is_image = row.is_image;
+                let is_eye_ent = raw.id == eye_id && cur_eye_on_ent3 && !is_image;
+
+                if let Some(mut dup) = session.atoms.insert(raw.id, row) {
+                    let keep_vis = session.atoms[&raw.id].cached.vis_children.clone();
+                    release_stale_vis_children(
+                        session,
+                        &dup.cached.vis_children,
+                        &keep_vis,
+                        &mut removed_vis_nets,
+                    );
+                    dup.drain_all_held_into(&mut session.scratch_release_ids);
+                }
+
+                if is_turf {
+                    session.active_turfs.insert((raw.x, raw.y), (raw.id, app_id));
+                    session.turf_coords_to_obj.insert((raw.x, raw.y, cz), raw.id);
+                    if z_changed
+                        || old_active_turfs.get(&(raw.x, raw.y)).map(|&(_, a)| a) != Some(app_id)
+                    {
+                        session.scratch_dirty_turfs.insert((raw.x, raw.y));
+                    }
+                    if !row_anim_events.is_empty() {
+                        for mut ev in row_anim_events.drain(..) {
+                            ev.entity = 0;
+                            ev.turf_id = Some(app_id);
+                            queue_pending_animation(server, session, ev);
+                        }
+                    }
+                } else if is_image {
+                    session.scratch_dirty_client_images.push(raw.id);
+                    for ev in row_anim_events.drain(..) {
+                        deferred_image_anims.push((raw.id, ev));
+                    }
+                } else {
+                    let target_net = if is_eye_ent {
+                        if particles_changed || has_particles {
+                            eye_particles_dirty = true;
+                        }
+                        3
+                    } else {
+                        let particles_dirty =
+                            particles_changed || (!was_movable && has_particles);
+                        session
+                            .scratch_dirty_movables
+                            .push((raw.id, particles_dirty));
+                        session.alloc_net_entity(SceneEntityKey::Atom(raw.id), raw.id)
+                    };
+                    if !row_anim_events.is_empty() {
+                        for mut ev in row_anim_events.drain(..) {
+                            ev.entity = target_net;
+                            ev.turf_id = None;
+                            queue_pending_animation(server, session, ev);
+                        }
+                    }
+                }
+            }
+        }
+
+        for &(ox, oy) in old_active_turfs.keys() {
+            if !session.active_turfs.contains_key(&(ox, oy)) {
+                if !z_changed {
+                    session.scratch_dirty_turfs.insert((ox, oy));
+                }
+                session.turf_coords_to_obj.remove(&(ox, oy, prev_cz));
+                session.turf_coords_to_obj.remove(&(ox, oy, cz));
+            }
+        }
+
+        for (old_id, mut old_row) in old_atoms {
+            if !old_row.cached.vis_children.is_empty() {
+                let keep_vis: Vec<VisChildEntry> = session
+                    .atoms
+                    .get(&old_id)
+                    .map(|r| r.cached.vis_children.clone())
+                    .unwrap_or_default();
+                release_stale_vis_children(
+                    session,
+                    &old_row.cached.vis_children,
+                    &keep_vis,
+                    &mut removed_vis_nets,
+                );
+            }
+            old_row.drain_all_held_into(&mut session.scratch_release_ids);
+            let survives_as_movable = session
+                .atoms
+                .get(&old_id)
+                .is_some_and(|r| r.is_movable() && !(r.id == eye_id && cur_eye_on_ent3));
+            if !survives_as_movable {
+                if let Some(net_id) = session
+                    .entity_key_to_net
+                    .remove(&SceneEntityKey::Atom(old_id))
+                {
+                    session.net_entity_to_obj.remove(&net_id);
+                    removed_atom_nets.push(net_id);
+                }
+            }
+            let survives_as_image = session.atoms.get(&old_id).is_some_and(|r| r.is_image);
+            if !survives_as_image {
+                session.active_client_images.remove(&old_id);
+                if let Some(net_id) = session
+                    .entity_key_to_net
+                    .remove(&SceneEntityKey::ClientImage(old_id))
+                {
+                    session.net_entity_to_obj.remove(&net_id);
+                    removed_client_image_nets.push(net_id);
+                }
+                if let Some(net_id) = session.active_standalone_images.remove(&old_id) {
+                    session
+                        .entity_key_to_net
+                        .remove(&SceneEntityKey::StandaloneImage(old_id));
+                    session.net_entity_to_obj.remove(&net_id);
+                    removed_atom_nets.push(net_id);
+                }
+            }
+        }
+
+        if let Some(arr) = msg.get("screen").and_then(Json::as_array) {
+            for row_val in arr {
+                let Some(raw) = borrow_screen_row(row_val) else {
+                    continue;
+                };
+                let prev_anim_sig = old_screen.get(&raw.id).and_then(|r| r.cached.anim_sig);
+                let mut cached = build_cached_appearance(
+                    server,
+                    rsc_ctx,
+                    verb_catalog,
+                    missing_resources,
+                    dyn_icon_cache,
+                    shared_app_cache,
+                    &mut session.entity_key_to_net,
+                    &mut session.net_entity_to_obj,
+                    &mut session.next_net_entity,
+                    raw.id,
+                    raw.name,
+                    raw.app,
+                    0.0,
+                    icon_size,
+                    true,
+                    false,
+                    None,
+                    None,
+                    world_time,
+                    prev_anim_sig,
+                    None,
+                    false,
+                    &mut row_anim_events,
+                );
+                if cached.anim_sig.is_some() && cached.anim_sig == prev_anim_sig {
+                    if let Some(old_row) = old_screen.get_mut(&raw.id) {
+                        cached.anim_held_ids = std::mem::take(&mut old_row.cached.anim_held_ids);
+                    }
+                }
+                if !cached.vis_children.is_empty() {
+                    dirty_vis_children.extend(cached.vis_children.iter().cloned());
+                }
+                let parsed_screen_loc = parse_screen_loc_with_icon_size(raw.screen_loc, icon_size);
+                let depends_on_view_dims = parsed_screen_loc
+                    .as_ref()
+                    .is_some_and(screen_loc_depends_on_view_dims);
+                let has_loc = parsed_screen_loc.is_some();
+                let row = RawScreenRow {
+                    id: raw.id,
+                    name: raw.name.to_string(),
+                    parsed_screen_loc,
+                    depends_on_view_dims,
+                    cached,
+                };
+                if let Some(mut dup) = session.screen.insert(raw.id, row) {
+                    let keep_vis = session.screen[&raw.id].cached.vis_children.clone();
+                    release_stale_vis_children(
+                        session,
+                        &dup.cached.vis_children,
+                        &keep_vis,
+                        &mut removed_vis_nets,
+                    );
+                    dup.cached.drain_held_into(&mut session.scratch_release_ids);
+                }
+                session.scratch_dirty_screens.push(raw.id);
+                if has_loc && !row_anim_events.is_empty() {
+                    let net_id = session.alloc_net_entity(SceneEntityKey::Screen(raw.id), raw.id);
+                    for mut ev in row_anim_events.drain(..) {
+                        ev.entity = net_id;
+                        ev.turf_id = None;
+                        queue_pending_animation(server, session, ev);
+                    }
+                } else {
+                    row_anim_events.clear();
+                }
+            }
+        }
+
+        for (old_id, mut old_row) in old_screen {
+            if !old_row.cached.vis_children.is_empty() {
+                let keep_vis: Vec<VisChildEntry> = session
+                    .screen
+                    .get(&old_id)
+                    .map(|r| r.cached.vis_children.clone())
+                    .unwrap_or_default();
+                release_stale_vis_children(
+                    session,
+                    &old_row.cached.vis_children,
+                    &keep_vis,
+                    &mut removed_vis_nets,
+                );
+            }
+            old_row
+                .cached
+                .drain_held_into(&mut session.scratch_release_ids);
+            if !session.screen.contains_key(&old_id) {
+                if let Some(net_id) = session
+                    .entity_key_to_net
+                    .remove(&SceneEntityKey::Screen(old_id))
+                {
+                    session.net_entity_to_obj.remove(&net_id);
+                    removed_screen_nets.push(net_id);
+                }
+            }
+        }
+    } else {
+        // Incremental `view_delta`: ONLY convert/intern rows present in `msg["atoms"]`
+        // and `msg["screen"]`, and ONLY push diffs for added/mutated/evicted entities.
+        let has_atom_order = if let Some(order_arr) = msg.get("atom_order").and_then(Json::as_array)
+        {
+            session.scratch_keep_ids.clear();
+            session.scratch_keep_ids.reserve(order_arr.len());
+            for v in order_arr {
+                if let Some(id) = v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                    session.scratch_keep_ids.insert(id);
+                }
+            }
+            let mut evicted_ids: Vec<u32> = Vec::new();
+            for &id in session.atoms.keys() {
+                if !session.scratch_keep_ids.contains(&id) {
+                    evicted_ids.push(id);
+                }
+            }
+            for id in evicted_ids {
+                if let Some(mut old_row) = session.atoms.remove(&id) {
+                    if !old_row.cached.vis_children.is_empty() {
+                        release_stale_vis_children(
+                            session,
+                            &old_row.cached.vis_children,
+                            &[],
+                            &mut removed_vis_nets,
+                        );
+                    }
+                    old_row.drain_all_held_into(&mut session.scratch_release_ids);
+                    if old_row.is_turf() {
+                        if session
+                            .active_turfs
+                            .get(&(old_row.x, old_row.y))
+                            .is_some_and(|&(tid, _)| tid == old_row.id)
+                        {
+                            session.active_turfs.remove(&(old_row.x, old_row.y));
+                            session
+                                .turf_coords_to_obj
+                                .remove(&(old_row.x, old_row.y, prev_cz));
+                            session.scratch_dirty_turfs.insert((old_row.x, old_row.y));
+                            turfs_topology_changed = true;
+                        }
+                    } else if old_row.is_image {
+                        session.active_client_images.remove(&old_row.id);
+                        if let Some(net_id) = session
+                            .entity_key_to_net
+                            .remove(&SceneEntityKey::ClientImage(old_row.id))
+                        {
+                            session.net_entity_to_obj.remove(&net_id);
+                            removed_client_image_nets.push(net_id);
+                        }
+                        if let Some(net_id) = session.active_standalone_images.remove(&old_row.id) {
+                            session
+                                .entity_key_to_net
+                                .remove(&SceneEntityKey::StandaloneImage(old_row.id));
+                            session.net_entity_to_obj.remove(&net_id);
+                            removed_atom_nets.push(net_id);
+                        }
+                    } else {
+                        if old_row.id == eye_id && cur_eye_on_ent3 {
+                            eye_particles_dirty = true;
+                        }
+                        if let Some(net_id) = session
+                            .entity_key_to_net
+                            .remove(&SceneEntityKey::Atom(old_row.id))
+                        {
+                            session.net_entity_to_obj.remove(&net_id);
+                            removed_atom_nets.push(net_id);
+                            movables_topology_changed = true;
+                        }
+                    }
+                }
+            }
+            true
+        } else {
+            false
+        };
+
+        if let Some(arr) = msg.get("atoms").and_then(Json::as_array) {
+            for row_val in arr {
+                let Some(raw) = borrow_atom_row(row_val) else {
+                    continue;
+                };
+                if has_atom_order && !session.scratch_keep_ids.contains(&raw.id) {
+                    continue;
+                }
+                let (prev_anim_sig, prev_particles_sig, can_reuse_particles, was_movable) =
+                    match session.atoms.get(&raw.id) {
+                        Some(old_r) => (
+                            old_r.cached.anim_sig,
+                            old_r.cached.particles_sig,
+                            old_r.cached.particles.is_some(),
+                            old_r.is_movable()
+                                && !(old_r.id == prev_eye_dm_id && prev_eye_on_ent3),
+                        ),
+                        None => (None, None, false, false),
+                    };
+                let glide_20hz = (raw.glide * glide_scale_20hz).max(0.0);
+                let cached = build_cached_appearance(
+                    server,
+                    rsc_ctx,
+                    verb_catalog,
+                    missing_resources,
+                    dyn_icon_cache,
+                    shared_app_cache,
+                    &mut session.entity_key_to_net,
+                    &mut session.net_entity_to_obj,
+                    &mut session.next_net_entity,
+                    raw.id,
+                    raw.name,
+                    raw.app,
+                    glide_20hz,
+                    icon_size,
+                    false,
+                    raw.is_image,
+                    raw.image_loc_plane,
+                    raw.image_mouse,
+                    world_time,
+                    prev_anim_sig,
+                    prev_particles_sig,
+                    can_reuse_particles,
+                    &mut row_anim_events,
+                );
+                let preserve_anim_held =
+                    cached.anim_sig.is_some() && cached.anim_sig == prev_anim_sig;
+                let preserve_particles = can_reuse_particles
+                    && cached.particles_sig.is_some()
+                    && cached.particles_sig == prev_particles_sig;
+                let particles_changed = cached.particles_sig != prev_particles_sig;
+                let has_particles = cached.particles.is_some() || preserve_particles;
+                let app_id = cached.app_id;
+                if !cached.vis_children.is_empty() {
+                    dirty_vis_children.extend(cached.vis_children.iter().cloned());
+                }
+                let new_row = RawAtomRow {
+                    id: raw.id,
+                    x: raw.x,
+                    y: raw.y,
+                    rank: raw.rank,
+                    name: raw.name.to_string(),
+                    is_image: raw.is_image,
+                    image_loc_id: raw.image_loc_id,
+                    image_anchor_x: raw.image_anchor_x,
+                    image_anchor_y: raw.image_anchor_y,
+                    standalone_app_id: None,
+                    cached,
+                };
+                let is_turf = new_row.is_turf();
+                let is_image = new_row.is_image;
+                let is_eye_ent = raw.id == eye_id && cur_eye_on_ent3 && !is_image;
+
+                if let Some(mut old_row) = session.atoms.insert(raw.id, new_row) {
+                    if !old_row.cached.vis_children.is_empty() {
+                        let keep_vis = session.atoms[&raw.id].cached.vis_children.clone();
+                        release_stale_vis_children(
+                            session,
+                            &old_row.cached.vis_children,
+                            &keep_vis,
+                            &mut removed_vis_nets,
+                        );
+                    }
+                    if preserve_anim_held {
+                        if let Some(cur) = session.atoms.get_mut(&raw.id) {
+                            cur.cached.anim_held_ids =
+                                std::mem::take(&mut old_row.cached.anim_held_ids);
+                        }
+                    }
+                    if preserve_particles {
+                        if let Some(cur) = session.atoms.get_mut(&raw.id) {
+                            cur.cached.particles = std::mem::take(&mut old_row.cached.particles);
+                            cur.cached.particle_held_ids =
+                                std::mem::take(&mut old_row.cached.particle_held_ids);
+                        }
+                    }
+                    old_row.drain_all_held_into(&mut session.scratch_release_ids);
+                    if old_row.is_turf()
+                        && (!is_turf || old_row.x != raw.x || old_row.y != raw.y)
+                        && session
+                            .active_turfs
+                            .get(&(old_row.x, old_row.y))
+                            .is_some_and(|&(tid, _)| tid == old_row.id)
+                    {
+                        session.active_turfs.remove(&(old_row.x, old_row.y));
+                        session
+                            .turf_coords_to_obj
+                            .remove(&(old_row.x, old_row.y, prev_cz));
+                        session.scratch_dirty_turfs.insert((old_row.x, old_row.y));
+                        turfs_topology_changed = true;
+                    }
+                    if old_row.is_image && !is_image {
+                        session.active_client_images.remove(&old_row.id);
+                        if let Some(net_id) = session
+                            .entity_key_to_net
+                            .remove(&SceneEntityKey::ClientImage(old_row.id))
+                        {
+                            session.net_entity_to_obj.remove(&net_id);
+                            removed_client_image_nets.push(net_id);
+                        }
+                        if let Some(net_id) = session.active_standalone_images.remove(&old_row.id) {
+                            session
+                                .entity_key_to_net
+                                .remove(&SceneEntityKey::StandaloneImage(old_row.id));
+                            session.net_entity_to_obj.remove(&net_id);
+                            removed_atom_nets.push(net_id);
+                        }
+                    }
+                    if old_row.is_movable() && (is_turf || is_image || is_eye_ent) {
+                        if let Some(net_id) = session
+                            .entity_key_to_net
+                            .remove(&SceneEntityKey::Atom(old_row.id))
+                        {
+                            session.net_entity_to_obj.remove(&net_id);
+                            removed_atom_nets.push(net_id);
+                            movables_topology_changed = true;
+                        }
+                    }
+                }
+
+                if is_turf {
+                    let prev_tid = session.active_turfs.get(&(raw.x, raw.y)).map(|&(t, _)| t);
+                    if prev_tid != Some(raw.id) {
+                        turfs_topology_changed = true;
+                    }
+                    session.active_turfs.insert((raw.x, raw.y), (raw.id, app_id));
+                    session.turf_coords_to_obj.insert((raw.x, raw.y, cz), raw.id);
+                    session.scratch_dirty_turfs.insert((raw.x, raw.y));
+                    if !row_anim_events.is_empty() {
+                        for mut ev in row_anim_events.drain(..) {
+                            ev.entity = 0;
+                            ev.turf_id = Some(app_id);
+                            queue_pending_animation(server, session, ev);
+                        }
+                    }
+                } else if is_image {
+                    session.scratch_dirty_client_images.push(raw.id);
+                    for ev in row_anim_events.drain(..) {
+                        deferred_image_anims.push((raw.id, ev));
+                    }
+                } else {
+                    let target_net = if is_eye_ent {
+                        if particles_changed {
+                            eye_particles_dirty = true;
+                        }
+                        3
+                    } else {
+                        if !was_movable {
+                            movables_topology_changed = true;
+                        }
+                        let particles_dirty =
+                            particles_changed || (!was_movable && has_particles);
+                        session
+                            .scratch_dirty_movables
+                            .push((raw.id, particles_dirty));
+                        session.alloc_net_entity(SceneEntityKey::Atom(raw.id), raw.id)
+                    };
+                    if !row_anim_events.is_empty() {
+                        for mut ev in row_anim_events.drain(..) {
+                            ev.entity = target_net;
+                            ev.turf_id = None;
+                            queue_pending_animation(server, session, ev);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Handle screen_order eviction & incremental screen updates
+        let has_screen_order =
+            if let Some(order_arr) = msg.get("screen_order").and_then(Json::as_array) {
+                session.scratch_keep_ids.clear();
+                session.scratch_keep_ids.reserve(order_arr.len());
+                for v in order_arr {
+                    if let Some(id) = v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                        session.scratch_keep_ids.insert(id);
+                    }
+                }
+                let mut evicted_ids: Vec<u32> = Vec::new();
+                for &id in session.screen.keys() {
+                    if !session.scratch_keep_ids.contains(&id) {
+                        evicted_ids.push(id);
+                    }
+                }
+                for id in evicted_ids {
+                    if let Some(mut old_row) = session.screen.remove(&id) {
+                        if !old_row.cached.vis_children.is_empty() {
+                            release_stale_vis_children(
+                                session,
+                                &old_row.cached.vis_children,
+                                &[],
+                                &mut removed_vis_nets,
+                            );
+                        }
+                        old_row
+                            .cached
+                            .drain_held_into(&mut session.scratch_release_ids);
+                        if let Some(net_id) = session
+                            .entity_key_to_net
+                            .remove(&SceneEntityKey::Screen(old_row.id))
+                        {
+                            session.net_entity_to_obj.remove(&net_id);
+                            removed_screen_nets.push(net_id);
+                        }
+                    }
+                }
+                true
+            } else {
+                false
+            };
+
+        if let Some(arr) = msg.get("screen").and_then(Json::as_array) {
+            for row_val in arr {
+                let Some(raw) = borrow_screen_row(row_val) else {
+                    continue;
+                };
+                if has_screen_order && !session.scratch_keep_ids.contains(&raw.id) {
+                    continue;
+                }
+                let prev_anim_sig = session.screen.get(&raw.id).and_then(|r| r.cached.anim_sig);
+                let cached = build_cached_appearance(
+                    server,
+                    rsc_ctx,
+                    verb_catalog,
+                    missing_resources,
+                    dyn_icon_cache,
+                    shared_app_cache,
+                    &mut session.entity_key_to_net,
+                    &mut session.net_entity_to_obj,
+                    &mut session.next_net_entity,
+                    raw.id,
+                    raw.name,
+                    raw.app,
+                    0.0,
+                    icon_size,
+                    true,
+                    false,
+                    None,
+                    None,
+                    world_time,
+                    prev_anim_sig,
+                    None,
+                    false,
+                    &mut row_anim_events,
+                );
+                let preserve_anim_held =
+                    cached.anim_sig.is_some() && cached.anim_sig == prev_anim_sig;
+                if !cached.vis_children.is_empty() {
+                    dirty_vis_children.extend(cached.vis_children.iter().cloned());
+                }
+                let parsed_screen_loc = parse_screen_loc_with_icon_size(raw.screen_loc, icon_size);
+                let depends_on_view_dims = parsed_screen_loc
+                    .as_ref()
+                    .is_some_and(screen_loc_depends_on_view_dims);
+                let has_loc = parsed_screen_loc.is_some();
+                let new_row = RawScreenRow {
+                    id: raw.id,
+                    name: raw.name.to_string(),
+                    parsed_screen_loc,
+                    depends_on_view_dims,
+                    cached,
+                };
+                if let Some(mut old_row) = session.screen.insert(raw.id, new_row) {
+                    if !old_row.cached.vis_children.is_empty() {
+                        let keep_vis = session.screen[&raw.id].cached.vis_children.clone();
+                        release_stale_vis_children(
+                            session,
+                            &old_row.cached.vis_children,
+                            &keep_vis,
+                            &mut removed_vis_nets,
+                        );
+                    }
+                    if preserve_anim_held {
+                        if let Some(cur) = session.screen.get_mut(&raw.id) {
+                            cur.cached.anim_held_ids =
+                                std::mem::take(&mut old_row.cached.anim_held_ids);
+                        }
+                    }
+                    old_row
+                        .cached
+                        .drain_held_into(&mut session.scratch_release_ids);
+                }
+                session.scratch_dirty_screens.push(raw.id);
+                if has_loc && !row_anim_events.is_empty() {
+                    let net_id = session.alloc_net_entity(SceneEntityKey::Screen(raw.id), raw.id);
+                    for mut ev in row_anim_events.drain(..) {
+                        ev.entity = net_id;
+                        ev.turf_id = None;
+                        queue_pending_animation(server, session, ev);
+                    }
+                } else {
+                    row_anim_events.clear();
+                }
+            }
+        }
+
+        // If viewport dimensions changed, refresh viewport-relative cross-anchor screen
+        // objects (e.g. `"WEST,SOUTH to EAST,NORTH"`) WITHOUT re-converting appearances!
+        if view_dims_changed {
+            for (&id, row) in &session.screen {
+                if row.depends_on_view_dims {
+                    session.scratch_dirty_screens.push(id);
+                }
+            }
+        }
+
+        // If Z-level changed during a delta, repopulate all active turfs onto the new grid.
+        if z_changed {
+            session.turf_coords_to_obj.clear();
+            session.active_turf_coords.clear();
+            for (&(tx, ty), &(dm_id, _)) in &session.active_turfs {
+                session.turf_coords_to_obj.insert((tx, ty, cz), dm_id);
+                session.scratch_dirty_turfs.insert((tx, ty));
+            }
+        }
+
+        // Handle eye identity or eyePixel offset mode switches cleanly when the eye row
+        // wasn't explicitly re-sent in `msg["atoms"]`.
+        if eye_mode_changed {
+            if prev_eye_on_ent3
+                && prev_eye_dm_id != 0
+                && !(cur_eye_on_ent3 && eye_id == prev_eye_dm_id)
+            {
+                if let Some(prev_eye_row) = session.atoms.get(&prev_eye_dm_id) {
+                    if prev_eye_row.is_movable() {
+                        let has_p = prev_eye_row.cached.particles.is_some();
+                        session.alloc_net_entity(SceneEntityKey::Atom(prev_eye_dm_id), prev_eye_dm_id);
+                        session.scratch_dirty_movables.push((prev_eye_dm_id, has_p));
+                        movables_topology_changed = true;
+                    }
+                }
+            }
+            if cur_eye_on_ent3 && eye_id != 0 {
+                if let Some(net_id) = session
+                    .entity_key_to_net
+                    .remove(&SceneEntityKey::Atom(eye_id))
+                {
+                    session.net_entity_to_obj.remove(&net_id);
+                    removed_atom_nets.push(net_id);
+                    movables_topology_changed = true;
+                }
             }
         }
     }
 
-    let mut new_screen_items: Vec<(u32, String, ScreenLocation, u32)> = Vec::new();
-    for row in screen_rows {
-        let Some(sl) = parse_screen_loc(&row.screen_loc) else {
-            continue;
-        };
-        let sl = resolve_screen_loc_for_view(sl, view_dims);
-        let appearance = convert_appearance_json(
-            server,
-            rsc_root,
-            missing_resources,
-            &mut new_held,
-            &row.name,
-            &row.app,
-            0.0,
-            0,
-        );
-        let app_id = server.intern_appearance(appearance);
-        new_held.push(app_id);
-        new_screen_items.push((row.id, row.name, sl, app_id));
-    }
-
-    // Empty-Grid Guard: `OpenDreamClient`'s `DreamViewOverlay.DrawAll` calls
-    // `_mapSystem.TryFindGridAt(eyeCoords)` and returns immediately (rendering
-    // NOTHING, not even `client.screen` HUD!) if the grid has no non-empty tile
-    // covering `(eye_tile_x, eye_tile_y)` (e.g. lobby, empty space, 0-turf worlds).
+    // 2. Compute Eye camera/override & Empty-Grid placeholder tile (reusing placeholder appearance ID!)
     let fallback_eye_pos = [
         cx as f32 + (eye_step_x + eye_px) / icon_w,
         cy as f32 + (eye_step_y + eye_py) / icon_h,
     ];
-    let eye_pos = match &eye_override {
-        Some((_, pos, _)) => *pos,
-        None => fallback_eye_pos,
-    };
-    let eye_tile_x = eye_pos[0].floor() as i32;
-    let eye_tile_y = eye_pos[1].floor() as i32;
-    let has_eye_turf = new_turfs
-        .iter()
-        .any(|&(tx, ty, _, app_id)| tx == eye_tile_x && ty == eye_tile_y && app_id != 0);
-    let placeholder_tile = if !has_eye_turf {
-        let placeholder_id = server.intern_appearance(empty_grid_placeholder_appearance());
-        debug_assert_ne!(placeholder_id, 0);
-        new_held.push(placeholder_id);
-        Some((eye_tile_x, eye_tile_y, placeholder_id))
+    let eye_mob_base_pos: Option<[f32; 2]> = if eye_id != 0 {
+        session
+            .atoms
+            .get(&eye_id)
+            .filter(|r| r.is_movable())
+            .map(|r| {
+                [
+                    r.x as f32 + r.cached.step_xy.0 / icon_w,
+                    r.y as f32 + r.cached.step_xy.1 / icon_h,
+                ]
+            })
     } else {
         None
     };
-
-    // 3. Apply reconciled tiles, eye, movables, and HUD screen objects to Ss14PlayerScene
-    let mut active_atom_net_ids: HashSet<i32> = HashSet::with_capacity(new_movables.len());
-    let mut active_screen_net_ids: HashSet<i32> = HashSet::with_capacity(new_screen_items.len());
-    let mut cur_turf_coords: HashSet<(i32, i32)> =
-        HashSet::with_capacity(new_turfs.len() + usize::from(placeholder_tile.is_some()));
-
-    if let Some(session) = sessions.get_mut(&peer_id) {
-        if z_changed {
-            session.turf_coords_to_obj.clear();
-        }
-
-        let mut atom_upserts: Vec<(i32, SceneAtom)> = Vec::with_capacity(new_movables.len());
-        for (dm_id, name, position, appearance_id) in new_movables {
-            let net_id = session.alloc_net_entity(SceneEntityKey::Atom(dm_id), dm_id);
-            active_atom_net_ids.insert(net_id);
-            atom_upserts.push((
-                net_id,
-                SceneAtom {
-                    name,
-                    position,
-                    appearance_id,
-                },
-            ));
-        }
-
-        let mut screen_upserts: Vec<(i32, SceneScreenObject)> =
-            Vec::with_capacity(new_screen_items.len());
-        for (dm_id, name, screen_location, appearance_id) in new_screen_items {
-            let net_id = session.alloc_net_entity(SceneEntityKey::Screen(dm_id), dm_id);
-            active_screen_net_ids.insert(net_id);
-            screen_upserts.push((
-                net_id,
-                SceneScreenObject {
-                    name,
-                    appearance_id,
-                    screen_location,
-                },
-            ));
-        }
-
-        for &(tx, ty, dm_id, _) in &new_turfs {
-            cur_turf_coords.insert((tx, ty));
-            session.turf_coords_to_obj.insert((tx, ty, cz), dm_id);
-        }
-        if let Some((px, py, _)) = placeholder_tile {
-            cur_turf_coords.insert((px, py));
-            session.turf_coords_to_obj.remove(&(px, py, cz));
-        }
-
-        // Prune stale entity-ID mappings no longer visible in this client's scene
-        session.entity_key_to_net.retain(|k, net_id| match k {
-            SceneEntityKey::Atom(_) => active_atom_net_ids.contains(net_id),
-            SceneEntityKey::Screen(_) => active_screen_net_ids.contains(net_id),
-        });
+    let eye_override: Option<(String, [f32; 2], u32)> = if cur_eye_on_ent3 {
         session
-            .net_entity_to_obj
-            .retain(|net_id, _| active_atom_net_ids.contains(net_id) || active_screen_net_ids.contains(net_id));
-        if eye_id != 0 {
-            session.net_entity_to_obj.insert(3, eye_id);
-        }
+            .atoms
+            .get(&eye_id)
+            .filter(|r| r.is_movable())
+            .map(|r| {
+                let pos = [
+                    r.x as f32 + r.cached.step_xy.0 / icon_w,
+                    r.y as f32 + r.cached.step_xy.1 / icon_h,
+                ];
+                (r.name.clone(), pos, r.cached.app_id)
+            })
+    } else {
+        None
+    };
+    let eye_pos = match &eye_override {
+        Some((_, pos, _)) => *pos,
+        None => match eye_mob_base_pos {
+            Some([bx, by]) => [bx + eye_px / icon_w, by + eye_py / icon_h],
+            None => fallback_eye_pos,
+        },
+    };
+    let eye_tile_x = eye_pos[0].floor() as i32;
+    let eye_tile_y = eye_pos[1].floor() as i32;
+    let has_eye_turf = session
+        .active_turfs
+        .get(&(eye_tile_x, eye_tile_y))
+        .is_some_and(|&(_, app_id)| app_id != 0);
 
-        session.active_turf_coords = cur_turf_coords.clone();
-        session.held_appearances = new_held;
-
-        if let Some(scene) = server.scene_mut(peer_id) {
-            if z_changed {
-                scene.set_map_id(cz);
-            } else {
-                for (ox, oy) in old_turfs {
-                    if !cur_turf_coords.contains(&(ox, oy)) {
-                        scene.set_tile(ox, oy, Tile::EMPTY);
+    if !has_eye_turf {
+        match session.placeholder_tile {
+            Some((old_px, old_py, pid)) => {
+                if (old_px, old_py) != (eye_tile_x, eye_tile_y) {
+                    if !z_changed {
+                        session.scratch_dirty_turfs.insert((old_px, old_py));
                     }
+                    session.placeholder_tile = Some((eye_tile_x, eye_tile_y, pid));
+                    session.scratch_dirty_turfs.insert((eye_tile_x, eye_tile_y));
+                } else if z_changed {
+                    session.scratch_dirty_turfs.insert((eye_tile_x, eye_tile_y));
                 }
             }
-            for (tx, ty, _, app_id) in new_turfs {
-                scene.set_tile(tx, ty, Tile::from_appearance_id(app_id));
+            None => {
+                let pid = server.intern_appearance(empty_grid_placeholder_appearance());
+                debug_assert_ne!(pid, 0);
+                session.placeholder_tile = Some((eye_tile_x, eye_tile_y, pid));
+                session.scratch_dirty_turfs.insert((eye_tile_x, eye_tile_y));
             }
-            if let Some((px, py, placeholder_id)) = placeholder_tile {
-                scene.set_tile(px, py, Tile::from_appearance_id(placeholder_id));
-            }
-            // DMRun already filters by `mob.see_invisible` and exact server-authoritative
-            // BYOND/pixel-LOS visibility; set `see_invisibility = 127` (so ghosts with
-            // invisibility = 60 render) and `SEE_MOBS | SEE_OBJS | SEE_TURFS` so
-            // OpenDreamClient's tile-LOS pass never hides visible tiles/mobs around corners.
-            let sight = DreamMobSightComponentState {
-                see_invisibility: 127,
-                sight: sight_flags
-                    | sight_flags::SEE_MOBS
-                    | sight_flags::SEE_OBJS
-                    | sight_flags::SEE_TURFS,
-            };
-            match eye_override {
-                Some((eye_name, pos, eye_app_id)) => {
-                    scene.set_eye_name(eye_name);
-                    scene.update_eye(pos, eye_app_id, sight);
-                }
-                None => {
-                    scene.update_eye(fallback_eye_pos, 0, sight);
-                }
-            }
-            for (net_id, atom) in atom_upserts {
-                scene.upsert_atom(net_id, atom);
-            }
-            scene.retain_atoms(|id| active_atom_net_ids.contains(&id));
-
-            for (net_id, scr) in screen_upserts {
-                scene.upsert_screen_object(net_id, scr);
-            }
-            scene.retain_screen_objects(|id| active_screen_net_ids.contains(&id));
+        }
+    } else if let Some((old_px, old_py, pid)) = session.placeholder_tile.take() {
+        session.scratch_release_ids.push(pid);
+        if !z_changed {
+            session.scratch_dirty_turfs.insert((old_px, old_py));
         }
     }
 
-    // 4. Release old held appearance refcounts AFTER inserting new ones so unchanged IDs stay pinned
-    for id in old_held {
+    if cur_eye_on_ent3 && eye_id != 0 {
+        session.net_entity_to_obj.insert(3, eye_id);
+    } else {
+        session.net_entity_to_obj.remove(&3);
+    }
+
+    // Pre-intern standalone plane-0 fallback appearances for any overriding/unattached
+    // `client.images` whose `plane == -32767` (omitted `"p"` and omitted `arr[11]`).
+    if z_changed || movables_topology_changed || turfs_topology_changed {
+        for (&img_dm_id, &(_, cur_target)) in &session.active_client_images {
+            if let Some(row) = session.atoms.get(&img_dm_id) {
+                if row.is_image {
+                    let new_placement = resolve_client_image_placement(
+                        session,
+                        row,
+                        eye_id,
+                        cur_eye_on_ent3,
+                        cz,
+                    );
+                    if new_placement != ResolvedImagePlacement::Attached(cur_target) {
+                        session.scratch_dirty_client_images.push(img_dm_id);
+                    }
+                }
+            }
+        }
+        for &img_dm_id in session.active_standalone_images.keys() {
+            if let Some(row) = session.atoms.get(&img_dm_id) {
+                if row.is_image {
+                    let new_placement = resolve_client_image_placement(
+                        session,
+                        row,
+                        eye_id,
+                        cur_eye_on_ent3,
+                        cz,
+                    );
+                    if new_placement != ResolvedImagePlacement::Standalone {
+                        session.scratch_dirty_client_images.push(img_dm_id);
+                    }
+                }
+            }
+        }
+    }
+
+    // Resolve final placement & standalone fallback appearance IDs for dirty images BEFORE borrowing `scene_mut`.
+    let mut resolved_dirty_images: Vec<(
+        u32,
+        String,
+        u32,
+        [f32; 2],
+        u32,
+        ResolvedImagePlacement,
+    )> = Vec::with_capacity(session.scratch_dirty_client_images.len());
+    let mut seen_dirty_imgs: HashSet<u32> = HashSet::new();
+    for i in 0..session.scratch_dirty_client_images.len() {
+        let dm_id = session.scratch_dirty_client_images[i];
+        if !seen_dirty_imgs.insert(dm_id) {
+            continue;
+        }
+        let placement = match session.atoms.get(&dm_id).filter(|r| r.is_image) {
+            Some(r) => resolve_client_image_placement(session, r, eye_id, cur_eye_on_ent3, cz),
+            None => continue,
+        };
+        let (name, base_app_id, existing_standalone_id, pos, click_obj_id) = {
+            let r = &session.atoms[&dm_id];
+            (
+                r.name.clone(),
+                r.cached.app_id,
+                r.standalone_app_id,
+                [
+                    r.x as f32 + r.image_anchor_x / icon_w,
+                    r.y as f32 + r.image_anchor_y / icon_h,
+                ],
+                r.image_loc_id.unwrap_or(dm_id),
+            )
+        };
+        let eff_app_id = if placement == ResolvedImagePlacement::Standalone {
+            if let Some(sid) = existing_standalone_id {
+                sid
+            } else if let Some(app) = server.appearances().get(base_app_id).cloned() {
+                if app.plane == -32767 {
+                    let mut fixed = app;
+                    fixed.plane = 0;
+                    let sid = server.intern_appearance(fixed);
+                    if let Some(r) = session.atoms.get_mut(&dm_id) {
+                        r.standalone_app_id = Some(sid);
+                    }
+                    sid
+                } else {
+                    base_app_id
+                }
+            } else {
+                base_app_id
+            }
+        } else {
+            base_app_id
+        };
+        resolved_dirty_images.push((dm_id, name, eff_app_id, pos, click_obj_id, placement));
+    }
+
+    // 3. Push strictly incremental diffs into Ss14PlayerScene
+    if let Some(scene) = server.scene_mut(peer_id) {
+        if z_changed {
+            scene.set_map_id(cz);
+        }
+
+        for &(tx, ty) in &session.scratch_dirty_turfs {
+            if let Some(&(_, app_id)) = session.active_turfs.get(&(tx, ty)) {
+                scene.set_tile(tx, ty, Tile::from_appearance_id(app_id));
+                session.active_turf_coords.insert((tx, ty));
+            } else if let Some((px, py, pid)) = session.placeholder_tile {
+                if px == tx && py == ty {
+                    scene.set_tile(tx, ty, Tile::from_appearance_id(pid));
+                    session.active_turf_coords.insert((tx, ty));
+                    session.turf_coords_to_obj.remove(&(tx, ty, cz));
+                } else {
+                    scene.set_tile(tx, ty, Tile::EMPTY);
+                    session.active_turf_coords.remove(&(tx, ty));
+                }
+            } else {
+                scene.set_tile(tx, ty, Tile::EMPTY);
+                session.active_turf_coords.remove(&(tx, ty));
+            }
+        }
+
+        // DMRun already filters by `mob.see_invisible` and exact server-authoritative
+        // BYOND/pixel-LOS visibility; set `see_invisibility = 127` (so ghosts with
+        // invisibility = 60 render) and `SEE_MOBS | SEE_OBJS | SEE_TURFS` so
+        // OpenDreamClient's tile-LOS pass never hides visible tiles/mobs around corners.
+        let sight = DreamMobSightComponentState {
+            see_invisibility: 127,
+            sight: sight_flags
+                | sight_flags::SEE_MOBS
+                | sight_flags::SEE_OBJS
+                | sight_flags::SEE_TURFS,
+        };
+        match eye_override {
+            Some((eye_name, pos, eye_app_id)) => {
+                scene.set_eye_name(eye_name);
+                scene.update_eye(pos, eye_app_id, sight);
+            }
+            None => {
+                scene.update_eye(eye_pos, 0, sight);
+            }
+        }
+        if eye_particles_dirty {
+            let eye_particles = if cur_eye_on_ent3 && eye_id != 0 {
+                session
+                    .atoms
+                    .get(&eye_id)
+                    .filter(|r| r.is_movable())
+                    .and_then(|r| r.cached.particles.clone())
+            } else {
+                None
+            };
+            scene.set_atom_particles(3, eye_particles);
+        }
+
+        for net_id in removed_atom_nets {
+            scene.remove_atom(net_id);
+        }
+        for i in 0..session.scratch_dirty_movables.len() {
+            let (dm_id, particles_dirty) = session.scratch_dirty_movables[i];
+            if dm_id == eye_id && cur_eye_on_ent3 {
+                continue;
+            }
+            let atom_data = session
+                .atoms
+                .get(&dm_id)
+                .filter(|r| r.is_movable())
+                .map(|r| {
+                    let pos = [
+                        r.x as f32 + r.cached.step_xy.0 / icon_w,
+                        r.y as f32 + r.cached.step_xy.1 / icon_h,
+                    ];
+                    let particles = particles_dirty.then(|| r.cached.particles.clone());
+                    (r.name.clone(), pos, r.cached.app_id, particles)
+                });
+            if let Some((name, position, appearance_id, particles_opt)) = atom_data {
+                let net_id = session.alloc_net_entity(SceneEntityKey::Atom(dm_id), dm_id);
+                scene.upsert_atom(
+                    net_id,
+                    SceneAtom {
+                        name,
+                        position,
+                        appearance_id,
+                    },
+                );
+                if let Some(particles) = particles_opt {
+                    scene.set_atom_particles(net_id, particles);
+                }
+            }
+        }
+
+        // Update clickable `"vi"` `vis_contents` nullspace entities cleanly.
+        for net_id in removed_vis_nets {
+            scene.remove_client_image(net_id);
+        }
+        for entry in dirty_vis_children {
+            session.active_vis_entities.insert(entry.net_entity);
+            scene.upsert_client_image(
+                entry.net_entity,
+                SceneClientImage {
+                    name: entry.name,
+                    appearance_id: entry.app_id,
+                    target: VIS_CONTENT_NULLSPACE_TARGET,
+                },
+            );
+        }
+
+        // Update BYOND `client.images` strictly AFTER movable entities so `Entity(net)` targets resolve cleanly.
+        for net_id in removed_client_image_nets {
+            scene.remove_client_image(net_id);
+        }
+        for (dm_id, name, appearance_id, position, click_obj_id, placement) in resolved_dirty_images
+        {
+            match placement {
+                ResolvedImagePlacement::Attached(target) => {
+                    if let Some(old_standalone_net) =
+                        session.active_standalone_images.remove(&dm_id)
+                    {
+                        session
+                            .entity_key_to_net
+                            .remove(&SceneEntityKey::StandaloneImage(dm_id));
+                        session.net_entity_to_obj.remove(&old_standalone_net);
+                        scene.remove_atom(old_standalone_net);
+                    }
+                    let img_net =
+                        session.alloc_net_entity(SceneEntityKey::ClientImage(dm_id), click_obj_id);
+                    session.active_client_images.insert(dm_id, (img_net, target));
+                    scene.upsert_client_image(
+                        img_net,
+                        SceneClientImage {
+                            name,
+                            appearance_id,
+                            target,
+                        },
+                    );
+                }
+                ResolvedImagePlacement::Standalone => {
+                    if let Some((old_img_net, _)) = session.active_client_images.remove(&dm_id) {
+                        session
+                            .entity_key_to_net
+                            .remove(&SceneEntityKey::ClientImage(dm_id));
+                        session.net_entity_to_obj.remove(&old_img_net);
+                        scene.remove_client_image(old_img_net);
+                    }
+                    let standalone_net = session
+                        .alloc_net_entity(SceneEntityKey::StandaloneImage(dm_id), click_obj_id);
+                    session.active_standalone_images.insert(dm_id, standalone_net);
+                    scene.upsert_atom(
+                        standalone_net,
+                        SceneAtom {
+                            name,
+                            position,
+                            appearance_id,
+                        },
+                    );
+                }
+            }
+        }
+        if !is_delta {
+            let active_img_nets = &session.active_client_images;
+            let active_vis_nets = &session.active_vis_entities;
+            scene.retain_client_images(|net_id| {
+                active_img_nets.values().any(|&(nid, _)| nid == net_id)
+                    || active_vis_nets.contains(&net_id)
+            });
+        }
+
+        for net_id in removed_screen_nets {
+            scene.remove_screen_object(net_id);
+        }
+        for i in 0..session.scratch_dirty_screens.len() {
+            let dm_id = session.scratch_dirty_screens[i];
+            let scr_data = session.screen.get(&dm_id).map(|r| {
+                (
+                    r.name.clone(),
+                    r.cached.app_id,
+                    r.parsed_screen_loc.clone(),
+                )
+            });
+            match scr_data {
+                Some((name, appearance_id, Some(parsed_sl))) => {
+                    let screen_location = resolve_screen_loc_for_view(parsed_sl, view_dims);
+                    let net_id = session.alloc_net_entity(SceneEntityKey::Screen(dm_id), dm_id);
+                    scene.upsert_screen_object(
+                        net_id,
+                        SceneScreenObject {
+                            name,
+                            appearance_id,
+                            screen_location,
+                        },
+                    );
+                }
+                Some((_, _, None)) => {
+                    if let Some(net_id) = session
+                        .entity_key_to_net
+                        .remove(&SceneEntityKey::Screen(dm_id))
+                    {
+                        session.net_entity_to_obj.remove(&net_id);
+                        scene.remove_screen_object(net_id);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    // Bind any deferred `client.image` animations to their final resolved NetEntity (Attached or Standalone).
+    for (dm_id, mut ev) in deferred_image_anims {
+        let target_net = session
+            .entity_key_to_net
+            .get(&SceneEntityKey::ClientImage(dm_id))
+            .or_else(|| {
+                session
+                    .entity_key_to_net
+                    .get(&SceneEntityKey::StandaloneImage(dm_id))
+            })
+            .copied();
+        if let Some(net_id) = target_net {
+            ev.entity = net_id;
+            ev.turf_id = None;
+            queue_pending_animation(server, session, ev);
+        }
+    }
+
+    // 4. Release old/evicted appearance refcounts AFTER inserting new ones so shared IDs stay pinned
+    for id in session.scratch_release_ids.drain(..) {
         server.release_appearance(id);
     }
 }
@@ -4105,10 +9129,32 @@ mod tests {
     };
     use dmrun_ss14::netser::{MappedStrings, NetSerReader};
     use dmrun_ss14::opendream::{
-        AllVerbsEvent, AtomClickedEvent, ExecuteVerbEvent, MsgAckLoadInterface,
-        MsgAllAppearances, MsgBrowse, MsgBrowseResource, MsgLoadInterface, MsgOutput,
-        MsgUpdateClientInfo, UpdateClientVerbsEvent,
+        AddClientImageEvent, AllVerbsEvent, AnimationEvent, AtomClickedEvent, ExecuteVerbEvent,
+        MsgAckLoadInterface, MsgAllAppearances, MsgBrowse, MsgBrowseResource, MsgLoadInterface,
+        MsgNotifyResourceUpdate, MsgOutput, MsgSound, MsgUpdateClientInfo,
+        RemoveClientImageEvent, UpdateClientVerbsEvent,
     };
+
+    fn empty_rsc_cache() -> RscCache {
+        Arc::new(Mutex::new(crate::fast::HashMap::default()))
+    }
+
+    fn empty_web_icons() -> WebIcons {
+        Arc::new(crate::fast::HashMap::default())
+    }
+
+    fn test_rsc_ctx<'a>(
+        root: &'a Path,
+        rsc_cache: &'a RscCache,
+        web_icons: &'a WebIcons,
+    ) -> ResourceLookupCtx<'a> {
+        ResourceLookupCtx {
+            rsc_root: root,
+            dme_dir: root,
+            rsc_cache,
+            web_icons,
+        }
+    }
     use dmrun_ss14::robust::{
         ComponentState, CvarValue, LoginType, MsgConVars, MsgEncryptionRequest,
         MsgEncryptionResponse, MsgEntity, MsgLoginStart, MsgLoginSuccess,
@@ -4257,16 +9303,16 @@ mod tests {
         assert_eq!(resolved_end.x - resolved.x + 1, 15);
         assert_eq!(resolved_end.y - resolved.y + 1, 15);
 
-        // Reversed cross-anchor range & map_control preservation
+        // Reversed cross-anchor range & map_control preservation (pixel offsets swap with endpoints!)
         let rev = parse_screen_loc("hud_map:EAST-1:2,NORTH-2:4 to WEST+1:6,SOUTH+2:8").unwrap();
         let resolved_rev = resolve_screen_loc_for_view(rev, (15, 15));
         assert_eq!(resolved_rev.map_control.as_deref(), Some("hud_map"));
         assert_eq!((resolved_rev.x, resolved_rev.y), (1, 2));
-        assert_eq!((resolved_rev.pixel_offset_x, resolved_rev.pixel_offset_y), (2, 4));
+        assert_eq!((resolved_rev.pixel_offset_x, resolved_rev.pixel_offset_y), (6, 8));
         let resolved_rev_end = resolved_rev.range.as_ref().unwrap();
         assert_eq!(resolved_rev_end.map_control.as_deref(), Some("hud_map"));
         assert_eq!((resolved_rev_end.x, resolved_rev_end.y), (13, 12));
-        assert_eq!((resolved_rev_end.pixel_offset_x, resolved_rev_end.pixel_offset_y), (6, 8));
+        assert_eq!((resolved_rev_end.pixel_offset_x, resolved_rev_end.pixel_offset_y), (2, 4));
     }
 
     #[test]
@@ -4277,17 +9323,29 @@ mod tests {
         let cfg = Ss14ServerConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &pack);
         let mut server = Ss14Server::start(cfg).unwrap();
         let mut missing = HashSet::new();
+        let mut dyn_cache = DynamicIconCache::new();
         let mut held = Vec::new();
+        let rsc_cache = empty_rsc_cache();
+        let web_icons = empty_web_icons();
+        let rsc_ctx = test_rsc_ctx(dir.path(), &rsc_cache, &web_icons);
+        let catalog = WorldVerbCatalog::default();
 
         // depth == 0 with omitted `"p"` (DMRun omits plane == 0 at depth == 0) -> plane == 0
         let root_default_plane = convert_appearance_json(
             &mut server,
-            dir.path(),
+            &rsc_ctx,
+            &catalog,
             &mut missing,
+            &mut dyn_cache,
             &mut held,
+            None,
             "Floor",
             &json!({ "s": "floor", "l": 2.0 }),
             6.5,
+            (32, 32),
+            false,
+            false,
+            None,
             0,
         );
         assert_eq!(root_default_plane.plane, 0);
@@ -4297,12 +9355,19 @@ mod tests {
         // depth == 0 with explicit FLOAT_PLANE stays -32767
         let root_explicit_float = convert_appearance_json(
             &mut server,
-            dir.path(),
+            &rsc_ctx,
+            &catalog,
             &mut missing,
+            &mut dyn_cache,
             &mut held,
+            None,
             "FloatRoot",
             &json!({ "s": "bg", "p": -32767.0 }),
             0.0,
+            (32, 32),
+            false,
+            false,
+            None,
             0,
         );
         assert_eq!(root_explicit_float.plane, -32767);
@@ -4310,12 +9375,19 @@ mod tests {
         // depth == 1 with omitted `"p"` stays FLOAT_PLANE (-32767) to inherit parent plane
         let child_default_plane = convert_appearance_json(
             &mut server,
-            dir.path(),
+            &rsc_ctx,
+            &catalog,
             &mut missing,
+            &mut dyn_cache,
             &mut held,
+            None,
             "",
             &json!({ "s": "overlay" }),
             0.0,
+            (32, 32),
+            false,
+            false,
+            None,
             1,
         );
         assert_eq!(child_default_plane.plane, -32767);
@@ -4323,12 +9395,19 @@ mod tests {
         // depth == 1 with explicit `"p": 0.0` sets plane == 0
         let child_explicit_zero = convert_appearance_json(
             &mut server,
-            dir.path(),
+            &rsc_ctx,
+            &catalog,
             &mut missing,
+            &mut dyn_cache,
             &mut held,
+            None,
             "",
             &json!({ "s": "overlay_plane0", "p": 0.0 }),
             0.0,
+            (32, 32),
+            false,
+            false,
+            None,
             1,
         );
         assert_eq!(child_explicit_zero.plane, 0);
@@ -4746,14 +9825,26 @@ mod tests {
         let local_pos = [5.0 + sx / 32.0, 7.0 + sy / 32.0];
         assert_eq!(local_pos, [5.5, 7.25]);
 
+        let rsc_cache = empty_rsc_cache();
+        let web_icons = empty_web_icons();
+        let rsc_ctx = test_rsc_ctx(dir.path(), &rsc_cache, &web_icons);
+        let catalog = WorldVerbCatalog::default();
+        let mut dyn_cache = DynamicIconCache::new();
         let app = convert_appearance_json(
             &mut server,
-            dir.path(),
+            &rsc_ctx,
+            &catalog,
             &mut missing,
+            &mut dyn_cache,
             &mut held,
+            None,
             "Runner",
             &app_json,
             8.0,
+            (32, 32),
+            false,
+            false,
+            None,
             0,
         );
         // PixelOffset MUST be (pixel_x + pixel_w, pixel_y + pixel_z) = (5, 1), NOT (21, 9)!
@@ -4854,6 +9945,7 @@ world
                 verb_catalog,
                 declared_resources: vec!["sprites.dmi".into()],
                 rsc_cache: vm.ext.rsc_cache.clone(),
+                web_icons: empty_web_icons(),
             },
             net_tx,
             next_conn,
@@ -5044,6 +10136,12 @@ world
         let mut sessions = HashMap::new();
         sessions.insert(peer_id, ClientSession::new(1, rx, (32, 32), (15, 15)));
         let mut missing = HashSet::new();
+        let mut dyn_cache = DynamicIconCache::new();
+        let mut shared_app_cache = SharedAppearanceCache::default();
+        let rsc_cache = empty_rsc_cache();
+        let web_icons = empty_web_icons();
+        let rsc_ctx = test_rsc_ctx(dir.path(), &rsc_cache, &web_icons);
+        let catalog = WorldVerbCatalog::default();
 
         // 1. Lobby / empty-space view: 0 turfs, 1 HUD screen object, sightFlags = 0
         let lobby_view = json!({
@@ -5065,8 +10163,11 @@ world
             false,
             &mut server,
             &mut sessions,
-            dir.path(),
+            &rsc_ctx,
+            &catalog,
             &mut missing,
+            &mut dyn_cache,
+            &mut shared_app_cache,
         );
         assert!(
             sessions[&peer_id].active_turf_coords.contains(&(1, 1)),
@@ -5141,8 +10242,11 @@ world
             false,
             &mut server,
             &mut sessions,
-            dir.path(),
+            &rsc_ctx,
+            &catalog,
             &mut missing,
+            &mut dyn_cache,
+            &mut shared_app_cache,
         );
         assert_eq!(sessions[&peer_id].turf_coords_to_obj.get(&(1, 1, 1)), Some(&500));
 
@@ -5158,29 +10262,35 @@ world
         let cfg = Ss14ServerConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &pack);
         let mut server = Ss14Server::start(cfg).unwrap();
         let mut missing = HashSet::new();
+        let mut dyn_cache = DynamicIconCache::new();
         let mut held = Vec::new();
 
         // Helper reproducing OpenDreamClient's `DreamViewOverlay.ProcessIconComponents`:
         // Matrix3x2(Transform[0], -Transform[2], -Transform[1], Transform[3], Transform[4], Transform[5])
         let to_overlay_mat = |t: [f32; 6]| -> [f32; 6] { [t[0], -t[2], -t[1], t[3], t[4], t[5]] };
 
+        let rsc_cache = empty_rsc_cache();
+        let web_icons = empty_web_icons();
+        let rsc_ctx = test_rsc_ctx(dir.path(), &rsc_cache, &web_icons);
+        let catalog = WorldVerbCatalog::default();
+
         // 1. 90-degree clockwise BYOND `matrix().Turn(90)` = [0, 1, 0, -1, 0, 0]
         let rot90 = crate::natives::matrix::mat_turn(90.0);
         let rot_json = json!({ "tr": [rot90[0], rot90[1], rot90[2], rot90[3], rot90[4], rot90[5]] });
-        let rot_app = convert_appearance_json(&mut server, dir.path(), &mut missing, &mut held, "", &rot_json, 0.0, 0);
+        let rot_app = convert_appearance_json(&mut server, &rsc_ctx, &catalog, &mut missing, &mut dyn_cache, &mut held, None, "", &rot_json, 0.0, (32, 32), false, false, None, 0);
         // OpenDream [a, d, b, e, c, f] = [0, -1, 1, 0, 0, 0]
         assert_eq!(rot_app.transform, [0.0, -1.0, 1.0, 0.0, 0.0, 0.0]);
         assert_eq!(to_overlay_mat(rot_app.transform), [0.0, -1.0, 1.0, 0.0, 0.0, 0.0]);
 
         // 2. Scale(2, 3) = [2, 0, 0, 0, 3, 0]
         let scale_json = json!({ "tr": [2.0, 0.0, 0.0, 0.0, 3.0, 0.0] });
-        let scale_app = convert_appearance_json(&mut server, dir.path(), &mut missing, &mut held, "", &scale_json, 0.0, 0);
+        let scale_app = convert_appearance_json(&mut server, &rsc_ctx, &catalog, &mut missing, &mut dyn_cache, &mut held, None, "", &scale_json, 0.0, (32, 32), false, false, None, 0);
         assert_eq!(scale_app.transform, [2.0, 0.0, 0.0, 3.0, 0.0, 0.0]);
         assert_eq!(to_overlay_mat(scale_app.transform), [2.0, 0.0, 0.0, 3.0, 0.0, 0.0]);
 
         // 3. Translate(4, -5) = [1, 0, 4, 0, 1, -5]
         let trans_json = json!({ "tr": [1.0, 0.0, 4.0, 0.0, 1.0, -5.0] });
-        let trans_app = convert_appearance_json(&mut server, dir.path(), &mut missing, &mut held, "", &trans_json, 0.0, 0);
+        let trans_app = convert_appearance_json(&mut server, &rsc_ctx, &catalog, &mut missing, &mut dyn_cache, &mut held, None, "", &trans_json, 0.0, (32, 32), false, false, None, 0);
         assert_eq!(trans_app.transform, [1.0, 0.0, 0.0, 1.0, 4.0, -5.0]);
         assert_eq!(to_overlay_mat(trans_app.transform), [1.0, 0.0, 0.0, 1.0, 4.0, -5.0]);
 
@@ -5240,14 +10350,26 @@ world
             ]
         });
 
+        let rsc_cache = empty_rsc_cache();
+        let web_icons = empty_web_icons();
+        let rsc_ctx = test_rsc_ctx(dir.path(), &rsc_cache, &web_icons);
+        let catalog = WorldVerbCatalog::default();
+        let mut dyn_cache = DynamicIconCache::new();
         let app = convert_appearance_json(
             &mut server,
-            dir.path(),
+            &rsc_ctx,
+            &catalog,
             &mut missing,
+            &mut dyn_cache,
             &mut held,
+            None,
             "LightingMaster",
             &pm_json,
             0.0,
+            (32, 32),
+            false,
+            false,
+            None,
             0,
         );
         assert_eq!(app.direction, 4);
@@ -5424,17 +10546,26 @@ world
         sessions.insert(peer_id, ClientSession::new(7, ws_rx, (32, 32), (15, 15)));
         let mut missing = HashSet::new();
 
+        let web_icons = empty_web_icons();
+        let rsc_ctx = test_rsc_ctx(dir.path(), &vm.ext.rsc_cache, &web_icons);
+        let mut dyn_cache = DynamicIconCache::new();
+        let mut shared_app_cache = SharedAppearanceCache::default();
+        let mut browse_cache = BrowseRscCache::new();
         // Simulate DMRun sending dynamic `"verbs"` list (which only includes non-hidden proc names!).
         handle_dmrun_json(
             peer_id,
             &json!({ "t": "verbs", "list": ["say"] }),
             &mut server,
             &mut sessions,
-            dir.path(),
-            &vm.ext.rsc_cache,
+            &rsc_ctx,
+            None,
             &catalog,
             &net_tx,
             &mut missing,
+            &mut dyn_cache,
+            &mut shared_app_cache,
+            &mut browse_cache,
+            None,
         );
 
         // Verify registered verbs on server retain 5 args for keyDown/keyUp and 1 TEXT arg for Say!
@@ -5496,8 +10627,9 @@ world
         };
         let dm_client = vm.connect(&login, WsOut::from_ss14(out_tx, true));
 
+        let sess = &sessions[&peer_id];
         emit_verb_to_dmrun(
-            7,
+            sess,
             "keyDown",
             &[
                 VerbArgValue::String("\"W\"".into()),
@@ -5508,9 +10640,9 @@ world
             ],
             &net_tx,
         );
-        emit_verb_to_dmrun(7, "Reset Held Keys", &[], &net_tx);
+        emit_verb_to_dmrun(sess, "Reset Held Keys", &[], &net_tx);
         emit_verb_to_dmrun(
-            7,
+            sess,
             "Say",
             &[VerbArgValue::String("hello station".into())],
             &net_tx,
@@ -5700,8 +10832,13 @@ world
         let mut sessions = HashMap::new();
         sessions.insert(peer_id, ClientSession::new(42, ws_rx, (32, 32), (15, 15)));
         let rsc_cache = Arc::new(Mutex::new(crate::fast::HashMap::default()));
+        let web_icons = empty_web_icons();
+        let rsc_ctx = test_rsc_ctx(dir.path(), &rsc_cache, &web_icons);
         let catalog = WorldVerbCatalog::default();
         let mut missing = HashSet::new();
+        let mut dyn_cache = DynamicIconCache::new();
+        let mut shared_app_cache = SharedAppearanceCache::default();
+        let mut browse_cache = BrowseRscCache::new();
 
         // 1. `winget(src, "", "focus")` -> immediate server-side reply on `net_rx`, no MsgWinGet
         handle_dmrun_json(
@@ -5709,11 +10846,15 @@ world
             &json!({ "t": "winget", "id": 901, "controls": [], "props": ["focus"] }),
             &mut server,
             &mut sessions,
-            dir.path(),
-            &rsc_cache,
+            &rsc_ctx,
+            None,
             &catalog,
             &net_tx,
             &mut missing,
+            &mut dyn_cache,
+            &mut shared_app_cache,
+            &mut browse_cache,
+            None,
         );
         let NetEvent::Input { conn, text } = net_rx.try_recv().expect("immediate winget_reply") else {
             panic!("expected NetEvent::Input");
@@ -5722,7 +10863,7 @@ world
         let reply: Json = serde_json::from_str(&text).unwrap();
         assert_eq!(reply["t"], "winget_reply");
         assert_eq!(reply["id"], 901);
-        assert_eq!(reply["values"]["focus"], "mapwindow.map");
+        assert_eq!(reply["values"][".focus"], "mapwindow.map");
         assert!(sessions[&peer_id].pending_prompts.is_empty());
 
         // 2. `browse(json_text, "file=asset_data.json;display=0")` -> MsgBrowseResource, NOT MsgBrowse!
@@ -5736,11 +10877,15 @@ world
             }),
             &mut server,
             &mut sessions,
-            dir.path(),
-            &rsc_cache,
+            &rsc_ctx,
+            None,
             &catalog,
             &net_tx,
             &mut missing,
+            &mut dyn_cache,
+            &mut shared_app_cache,
+            &mut browse_cache,
+            None,
         );
 
         let id_browse = schema.require_msg_id("MsgBrowse").unwrap();
@@ -5808,6 +10953,7 @@ world
                 verb_catalog: WorldVerbCatalog::default(),
                 declared_resources: Vec::new(),
                 rsc_cache: rsc_cache.clone(),
+                web_icons: empty_web_icons(),
             },
             net_tx,
             next_conn,
@@ -5881,6 +11027,7 @@ world
                 verb_catalog: WorldVerbCatalog::default(),
                 declared_resources: Vec::new(),
                 rsc_cache,
+                web_icons: empty_web_icons(),
             },
             net_tx2,
             Arc::new(AtomicU64::new(1)),
@@ -5920,33 +11067,52 @@ world
         let (peer_id, mut client, dict) = connect_test_peer(&mut server, "DiagTester", schema);
 
         let mut missing = HashSet::new();
-        let floors_id = resolve_icon_resource(&mut server, dir.path(), &mut missing, "floors.dmi")
-            .expect("floors.dmi resolves");
+        let mut dyn_cache = DynamicIconCache::new();
+        let mut shared_app_cache = SharedAppearanceCache::default();
+        let rsc_cache = empty_rsc_cache();
+        let web_icons = empty_web_icons();
+        let rsc_ctx = test_rsc_ctx(dir.path(), &rsc_cache, &web_icons);
+        let catalog = WorldVerbCatalog::default();
+        let floors_id =
+            resolve_icon_resource(&mut server, &rsc_ctx, &mut missing, &mut dyn_cache, "floors.dmi")
+                .expect("floors.dmi resolves");
         assert_eq!(floors_id, 1);
         assert_eq!(
-            resolve_icon_resource(&mut server, dir.path(), &mut missing, "/floors.dmi"),
+            resolve_icon_resource(&mut server, &rsc_ctx, &mut missing, &mut dyn_cache, "/floors.dmi"),
             Some(floors_id)
         );
         assert_eq!(
-            resolve_icon_resource(&mut server, dir.path(), &mut missing, "./floors.dmi"),
+            resolve_icon_resource(&mut server, &rsc_ctx, &mut missing, &mut dyn_cache, "./floors.dmi"),
             Some(floors_id)
         );
         assert_eq!(
-            resolve_icon_resource(&mut server, dir.path(), &mut missing, "/rsc/./floors.dmi?v=1"),
+            resolve_icon_resource(
+                &mut server,
+                &rsc_ctx,
+                &mut missing,
+                &mut dyn_cache,
+                "/rsc/./floors.dmi?v=1",
+            ),
             Some(floors_id)
         );
 
-        let human_id = resolve_icon_resource(&mut server, dir.path(), &mut missing, "./human.dmi")
-            .expect("human.dmi resolves dynamically");
+        let human_id =
+            resolve_icon_resource(&mut server, &rsc_ctx, &mut missing, &mut dyn_cache, "./human.dmi")
+                .expect("human.dmi resolves dynamically");
         assert!(human_id > 0 && human_id != floors_id);
         assert_eq!(
-            resolve_icon_resource(&mut server, dir.path(), &mut missing, "human.dmi"),
+            resolve_icon_resource(&mut server, &rsc_ctx, &mut missing, &mut dyn_cache, "human.dmi"),
             Some(human_id)
         );
 
-        let mixed_id =
-            resolve_icon_resource(&mut server, dir.path(), &mut missing, "/Icons/MixedCase.dmi")
-                .expect("mixed-case path resolves on Linux");
+        let mixed_id = resolve_icon_resource(
+            &mut server,
+            &rsc_ctx,
+            &mut missing,
+            &mut dyn_cache,
+            "/Icons/MixedCase.dmi",
+        )
+        .expect("mixed-case path resolves on Linux");
         assert!(mixed_id > 0 && mixed_id != floors_id && mixed_id != human_id);
 
         // Verify apply_view_message assigns BOTH non-zero icon IDs and EyeComponent on Eye (3)
@@ -5975,8 +11141,11 @@ world
             false,
             &mut server,
             &mut sessions,
-            dir.path(),
+            &rsc_ctx,
+            &catalog,
             &mut missing,
+            &mut dyn_cache,
+            &mut shared_app_cache,
         );
         assert_eq!(server.flush_all_states().unwrap(), 1);
 
@@ -6116,7 +11285,7 @@ world
         let login_ok =
             MsgLoginSuccess::decode(&client.recv_with_server(&mut server, &mut events), true)
                 .unwrap();
-        assert_eq!(login_ok.user_name, "MoveTester");
+        assert_eq!(login_ok.user_name, "guest@MoveTester");
         let dict = client.complete_post_login_bootstrap_with_server(&mut server, schema, &mut events);
 
         let mut peer_id = None;
@@ -6129,6 +11298,7 @@ world
                 &mut server,
                 &mut account_store,
                 &mut sessions,
+                &catalog,
                 &net_tx,
                 &next_conn,
                 (32, 32),
@@ -6226,6 +11396,7 @@ world
                 &mut server,
                 &mut account_store,
                 &mut sessions,
+                &catalog,
                 &net_tx,
                 &next_conn,
                 (32, 32),
@@ -6264,6 +11435,11 @@ world
         //    `TransformComponent.LocalPosition` (`[x + 12/32, y - 8/32]`) WITHOUT
         //    double-applying `step_x`/`step_y` into `DreamAppearance.pixel_offset`!
         let mut missing = HashSet::new();
+        let mut dyn_cache = DynamicIconCache::new();
+        let mut shared_app_cache = SharedAppearanceCache::default();
+        let rsc_cache = empty_rsc_cache();
+        let web_icons = empty_web_icons();
+        let rsc_ctx = test_rsc_ctx(dir.path(), &rsc_cache, &web_icons);
         let view_with_step = json!({
             "t": "view",
             "cx": 6,
@@ -6291,8 +11467,11 @@ world
             false,
             &mut server,
             &mut sessions,
-            dir.path(),
+            &rsc_ctx,
+            &catalog,
             &mut missing,
+            &mut dyn_cache,
+            &mut shared_app_cache,
         );
         assert_eq!(server.flush_all_states().unwrap(), 1);
 
@@ -6532,6 +11711,7 @@ world
         let (net_tx, net_rx) = channel();
         let next_conn = Arc::new(AtomicU64::new(1));
         let mut peer_id = None;
+        let catalog = WorldVerbCatalog::default();
         for ev in events.drain(..) {
             if let Ss14ClientEvent::Joined {
                 peer_id: p,
@@ -6553,6 +11733,7 @@ world
                 &mut server,
                 &mut account_store,
                 &mut sessions,
+                &catalog,
                 &net_tx,
                 &next_conn,
                 (32, 32),
@@ -6604,5 +11785,2869 @@ world
             "auth.public_key must be valid base64: {opt_pub_b64:?}"
         );
         opt_server.shutdown();
+    }
+
+    #[test]
+    fn bench_steady_state_view_delta_reuses_cached_appearances() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("Content.Client.zip");
+        write_synthetic_client_pack(&pack);
+        std::fs::write(dir.path().join("sprites.dmi"), b"PNG-BENCH-DMI").unwrap();
+
+        let mut cfg = Ss14ServerConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &pack);
+        cfg.static_resources = scan_static_resources(dir.path(), &["sprites.dmi".into()]);
+        let mut server = Ss14Server::start(cfg).unwrap();
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let (peer_id, client, _dict) = connect_test_peer(&mut server, "BenchTester", schema);
+
+        let (net_tx, _net_rx) = channel();
+        let (_ws_tx, ws_rx) = channel();
+        let mut sessions = HashMap::new();
+        sessions.insert(peer_id, ClientSession::new(1, ws_rx, (32, 32), (15, 15)));
+        let rsc_cache = empty_rsc_cache();
+        let web_icons = empty_web_icons();
+        let rsc_ctx = test_rsc_ctx(dir.path(), &rsc_cache, &web_icons);
+        let catalog = WorldVerbCatalog::default();
+        let mut missing = HashSet::new();
+        let mut dyn_cache = DynamicIconCache::new();
+        let mut shared_app_cache = SharedAppearanceCache::default();
+        let mut initial_atoms = Vec::with_capacity(500);
+        let mut atom_order = Vec::with_capacity(500);
+        let mut next_id = 1u32;
+        for ty in 1..=16 {
+            for tx in 1..=16 {
+                let id = next_id;
+                next_id += 1;
+                atom_order.push(id);
+                initial_atoms.push(json!([
+                    id, tx, ty, 0, "Floor",
+                    {"i": "sprites.dmi", "s": "floor", "l": 2.0}
+                ]));
+            }
+        }
+        let eye_dm_id = next_id;
+        for m in 0..244 {
+            let id = next_id;
+            next_id += 1;
+            let mx = 1 + (m % 16);
+            let my = 1 + ((m / 16) % 16);
+            atom_order.push(id);
+            initial_atoms.push(json!([
+                id, mx, my, 1, format!("Atom {m}"),
+                {"i": "sprites.dmi", "s": "mob", "d": 2, "l": 4.0}
+            ]));
+        }
+
+        let mut initial_screen = Vec::with_capacity(30);
+        let mut screen_order = Vec::with_capacity(30);
+        // Screen object 0 uses a cross-anchor viewport range so we also verify resize without re-convert.
+        screen_order.push(5000u32);
+        initial_screen.push(json!([
+            5000, "WEST,SOUTH to EAST,NORTH", "Backdrop",
+            {"i": "sprites.dmi", "s": "bg", "p": -10.0}
+        ]));
+        for s in 1..30u32 {
+            let sid = 5000 + s;
+            screen_order.push(sid);
+            initial_screen.push(json!([
+                sid, format!("WEST+{},SOUTH", s % 15), format!("HudBtn {s}"),
+                {"i": "sprites.dmi", "s": "btn", "p": 20.0}
+            ]));
+        }
+
+        let full_view = json!({
+            "t": "view",
+            "cx": 8,
+            "cy": 8,
+            "cz": 1,
+            "rx": 7,
+            "ry": 7,
+            "tl": 0.5,
+            "eyeId": eye_dm_id,
+            "sightFlags": 0,
+            "atoms": initial_atoms,
+            "screen": initial_screen,
+        });
+
+        reset_convert_appearance_calls();
+        apply_view_message(
+            peer_id,
+            &full_view,
+            false,
+            &mut server,
+            &mut sessions,
+            &rsc_ctx,
+            &catalog,
+            &mut missing,
+            &mut dyn_cache,
+            &mut shared_app_cache,
+        );
+        let initial_calls = get_convert_appearance_calls();
+        // With SharedAppearanceCache: 256 identical "Floor" turfs convert ONCE + 244 uniquely-named movables + 30 uniquely-named screen objects = 275!
+        assert_eq!(
+            initial_calls, 275,
+            "initial full view reuses shared turf appearance across 256 identical Floor turfs"
+        );
+        assert!(server.flush_peer_state(peer_id).unwrap());
+
+        // Steady-state benchmark: 60 view_delta ticks where 15 movable atoms move/change per tick.
+        reset_convert_appearance_calls();
+        let start = Instant::now();
+        for tick in 0..60u32 {
+            let mut changed_atoms = Vec::with_capacity(15);
+            for k in 0..15u32 {
+                let dm_id = eye_dm_id + 1 + ((tick * 15 + k) % 240);
+                let nx = 1 + ((tick + k) % 16) as i32;
+                let ny = 1 + ((tick + k * 2) % 16) as i32;
+                let dir = match (tick + k) % 4 {
+                    0 => 1,
+                    1 => 2,
+                    2 => 4,
+                    _ => 8,
+                };
+                changed_atoms.push(json!([
+                    dm_id, nx, ny, 1, format!("Atom {}", dm_id - eye_dm_id),
+                    {"i": "sprites.dmi", "s": "mob", "d": dir, "l": 4.0, "step": [(tick % 8) as i32, 0], "x": (tick % 8) as i32}
+                ]));
+            }
+            // Resize viewport on tick 30 to verify cross-anchor screen object refreshes without re-converting!
+            let rx = if tick >= 30 { 9 } else { 7 };
+            let delta = json!({
+                "t": "view_delta",
+                "cx": 8,
+                "cy": 8,
+                "cz": 1,
+                "rx": rx,
+                "ry": 7,
+                "tl": 0.5,
+                "eyeId": eye_dm_id,
+                "sightFlags": 0,
+                "atoms": changed_atoms,
+                "atom_order": atom_order,
+                "screen": [],
+                "screen_order": screen_order,
+            });
+            apply_view_message(
+                peer_id,
+                &delta,
+                true,
+                &mut server,
+                &mut sessions,
+                &rsc_ctx,
+                &catalog,
+                &mut missing,
+                &mut dyn_cache,
+                &mut shared_app_cache,
+            );
+            assert!(server.flush_peer_state(peer_id).unwrap());
+        }
+        let elapsed = start.elapsed();
+        let delta_calls = get_convert_appearance_calls();
+        assert!(
+            delta_calls <= 60 * 15 && delta_calls > 0,
+            "steady-state 60 delta ticks x 15 changed atoms must perform <= 900 conversions (was 31,800), got {delta_calls}"
+        );
+        assert!(delta_calls < 1000, "delta conversions must stay < 1000, got {delta_calls}");
+        assert_eq!(sessions[&peer_id].atoms.len(), 500);
+        assert_eq!(sessions[&peer_id].screen.len(), 30);
+        assert_eq!(sessions[&peer_id].last_view, (19, 15));
+        eprintln!(
+            "[bench] 60 delta ticks (500 atoms + 30 screen, 15 mutations/tick): {} convert_appearance_json calls in {:.2} ms",
+            delta_calls,
+            elapsed.as_secs_f64() * 1000.0
+        );
+
+        // Disconnect & sweep: EVERY appearance refcount must drop to 0 (leaving only pinned id = 0)!
+        cleanup_session(peer_id, &mut server, &mut sessions, &net_tx, false);
+        let swept = server.sweep_unused_appearances().unwrap();
+        assert!(swept > 0, "expected interned appearances to be swept on disconnect");
+        assert_eq!(
+            server.appearances().len(),
+            1,
+            "zero appearance refcount leak after disconnect (only pinned id=0 should remain)"
+        );
+
+        client.disconnect();
+        server.shutdown();
+    }
+
+    #[test]
+    fn dynamic_icon_and_sound_resolution_handles_cache_web_icons_gags_without_poisoning_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("Content.Client.zip");
+        write_synthetic_client_pack(&pack);
+        std::fs::write(dir.path().join("static_mob.dmi"), b"PNG-STATIC-MOB").unwrap();
+
+        let mut cfg = Ss14ServerConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &pack);
+        cfg.static_resources = scan_static_resources(dir.path(), &["static_mob.dmi".into()]);
+        let mut server = Ss14Server::start(cfg).unwrap();
+
+        let rsc_cache = empty_rsc_cache();
+        let mut web_icons_map = crate::fast::HashMap::default();
+        web_icons_map.insert("[0xc000001]".to_string(), "static_mob.dmi".to_string());
+        let web_icons = Arc::new(web_icons_map);
+        let rsc_ctx = test_rsc_ctx(dir.path(), &rsc_cache, &web_icons);
+        let mut missing = HashSet::new();
+        let mut dyn_cache = DynamicIconCache::new();
+
+        // 1. `web_icons` bare reference and `/cache/<scope>/<ref>` both reuse static_mob.dmi's ID!
+        let static_id =
+            resolve_icon_resource(&mut server, &rsc_ctx, &mut missing, &mut dyn_cache, "static_mob.dmi")
+                .expect("static_mob.dmi");
+        assert_eq!(
+            resolve_icon_resource(&mut server, &rsc_ctx, &mut missing, &mut dyn_cache, "[0xc000001]"),
+            Some(static_id)
+        );
+        assert_eq!(
+            resolve_icon_resource(
+                &mut server,
+                &rsc_ctx,
+                &mut missing,
+                &mut dyn_cache,
+                "/cache/s1/[0xc000001]",
+            ),
+            Some(static_id)
+        );
+
+        // 2. Dynamic `/cache/<scope>/<key>` icon missing on tick 1 must NOT poison `missing`,
+        //    and MUST resolve once populated in `rsc_cache`!
+        let cache_icon_url = "/cache/s1/gags_suit%20red.dmi";
+        assert_eq!(
+            resolve_icon_resource(&mut server, &rsc_ctx, &mut missing, &mut dyn_cache, cache_icon_url),
+            None
+        );
+        assert!(
+            !missing.contains("cache/s1/gags_suit%20red.dmi"),
+            "dynamic /cache/ path must not poison missing set"
+        );
+        {
+            let mut guard = rsc_cache.lock().unwrap();
+            guard.entry("s1".to_string()).or_default().insert(
+                "gags_suit red.dmi".to_string(),
+                CachedFile::from(Arc::<[u8]>::from(&b"PNG-GAGS-SUIT"[..])),
+            );
+        }
+        let gags_cache_id =
+            resolve_icon_resource(&mut server, &rsc_ctx, &mut missing, &mut dyn_cache, cache_icon_url)
+                .expect("dynamic rsc_cache icon resolves after population");
+        assert_eq!(
+            server.resources().get_bytes(gags_cache_id as u32).as_deref(),
+            Some(&b"PNG-GAGS-SUIT"[..])
+        );
+
+        // 3. Late-generated `data/dmrun-rsc/...` and `tmp/...` GAGS icons on disk do not poison `missing`.
+        let late_dmi_rel = "data/dmrun-rsc/icon-late1234.dmi";
+        assert_eq!(
+            resolve_icon_resource(&mut server, &rsc_ctx, &mut missing, &mut dyn_cache, late_dmi_rel),
+            None
+        );
+        assert!(!missing.contains(late_dmi_rel));
+        std::fs::create_dir_all(dir.path().join("data/dmrun-rsc")).unwrap();
+        std::fs::write(dir.path().join(late_dmi_rel), b"PNG-RUNTIME-ICON").unwrap();
+        let late_id =
+            resolve_icon_resource(&mut server, &rsc_ctx, &mut missing, &mut dyn_cache, late_dmi_rel)
+                .expect("late runtime icon resolves once written");
+        assert_eq!(
+            server.resources().get_bytes(late_id as u32).as_deref(),
+            Some(&b"PNG-RUNTIME-ICON"[..])
+        );
+
+        // 4. Dynamic `/cache/...` sounds resolve via rsc_cache with magic-byte format sniffing.
+        let cache_ogg_url = "/cache/s1/tts_alert.ogg";
+        let cache_wav_noext_url = "/cache/s1/voice_clip";
+        assert_eq!(
+            resolve_sound_resource(&mut server, &rsc_ctx, &mut missing, cache_ogg_url),
+            None
+        );
+        assert_eq!(
+            resolve_sound_resource(&mut server, &rsc_ctx, &mut missing, cache_wav_noext_url),
+            None
+        );
+        {
+            let mut guard = rsc_cache.lock().unwrap();
+            let scope = guard.entry("s1".to_string()).or_default();
+            scope.insert(
+                "tts_alert.ogg".to_string(),
+                CachedFile::from(Arc::<[u8]>::from(&b"OggS-DYNAMIC-TTS"[..])),
+            );
+            scope.insert(
+                "voice_clip".to_string(),
+                CachedFile::from(Arc::<[u8]>::from(&b"RIFF\x24\x00\x00\x00WAVEfmt "[..])),
+            );
+        }
+        let (ogg_id, ogg_fmt) =
+            resolve_sound_resource(&mut server, &rsc_ctx, &mut missing, cache_ogg_url)
+                .expect("dynamic ogg resolves from rsc_cache");
+        assert_eq!(ogg_fmt, SoundFormat::Ogg);
+        assert!(ogg_id > 0);
+        let (wav_id, wav_fmt) =
+            resolve_sound_resource(&mut server, &rsc_ctx, &mut missing, cache_wav_noext_url)
+                .expect("extensionless dynamic wav resolves via magic bytes");
+        assert_eq!(wav_fmt, SoundFormat::Wav);
+        assert!(wav_id > 0 && wav_id != ogg_id);
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn byond_animate_emits_chained_animation_events_without_retriggering_or_leaking_refcounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("Content.Client.zip");
+        write_synthetic_client_pack(&pack);
+        std::fs::write(dir.path().join("sprites.dmi"), b"PNG-ANIM-DMI").unwrap();
+
+        let mut cfg = Ss14ServerConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &pack);
+        cfg.static_resources = scan_static_resources(dir.path(), &["sprites.dmi".into()]);
+        let mut server = Ss14Server::start(cfg).unwrap();
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let (peer_id, mut client, dict) = connect_test_peer(&mut server, "AnimTester", schema);
+
+        let (net_tx, _net_rx) = channel();
+        let (_ws_tx, ws_rx) = channel();
+        let mut sessions = HashMap::new();
+        sessions.insert(peer_id, ClientSession::new(1, ws_rx, (32, 32), (15, 15)));
+        let rsc_cache = empty_rsc_cache();
+        let web_icons = empty_web_icons();
+        let rsc_ctx = test_rsc_ctx(dir.path(), &rsc_cache, &web_icons);
+        let catalog = WorldVerbCatalog::default();
+        let mut missing = HashSet::new();
+        let mut dyn_cache = DynamicIconCache::new();
+        let mut shared_app_cache = SharedAppearanceCache::default();
+
+        // View with 3 animated objects:
+        // - Turf (id=10): infinite looping alpha pulse -> turf_id: Some(turf_app_id)
+        // - Movable (id=20): 2-step chained animation (hold alpha=255 for 3ds, then fade to 0 + pixel_x=16 over 5ds with Cubic easing=3 and delay=2 via s-wt)
+        // - Screen (id=30): 1-step transform spin animation
+        let anim_view = json!({
+            "t": "view",
+            "cx": 5,
+            "cy": 5,
+            "cz": 1,
+            "rx": 7,
+            "ry": 7,
+            "tl": 0.5,
+            "wt": 100.0,
+            "eyeId": 0,
+            "sightFlags": 0,
+            "atoms": [
+                [10, 5, 5, 0, "Pulse Floor", {
+                    "i": "sprites.dmi", "s": "floor", "a": 128,
+                    "an": [{"l": -1, "s": 100.0, "st": [{"t": 4, "v": [["a", 255, 128]]}]}]
+                }],
+                [20, 5, 6, 1, "Runechat", {
+                    "i": "sprites.dmi", "s": "text", "a": 0, "x": 16,
+                    "an": [{
+                        "l": 1,
+                        "s": 102.0,
+                        "st": [
+                            {"t": 3, "v": [["a", 255, 255], ["x", 0, 0]]},
+                            {"t": 5, "e": 3, "v": [["a", 255, 0], ["x", 0, 16]]}
+                        ]
+                    }]
+                }]
+            ],
+            "screen": [
+                [30, "CENTER,CENTER", "HudSpin", {
+                    "i": "sprites.dmi", "s": "spinner", "tr": [0, 1, 0, -1, 0, 0],
+                    "an": [{"l": 2, "s": 100.0, "st": [{"t": 10, "v": [["tr", [1, 0, 0, 0, 1, 0], [0, 1, 0, -1, 0, 0]]]}]}]
+                }]
+            ]
+        });
+
+        apply_view_message(
+            peer_id,
+            &anim_view,
+            false,
+            &mut server,
+            &mut sessions,
+            &rsc_ctx,
+            &catalog,
+            &mut missing,
+            &mut dyn_cache,
+            &mut shared_app_cache,
+        );
+        assert_eq!(sessions[&peer_id].pending_animations.len(), 4);
+        assert!(server.flush_peer_state(peer_id).unwrap());
+        let sent_anims = flush_peer_animations(peer_id, &mut server, &mut sessions);
+        assert_eq!(sent_anims, 4);
+
+        let id_entity = schema.require_msg_id("MsgEntity").unwrap();
+        let mut received: Vec<AnimationEvent> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && received.len() < 4 {
+            let _ = server.poll();
+            if let Some(raw) = client.recv_timeout(Duration::from_millis(25)) {
+                if raw.first().copied() == Some(id_entity) {
+                    let ent = MsgEntity::decode(&raw, schema).unwrap();
+                    let mut r = NetSerReader::new(&ent.payload, &dict);
+                    if r.read_polymorphic_type_id().unwrap() == Some(schema.core.animation_event) {
+                        received.push(AnimationEvent::decode_body(&mut r).unwrap());
+                    }
+                }
+            }
+        }
+        assert_eq!(received.len(), 4, "client must receive all 4 AnimationEvents");
+
+        // Turf animation
+        let turf_ev = received[0];
+        assert_eq!(turf_ev.entity, 0);
+        assert!(turf_ev.turf_id.is_some());
+        assert_eq!(turf_ev.loop_count, -1);
+        assert_eq!(turf_ev.duration_ticks_100ns, 4_000_000);
+        assert_eq!(
+            server.appearances().get(turf_ev.target_appearance_id).unwrap().alpha,
+            128
+        );
+
+        // Movable 2-step chained animation (BYOND l=1 -> OpenDream loop_count=0 = play once)
+        let step0 = received[1];
+        let step1 = received[2];
+        assert_ne!(step0.entity, 0);
+        assert_eq!(step0.entity, step1.entity);
+        assert_eq!(step0.loop_count, 0);
+        assert!(!step0.chain_anim);
+        assert!(step1.chain_anim);
+        assert_eq!(step0.delay, 2);
+        assert_eq!(step1.delay, 0);
+        assert_eq!(step0.duration_ticks_100ns, 3_000_000);
+        assert_eq!(step1.duration_ticks_100ns, 5_000_000);
+        assert_eq!(step1.easing, 3);
+        let step0_app = server.appearances().get(step0.target_appearance_id).unwrap();
+        let step1_app = server.appearances().get(step1.target_appearance_id).unwrap();
+        assert_eq!(step0_app.alpha, 255);
+        assert_eq!(step0_app.pixel_offset, (0, 0));
+        assert_eq!(step1_app.alpha, 0);
+        assert_eq!(step1_app.pixel_offset, (16, 0));
+
+        // Screen object animation (BYOND l=2 -> OpenDream loop_count=1 = play twice)
+        let scr_ev = received[3];
+        assert_ne!(scr_ev.entity, 0);
+        assert_eq!(scr_ev.turf_id, None);
+        assert_eq!(scr_ev.loop_count, 1);
+        assert_eq!(scr_ev.duration_ticks_100ns, 10_000_000);
+        assert_eq!(
+            server.appearances().get(scr_ev.target_appearance_id).unwrap().transform,
+            [0.0, -1.0, 1.0, 0.0, 0.0, 0.0]
+        );
+
+        // Subsequent delta tick where movable moves to (6, 6) with the SAME `"an"` must NOT re-trigger AnimationEvent!
+        let same_anim_delta = json!({
+            "t": "view_delta",
+            "cx": 5, "cy": 5, "cz": 1, "rx": 7, "ry": 7, "tl": 0.5, "wt": 101.0, "eyeId": 0,
+            "atoms": [
+                [20, 6, 6, 1, "Runechat", {
+                    "i": "sprites.dmi", "s": "text", "a": 0, "x": 16,
+                    "an": [{
+                        "l": 1,
+                        "s": 102.0,
+                        "st": [
+                            {"t": 3, "v": [["a", 255, 255], ["x", 0, 0]]},
+                            {"t": 5, "e": 3, "v": [["a", 255, 0], ["x", 0, 16]]}
+                        ]
+                    }]
+                }]
+            ],
+            "atom_order": [10, 20],
+            "screen": [],
+            "screen_order": [30]
+        });
+        apply_view_message(
+            peer_id,
+            &same_anim_delta,
+            true,
+            &mut server,
+            &mut sessions,
+            &rsc_ctx,
+            &catalog,
+            &mut missing,
+            &mut dyn_cache,
+            &mut shared_app_cache,
+        );
+        assert!(
+            sessions[&peer_id].pending_animations.is_empty(),
+            "unchanged animation signature must not re-emit AnimationEvent"
+        );
+
+        // When animation ends & session disconnects, ALL animation target appearance refcounts must drop to 0!
+        cleanup_session(peer_id, &mut server, &mut sessions, &net_tx, false);
+        let _ = server.sweep_unused_appearances().unwrap();
+        assert_eq!(
+            server.appearances().len(),
+            1,
+            "zero leaked animation target appearances after disconnect"
+        );
+
+        client.disconnect();
+        server.shutdown();
+    }
+
+    #[test]
+    fn spatial_audio_attenuation_stop_all_and_sound_update() {
+        // 1. Unit check BYOND inverse-distance spatial falloff
+        assert_eq!(compute_spatial_sound_volume(100.0, 0.0, 0.0, 0.0, 1.0, 0), 100.0);
+        assert_eq!(compute_spatial_sound_volume(100.0, 1.0, 0.0, 0.0, 1.0, 0), 100.0);
+        assert!((compute_spatial_sound_volume(100.0, 4.0, 0.0, 0.0, 2.0, 0) - 50.0).abs() < 1e-4);
+        assert!((compute_spatial_sound_volume(100.0, 6.0, 8.0, 0.0, 1.0, 0) - 10.0).abs() < 1e-4);
+        assert_eq!(
+            compute_spatial_sound_volume(100.0, 0.0, 0.0, 0.0, 1.0, byond_sound_status::MUTE),
+            0.0
+        );
+        assert_eq!(
+            compute_spatial_sound_volume(100.0, 0.0, 0.0, 0.0, 1.0, byond_sound_status::PAUSED),
+            0.0
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("Content.Client.zip");
+        write_synthetic_client_pack(&pack);
+        std::fs::write(dir.path().join("shot.ogg"), b"OggS-GUNSHOT").unwrap();
+        std::fs::write(dir.path().join("ambience.ogg"), b"OggS-AMBIENCE").unwrap();
+
+        let mut cfg = Ss14ServerConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &pack);
+        cfg.static_resources =
+            scan_static_resources(dir.path(), &["shot.ogg".into(), "ambience.ogg".into()]);
+        let mut server = Ss14Server::start(cfg).unwrap();
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let (peer_id, mut client, _dict) = connect_test_peer(&mut server, "AudioTester", schema);
+
+        let (net_tx, _net_rx) = channel();
+        let (_ws_tx, ws_rx) = channel();
+        let mut sessions = HashMap::new();
+        sessions.insert(peer_id, ClientSession::new(1, ws_rx, (32, 32), (15, 15)));
+        let rsc_cache = empty_rsc_cache();
+        let web_icons = empty_web_icons();
+        let rsc_ctx = test_rsc_ctx(dir.path(), &rsc_cache, &web_icons);
+        let catalog = WorldVerbCatalog::default();
+        let mut missing = HashSet::new();
+        let mut dyn_cache = DynamicIconCache::new();
+        let mut shared_app_cache = SharedAppearanceCache::default();
+        let mut browse_cache = BrowseRscCache::new();
+
+        // Play distant gunshot at distance 4 with falloff 1 -> volume 25 -> OpenDream calibrated sqrt(25*100) = 50
+        handle_dmrun_json(
+            peer_id,
+            &json!({"t": "sound", "file": "shot.ogg", "channel": 1, "volume": 100.0, "x": 4.0, "y": 0.0, "z": 0.0, "falloff": 1.0}),
+            &mut server, &mut sessions, &rsc_ctx, None, &catalog, &net_tx, &mut missing, &mut dyn_cache, &mut shared_app_cache, &mut browse_cache, None,
+        );
+        // Play ambience on channel 2
+        handle_dmrun_json(
+            peer_id,
+            &json!({"t": "sound", "file": "ambience.ogg", "channel": 2, "volume": 80.0, "repeat": 1}),
+            &mut server, &mut sessions, &rsc_ctx, None, &catalog, &net_tx, &mut missing, &mut dyn_cache, &mut shared_app_cache, &mut browse_cache, None,
+        );
+        // SOUND_UPDATE | SOUND_MUTE on channel 1 -> silences channel 1
+        handle_dmrun_json(
+            peer_id,
+            &json!({"t": "sound", "file": "", "channel": 1, "status": byond_sound_status::UPDATE | byond_sound_status::MUTE}),
+            &mut server, &mut sessions, &rsc_ctx, None, &catalog, &net_tx, &mut missing, &mut dyn_cache, &mut shared_app_cache, &mut browse_cache, None,
+        );
+        // Stop-all (channel 0, empty file) -> stops tracked channels 1..=1024 WITHOUT emitting channel 0!
+        handle_dmrun_json(
+            peer_id,
+            &json!({"t": "sound", "file": "", "channel": 0}),
+            &mut server, &mut sessions, &rsc_ctx, None, &catalog, &net_tx, &mut missing, &mut dyn_cache, &mut shared_app_cache, &mut browse_cache, None,
+        );
+        assert!(sessions[&peer_id].active_sound_channels.is_empty());
+        // Calling stop-all again with no tracked channels must emit ZERO stop packets.
+        handle_dmrun_json(
+            peer_id,
+            &json!({"t": "sound", "file": "", "channel": 0}),
+            &mut server, &mut sessions, &rsc_ctx, None, &catalog, &net_tx, &mut missing, &mut dyn_cache, &mut shared_app_cache, &mut browse_cache, None,
+        );
+
+        // `soundquery` (DMRun's actual JSON tag) must register a pending prompt!
+        handle_dmrun_json(
+            peer_id,
+            &json!({"t": "soundquery", "id": 77}),
+            &mut server, &mut sessions, &rsc_ctx, None, &catalog, &net_tx, &mut missing, &mut dyn_cache, &mut shared_app_cache, &mut browse_cache, None,
+        );
+        assert_eq!(sessions[&peer_id].pending_prompts.len(), 1);
+
+        let id_sound = schema.require_msg_id("MsgSound").unwrap();
+        let id_sound_query = schema.require_msg_id("MsgSoundQuery").unwrap();
+        let mut sounds: Vec<MsgSound> = Vec::new();
+        let mut saw_query = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && (sounds.len() < 5 || !saw_query) {
+            let _ = server.poll();
+            if let Some(raw) = client.recv_timeout(Duration::from_millis(25)) {
+                match raw.first().copied() {
+                    Some(id) if id == id_sound => {
+                        sounds.push(MsgSound::decode(&raw, schema).unwrap());
+                    }
+                    Some(id) if id == id_sound_query => {
+                        saw_query = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_query, "soundquery must emit MsgSoundQuery");
+        assert_eq!(sounds.len(), 5, "expected play1, play2, mute1, stop1, stop2 (never stop0)");
+        assert_eq!(sounds[0].sound_data.channel, 1);
+        assert_eq!(sounds[0].sound_data.volume, 50, "attenuated 25% BYOND vol -> calibrated 50");
+        assert_eq!(sounds[1].sound_data.channel, 2);
+        assert_eq!(sounds[2].sound_data.channel, 1);
+        assert_eq!(sounds[2].sound_data.volume, 0, "SOUND_UPDATE | SOUND_MUTE sets volume 0");
+        let stopped_channels: HashSet<u16> = sounds[3..]
+            .iter()
+            .filter(|s| s.resource.is_none())
+            .map(|s| s.sound_data.channel)
+            .collect();
+        assert_eq!(stopped_channels, HashSet::from([1, 2]));
+        assert!(
+            sounds
+                .iter()
+                .all(|s| !(s.resource.is_none() && s.sound_data.channel == 0)),
+            "stop-all must never emit channel=0 stop (crashes unpatched OpenDreamClient)"
+        );
+
+        client.disconnect();
+        server.shutdown();
+    }
+
+    #[test]
+    fn interactive_ux_cursor_mouse_events_and_context_verbs() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("Content.Client.zip");
+        write_synthetic_client_pack(&pack);
+        std::fs::write(dir.path().join("crosshair.dmi"), b"PNG-CROSSHAIR").unwrap();
+
+        let mut cfg = Ss14ServerConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &pack);
+        cfg.static_resources = scan_static_resources(dir.path(), &["crosshair.dmi".into()]);
+        let mut server = Ss14Server::start(cfg).unwrap();
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let (peer_id, mut client, _dict) = connect_test_peer(&mut server, "UxTester", schema);
+
+        let (net_tx, net_rx) = channel();
+        let (_ws_tx, ws_rx) = channel();
+        let mut sessions = HashMap::new();
+        sessions.insert(peer_id, ClientSession::new(9, ws_rx, (32, 32), (15, 15)));
+        let rsc_cache = empty_rsc_cache();
+        let web_icons = empty_web_icons();
+        let rsc_ctx = test_rsc_ctx(dir.path(), &rsc_cache, &web_icons);
+        let mut missing = HashSet::new();
+
+        // Build verb catalog with a right-click context verb ("Pull Object" -> DM proc "pull_obj").
+        let mut catalog = WorldVerbCatalog::default();
+        let pull_info = VerbInfo {
+            accessibility: VerbAccessibility::View,
+            arguments: Vec::new(),
+            category: Some("Object".into()),
+            hidden_attribute: false,
+            invisibility: 0,
+            name: Some("Pull Object".into()),
+            range: 1,
+            show_in_popup_attribute: true,
+        };
+        catalog.by_key.insert("pull-obj".into(), pull_info.clone());
+        catalog.by_key.insert("pull-object".into(), pull_info);
+        catalog.proc_by_key.insert("pull-obj".into(), "pull_obj".into());
+        catalog.proc_by_key.insert("pull-object".into(), "pull_obj".into());
+
+        // 1. Custom cursor via `"map_cursor"` -> MsgUpdateClientInfo.cursor_resource, preserved across popup_mode!
+        let mut dyn_cache = DynamicIconCache::new();
+        let mut shared_app_cache = SharedAppearanceCache::default();
+        let mut browse_cache = BrowseRscCache::new();
+        handle_dmrun_json(
+            peer_id,
+            &json!({"t": "map_cursor", "cursor": "crosshair.dmi"}),
+            &mut server, &mut sessions, &rsc_ctx, None, &catalog, &net_tx, &mut missing, &mut dyn_cache, &mut shared_app_cache, &mut browse_cache, None,
+        );
+        let cursor_res = sessions[&peer_id].cursor_resource;
+        assert!(cursor_res > 0, "map_cursor must resolve crosshair.dmi resource ID");
+        assert_eq!(server.peer(peer_id).unwrap().client_info().cursor_resource, cursor_res);
+
+        handle_dmrun_json(
+            peer_id,
+            &json!({"t": "popup_mode", "enabled": false}),
+            &mut server, &mut sessions, &rsc_ctx, None, &catalog, &net_tx, &mut missing, &mut dyn_cache, &mut shared_app_cache, &mut browse_cache, None,
+        );
+        assert_eq!(
+            server.peer(peer_id).unwrap().client_info().cursor_resource,
+            cursor_res,
+            "popup_mode update must preserve cursor_resource"
+        );
+        assert!(!server.peer(peer_id).unwrap().client_info().show_popup_menus);
+
+        // 2. Mouse events, mouse_drop_zone, and per-atom context verbs
+        let mut held = Vec::new();
+        let hud_app = convert_appearance_json(
+            &mut server, &rsc_ctx, &catalog, &mut missing, &mut dyn_cache, &mut held, None,
+            "HudSlot", &json!({"s": "slot"}), 0.0, (32, 32), true, false, None, 0,
+        );
+        assert_eq!(hud_app.enabled_mouse_events, atom_mouse_events::HOVER);
+
+        let plain_turf = convert_appearance_json(
+            &mut server, &rsc_ctx, &catalog, &mut missing, &mut dyn_cache, &mut held, None,
+            "Floor", &json!({"s": "floor"}), 0.0, (32, 32), false, false, None, 0,
+        );
+        assert_eq!(plain_turf.enabled_mouse_events, 0);
+
+        let interactive_crate = convert_appearance_json(
+            &mut server, &rsc_ctx, &catalog, &mut missing, &mut dyn_cache, &mut held, None,
+            "Crate", &json!({"s": "crate", "dp": 1, "dz": 1, "verbs": ["pull_obj"]}), 0.0, (32, 32), false, false, None, 0,
+        );
+        assert_eq!(interactive_crate.mouse_drag_pointer, 1);
+        assert!(interactive_crate.mouse_drop_zone);
+        assert_eq!(interactive_crate.enabled_mouse_events, atom_mouse_events::HOVER);
+        assert_eq!(interactive_crate.verbs.len(), 1);
+        let pull_vid = interactive_crate.verbs[0];
+        assert_eq!(server.verb_name(pull_vid), Some("Pull Object"));
+
+        // 3. Inbound ExecuteVerb targeting an Entity dispatches `invoke_obj_verb` with DM proc name!
+        let crate_net = sessions
+            .get_mut(&peer_id)
+            .unwrap()
+            .alloc_net_entity(SceneEntityKey::Atom(555), 555);
+        let mut account_store = Ss14AccountStore::open(&dir.path().join("ss14_ux")).unwrap();
+        let next_conn = Arc::new(AtomicU64::new(10));
+        handle_ss14_client_event(
+            Ss14ClientEvent::ExecuteVerb {
+                peer_id,
+                event: ExecuteVerbEvent {
+                    arguments: Vec::new(),
+                    src: ClientObjectReference::entity(crate_net),
+                    verb_id: pull_vid,
+                },
+                verb_name: Some("Pull Object".into()),
+            },
+            &mut server,
+            &mut account_store,
+            &mut sessions,
+            &catalog,
+            &net_tx,
+            &next_conn,
+            (32, 32),
+            (15, 15),
+        );
+        let NetEvent::Input { conn, text } = net_rx.try_recv().expect("invoke_obj_verb NetEvent") else {
+            panic!("expected NetEvent::Input");
+        };
+        assert_eq!(conn, 9);
+        let parsed: Json = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed, json!({"t": "invoke_obj_verb", "id": 555, "proc": "pull_obj"}));
+
+        let _ = client.recv_timeout(Duration::from_millis(25));
+        client.disconnect();
+        server.shutdown();
+    }
+
+    #[test]
+    fn winset_dmf_allowlist_filters_phantom_theme_targets_and_allows_dynamic_windows() {
+        let dmf = r#"
+macro "default"
+    elem "macro_w"
+        name = "W"
+        command = ".north"
+
+window "mainwindow"
+    elem "mainwindow"
+        type = MAIN
+    elem "mainvsplit"
+        type = CHILD
+
+window "mapwindow"
+    elem "mapwindow"
+        type = MAIN
+    elem "map"
+        type = MAP
+
+window "infowindow"
+    elem "infowindow"
+        type = MAIN
+    elem "info_child"
+        type = CHILD
+
+window "dialog"
+    elem "dialog"
+        type = MAIN
+    elem "body"
+        type = BROWSER
+"#;
+        let dmf_controls = extract_dmf_controls(Some(dmf)).expect("parsed DMF controls");
+        let mut skipped = HashSet::new();
+        let mut dynamic = HashSet::new();
+
+        // 1. Phantom TG theme targets not in DMF skin are cleanly dropped.
+        assert_eq!(
+            sanitize_winset_with_allowlist(
+                "info",
+                "background-color=#202020",
+                Some(&mut skipped),
+                Some(&dmf_controls),
+                Some(&mut dynamic),
+            ),
+            None
+        );
+        assert_eq!(
+            sanitize_winset_with_allowlist(
+                "",
+                "info.background-color=#111;emotes.text-color=#fff;chat.background-color=#222;character.background-color=#333",
+                Some(&mut skipped),
+                Some(&dmf_controls),
+                Some(&mut dynamic),
+            ),
+            None
+        );
+
+        // 2. Mixed global winset drops phantom targets while keeping valid DMF controls & rewrites!
+        assert_eq!(
+            sanitize_winset_with_allowlist(
+                "",
+                "chat.background-color=#111;info.info_child.left=statwindow;mapwindow.map.zoom=1",
+                Some(&mut skipped),
+                Some(&dmf_controls),
+                Some(&mut dynamic),
+            ),
+            Some(("".into(), "infowindow.info_child.left=statwindow;mapwindow.map.zoom=1".into()))
+        );
+
+        // 3. Dynamic browse() window & winclone() window + children are allowed!
+        dynamic.insert("tgui_panel".into());
+        assert_eq!(
+            sanitize_winset_with_allowlist(
+                "tgui_panel.browser",
+                "is-visible=true",
+                Some(&mut skipped),
+                Some(&dmf_controls),
+                Some(&mut dynamic),
+            ),
+            Some(("tgui_panel.browser".into(), "is-visible=true".into()))
+        );
+        dynamic.insert("dialog_clone".into());
+        dynamic.insert("dialog_clone.body".into());
+        assert_eq!(
+            sanitize_winset_with_allowlist(
+                "dialog_clone.body",
+                "background-color=#000",
+                Some(&mut skipped),
+                Some(&dmf_controls),
+                Some(&mut dynamic),
+            ),
+            Some(("dialog_clone.body".into(), "background-color=#000".into()))
+        );
+
+        // 4. Dynamic macro creation (`parent=default`) and its subsequent teardown pass cleanly!
+        assert_eq!(
+            sanitize_winset_with_allowlist(
+                "custom_bind_1",
+                "parent=default;name=Q;command=KeyDown Q",
+                Some(&mut skipped),
+                Some(&dmf_controls),
+                Some(&mut dynamic),
+            ),
+            Some(("custom_bind_1".into(), "parent=default;name=Q;command=KeyDown Q".into()))
+        );
+        assert_eq!(
+            sanitize_winset_with_allowlist(
+                "",
+                "default.custom_bind_1.parent=null",
+                Some(&mut skipped),
+                Some(&dmf_controls),
+                Some(&mut dynamic),
+            ),
+            Some(("".into(), "default.custom_bind_1.parent=null".into()))
+        );
+    }
+
+    #[test]
+    fn particles_json_parses_generators_gradient_bounds_textures_and_cleans_refcounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("Content.Client.zip");
+        write_synthetic_client_pack(&pack);
+        std::fs::write(dir.path().join("sparks.dmi"), b"PNG-SPARKS").unwrap();
+        std::fs::write(dir.path().join("mob.dmi"), b"PNG-MOB").unwrap();
+
+        let mut cfg = Ss14ServerConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &pack);
+        cfg.static_resources =
+            scan_static_resources(dir.path(), &["sparks.dmi".into(), "mob.dmi".into()]);
+        let mut server = Ss14Server::start(cfg).unwrap();
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let (peer_id, mut client, dict) = connect_test_peer(&mut server, "ParticlesTester", schema);
+
+        let (net_tx, _net_rx) = channel();
+        let (_ws_tx, ws_rx) = channel();
+        let mut sessions = HashMap::new();
+        sessions.insert(peer_id, ClientSession::new(1, ws_rx, (32, 32), (15, 15)));
+        let rsc_cache = empty_rsc_cache();
+        let web_icons = empty_web_icons();
+        let rsc_ctx = test_rsc_ctx(dir.path(), &rsc_cache, &web_icons);
+        let catalog = WorldVerbCatalog::default();
+        let mut missing = HashSet::new();
+        let mut dyn_cache = DynamicIconCache::new();
+        let mut shared_app_cache = SharedAppearanceCache::default();
+
+        let sparks_particles = json!({
+            "id": 9001,
+            "width": 64,
+            "height": 48,
+            "count": 40,
+            "spawning": 3.5,
+            "bound1": [-20.0, -10.0, -5.0],
+            "bound2": [20.0, 10.0, 5.0],
+            "gravity": [0.0, -1.5, 0.0],
+            "gradient": {"stops": [0.0, "#ff0000", 1.0, "#00ff0080"], "space": 3.0},
+            "transform": [2.0, 0.0, 1.0, 0.0, 3.0, -1.0],
+            "icon": "sparks.dmi",
+            "icon_state": {"choices": [["spark1", 2.0], ["spark2", 1.0]]},
+            "lifespan": {"gen": "num", "a": 5.0, "b": 15.0, "rand": 0},
+            "fadein": 2.0,
+            "fade": {"gen": "num", "a": 3.0, "b": 6.0, "rand": 2},
+            "position": {"gen": "circle", "a": 0.0, "b": 8.0, "rand": 1},
+            "velocity": {"op": "*", "x": 2.0, "of": {"gen": "box", "a": [-1.0, 1.0], "b": [1.0, 3.0], "rand": 0}},
+            "friction": 0.15,
+            "scale": [0.5, 1.5],
+            "grow": [-0.05, -0.05],
+            "rotation": {"gen": "num", "a": 0.0, "b": 360.0, "rand": 0},
+            "spin": 12.0,
+            "drift": {"gen": "sphere", "a": 0.0, "b": 0.5, "rand": 3}
+        });
+        let eye_particles = json!({
+            "id": 9002,
+            "width": 32,
+            "height": 32,
+            "count": 12,
+            "spawning": 1.0,
+            "gradient": ["#00aaff", "loop"],
+            "transform": [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.01, 4.0, -2.0, 0.0, 1.0],
+            "lifespan": 10.0,
+            "velocity": {"gen": "vector", "a": [0.0, 1.0, 0.0], "b": [0.0, 2.0, 0.5], "rand": 1}
+        });
+
+        let full_view = json!({
+            "t": "view",
+            "cx": 5, "cy": 5, "cz": 1, "rx": 7, "ry": 7, "tl": 0.5,
+            "eyeId": 100,
+            "atoms": [
+                [10, 5, 5, 0, "Floor", {"i": "mob.dmi", "s": "floor"}],
+                [100, 5, 5, 1, "Player", {"i": "mob.dmi", "s": "human", "particles": eye_particles}],
+                [200, 6, 5, 1, "Welder", {"i": "mob.dmi", "s": "welder", "particles": sparks_particles}]
+            ],
+            "screen": []
+        });
+
+        reset_parse_particles_calls();
+        apply_view_message(
+            peer_id, &full_view, false, &mut server, &mut sessions, &rsc_ctx, &catalog, &mut missing, &mut dyn_cache, &mut shared_app_cache,
+        );
+        assert_eq!(get_parse_particles_calls(), 2, "initial view parses eye + movable particles once each");
+        assert!(server.flush_peer_state(peer_id).unwrap());
+
+        let welder_net = sessions[&peer_id].entity_key_to_net[&SceneEntityKey::Atom(200)];
+        let id_state = schema.require_msg_id("MsgState").unwrap();
+        let mut saw_welder: Option<ParticleData> = None;
+        let mut saw_eye: Option<ParticleData> = None;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && (saw_welder.is_none() || saw_eye.is_none()) {
+            let _ = server.poll();
+            if let Some(raw) = client.recv_timeout(Duration::from_millis(25)) {
+                if raw.first().copied() == Some(id_state) {
+                    let st = MsgState::decode(&raw, schema, &dict).unwrap();
+                    if let Some(ents) = st.state.entity_states {
+                        for ent in ents {
+                            if let Some(changes) = ent.component_changes {
+                                for ch in changes {
+                                    if let Some(ComponentState::DreamParticles(dp)) = ch.state {
+                                        if ent.net_entity == welder_net {
+                                            saw_welder = dp.data.map(|b| *b);
+                                        } else if ent.net_entity == 3 {
+                                            saw_eye = dp.data.map(|b| *b);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let wp = saw_welder.expect("welder DreamParticlesComponentState");
+        assert_eq!((wp.width, wp.height, wp.count), (64, 48, 40));
+        assert_eq!(wp.spawning, 3.5);
+        assert_eq!(wp.bound1, [-20.0, -10.0, -5.0]);
+        assert_eq!(wp.bound2, [20.0, 10.0, 5.0]);
+        assert_eq!(wp.gravity, [0.0, -1.5, 0.0]);
+        assert_eq!(wp.gradient.len(), 2);
+        assert!((wp.gradient[0][0] - 1.0).abs() < 1e-4 && (wp.gradient[1][1] - 1.0).abs() < 1e-4);
+        assert!((wp.gradient[1][3] - 128.0 / 255.0).abs() < 1e-3);
+        assert_eq!(wp.transform, [2.0, 0.0, 0.0, 3.0, 1.0, -1.0]);
+        assert_eq!(wp.texture_list.len(), 2, "both spark1 and spark2 texture appearances interned");
+        let tex0 = server.appearances().get(wp.texture_list[0]).unwrap();
+        let tex1 = server.appearances().get(wp.texture_list[1]).unwrap();
+        assert_eq!(tex0.icon_state.as_deref(), Some("spark1"));
+        assert_eq!(tex1.icon_state.as_deref(), Some("spark2"));
+        assert_eq!(wp.lifespan, Some(GeneratorNum::new(5.0, 15.0, GeneratorDistribution::Uniform)));
+        assert_eq!(wp.fade_in, Some(GeneratorNum::constant(2.0)));
+        assert_eq!(wp.fade_out, Some(GeneratorNum::new(3.0, 6.0, GeneratorDistribution::Linear)));
+        assert_eq!(
+            wp.spawn_position,
+            Some(ParticleVectorGenerator::circle(0.0, 8.0, GeneratorDistribution::Normal))
+        );
+        assert_eq!(
+            wp.spawn_velocity,
+            Some(ParticleVectorGenerator::box2([-2.0, 2.0], [2.0, 6.0], GeneratorDistribution::Uniform))
+        );
+        assert_eq!(wp.friction, Some(ParticleVectorGenerator::constant_num(0.15)));
+        assert_eq!(wp.scale, Some(ParticleVectorGenerator::constant_vec2([0.5, 1.5])));
+        assert_eq!(wp.growth, Some(ParticleVectorGenerator::constant_vec2([-0.05, -0.05])));
+        assert_eq!(wp.rotation, Some(GeneratorNum::new(0.0, 360.0, GeneratorDistribution::Uniform)));
+        assert_eq!(wp.spin, Some(GeneratorNum::constant(12.0)));
+        assert_eq!(
+            wp.drift,
+            Some(ParticleVectorGenerator::sphere(0.0, 0.5, GeneratorDistribution::Square))
+        );
+
+        let ep = saw_eye.expect("eye DreamParticlesComponentState");
+        assert_eq!(ep.count, 12);
+        assert_eq!(ep.gradient.len(), 1);
+        assert_eq!(ep.transform, [1.0, 0.0, 0.0, 1.0, 4.0, -2.0]);
+        assert!(ep.scale.is_some(), "omitted scale must preserve non-null default scale=1");
+        assert_eq!(
+            ep.spawn_velocity,
+            Some(ParticleVectorGenerator::vector3(
+                [0.0, 1.0, 0.0],
+                [0.0, 2.0, 0.5],
+                GeneratorDistribution::Normal,
+            ))
+        );
+
+        // Steady-state delta: moving the welder with UNCHANGED `"particles"` must reuse cached ParticleData (0 re-parses!).
+        reset_parse_particles_calls();
+        let move_delta = json!({
+            "t": "view_delta",
+            "cx": 5, "cy": 5, "cz": 1, "rx": 7, "ry": 7, "tl": 0.5,
+            "eyeId": 100,
+            "atoms": [
+                [200, 7, 5, 1, "Welder", {"i": "mob.dmi", "s": "welder", "particles": sparks_particles}]
+            ],
+            "atom_order": [10, 100, 200],
+            "screen": [],
+            "screen_order": []
+        });
+        apply_view_message(
+            peer_id, &move_delta, true, &mut server, &mut sessions, &rsc_ctx, &catalog, &mut missing, &mut dyn_cache, &mut shared_app_cache,
+        );
+        assert_eq!(
+            get_parse_particles_calls(),
+            0,
+            "unchanged particles_sig on moving atom must NOT re-parse particles"
+        );
+        assert!(server.flush_peer_state(peer_id).unwrap());
+
+        // Clearing `"particles"` on the welder reconciles `net_components` (omitting `dream_particles`).
+        let clear_delta = json!({
+            "t": "view_delta",
+            "cx": 5, "cy": 5, "cz": 1, "rx": 7, "ry": 7, "tl": 0.5,
+            "eyeId": 100,
+            "atoms": [
+                [200, 7, 5, 1, "Welder", {"i": "mob.dmi", "s": "welder"}]
+            ],
+            "atom_order": [10, 100, 200],
+            "screen": [],
+            "screen_order": []
+        });
+        apply_view_message(
+            peer_id, &clear_delta, true, &mut server, &mut sessions, &rsc_ctx, &catalog, &mut missing, &mut dyn_cache, &mut shared_app_cache,
+        );
+        assert!(server.flush_peer_state(peer_id).unwrap());
+        let mut saw_cleared = false;
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline2 && !saw_cleared {
+            let _ = server.poll();
+            if let Some(raw) = client.recv_timeout(Duration::from_millis(25)) {
+                if raw.first().copied() == Some(id_state) {
+                    let st = MsgState::decode(&raw, schema, &dict).unwrap();
+                    if let Some(ents) = st.state.entity_states {
+                        for ent in ents {
+                            if ent.net_entity == welder_net
+                                && ent
+                                    .net_components
+                                    .as_ref()
+                                    .is_some_and(|nc| !nc.contains(&schema.components.dream_particles))
+                            {
+                                saw_cleared = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_cleared,
+            "removing particles must reconcile net_components without dream_particles"
+        );
+
+        // Disconnect & sweep: zero appearance refcount leaks (including particle texture IDs)!
+        cleanup_session(peer_id, &mut server, &mut sessions, &net_tx, false);
+        let _ = server.sweep_unused_appearances().unwrap();
+        assert_eq!(
+            server.appearances().len(),
+            1,
+            "zero leaked appearance/particle-texture refcounts after disconnect"
+        );
+
+        client.disconnect();
+        server.shutdown();
+    }
+
+    #[test]
+    fn client_images_entity_and_turf_targets_override_and_refcount_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("Content.Client.zip");
+        write_synthetic_client_pack(&pack);
+        std::fs::write(dir.path().join("hud.dmi"), b"PNG-HUD-IMG").unwrap();
+
+        let mut cfg = Ss14ServerConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &pack);
+        cfg.static_resources = scan_static_resources(dir.path(), &["hud.dmi".into()]);
+        let mut server = Ss14Server::start(cfg).unwrap();
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let (peer_id, mut client, dict) = connect_test_peer(&mut server, "ImageTester", schema);
+
+        let (net_tx, _net_rx) = channel();
+        let (_ws_tx, ws_rx) = channel();
+        let mut sessions = HashMap::new();
+        sessions.insert(peer_id, ClientSession::new(2, ws_rx, (32, 32), (15, 15)));
+        let rsc_cache = empty_rsc_cache();
+        let web_icons = empty_web_icons();
+        let rsc_ctx = test_rsc_ctx(dir.path(), &rsc_cache, &web_icons);
+        let catalog = WorldVerbCatalog::default();
+        let mut missing = HashSet::new();
+        let mut dyn_cache = DynamicIconCache::new();
+        let mut shared_app_cache = SharedAppearanceCache::default();
+
+        // Notice image 301 (attached to movable 200) deliberately appears BEFORE movable 200 in `atoms`!
+        // Image 302 targets Eye (100) with `ov: 1` (override_flag).
+        // Image 303 targets Turf (50) at (6, 7) with FLOAT_PLANE (-32767) + loc_plane (-4.0) at index 11.
+        let full_view = json!({
+            "t": "view",
+            "cx": 5, "cy": 5, "cz": 1, "rx": 7, "ry": 7, "tl": 0.5,
+            "eyeId": 100,
+            "atoms": [
+                [50, 6, 7, 0, "Deck", {"i": "hud.dmi", "s": "floor"}],
+                [301, 5, 6, 1, "MedHud", {"i": "hud.dmi", "s": "health_full"}, 0.0, 200, 0.0, 0.0, 0],
+                [302, 5, 5, 1, "Disguise", {"i": "hud.dmi", "s": "syndie", "ov": 1}, 0.0, 100, 0.0, 0.0, 1],
+                [303, 6, 7, 1, "HoloSign", {"i": "hud.dmi", "s": "sign", "p": -32767.0}, 0.0, 50, 0.0, 0.0, 0, -4.0],
+                [100, 5, 5, 1, "EyeMob", {"i": "hud.dmi", "s": "human"}],
+                [200, 5, 6, 1, "Patient", {"i": "hud.dmi", "s": "human"}]
+            ],
+            "screen": []
+        });
+
+        apply_view_message(
+            peer_id, &full_view, false, &mut server, &mut sessions, &rsc_ctx, &catalog, &mut missing, &mut dyn_cache, &mut shared_app_cache,
+        );
+        assert!(server.flush_peer_state(peer_id).unwrap());
+
+        let patient_net = sessions[&peer_id].entity_key_to_net[&SceneEntityKey::Atom(200)];
+        let img301_net = sessions[&peer_id].entity_key_to_net[&SceneEntityKey::ClientImage(301)];
+        let img302_net = sessions[&peer_id].entity_key_to_net[&SceneEntityKey::ClientImage(302)];
+        let img303_net = sessions[&peer_id].entity_key_to_net[&SceneEntityKey::ClientImage(303)];
+        assert!(!sessions[&peer_id].entity_key_to_net.contains_key(&SceneEntityKey::Atom(301)));
+        assert!(!sessions[&peer_id].entity_key_to_net.contains_key(&SceneEntityKey::Atom(302)));
+        assert!(!sessions[&peer_id].entity_key_to_net.contains_key(&SceneEntityKey::Atom(303)));
+
+        // Verify override_flag on image 302 and loc_plane resolution on image 303!
+        let app302 = server
+            .appearances()
+            .get(sessions[&peer_id].atoms[&302].cached.app_id)
+            .unwrap();
+        assert!(app302.override_flag, "ov:1 client.image must set DreamAppearance.override_flag");
+        let app303 = server
+            .appearances()
+            .get(sessions[&peer_id].atoms[&303].cached.app_id)
+            .unwrap();
+        assert_eq!(app303.plane, -4, "FLOAT_PLANE client.image must inherit arr[11] loc_plane");
+
+        let id_entity = schema.require_msg_id("MsgEntity").unwrap();
+        let mut adds: Vec<AddClientImageEvent> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && adds.len() < 3 {
+            let _ = server.poll();
+            if let Some(raw) = client.recv_timeout(Duration::from_millis(25)) {
+                if raw.first().copied() == Some(id_entity) {
+                    let ent = MsgEntity::decode(&raw, schema).unwrap();
+                    let mut r = NetSerReader::new(&ent.payload, &dict);
+                    if r.read_polymorphic_type_id().unwrap() == Some(schema.core.add_client_image_event)
+                    {
+                        adds.push(AddClientImageEvent::decode_body(&mut r).unwrap());
+                    }
+                }
+            }
+        }
+        assert_eq!(adds.len(), 3, "must receive AddClientImageEvent for all 3 client.images");
+        let find_add = |img_net: i32| adds.iter().find(|e| e.image_entity == img_net).copied().unwrap();
+        assert_eq!(find_add(img301_net).attached_entity, patient_net);
+        assert_eq!(find_add(img302_net).attached_entity, 3);
+        let add303 = find_add(img303_net);
+        assert_eq!(add303.attached_entity, 0);
+        assert_eq!(add303.turf_coords, [6.0, 7.0, 1.0]);
+
+        // Delta tick: evict patient (200) and image 303, while image 301 remains ->
+        // 303 emits RemoveClientImageEvent, and 301 detaches from patient_net and transitions to
+        // a standalone SceneAtom (because (5, 6) has no live non-empty turf in active_turfs)!
+        let evict_delta = json!({
+            "t": "view_delta",
+            "cx": 5, "cy": 5, "cz": 1, "rx": 7, "ry": 7, "tl": 0.5,
+            "eyeId": 100,
+            "atoms": [],
+            "atom_order": [50, 100, 301, 302],
+            "screen": [],
+            "screen_order": []
+        });
+        apply_view_message(
+            peer_id, &evict_delta, true, &mut server, &mut sessions, &rsc_ctx, &catalog, &mut missing, &mut dyn_cache, &mut shared_app_cache,
+        );
+        assert!(server.flush_peer_state(peer_id).unwrap());
+
+        let mut removes: Vec<RemoveClientImageEvent> = Vec::new();
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline2 && removes.len() < 2 {
+            let _ = server.poll();
+            if let Some(raw) = client.recv_timeout(Duration::from_millis(25)) {
+                if raw.first().copied() == Some(id_entity) {
+                    let ent = MsgEntity::decode(&raw, schema).unwrap();
+                    let mut r = NetSerReader::new(&ent.payload, &dict);
+                    if r.read_polymorphic_type_id().unwrap() == Some(schema.core.remove_client_image_event)
+                    {
+                        removes.push(RemoveClientImageEvent::decode_body(&mut r).unwrap());
+                    }
+                }
+            }
+        }
+        assert!(
+            removes.iter().any(|e| e.image_entity == img303_net && e.attached_entity == 0),
+            "evicted turf client.image must emit RemoveClientImageEvent"
+        );
+        assert!(
+            removes
+                .iter()
+                .any(|e| e.image_entity == img301_net && e.attached_entity == patient_net),
+            "detached entity client.image must emit RemoveClientImageEvent for old entity"
+        );
+        let standalone301_net = sessions[&peer_id]
+            .entity_key_to_net
+            .get(&SceneEntityKey::StandaloneImage(301))
+            .copied()
+            .expect("surviving client.image with no live target entity or turf must spawn StandaloneImage");
+        assert_eq!(
+            sessions[&peer_id].net_entity_to_obj.get(&standalone301_net),
+            Some(&200),
+            "standalone image must map clicks to loc_id=200"
+        );
+
+        // Disconnect & sweep: zero appearance refcount leaks!
+        cleanup_session(peer_id, &mut server, &mut sessions, &net_tx, false);
+        let _ = server.sweep_unused_appearances().unwrap();
+        assert_eq!(
+            server.appearances().len(),
+            1,
+            "zero leaked client.images appearance refcounts after disconnect"
+        );
+
+        client.disconnect();
+        server.shutdown();
+    }
+
+    #[test]
+    fn dynamic_resource_hot_update_and_shared_browse_rsc_dedup() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("Content.Client.zip");
+        write_synthetic_client_pack(&pack);
+
+        let cfg = Ss14ServerConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &pack);
+        let mut server = Ss14Server::start(cfg).unwrap();
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let (peer1, mut client1, _dict1) = connect_test_peer(&mut server, "DynPeer1", schema);
+        let (peer2, mut client2, _dict2) = connect_test_peer(&mut server, "DynPeer2", schema);
+
+        let rsc_cache = empty_rsc_cache();
+        let web_icons = empty_web_icons();
+        let rsc_ctx = test_rsc_ctx(dir.path(), &rsc_cache, &web_icons);
+        let catalog = WorldVerbCatalog::default();
+        let mut missing = HashSet::new();
+        let mut dyn_cache = DynamicIconCache::new();
+        let mut shared_app_cache = SharedAppearanceCache::default();
+        let mut browse_cache = BrowseRscCache::new();
+        let (net_tx, _net_rx) = channel();
+        let mut sessions = HashMap::new();
+        let (_tx1, rx1) = channel();
+        let (_tx2, rx2) = channel();
+        sessions.insert(peer1, ClientSession::new(1, rx1, (32, 32), (15, 15)));
+        sessions.insert(peer2, ClientSession::new(2, rx2, (32, 32), (15, 15)));
+
+        // 1. Dynamic `/cache/...` icon initial insert + unchanged re-resolve -> NO MsgNotifyResourceUpdate.
+        let dyn_url = "/cache/s1/gags_hat.dmi";
+        {
+            let mut guard = rsc_cache.lock().unwrap();
+            guard.entry("s1".to_string()).or_default().insert(
+                "gags_hat.dmi".to_string(),
+                CachedFile::from(Arc::<[u8]>::from(&b"PNG-GAGS-V1"[..])),
+            );
+        }
+        let id_v1 =
+            resolve_icon_resource(&mut server, &rsc_ctx, &mut missing, &mut dyn_cache, dyn_url)
+                .unwrap();
+        let id_v1_again =
+            resolve_icon_resource(&mut server, &rsc_ctx, &mut missing, &mut dyn_cache, dyn_url)
+                .unwrap();
+        assert_eq!(id_v1, id_v1_again);
+        assert_eq!(
+            server.resources().get_bytes(id_v1 as u32).as_deref(),
+            Some(&b"PNG-GAGS-V1"[..])
+        );
+
+        let id_notify = schema.require_msg_id("MsgNotifyResourceUpdate").unwrap();
+        let _ = server.poll();
+        while let Some(raw) = client1.recv_timeout(Duration::from_millis(30)) {
+            assert_ne!(
+                raw.first().copied(),
+                Some(id_notify),
+                "initial register & unchanged bytes must NOT emit MsgNotifyResourceUpdate"
+            );
+        }
+        while let Some(raw) = client2.recv_timeout(Duration::from_millis(30)) {
+            assert_ne!(raw.first().copied(), Some(id_notify));
+        }
+
+        // 2. Mutate `/cache/s1/gags_hat.dmi` bytes to V2 -> after TTL expiry, same res_id + MsgNotifyResourceUpdate broadcast!
+        {
+            let mut guard = rsc_cache.lock().unwrap();
+            guard.entry("s1".to_string()).or_default().insert(
+                "gags_hat.dmi".to_string(),
+                CachedFile::from(Arc::<[u8]>::from(&b"PNG-GAGS-V2-UPDATED"[..])),
+            );
+        }
+        dyn_cache.expire_all();
+        let id_v2 =
+            resolve_icon_resource(&mut server, &rsc_ctx, &mut missing, &mut dyn_cache, dyn_url)
+                .unwrap();
+        assert_eq!(id_v2, id_v1, "hot-updated dynamic resource must keep the same resource ID");
+        assert_eq!(
+            server.resources().get_bytes(id_v2 as u32).as_deref(),
+            Some(&b"PNG-GAGS-V2-UPDATED"[..])
+        );
+
+        let mut got_notify1 = None;
+        let mut got_notify2 = None;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && (got_notify1.is_none() || got_notify2.is_none()) {
+            let _ = server.poll();
+            if let Some(raw) = client1.recv_timeout(Duration::from_millis(20)) {
+                if raw.first().copied() == Some(id_notify) {
+                    got_notify1 = Some(MsgNotifyResourceUpdate::decode(&raw, schema).unwrap());
+                }
+            }
+            if let Some(raw) = client2.recv_timeout(Duration::from_millis(20)) {
+                if raw.first().copied() == Some(id_notify) {
+                    got_notify2 = Some(MsgNotifyResourceUpdate::decode(&raw, schema).unwrap());
+                }
+            }
+        }
+        assert_eq!(got_notify1.map(|m| m.resource_id), Some(id_v1));
+        assert_eq!(got_notify2.map(|m| m.resource_id), Some(id_v1));
+
+        // 3. Shared `browse_rsc` dedup across multiple peers & hidden browse(display=0):
+        //    identical TGUI bundle hashes ONCE and skips duplicate sends!
+        reset_browse_hash_calls();
+        let bundle_bytes = b"console.log('tgui bundle v1');";
+        // Peer1 first send via WsPayload::Ss14BrowseResource -> hashes once, sends once.
+        handle_dmrun_outbound_payload(
+            peer1,
+            WsPayload::Ss14BrowseResource {
+                filename: "tgui.bundle.js".into(),
+                data: Arc::from(&bundle_bytes[..]),
+            },
+            &mut server, &mut sessions, &rsc_ctx, None, &catalog, &net_tx, &mut missing, &mut dyn_cache, &mut shared_app_cache, &mut browse_cache, None,
+        );
+        // Peer1 duplicate send with a freshly allocated Arc<[u8]> -> 0 rehash, deduped!
+        handle_dmrun_outbound_payload(
+            peer1,
+            WsPayload::Ss14BrowseResource {
+                filename: "tgui.bundle.js".into(),
+                data: Arc::from(&bundle_bytes[..]),
+            },
+            &mut server, &mut sessions, &rsc_ctx, None, &catalog, &net_tx, &mut missing, &mut dyn_cache, &mut shared_app_cache, &mut browse_cache, None,
+        );
+        // Peer2 send with identical bytes -> 0 rehash (reuses cached hash & Arc), sends once to Peer2!
+        handle_dmrun_outbound_payload(
+            peer2,
+            WsPayload::Ss14BrowseResource {
+                filename: "tgui.bundle.js".into(),
+                data: Arc::from(&bundle_bytes[..]),
+            },
+            &mut server, &mut sessions, &rsc_ctx, None, &catalog, &net_tx, &mut missing, &mut dyn_cache, &mut shared_app_cache, &mut browse_cache, None,
+        );
+        // Peer1 hidden browse(display=0) with identical bytes -> 0 rehash, deduped!
+        handle_dmrun_json(
+            peer1,
+            &json!({
+                "t": "browse",
+                "options": "file=tgui.bundle.js;display=0",
+                "html": std::str::from_utf8(bundle_bytes).unwrap()
+            }),
+            &mut server, &mut sessions, &rsc_ctx, None, &catalog, &net_tx, &mut missing, &mut dyn_cache, &mut shared_app_cache, &mut browse_cache, None,
+        );
+
+        assert_eq!(
+            get_browse_hash_calls(),
+            1,
+            "identical browse_rsc bundle across peers & display=0 must hash BLAKE2b-256 exactly once"
+        );
+        let stats = server.perf_stats();
+        assert_eq!(stats.browse_rsc_sent, 2, "sent once to peer1 and once to peer2");
+        assert_eq!(stats.browse_rsc_deduped, 2, "deduped both duplicate sends to peer1");
+
+        client1.disconnect();
+        client2.disconnect();
+        server.shutdown();
+    }
+
+    #[test]
+    fn prompt_list_maps_index_to_choice_handles_cancel_oob_and_empty_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("Content.Client.zip");
+        write_synthetic_client_pack(&pack);
+
+        let cfg = Ss14ServerConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &pack);
+        let mut server = Ss14Server::start(cfg).unwrap();
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let (peer_id, mut client, _dict) = connect_test_peer(&mut server, "PromptTester", schema);
+
+        let (net_tx, net_rx) = channel();
+        let (_ws_tx, ws_rx) = channel();
+        let mut sessions = HashMap::new();
+        sessions.insert(peer_id, ClientSession::new(7, ws_rx, (32, 32), (15, 15)));
+        let rsc_cache = empty_rsc_cache();
+        let web_icons = empty_web_icons();
+        let rsc_ctx = test_rsc_ctx(dir.path(), &rsc_cache, &web_icons);
+        let catalog = WorldVerbCatalog::default();
+        let mut missing = HashSet::new();
+        let mut dyn_cache = DynamicIconCache::new();
+        let mut shared_app_cache = SharedAppearanceCache::default();
+        let mut browse_cache = BrowseRscCache::new();
+        let mut account_store = Ss14AccountStore::open(&dir.path().join("ss14_prompt")).unwrap();
+        let next_conn = Arc::new(AtomicU64::new(1));
+
+        // 1. Empty choices list replies immediately with null WITHOUT sending MsgPromptList.
+        handle_dmrun_json(
+            peer_id,
+            &json!({"t": "prompt", "id": 100, "kind": "list", "title": "Empty", "message": "None", "choices": []}),
+            &mut server, &mut sessions, &rsc_ctx, None, &catalog, &net_tx, &mut missing,
+            &mut dyn_cache, &mut shared_app_cache, &mut browse_cache, None,
+        );
+        assert!(sessions[&peer_id].pending_prompts.is_empty());
+        let NetEvent::Input { conn, text } = net_rx.try_recv().expect("immediate empty-list reply") else {
+            panic!("expected NetEvent::Input");
+        };
+        assert_eq!(conn, 7);
+        assert_eq!(
+            serde_json::from_str::<Json>(&text).unwrap(),
+            json!({"t": "prompt_reply", "id": 100, "value": null})
+        );
+
+        // 2. Non-empty list sends MsgPromptList and maps 0-based PromptValue::Num(n) -> choices[n].
+        for (dm_id, reply_val, expected) in [
+            (101u64, PromptValue::Num(1.0), json!("Banana")),
+            (102u64, PromptValue::Num(99.0), json!(null)),
+            (103u64, PromptValue::Num(-1.0), json!(null)),
+            (104u64, PromptValue::Null, json!(null)),
+        ] {
+            handle_dmrun_json(
+                peer_id,
+                &json!({
+                    "t": "prompt",
+                    "id": dm_id,
+                    "kind": "list",
+                    "title": "Fruit",
+                    "message": "Pick one",
+                    "choices": ["Apple", "Banana", "Cherry"]
+                }),
+                &mut server, &mut sessions, &rsc_ctx, None, &catalog, &net_tx, &mut missing,
+                &mut dyn_cache, &mut shared_app_cache, &mut browse_cache, None,
+            );
+            let (&ss14_prompt_id, _) = sessions[&peer_id]
+                .pending_prompts
+                .iter()
+                .next()
+                .expect("pending list prompt");
+
+            // On first prompt, verify wire MsgPromptList contents on the UDP client!
+            if dm_id == 101 {
+                let id_list = schema.require_msg_id("MsgPromptList").unwrap();
+                let mut got_list = None;
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline && got_list.is_none() {
+                    let _ = server.poll();
+                    if let Some(raw) = client.recv_timeout(Duration::from_millis(20)) {
+                        if raw.first().copied() == Some(id_list) {
+                            got_list = Some(MsgPromptList::decode(&raw, schema).unwrap());
+                        }
+                    }
+                }
+                let pl = got_list.expect("client must receive MsgPromptList");
+                assert_eq!(pl.prompt_id, ss14_prompt_id);
+                assert_eq!(pl.values, vec!["Apple", "Banana", "Cherry"]);
+            }
+
+            handle_ss14_client_event(
+                Ss14ClientEvent::PromptResponse {
+                    peer_id,
+                    prompt_id: ss14_prompt_id,
+                    value: reply_val,
+                },
+                &mut server, &mut account_store, &mut sessions, &catalog, &net_tx, &next_conn,
+                (32, 32), (15, 15),
+            );
+            let NetEvent::Input { text, .. } = net_rx.try_recv().expect("prompt_reply") else {
+                panic!("expected NetEvent::Input");
+            };
+            assert_eq!(
+                serde_json::from_str::<Json>(&text).unwrap(),
+                json!({"t": "prompt_reply", "id": dm_id, "value": expected})
+            );
+        }
+
+        client.disconnect();
+        server.shutdown();
+    }
+
+    #[test]
+    fn atom_mouse_events_constants_match_opendream_shared_bitflags() {
+        assert_eq!(atom_mouse_events::DOWN, 1);
+        assert_eq!(atom_mouse_events::UP, 2);
+        assert_eq!(atom_mouse_events::DRAG, 4);
+        assert_eq!(atom_mouse_events::ENTER, 8);
+        assert_eq!(atom_mouse_events::EXIT, 16);
+        assert_eq!(atom_mouse_events::MOVE, 32);
+        assert_eq!(atom_mouse_events::WHEEL, 64);
+        assert_eq!(atom_mouse_events::HOVER, 24);
+        assert_eq!(
+            atom_mouse_events::HOVER,
+            atom_mouse_events::ENTER | atom_mouse_events::EXIT
+        );
+    }
+
+    #[test]
+    fn mouse_click_screen_loc_dblclick_drag_mouseup_and_stat_click_modifiers() {
+        let loc = ScreenLocation {
+            horizontal_anchor: HorizontalAnchor::West,
+            vertical_anchor: VerticalAnchor::South,
+            x: 7,
+            y: 7,
+            pixel_offset_x: 16,
+            pixel_offset_y: 16,
+            range: None,
+            map_control: None,
+        };
+        assert_eq!(format_click_screen_loc(&loc), "8:16,8:16");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("Content.Client.zip");
+        write_synthetic_client_pack(&pack);
+        let cfg = Ss14ServerConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &pack);
+        let mut server = Ss14Server::start(cfg).unwrap();
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let (peer_id, client, _dict) = connect_test_peer(&mut server, "MouseTester", schema);
+
+        let (net_tx, net_rx) = channel();
+        let (_ws_tx, ws_rx) = channel();
+        let mut sessions = HashMap::new();
+        let mut sess = ClientSession::new(3, ws_rx, (32, 32), (15, 15));
+        let net_a = sess.alloc_net_entity(SceneEntityKey::Atom(100), 100);
+        let net_b = sess.alloc_net_entity(SceneEntityKey::Atom(200), 200);
+        sessions.insert(peer_id, sess);
+        let mut account_store = Ss14AccountStore::open(&dir.path().join("ss14_mouse")).unwrap();
+        let catalog = WorldVerbCatalog::default();
+        let next_conn = Arc::new(AtomicU64::new(1));
+
+        let click_params = ClickParams {
+            alt: false,
+            ctrl: false,
+            icon_x: 16,
+            icon_y: 16,
+            middle: false,
+            right: false,
+            screen_loc: Some(loc.clone()),
+            shift: false,
+        };
+
+        // 1. First click -> single regular click with "8:16,8:16" screen_loc
+        handle_ss14_client_event(
+            Ss14ClientEvent::AtomClicked {
+                peer_id,
+                event: AtomClickedEvent {
+                    clicked_atom: ClientObjectReference::entity(net_a),
+                    params: click_params.clone(),
+                },
+            },
+            &mut server, &mut account_store, &mut sessions, &catalog, &net_tx, &next_conn,
+            (32, 32), (15, 15),
+        );
+        let first: Json = match net_rx.try_recv().unwrap() {
+            NetEvent::Input { text, .. } => serde_json::from_str(&text).unwrap(),
+            _ => panic!("expected click"),
+        };
+        assert_eq!(first["t"], "click");
+        assert_eq!(first["id"], 100);
+        assert_eq!(first["sl"], "8:16,8:16");
+        assert!(first.get("double").is_none());
+        assert!(net_rx.try_recv().is_err());
+
+        // 2. Second click on same atom within 250ms -> DblClick ("double": true) BEFORE regular click!
+        handle_ss14_client_event(
+            Ss14ClientEvent::AtomClicked {
+                peer_id,
+                event: AtomClickedEvent {
+                    clicked_atom: ClientObjectReference::entity(net_a),
+                    params: click_params.clone(),
+                },
+            },
+            &mut server, &mut account_store, &mut sessions, &catalog, &net_tx, &next_conn,
+            (32, 32), (15, 15),
+        );
+        let dbl: Json = match net_rx.try_recv().unwrap() {
+            NetEvent::Input { text, .. } => serde_json::from_str(&text).unwrap(),
+            _ => panic!("expected dblclick"),
+        };
+        let second_click: Json = match net_rx.try_recv().unwrap() {
+            NetEvent::Input { text, .. } => serde_json::from_str(&text).unwrap(),
+            _ => panic!("expected regular click after dblclick"),
+        };
+        assert_eq!(dbl["t"], "click");
+        assert_eq!(dbl["double"], true);
+        assert_eq!(dbl["sl"], "8:16,8:16");
+        assert_eq!(second_click["t"], "click");
+        assert!(second_click.get("double").is_none());
+
+        // 3. Third rapid click must NOT synthesize another DblClick (last_click was consumed)
+        handle_ss14_client_event(
+            Ss14ClientEvent::AtomClicked {
+                peer_id,
+                event: AtomClickedEvent {
+                    clicked_atom: ClientObjectReference::entity(net_a),
+                    params: click_params.clone(),
+                },
+            },
+            &mut server, &mut account_store, &mut sessions, &catalog, &net_tx, &next_conn,
+            (32, 32), (15, 15),
+        );
+        let third: Json = match net_rx.try_recv().unwrap() {
+            NetEvent::Input { text, .. } => serde_json::from_str(&text).unwrap(),
+            _ => panic!("expected third click"),
+        };
+        assert!(third.get("double").is_none());
+        assert!(net_rx.try_recv().is_err());
+
+        // 4. AtomDragged emits mouse_down -> mouse_drop -> mouse_up (no vm.mouse_down leak!)
+        handle_ss14_client_event(
+            Ss14ClientEvent::AtomDragged {
+                peer_id,
+                event: dmrun_ss14::opendream::AtomDraggedEvent {
+                    over_atom: Some(ClientObjectReference::entity(net_b)),
+                    params: click_params.clone(),
+                    src_atom: ClientObjectReference::entity(net_a),
+                },
+            },
+            &mut server, &mut account_store, &mut sessions, &catalog, &net_tx, &next_conn,
+            (32, 32), (15, 15),
+        );
+        let mut drag_msgs = Vec::new();
+        while let Ok(NetEvent::Input { text, .. }) = net_rx.try_recv() {
+            drag_msgs.push(serde_json::from_str::<Json>(&text).unwrap());
+        }
+        assert_eq!(drag_msgs.len(), 3, "expected mouse_down, mouse_drop, mouse_up: {drag_msgs:?}");
+        assert_eq!(drag_msgs[0]["t"], "mouse_down");
+        assert_eq!(drag_msgs[0]["id"], 100);
+        assert_eq!(drag_msgs[0]["sl"], "8:16,8:16");
+        assert_eq!(drag_msgs[1]["t"], "mouse_drop");
+        assert_eq!(drag_msgs[1]["id"], 200);
+        assert_eq!(drag_msgs[1]["sl"], "8:16,8:16");
+        assert_eq!(drag_msgs[2]["t"], "mouse_up");
+        assert_eq!(drag_msgs[2]["id"], 200);
+
+        // 5. StatClicked forwards right/middle/shift/ctrl/alt modifiers
+        handle_ss14_client_event(
+            Ss14ClientEvent::StatClicked {
+                peer_id,
+                event: dmrun_ss14::opendream::StatClickedEvent {
+                    atom_ref: "[0x64]".into(),
+                    params: ClickParams {
+                        alt: true,
+                        ctrl: true,
+                        icon_x: 1,
+                        icon_y: 2,
+                        middle: false,
+                        right: true,
+                        screen_loc: None,
+                        shift: true,
+                    },
+                },
+            },
+            &mut server, &mut account_store, &mut sessions, &catalog, &net_tx, &next_conn,
+            (32, 32), (15, 15),
+        );
+        let stat_msg: Json = match net_rx.try_recv().unwrap() {
+            NetEvent::Input { text, .. } => serde_json::from_str(&text).unwrap(),
+            _ => panic!("expected stat_click"),
+        };
+        assert_eq!(stat_msg["t"], "stat_click");
+        assert_eq!(stat_msg["id"], 0x64);
+        assert_eq!(stat_msg["button"], "right");
+        assert_eq!(stat_msg["right"], true);
+        assert_eq!(stat_msg["middle"], false);
+        assert_eq!(stat_msg["shift"], true);
+        assert_eq!(stat_msg["ctrl"], true);
+        assert_eq!(stat_msg["alt"], true);
+
+        client.disconnect();
+        server.shutdown();
+    }
+
+    #[test]
+    fn guest_ckey_isolation_prevents_impersonation_and_debounced_writer_flushes_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("ss14_accounts_iso");
+        let admin_uid = Uuid::parse_str("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee").unwrap();
+        let guest_uid = Uuid::parse_str("11111111-2222-4333-8444-555555555555").unwrap();
+
+        {
+            let mut store = Ss14AccountStore::open_with_mode(&data_dir, AuthMode::Optional).unwrap();
+            let (admin_key, admin_ckey, _) = store.resolve_identity(admin_uid, "AdminBob", true);
+            assert_eq!(admin_key, "AdminBob");
+            assert_eq!(admin_ckey, "adminbob");
+
+            // Unauthenticated guest claiming AdminBob (or guest@AdminBob) under Optional MUST be quarantined
+            let (g_key, g_ckey, _) = store.resolve_identity(guest_uid, "AdminBob", false);
+            assert_ne!(g_ckey, "adminbob", "guest must NEVER claim registered/admin ckey");
+            assert!(g_key.starts_with("Guest "), "quarantined guest key: {g_key}");
+            assert!(g_key.len() <= 24, "guest key must fit world::clean_key 24-char limit: {g_key}");
+            assert_eq!(
+                crate::world::clean_key(&g_key),
+                g_key,
+                "world::clean_key must preserve guest display key verbatim"
+            );
+            assert_eq!(crate::world::ckey(&g_key), g_ckey);
+
+            // No double "guest" prefix when dmrun-ss14 prepends `guest@`
+            let (g2_key, g2_ckey, _) = store.resolve_identity(guest_uid, "guest@AdminBob", false);
+            assert_eq!(g2_key, g_key);
+            assert_eq!(g2_ckey, g_ckey);
+            // Store drops here WELL BEFORE 1s debounce — Drop must synchronously flush ss14_accounts.json!
+        }
+
+        // Reopen under AuthMode::Disabled: persisted AdminBob MUST still be protected from guest impersonation!
+        let mut disabled_store =
+            Ss14AccountStore::open_with_mode(&data_dir, AuthMode::Disabled).unwrap();
+        let (impostor_key, impostor_ckey, _) =
+            disabled_store.resolve_identity(guest_uid, "AdminBob", false);
+        assert_ne!(
+            impostor_ckey, "adminbob",
+            "even under AuthMode::Disabled, guest must NEVER collide with persisted ckey_owners"
+        );
+        assert!(impostor_key.starts_with("Guest "));
+        // Unregistered name under AuthMode::Disabled keeps clean dev ergonomics
+        let (dev_key, dev_ckey, _) =
+            disabled_store.resolve_identity(guest_uid, "LocalTester", false);
+        assert_eq!(dev_key, "LocalTester");
+        assert_eq!(dev_ckey, "localtester");
+
+        // Verify handle_ss14_client_event(Joined) propagates auth_verified accurately to WsOut
+        let pack = dir.path().join("Content.Client.zip");
+        write_synthetic_client_pack(&pack);
+        let cfg = Ss14ServerConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &pack);
+        let mut server = Ss14Server::start(cfg).unwrap();
+        let mut sessions = HashMap::new();
+        let (net_tx, net_rx) = channel();
+        let next_conn = Arc::new(AtomicU64::new(1));
+        let catalog = WorldVerbCatalog::default();
+
+        handle_ss14_client_event(
+            Ss14ClientEvent::Joined {
+                peer_id: PeerId(10),
+                username: "guest@AdminBob".into(),
+                user_id: guest_uid,
+                ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                auth_verified: false,
+                hwids: Vec::new(),
+            },
+            &mut server, &mut disabled_store, &mut sessions, &catalog, &net_tx, &next_conn,
+            (32, 32), (15, 15),
+        );
+        match net_rx.try_recv().unwrap() {
+            NetEvent::Connect { login, out, .. } => {
+                assert!(!out.auth_verified(), "guest WsOut must have auth_verified == false");
+                assert_ne!(crate::world::ckey(&login.key), "adminbob");
+            }
+            _ => panic!("expected NetEvent::Connect"),
+        }
+
+        handle_ss14_client_event(
+            Ss14ClientEvent::Joined {
+                peer_id: PeerId(11),
+                username: "AdminBob".into(),
+                user_id: admin_uid,
+                ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                auth_verified: true,
+                hwids: Vec::new(),
+            },
+            &mut server, &mut disabled_store, &mut sessions, &catalog, &net_tx, &next_conn,
+            (32, 32), (15, 15),
+        );
+        match net_rx.try_recv().unwrap() {
+            NetEvent::Connect { login, out, .. } => {
+                assert!(out.auth_verified(), "verified WsOut must have auth_verified == true");
+                assert_eq!(login.key, "AdminBob");
+            }
+            _ => panic!("expected NetEvent::Connect"),
+        }
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn verb_object_ref_resolution_obj_verb_args_and_repeating_verb_src() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("Content.Client.zip");
+        write_synthetic_client_pack(&pack);
+        std::fs::write(dir.path().join("sprites.dmi"), b"PNG-VERB-TEST").unwrap();
+
+        let dme = dir.path().join("obj_verb_args.dme");
+        std::fs::write(
+            &dme,
+            r#"
+world
+    maxx = 5
+    maxy = 5
+    maxz = 1
+    turf = /turf/floor
+    mob = /mob/tester
+
+/turf/floor
+    name = "Floor"
+    icon = 'sprites.dmi'
+    icon_state = "floor"
+
+/obj/target_box
+    name = "Power Cell"
+    icon = 'sprites.dmi'
+    icon_state = "cell"
+    var/label = "first"
+
+/obj/console
+    name = "Main Console"
+    icon = 'sprites.dmi'
+    icon_state = "console"
+    var/last_log = ""
+    verb/configure(mode as text, obj/target_box/target as obj in view())
+        set name = "Configure"
+        set src in view(2)
+        if(target)
+            last_log = "[mode]:[target.name]:[target.label]"
+        else
+            last_log = "[mode]:null"
+
+/mob/tester
+    name = "Tester"
+    icon = 'sprites.dmi'
+    icon_state = "human"
+    var/obj/console/con
+    var/obj/target_box/box1
+    var/obj/target_box/box2
+    Login()
+        ..()
+        loc = locate(3, 3, 1)
+        con = new /obj/console(locate(3, 3, 1))
+        box1 = new /obj/target_box(locate(3, 3, 1))
+        box2 = new /obj/target_box(locate(3, 3, 1))
+        box2.label = "second"
+"#,
+        )
+        .unwrap();
+
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+        vm.boot(&[]).unwrap();
+
+        let catalog = extract_world_verbs(&vm);
+        let mut cfg = Ss14ServerConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &pack);
+        cfg.initial_verbs = catalog.initial_verbs.clone();
+        let mut server = Ss14Server::start(cfg).unwrap();
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let (peer_id, client, _dict) = connect_test_peer(&mut server, "VerbArgTester", schema);
+
+        let (net_tx, net_rx) = channel();
+        let (ws_tx, ws_rx) = channel();
+        let dm_client = vm.connect(
+            &Login {
+                key: "VerbArgTester".into(),
+                locale: "en".into(),
+                token: String::new(),
+                cid: "1234567890".into(),
+                address: "127.0.0.1".into(),
+                view_delta: true,
+            },
+            WsOut::from_ss14(ws_tx, true),
+        );
+        vm.tick();
+        vm.send_views();
+        let mob = vm.client_mob(dm_client).unwrap();
+        let console_obj = match vm.get_var(&crate::value::Value::Ref(mob), "con").unwrap() {
+            crate::value::Value::Ref(id) => id,
+            other => panic!("expected console ref, got {other:?}"),
+        };
+        let box_obj = match vm.get_var(&crate::value::Value::Ref(mob), "box2").unwrap() {
+            crate::value::Value::Ref(id) => id,
+            other => panic!("expected box2 ref, got {other:?}"),
+        };
+        let console_id = console_obj.0;
+        let box_id = box_obj.0;
+
+        let mut sessions = HashMap::new();
+        let mut sess = ClientSession::new(5, ws_rx, (32, 32), (15, 15));
+        let console_net = sess.alloc_net_entity(SceneEntityKey::Atom(console_id), console_id);
+        let box_net = sess.alloc_net_entity(SceneEntityKey::Atom(box_id), box_id);
+        sessions.insert(peer_id, sess);
+        let mut account_store = Ss14AccountStore::open(&dir.path().join("ss14_verb")).unwrap();
+        let next_conn = Arc::new(AtomicU64::new(1));
+
+        // 1. format_verb_arg resolves ObjectRef to DM "[0x{dm_id:x}]", NEVER raw SS14 NetEntity!
+        assert_ne!(box_net as u32, box_id);
+        assert_eq!(
+            format_verb_arg(&sessions[&peer_id], &VerbArgValue::ObjectRef(ClientObjectReference::entity(box_net))),
+            format!("[0x{box_id:x}]")
+        );
+
+        // 2. ExecuteVerb targeting non-Client console with [String, ObjectRef] forwards `"args"` into Vm::handle_input!
+        let cfg_info = catalog
+            .by_key
+            .get("configure")
+            .cloned()
+            .expect("Configure verb extracted into catalog");
+        let cfg_vid = server.register_verb(cfg_info).unwrap();
+        handle_ss14_client_event(
+            Ss14ClientEvent::ExecuteVerb {
+                peer_id,
+                event: ExecuteVerbEvent {
+                    arguments: vec![
+                        VerbArgValue::String("boost".into()),
+                        VerbArgValue::ObjectRef(ClientObjectReference::entity(box_net)),
+                    ],
+                    src: ClientObjectReference::entity(console_net),
+                    verb_id: cfg_vid,
+                },
+                verb_name: Some("Configure".into()),
+            },
+            &mut server, &mut account_store, &mut sessions, &catalog, &net_tx, &next_conn,
+            (32, 32), (15, 15),
+        );
+        let NetEvent::Input { text, .. } = net_rx.try_recv().expect("invoke_obj_verb with args") else {
+            panic!("expected NetEvent::Input");
+        };
+        let parsed: Json = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            parsed,
+            json!({
+                "t": "invoke_obj_verb",
+                "id": console_id,
+                "proc": "configure",
+                "args": ["boost", format!("[0x{box_id:x}]")]
+            })
+        );
+        vm.handle_input(dm_client, &text);
+        vm.tick();
+        match vm.get_var(&crate::value::Value::Ref(console_obj), "last_log").unwrap() {
+            crate::value::Value::Text(t) => assert_eq!(t.flat().as_ref(), "boost:Power Cell:second"),
+            other => panic!("expected Text last_log, got {other:?}"),
+        }
+
+        // 3. RegisterRepeatVerb does NOT double-fire on keypress and preserves exact `src` for tick dispatch!
+        handle_ss14_client_event(
+            Ss14ClientEvent::RegisterRepeatVerb {
+                peer_id,
+                event: dmrun_ss14::opendream::RepeatVerbEvent {
+                    src: ClientObjectReference::entity(console_net),
+                    verb_id: cfg_vid,
+                },
+                verb_name: Some("Configure".into()),
+            },
+            &mut server, &mut account_store, &mut sessions, &catalog, &net_tx, &next_conn,
+            (32, 32), (15, 15),
+        );
+        assert!(
+            net_rx.try_recv().is_err(),
+            "RegisterRepeatVerb must NOT double-fire immediately on keypress"
+        );
+        let (rep_name, rep_src) = sessions[&peer_id].repeating_verbs[&cfg_vid].clone();
+        assert_eq!(rep_src, ClientObjectReference::entity(console_net));
+        dispatch_verb_to_dmrun(&sessions[&peer_id], &rep_src, &rep_name, &[], &catalog, &net_tx);
+        let NetEvent::Input { text: rep_text, .. } = net_rx.try_recv().expect("repeated obj verb") else {
+            panic!("expected NetEvent::Input");
+        };
+        assert_eq!(
+            serde_json::from_str::<Json>(&rep_text).unwrap(),
+            json!({"t": "invoke_obj_verb", "id": console_id, "proc": "configure"})
+        );
+
+        client.disconnect();
+        server.shutdown();
+    }
+
+    #[test]
+    fn winget_focus_key_and_parse_winget_response_map_preserves_equals() {
+        // 1. Values containing `=` must NOT be mangled when prefix != prop / control.prop
+        let m1 = parse_winget_response_map(
+            &["win.ctrl".into()],
+            &["text".into()],
+            "a=b=c",
+        );
+        assert_eq!(m1.get("win.ctrl.text"), Some(&json!("a=b=c")));
+
+        // 2. Prefix matching `prop=` or `control.prop=` strips the prefix cleanly
+        let m2 = parse_winget_response_map(
+            &["win.ctrl".into()],
+            &["size".into()],
+            "size=640x480",
+        );
+        assert_eq!(m2.get("win.ctrl.size"), Some(&json!("640x480")));
+
+        let m3 = parse_winget_response_map(
+            &["win.ctrl".into()],
+            &["size".into()],
+            "win.ctrl.size=800x600",
+        );
+        assert_eq!(m3.get("win.ctrl.size"), Some(&json!("800x600")));
+    }
+
+    #[test]
+    fn animate_loops_parallel_tracks_zero_duration_clamp_and_queued_refcounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("Content.Client.zip");
+        write_synthetic_client_pack(&pack);
+        std::fs::write(dir.path().join("sprites.dmi"), b"PNG-ANIM2").unwrap();
+
+        let mut cfg = Ss14ServerConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &pack);
+        cfg.static_resources = scan_static_resources(dir.path(), &["sprites.dmi".into()]);
+        let mut server = Ss14Server::start(cfg).unwrap();
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let (peer_id, mut client, dict) = connect_test_peer(&mut server, "AnimFixTester", schema);
+
+        let (net_tx, _net_rx) = channel();
+        let (_ws_tx, ws_rx) = channel();
+        let mut sessions = HashMap::new();
+        sessions.insert(peer_id, ClientSession::new(1, ws_rx, (32, 32), (15, 15)));
+        let rsc_cache = empty_rsc_cache();
+        let web_icons = empty_web_icons();
+        let rsc_ctx = test_rsc_ctx(dir.path(), &rsc_cache, &web_icons);
+        let catalog = WorldVerbCatalog::default();
+        let mut missing = HashSet::new();
+        let mut dyn_cache = DynamicIconCache::new();
+        let mut shared_app_cache = SharedAppearanceCache::default();
+
+        // Two parallel animation tracks on atom 20:
+        // Track 0: l=1 (one-shot -> loop_count=0), t=0 (clamped to duration_ticks_100ns >= 1)
+        // Track 1: l=3 (3x -> loop_count=2), parallel=true (ANIMATION_PARALLEL -> chain_anim=true & flags |= 4)
+        let parallel_view = json!({
+            "t": "view",
+            "cx": 5, "cy": 5, "cz": 1, "rx": 7, "ry": 7, "tl": 0.5, "wt": 50.0, "eyeId": 0,
+            "atoms": [
+                [20, 5, 5, 1, "MultiTrack", {
+                    "i": "sprites.dmi", "s": "mob",
+                    "an": [
+                        {"l": 1, "s": 50.0, "st": [{"t": 0, "v": [["a", 255, 100]]}]},
+                        {"l": 3, "parallel": true, "s": 50.0, "st": [{"t": 5, "v": [["x", 0, 12]]}]}
+                    ]
+                }]
+            ],
+            "screen": []
+        });
+        apply_view_message(
+            peer_id, &parallel_view, false, &mut server, &mut sessions,
+            &rsc_ctx, &catalog, &mut missing, &mut dyn_cache, &mut shared_app_cache,
+        );
+        assert_eq!(sessions[&peer_id].pending_animations.len(), 2);
+        assert!(server.flush_peer_state(peer_id).unwrap());
+        assert_eq!(flush_peer_animations(peer_id, &mut server, &mut sessions), 2);
+
+        let id_entity = schema.require_msg_id("MsgEntity").unwrap();
+        let mut received: Vec<AnimationEvent> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && received.len() < 2 {
+            let _ = server.poll();
+            if let Some(raw) = client.recv_timeout(Duration::from_millis(25)) {
+                if raw.first().copied() == Some(id_entity) {
+                    let ent = MsgEntity::decode(&raw, schema).unwrap();
+                    let mut r = NetSerReader::new(&ent.payload, &dict);
+                    if r.read_polymorphic_type_id().unwrap() == Some(schema.core.animation_event) {
+                        received.push(AnimationEvent::decode_body(&mut r).unwrap());
+                    }
+                }
+            }
+        }
+        assert_eq!(received.len(), 2);
+        assert_eq!(received[0].loop_count, 0, "BYOND l=1 must emit OpenDream loop_count=0 (1x)");
+        assert!(received[0].duration_ticks_100ns >= 1, "t=0 must clamp to >= 1 tick to prevent NaN");
+        assert!(!received[0].chain_anim);
+        assert_eq!(received[1].loop_count, 2, "BYOND l=3 must emit OpenDream loop_count=2 (3x)");
+        assert!(received[1].chain_anim, "parallel second track must set chain_anim=true");
+        assert_ne!(received[1].flags & 4, 0, "parallel second track must set ANIMATION_PARALLEL (4)");
+
+        // Queue a new animation WITHOUT flushing, then disconnect & sweep:
+        // pinned refcounts in pending_animations must be released with ZERO leak!
+        let queued_view = json!({
+            "t": "view",
+            "cx": 5, "cy": 5, "cz": 1, "rx": 7, "ry": 7, "tl": 0.5, "wt": 60.0, "eyeId": 0,
+            "atoms": [
+                [21, 5, 6, 1, "QueuedUnflushed", {
+                    "i": "sprites.dmi", "s": "mob",
+                    "an": [{"l": 1, "s": 60.0, "st": [{"t": 2, "v": [["a", 255, 50]]}]}]
+                }]
+            ],
+            "screen": []
+        });
+        apply_view_message(
+            peer_id, &queued_view, false, &mut server, &mut sessions,
+            &rsc_ctx, &catalog, &mut missing, &mut dyn_cache, &mut shared_app_cache,
+        );
+        assert!(!sessions[&peer_id].pending_animations.is_empty());
+        cleanup_session(peer_id, &mut server, &mut sessions, &net_tx, false);
+        let _ = server.sweep_unused_appearances().unwrap();
+        assert_eq!(
+            server.appearances().len(),
+            1,
+            "zero leaked appearance refcounts from unflushed pending_animations"
+        );
+
+        client.disconnect();
+        server.shutdown();
+    }
+
+    #[test]
+    fn filter_and_particle_transform_matrix_layout_and_negative_vec_ops() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("Content.Client.zip");
+        write_synthetic_client_pack(&pack);
+        let cfg = Ss14ServerConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &pack);
+        let mut server = Ss14Server::start(cfg).unwrap();
+        let rsc_cache = empty_rsc_cache();
+        let web_icons = empty_web_icons();
+        let rsc_ctx = test_rsc_ctx(dir.path(), &rsc_cache, &web_icons);
+        let mut missing = HashSet::new();
+        let mut dyn_cache = DynamicIconCache::new();
+
+        // Non-symmetric BYOND matrix [a=1, b=2, c=3, d=4, e=5, f=6] -> Matrix3x2(A, D, B, E, C, F) = [1, 4, 2, 5, 3, 6]
+        let filter_bytes = encode_dream_filter_json(
+            &mut server,
+            &rsc_ctx,
+            &mut missing,
+            &mut dyn_cache,
+            &json!({"type": "layer", "transform": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]}),
+        )
+        .expect("encoded DreamFilterLayer");
+        let schema = server.schema();
+        let mut r = NetSerReader::new(&filter_bytes, server.mapped_strings());
+        let _tid = r.read_polymorphic_type_id().unwrap();
+        let _name = r.read_mapped_string_field(schema.core.string).unwrap();
+        let ftype = r.read_mapped_string_field(schema.core.string).unwrap();
+        assert_eq!(ftype.as_deref(), Some("layer"));
+        let _used = r.read_bool().unwrap();
+        let _blend = r.read_f32().unwrap();
+        let _color = r.read_color_rgba_f32().unwrap();
+        let _flags = r.read_f32().unwrap();
+        let _icon = r.read_i32().unwrap();
+        let _rs = r.read_mapped_string_field(schema.core.string).unwrap();
+        let layer_mat = r.read_matrix3x2().unwrap();
+        assert_eq!(
+            layer_mat,
+            [1.0, 4.0, 2.0, 5.0, 3.0, 6.0],
+            "DreamFilterLayer.Transform must use Matrix3x2(A, D, B, E, C, F)"
+        );
+
+        let mut held = Vec::new();
+        let pdata = parse_particles_json(
+            &mut server,
+            &rsc_ctx,
+            &mut missing,
+            &mut dyn_cache,
+            &mut held,
+            &json!({"id": 1, "transform": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]}),
+        )
+        .expect("parsed ParticleData");
+        assert_eq!(
+            pdata.transform,
+            [1.0, 4.0, 2.0, 5.0, 3.0, 6.0],
+            "ParticleData.Transform must use Matrix3x2(A, D, B, E, C, F)"
+        );
+
+        // Negative scalar mul/div swaps (low, high) so low <= high!
+        let (v2_lo, v2_hi) = apply_vec2_op([1.0, 2.0], [5.0, 6.0], "*", [-2.0, 3.0]);
+        assert_eq!(v2_lo, [-10.0, 6.0]);
+        assert_eq!(v2_hi, [-2.0, 18.0]);
+
+        let (v3_lo, v3_hi) = apply_vec3_op([2.0, -4.0, 1.0], [6.0, 8.0, 3.0], "/", [-2.0, -2.0, 0.5]);
+        assert_eq!(v3_lo, [-3.0, -4.0, 2.0]);
+        assert_eq!(v3_hi, [-1.0, 2.0, 6.0]);
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn overriding_client_images_float_plane_anchor_offset_and_standalone_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("Content.Client.zip");
+        write_synthetic_client_pack(&pack);
+        std::fs::write(dir.path().join("hud.dmi"), b"PNG-OVR-IMG").unwrap();
+
+        let mut cfg = Ss14ServerConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &pack);
+        cfg.static_resources = scan_static_resources(dir.path(), &["hud.dmi".into()]);
+        let mut server = Ss14Server::start(cfg).unwrap();
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let (peer_id, mut client, dict) = connect_test_peer(&mut server, "OvrImgTester", schema);
+
+        let (net_tx, _net_rx) = channel();
+        let (_ws_tx, ws_rx) = channel();
+        let mut sessions = HashMap::new();
+        sessions.insert(peer_id, ClientSession::new(4, ws_rx, (32, 32), (15, 15)));
+        let rsc_cache = empty_rsc_cache();
+        let web_icons = empty_web_icons();
+        let rsc_ctx = test_rsc_ctx(dir.path(), &rsc_cache, &web_icons);
+        let catalog = WorldVerbCatalog::default();
+        let mut missing = HashSet::new();
+        let mut dyn_cache = DynamicIconCache::new();
+        let mut shared_app_cache = SharedAppearanceCache::default();
+
+        // Image 401 overrides hidden turf 50 at (6, 7): omitted "p" defaults to FLOAT_PLANE (-32767)
+        // so arr[11] (-5.0) applies, anchor=(8, -4), mouse=2.
+        // Image 402 overrides hidden movable 200 at (4, 4): omitted "p" and no arr[11] -> standalone fallback plane=0!
+        let view1 = json!({
+            "t": "view",
+            "cx": 5, "cy": 5, "cz": 1, "rx": 7, "ry": 7, "tl": 0.5, "eyeId": 0,
+            "atoms": [
+                [401, 6, 7, 1, "HiddenTurfOverride", {"i": "hud.dmi", "s": "wall", "ov": 1}, 0.0, 50, 8.0, -4.0, 2, -5.0],
+                [402, 4, 4, 1, "HiddenMobOverride", {"i": "hud.dmi", "s": "ghost", "ov": 1}, 0.0, 200, 0.0, 0.0, 1]
+            ],
+            "screen": []
+        });
+        apply_view_message(
+            peer_id, &view1, false, &mut server, &mut sessions,
+            &rsc_ctx, &catalog, &mut missing, &mut dyn_cache, &mut shared_app_cache,
+        );
+        assert!(server.flush_peer_state(peer_id).unwrap());
+
+        let net401 = sessions[&peer_id].entity_key_to_net[&SceneEntityKey::StandaloneImage(401)];
+        let net402 = sessions[&peer_id].entity_key_to_net[&SceneEntityKey::StandaloneImage(402)];
+        assert_eq!(sessions[&peer_id].net_entity_to_obj[&net401], 50);
+        assert_eq!(sessions[&peer_id].net_entity_to_obj[&net402], 200);
+
+        let app401 = server.appearances().get(sessions[&peer_id].atoms[&401].cached.app_id).unwrap();
+        assert_eq!(app401.plane, -5, "omitted 'p' on client.image must default to FLOAT_PLANE and inherit arr[11]");
+        assert_eq!(app401.mouse_opacity, 2);
+
+        let app402_id = sessions[&peer_id].atoms[&402]
+            .standalone_app_id
+            .expect("standalone fallback app_id when plane==-32767");
+        assert_eq!(server.appearances().get(app402_id).unwrap().plane, 0);
+
+        let id_state = schema.require_msg_id("MsgState").unwrap();
+        let mut pos401: Option<[f32; 2]> = None;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && pos401.is_none() {
+            let _ = server.poll();
+            if let Some(raw) = client.recv_timeout(Duration::from_millis(25)) {
+                if raw.first().copied() == Some(id_state) {
+                    let st = MsgState::decode(&raw, schema, &dict).unwrap();
+                    for ent in st.state.entity_states.unwrap_or_default() {
+                        if ent.net_entity == net401 {
+                            for ch in ent.component_changes.unwrap_or_default() {
+                                if let Some(ComponentState::Transform(tf)) = ch.state {
+                                    pos401 = Some(tf.local_position);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let pos401 = pos401.expect("StandaloneImage(401) Transform");
+        assert!((pos401[0] - (6.0 + 8.0 / 32.0)).abs() < 1e-5);
+        assert!((pos401[1] - (7.0 - 4.0 / 32.0)).abs() < 1e-5);
+
+        // Delta tick: turf 50 becomes visible -> 401 transitions from StandaloneImage to attached ClientImage!
+        let view2 = json!({
+            "t": "view_delta",
+            "cx": 5, "cy": 5, "cz": 1, "rx": 7, "ry": 7, "tl": 0.5, "eyeId": 0,
+            "atoms": [
+                [50, 6, 7, 0, "Deck", {"i": "hud.dmi", "s": "floor"}]
+            ],
+            "atom_order": [50, 401, 402],
+            "screen": [],
+            "screen_order": []
+        });
+        apply_view_message(
+            peer_id, &view2, true, &mut server, &mut sessions,
+            &rsc_ctx, &catalog, &mut missing, &mut dyn_cache, &mut shared_app_cache,
+        );
+        assert!(server.flush_peer_state(peer_id).unwrap());
+        assert!(!sessions[&peer_id].entity_key_to_net.contains_key(&SceneEntityKey::StandaloneImage(401)));
+        assert!(sessions[&peer_id].entity_key_to_net.contains_key(&SceneEntityKey::ClientImage(401)));
+
+        cleanup_session(peer_id, &mut server, &mut sessions, &net_tx, false);
+        let _ = server.sweep_unused_appearances().unwrap();
+        assert_eq!(server.appearances().len(), 1, "zero refcount leaks on standalone/attached client.images");
+
+        client.disconnect();
+        server.shutdown();
+    }
+
+    #[test]
+    fn flick_event_queues_until_after_flush_all_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("Content.Client.zip");
+        write_synthetic_client_pack(&pack);
+        std::fs::write(dir.path().join("sprites.dmi"), b"PNG-FLICK").unwrap();
+
+        let mut cfg = Ss14ServerConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &pack);
+        cfg.static_resources = scan_static_resources(dir.path(), &["sprites.dmi".into()]);
+        let mut server = Ss14Server::start(cfg).unwrap();
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let (peer_id, mut client, dict) = connect_test_peer(&mut server, "FlickTester", schema);
+
+        let (net_tx, _net_rx) = channel();
+        let (_ws_tx, ws_rx) = channel();
+        let mut sessions = HashMap::new();
+        sessions.insert(peer_id, ClientSession::new(1, ws_rx, (32, 32), (15, 15)));
+        let rsc_cache = empty_rsc_cache();
+        let web_icons = empty_web_icons();
+        let rsc_ctx = test_rsc_ctx(dir.path(), &rsc_cache, &web_icons);
+        let catalog = WorldVerbCatalog::default();
+        let mut missing = HashSet::new();
+        let mut dyn_cache = DynamicIconCache::new();
+        let mut shared_app_cache = SharedAppearanceCache::default();
+        let mut browse_cache = BrowseRscCache::new();
+
+        // 1. `"flick"` arrives BEFORE atom 777 spawns in `"view"`!
+        handle_dmrun_json(
+            peer_id,
+            &json!({"t": "flick", "id": 777, "kind": "state", "icon": "sprites.dmi", "value": "spark"}),
+            &mut server, &mut sessions, &rsc_ctx, None, &catalog, &net_tx, &mut missing,
+            &mut dyn_cache, &mut shared_app_cache, &mut browse_cache, None,
+        );
+        assert_eq!(sessions[&peer_id].pending_flicks.len(), 1);
+
+        // 2. `"view"` spawns atom 777, then flush_all_states() runs BEFORE flush_all_pending_flicks()!
+        let view = json!({
+            "t": "view",
+            "cx": 5, "cy": 5, "cz": 1, "rx": 7, "ry": 7, "tl": 0.5, "eyeId": 0,
+            "atoms": [
+                [777, 5, 5, 1, "SparkFX", {"i": "sprites.dmi", "s": "base"}]
+            ],
+            "screen": []
+        });
+        apply_view_message(
+            peer_id, &view, false, &mut server, &mut sessions,
+            &rsc_ctx, &catalog, &mut missing, &mut dyn_cache, &mut shared_app_cache,
+        );
+        assert_eq!(server.flush_all_states().unwrap(), 1);
+        assert_eq!(flush_all_pending_flicks(&mut server, &mut sessions), 1);
+
+        let expected_net = sessions[&peer_id].entity_key_to_net[&SceneEntityKey::Atom(777)];
+        let id_state = schema.require_msg_id("MsgState").unwrap();
+        let id_entity = schema.require_msg_id("MsgEntity").unwrap();
+        let mut state_order: Option<usize> = None;
+        let mut flick_order: Option<usize> = None;
+        let mut got_flick: Option<FlickEvent> = None;
+        let mut seq = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && (state_order.is_none() || got_flick.is_none()) {
+            let _ = server.poll();
+            if let Some(raw) = client.recv_timeout(Duration::from_millis(25)) {
+                match raw.first().copied() {
+                    Some(id) if id == id_state => {
+                        let st = MsgState::decode(&raw, schema, &dict).unwrap();
+                        if st
+                            .state
+                            .entity_states
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|e| e.net_entity == expected_net)
+                        {
+                            state_order = Some(seq);
+                            seq += 1;
+                        }
+                    }
+                    Some(id) if id == id_entity => {
+                        let ent = MsgEntity::decode(&raw, schema).unwrap();
+                        let mut r = NetSerReader::new(&ent.payload, &dict);
+                        if r.read_polymorphic_type_id().unwrap() == Some(schema.core.flick_event) {
+                            got_flick = Some(FlickEvent::decode_body(&mut r, schema).unwrap());
+                            flick_order = Some(seq);
+                            seq += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let flick = got_flick.expect("client must receive FlickEvent");
+        assert_eq!(flick.client_ref, ClientObjectReference::entity(expected_net));
+        assert_eq!(flick.icon_state.as_deref(), Some("spark"));
+        assert!(
+            state_order.unwrap() < flick_order.unwrap(),
+            "MsgState spawning entity MUST arrive strictly before FlickEvent"
+        );
+
+        client.disconnect();
+        server.shutdown();
+    }
+
+    #[test]
+    fn perf_dynamic_icon_cache_async_audio_transcoder_and_shared_appearance_cache() {
+        // 1. Prefix fast-path for ignored DMRun JSON tags
+        assert!(is_ignored_dmrun_json(r#"{"t":"clock","time":123}"#));
+        assert!(is_ignored_dmrun_json(r#"{"t":"stats","fps":60}"#));
+        assert!(is_ignored_dmrun_json(r#"{"t":"preload","urls":[]}"#));
+        assert!(is_ignored_dmrun_json(r#"{"t":"map_format","v":2}"#));
+        assert!(!is_ignored_dmrun_json(r#"{"t":"view","cx":1}"#));
+        assert!(!is_ignored_dmrun_json(r#"{"t":"sound","file":"a.ogg"}"#));
+
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("Content.Client.zip");
+        write_synthetic_client_pack(&pack);
+        std::fs::write(dir.path().join("room.dmi"), b"PNG-ROOM").unwrap();
+        std::fs::create_dir_all(dir.path().join("data/dmrun-rsc")).unwrap();
+        std::fs::write(dir.path().join("data/dmrun-rsc/gags_dyn.dmi"), b"PNG-DYN-V1").unwrap();
+
+        // Build a valid 2-frame MPEG-1 Layer III 128kbps 44.1kHz mono silent MP3 (417 * 2 bytes)
+        let mut tiny_mp3 = Vec::with_capacity(834);
+        for _ in 0..2 {
+            tiny_mp3.extend_from_slice(&[0xFF, 0xFB, 0x90, 0xC4]);
+            tiny_mp3.resize(tiny_mp3.len() + 413, 0);
+        }
+        std::fs::write(dir.path().join("bgm.mp3"), &tiny_mp3).unwrap();
+
+        let mut cfg = Ss14ServerConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &pack);
+        cfg.static_resources = scan_static_resources(dir.path(), &["room.dmi".into()]);
+        let mut server = Ss14Server::start(cfg).unwrap();
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let (peer_audio, mut client_audio, _dict) = connect_test_peer(&mut server, "AudioAsync", schema);
+
+        let rsc_cache = empty_rsc_cache();
+        {
+            let mut guard = rsc_cache.lock().unwrap();
+            guard.entry("s1".into()).or_default().insert(
+                "badge.dmi".into(),
+                CachedFile::from(Arc::<[u8]>::from(&b"PNG-BADGE-V1"[..])),
+            );
+        }
+        let web_icons = empty_web_icons();
+        let rsc_ctx = test_rsc_ctx(dir.path(), &rsc_cache, &web_icons);
+        let catalog = WorldVerbCatalog::default();
+        let mut missing = HashSet::new();
+        let mut dyn_cache = DynamicIconCache::new();
+        let mut shared_app_cache = SharedAppearanceCache::default();
+        let mut browse_cache = BrowseRscCache::new();
+
+        // 2. DynamicIconCache 250ms TTL: ZERO rsc_cache locks & ZERO disk reads on steady-state hits!
+        let badge_id =
+            resolve_icon_resource(&mut server, &rsc_ctx, &mut missing, &mut dyn_cache, "/cache/s1/badge.dmi")
+                .unwrap();
+        let gags_id =
+            resolve_icon_resource(&mut server, &rsc_ctx, &mut missing, &mut dyn_cache, "data/dmrun-rsc/gags_dyn.dmi")
+                .unwrap();
+        reset_dyn_icon_io_counters();
+        for _ in 0..50 {
+            assert_eq!(
+                resolve_icon_resource(&mut server, &rsc_ctx, &mut missing, &mut dyn_cache, "/cache/s1/badge.dmi"),
+                Some(badge_id)
+            );
+            assert_eq!(
+                resolve_icon_resource(&mut server, &rsc_ctx, &mut missing, &mut dyn_cache, "data/dmrun-rsc/gags_dyn.dmi"),
+                Some(gags_id)
+            );
+        }
+        assert_eq!(
+            get_dyn_icon_io_counters(),
+            (0, 0),
+            "DynamicIconCache TTL hits must perform 0 rsc_cache locks and 0 disk reads"
+        );
+        // After TTL expiry, updates are picked up cleanly under the same res_id
+        {
+            let mut guard = rsc_cache.lock().unwrap();
+            guard.entry("s1".into()).or_default().insert(
+                "badge.dmi".into(),
+                CachedFile::from(Arc::<[u8]>::from(&b"PNG-BADGE-V2"[..])),
+            );
+        }
+        dyn_cache.expire_all();
+        assert_eq!(
+            resolve_icon_resource(&mut server, &rsc_ctx, &mut missing, &mut dyn_cache, "/cache/s1/badge.dmi"),
+            Some(badge_id)
+        );
+        assert_eq!(
+            server.resources().get_bytes(badge_id as u32).as_deref(),
+            Some(&b"PNG-BADGE-V2"[..])
+        );
+
+        // 3. AudioTranscodeWorker: non-blocking MP3 -> PCM WAV transcoding + in-flight coalescing!
+        let (net_tx, _net_rx) = channel();
+        let mut sessions = HashMap::new();
+        let (_ws_tx, ws_rx) = channel();
+        sessions.insert(peer_audio, ClientSession::new(1, ws_rx, (32, 32), (15, 15)));
+        let mut audio_worker = AudioTranscodeWorker::spawn();
+        for ch in [1u16, 2u16] {
+            handle_dmrun_json(
+                peer_audio,
+                &json!({"t": "sound", "file": "bgm.mp3", "channel": ch, "volume": 90.0}),
+                &mut server, &mut sessions, &rsc_ctx, None, &catalog, &net_tx, &mut missing,
+                &mut dyn_cache, &mut shared_app_cache, &mut browse_cache, Some(&mut audio_worker),
+            );
+        }
+        assert_eq!(
+            audio_worker.in_flight.len(),
+            1,
+            "duplicate in-flight MP3 requests must coalesce into 1 worker job"
+        );
+        let id_sound = schema.require_msg_id("MsgSound").unwrap();
+        let mut got_sounds = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && got_sounds.len() < 2 {
+            audio_worker.drain_completed(&mut server, &mut sessions, &mut missing);
+            let _ = server.poll();
+            if let Some(raw) = client_audio.recv_timeout(Duration::from_millis(20)) {
+                if raw.first().copied() == Some(id_sound) {
+                    got_sounds.push(MsgSound::decode(&raw, schema).unwrap());
+                }
+            }
+        }
+        assert_eq!(got_sounds.len(), 2, "both coalesced waiters must receive transcoded MsgSound");
+        let (wav_res_id, fmt0) = got_sounds[0].resource.expect("WAV resource 0");
+        let (_, fmt1) = got_sounds[1].resource.expect("WAV resource 1");
+        assert_eq!(fmt0, SoundFormat::Wav);
+        assert_eq!(fmt1, SoundFormat::Wav);
+        let wav_bytes = server.resources().get_bytes(wav_res_id as u32).expect("WAV bytes");
+        assert!(wav_bytes.starts_with(b"RIFF") && &wav_bytes[8..12] == b"WAVE");
+        drop(audio_worker);
+
+        // 4. SharedAppearanceCache across 50 peers viewing the same 15-atom room:
+        //    converts ONCE (15 total, NOT 50*15 = 750) with ZERO refcount leaks!
+        let mut room_atoms = Vec::with_capacity(15);
+        for tx in 1..=10i32 {
+            room_atoms.push(json!([tx as u32, tx, 1, 0, format!("Tile {tx}"), {"i": "room.dmi", "s": "floor"}]));
+        }
+        for m in 0..5u32 {
+            room_atoms.push(json!([100 + m, 1 + m as i32, 2, 1, format!("Crew {m}"), {"i": "room.dmi", "s": "human"}]));
+        }
+        let shared_view = json!({
+            "t": "view",
+            "cx": 5, "cy": 2, "cz": 1, "rx": 7, "ry": 7, "tl": 0.5, "eyeId": 0,
+            "atoms": room_atoms,
+            "screen": []
+        });
+        let mut peer_ids = Vec::with_capacity(50);
+        for i in 0..50u64 {
+            let pid = PeerId(10_000 + i);
+            let (_tx, rx) = channel();
+            sessions.insert(pid, ClientSession::new(100 + i, rx, (32, 32), (15, 15)));
+            peer_ids.push(pid);
+        }
+        reset_convert_appearance_calls();
+        for &pid in &peer_ids {
+            apply_view_message(
+                pid, &shared_view, false, &mut server, &mut sessions,
+                &rsc_ctx, &catalog, &mut missing, &mut dyn_cache, &mut shared_app_cache,
+            );
+        }
+        assert_eq!(
+            get_convert_appearance_calls(),
+            15,
+            "50 peers viewing the same 15-atom room must convert appearances ONCE (not 750x)"
+        );
+        for &pid in &peer_ids {
+            cleanup_session(pid, &mut server, &mut sessions, &net_tx, false);
+        }
+        cleanup_session(peer_audio, &mut server, &mut sessions, &net_tx, false);
+        let _ = server.sweep_unused_appearances().unwrap();
+        assert_eq!(
+            server.appearances().len(),
+            1,
+            "zero leaked refcounts after all 50 peers disconnect"
+        );
+
+        client_audio.disconnect();
+        server.shutdown();
+    }
+
+    #[test]
+    fn gameplay_parity_measure_text_eye_pixel_sound_update_icon_size_and_vis_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("Content.Client.zip");
+        write_synthetic_client_pack(&pack);
+        std::fs::write(dir.path().join("sprites.dmi"), b"PNG-PARITY").unwrap();
+        std::fs::write(dir.path().join("hum.ogg"), b"OggS-HUM").unwrap();
+
+        let mut cfg = Ss14ServerConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &pack);
+        cfg.static_resources =
+            scan_static_resources(dir.path(), &["sprites.dmi".into(), "hum.ogg".into()]);
+        let mut server = Ss14Server::start(cfg).unwrap();
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let (peer_id, mut client, dict) = connect_test_peer(&mut server, "ParityTester", schema);
+
+        let (net_tx, net_rx) = channel();
+        let (_ws_tx, ws_rx) = channel();
+        let mut sessions = HashMap::new();
+        sessions.insert(peer_id, ClientSession::new(8, ws_rx, (32, 32), (15, 15)));
+        let rsc_cache = empty_rsc_cache();
+        let web_icons = empty_web_icons();
+        let rsc_ctx = test_rsc_ctx(dir.path(), &rsc_cache, &web_icons);
+        let catalog = WorldVerbCatalog::default();
+        let mut missing = HashSet::new();
+        let mut dyn_cache = DynamicIconCache::new();
+        let mut shared_app_cache = SharedAppearanceCache::default();
+        let mut browse_cache = BrowseRscCache::new();
+        let mut account_store = Ss14AccountStore::open(&dir.path().join("ss14_parity")).unwrap();
+        let next_conn = Arc::new(AtomicU64::new(1));
+
+        // 1. MeasureText ("measure") and RenderIcon ("render_icon") reply immediately (no 5.1s stall!)
+        handle_dmrun_json(
+            peer_id,
+            &json!({"t": "measure", "id": 501, "text": "<b>Hello Space Station!</b>", "style": "font-size: 12px;", "width": 80}),
+            &mut server, &mut sessions, &rsc_ctx, None, &catalog, &net_tx, &mut missing,
+            &mut dyn_cache, &mut shared_app_cache, &mut browse_cache, None,
+        );
+        let m_reply: Json = match net_rx.try_recv().expect("immediate measure reply") {
+            NetEvent::Input { text, .. } => serde_json::from_str(&text).unwrap(),
+            _ => panic!("expected winget_reply"),
+        };
+        assert_eq!(m_reply["t"], "winget_reply");
+        assert_eq!(m_reply["id"], 501);
+        let size_str = m_reply["values"]["size"].as_str().expect("WxH size");
+        let (w_s, h_s) = size_str.split_once('x').expect("WxH format");
+        let w: i32 = w_s.parse().unwrap();
+        let h: i32 = h_s.parse().unwrap();
+        assert!(w > 0 && w <= 80 && h >= 15, "measured size should wrap to <=80px: {size_str}");
+
+        handle_dmrun_json(
+            peer_id,
+            &json!({"t": "render_icon", "id": 502}),
+            &mut server, &mut sessions, &rsc_ctx, None, &catalog, &net_tx, &mut missing,
+            &mut dyn_cache, &mut shared_app_cache, &mut browse_cache, None,
+        );
+        let r_reply: Json = match net_rx.try_recv().expect("immediate render_icon reply") {
+            NetEvent::Input { text, .. } => serde_json::from_str(&text).unwrap(),
+            _ => panic!("expected winget_reply"),
+        };
+        assert_eq!(r_reply, json!({"t": "winget_reply", "id": 502, "values": {}}));
+
+        // 2. Non-32 icon_size (64x64) in fractional screen_loc and maptext_size
+        let frac = parse_screen_loc_with_icon_size("1.5,2.25", (64, 64)).expect("fractional screen_loc");
+        assert_eq!((frac.x, frac.pixel_offset_x, frac.y, frac.pixel_offset_y), (0, 32, 1, 16));
+        let mut held = Vec::new();
+        let big_mt = convert_appearance_json(
+            &mut server, &rsc_ctx, &catalog, &mut missing, &mut dyn_cache, &mut held, None,
+            "Sign", &json!({"mt": "Hi"}), 0.0, (64, 64), false, false, None, 0,
+        );
+        assert_eq!(big_mt.maptext_size, (64, 64));
+
+        // 3. SOUND_UPDATE skips <1.0 volume deltas and advances offset via started_at!
+        handle_dmrun_json(
+            peer_id,
+            &json!({"t": "sound", "file": "hum.ogg", "channel": 3, "volume": 80.0}),
+            &mut server, &mut sessions, &rsc_ctx, None, &catalog, &net_tx, &mut missing,
+            &mut dyn_cache, &mut shared_app_cache, &mut browse_cache, None,
+        );
+        thread::sleep(Duration::from_millis(30));
+        // Tiny volume delta (< 1.0) must be skipped (no restart!)
+        handle_dmrun_json(
+            peer_id,
+            &json!({"t": "sound", "file": "", "channel": 3, "volume": 80.4, "status": byond_sound_status::UPDATE}),
+            &mut server, &mut sessions, &rsc_ctx, None, &catalog, &net_tx, &mut missing,
+            &mut dyn_cache, &mut shared_app_cache, &mut browse_cache, None,
+        );
+        // Real volume delta (>= 1.0) advances offset > 0.0
+        handle_dmrun_json(
+            peer_id,
+            &json!({"t": "sound", "file": "", "channel": 3, "volume": 50.0, "status": byond_sound_status::UPDATE}),
+            &mut server, &mut sessions, &rsc_ctx, None, &catalog, &net_tx, &mut missing,
+            &mut dyn_cache, &mut shared_app_cache, &mut browse_cache, None,
+        );
+        let id_sound = schema.require_msg_id("MsgSound").unwrap();
+        let mut sound_pkts = Vec::new();
+        let deadline_s = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline_s && sound_pkts.len() < 2 {
+            let _ = server.poll();
+            if let Some(raw) = client.recv_timeout(Duration::from_millis(20)) {
+                if raw.first().copied() == Some(id_sound) {
+                    sound_pkts.push(MsgSound::decode(&raw, schema).unwrap());
+                }
+            }
+        }
+        assert_eq!(sound_pkts.len(), 2, "0.4 volume delta must be skipped; only play + real update emitted");
+        assert!(
+            sound_pkts[1].sound_data.offset > 0.0,
+            "SOUND_UPDATE must advance offset via started_at, got {}",
+            sound_pkts[1].sound_data.offset
+        );
+
+        // 4. eye_px/eye_py (camera-only entity 3 + normal Atom(eye_id)) AND clickable "vi" vis_contents!
+        let view_vis = json!({
+            "t": "view",
+            "cx": 5, "cy": 5, "cz": 1, "rx": 7, "ry": 7, "tl": 0.5,
+            "eyeId": 100,
+            "eyePixel": [16, -8],
+            "atoms": [
+                [100, 5, 5, 1, "PlayerWithVis", {
+                    "i": "sprites.dmi", "s": "human",
+                    "o": [{"i": "sprites.dmi", "s": "btn_ov", "vi": 501}],
+                    "u": [{"i": "sprites.dmi", "s": "btn_un", "vi": 502}]
+                }]
+            ],
+            "screen": []
+        });
+        apply_view_message(
+            peer_id, &view_vis, false, &mut server, &mut sessions,
+            &rsc_ctx, &catalog, &mut missing, &mut dyn_cache, &mut shared_app_cache,
+        );
+        assert!(server.flush_peer_state(peer_id).unwrap());
+
+        // When eyePixel != (0, 0), eye mob (100) renders as a normal Atom(100) while entity 3 is camera-only!
+        assert!(sessions[&peer_id].entity_key_to_net.contains_key(&SceneEntityKey::Atom(100)));
+        assert!(!sessions[&peer_id].last_eye_rendered_as_entity3);
+
+        // Clickable "vi" vis_contents children live in DreamAppearance.vis_contents & map clicks to exact child DM ID!
+        let parent_app = server
+            .appearances()
+            .get(sessions[&peer_id].atoms[&100].cached.app_id)
+            .unwrap();
+        assert_eq!(parent_app.vis_contents.len(), 2, "both overlay + underlay 'vi' children registered");
+        let net_501 = parent_app.vis_contents[0];
+        let net_502 = parent_app.vis_contents[1];
+        assert_eq!(sessions[&peer_id].net_entity_to_obj[&net_501], 501);
+        assert_eq!(sessions[&peer_id].net_entity_to_obj[&net_502], 502);
+
+        let vis_entries = &sessions[&peer_id].atoms[&100].cached.vis_children;
+        let app_501 = server.appearances().get(vis_entries[0].app_id).unwrap();
+        let app_502 = server.appearances().get(vis_entries[1].app_id).unwrap();
+        assert_eq!(app_501.vis_flags & 0x40, 0, "overlay vis child must NOT have VIS_UNDERLAY");
+        assert_ne!(app_502.vis_flags & 0x40, 0, "underlay vis child must set VIS_UNDERLAY (0x40)");
+
+        // Verify entity 3 received camera-only appearance_id=0 at offset (5.5, 4.75)
+        let id_state = schema.require_msg_id("MsgState").unwrap();
+        let mut eye_pos: Option<[f32; 2]> = None;
+        let mut eye_app: Option<u32> = None;
+        let deadline_v = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline_v && (eye_pos.is_none() || eye_app.is_none()) {
+            let _ = server.poll();
+            if let Some(raw) = client.recv_timeout(Duration::from_millis(20)) {
+                if raw.first().copied() == Some(id_state) {
+                    let st = MsgState::decode(&raw, schema, &dict).unwrap();
+                    for ent in st.state.entity_states.unwrap_or_default() {
+                        if ent.net_entity == 3 {
+                            for ch in ent.component_changes.unwrap_or_default() {
+                                match ch.state {
+                                    Some(ComponentState::Transform(tf)) => eye_pos = Some(tf.local_position),
+                                    Some(ComponentState::TransformDelta(tf)) if tf.local_position.is_some() => {
+                                        eye_pos = tf.local_position;
+                                    }
+                                    Some(ComponentState::DmiSprite(sp)) => eye_app = sp.appearance_id,
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(eye_app, Some(0), "entity 3 must be camera-only (appearance_id=0) when eyePixel != 0");
+        let ep = eye_pos.expect("eye local position");
+        assert!((ep[0] - 5.5).abs() < 1e-5 && (ep[1] - 4.75).abs() < 1e-5);
+
+        // Clicking net_501 routes directly to child DM ID 501!
+        handle_ss14_client_event(
+            Ss14ClientEvent::AtomClicked {
+                peer_id,
+                event: AtomClickedEvent {
+                    clicked_atom: ClientObjectReference::entity(net_501),
+                    params: ClickParams {
+                        alt: false, ctrl: false, icon_x: 16, icon_y: 16,
+                        middle: false, right: false, screen_loc: None, shift: false,
+                    },
+                },
+            },
+            &mut server, &mut account_store, &mut sessions, &catalog, &net_tx, &next_conn,
+            (32, 32), (15, 15),
+        );
+        let vis_click: Json = match net_rx.try_recv().expect("vis_contents click") {
+            NetEvent::Input { text, .. } => serde_json::from_str(&text).unwrap(),
+            _ => panic!("expected click"),
+        };
+        assert_eq!(vis_click["t"], "click");
+        assert_eq!(vis_click["id"], 501);
+
+        // Delta tick: return eyePixel to [0, 0] AND remove underlay vis child 502 -> clean teardown!
+        let view_vis_delta = json!({
+            "t": "view_delta",
+            "cx": 5, "cy": 5, "cz": 1, "rx": 7, "ry": 7, "tl": 0.5,
+            "eyeId": 100,
+            "eyePixel": [0, 0],
+            "atoms": [
+                [100, 5, 5, 1, "PlayerWithVis", {
+                    "i": "sprites.dmi", "s": "human",
+                    "o": [{"i": "sprites.dmi", "s": "btn_ov", "vi": 501}]
+                }]
+            ],
+            "atom_order": [100],
+            "screen": [],
+            "screen_order": []
+        });
+        apply_view_message(
+            peer_id, &view_vis_delta, true, &mut server, &mut sessions,
+            &rsc_ctx, &catalog, &mut missing, &mut dyn_cache, &mut shared_app_cache,
+        );
+        assert!(sessions[&peer_id].last_eye_rendered_as_entity3);
+        assert!(!sessions[&peer_id].entity_key_to_net.contains_key(&SceneEntityKey::Atom(100)));
+        assert!(!sessions[&peer_id].net_entity_to_obj.contains_key(&net_502));
+        assert_eq!(sessions[&peer_id].net_entity_to_obj.get(&net_501), Some(&501));
+
+        // Disconnect & sweep: ZERO appearance refcount leaks!
+        cleanup_session(peer_id, &mut server, &mut sessions, &net_tx, false);
+        let _ = server.sweep_unused_appearances().unwrap();
+        assert_eq!(
+            server.appearances().len(),
+            1,
+            "zero leaked appearance refcounts for eye_pixel and clickable vis_contents"
+        );
+
+        client.disconnect();
+        server.shutdown();
+    }
+
+    #[test]
+    fn downscale_oversized_browse_png_shrinks_high_res_png_and_preserves_aspect_ratio() {
+        // Synthesize a 400x200 noisy RGBA PNG and verify downscaling to <= 100x100
+        let w = 400usize;
+        let h = 200usize;
+        let mut pixels = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x.wrapping_mul(37) ^ y.wrapping_mul(91)) & 0xFF) as u8;
+                let g = ((x.wrapping_mul(13) + y.wrapping_mul(53)) & 0xFF) as u8;
+                let b = ((x.wrapping_mul(71) ^ y.wrapping_mul(19)) & 0xFF) as u8;
+                pixels.push(lodepng::RGBA::new(r, g, b, 255));
+            }
+        }
+        let raw_png = lodepng::encode32(&pixels, w, h).unwrap();
+
+        let (scaled, src_dims, dst_dims) =
+            downscale_oversized_browse_png(&raw_png, 100, 100).expect("must downscale");
+        assert_eq!(src_dims, (400, 200));
+        assert_eq!(dst_dims, (100, 50));
+        assert!(scaled.len() < raw_png.len());
+
+        let decoded = lodepng::decode32(&scaled).unwrap();
+        assert_eq!((decoded.width, decoded.height), (100, 50));
+
+        // Non-PNG payloads return None cleanly
+        assert!(downscale_oversized_browse_png(b"not a png", 100, 100).is_none());
     }
 }

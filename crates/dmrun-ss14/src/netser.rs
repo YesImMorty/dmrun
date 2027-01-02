@@ -19,6 +19,7 @@
 //!   is also provided for `SerializeDirect<string>` and custom callers.
 
 use std::collections::HashMap;
+use std::io::Read as _;
 
 use anyhow::{bail, Context, Result};
 use blake2::digest::consts::U32;
@@ -42,6 +43,8 @@ pub const MAPPED_STRING_FIRST_INDEX: u32 = 2;
 /// Defensive allocation cap for incoming client arrays/strings/byte buffers (16 MiB / 1M items).
 const MAX_DECODE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DECODE_ITEMS: usize = 1_000_000;
+/// Maximum allowed Zstd-decompressed byte size for `MappedStrings::from_package` (64 MiB).
+const MAX_DECOMPRESSED_PACKAGE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Pre-shared string compression dictionary matching RobustToolbox's
 /// `RobustMappedStringSerializer.MappedStringDict`.
@@ -110,8 +113,19 @@ impl MappedStrings {
     /// Decodes a Zstd-compressed `MsgMapStrStrings` package and returns both the
     /// reconstructed dictionary and its verified BLAKE2b-256 hash.
     pub fn from_package(compressed: &[u8]) -> Result<(Self, [u8; 32])> {
-        let raw = zstd::stream::decode_all(compressed)
+        let mut decoder = zstd::stream::Decoder::new(compressed)
+            .context("failed to initialize Zstd decoder for mapped strings package")?;
+        let mut raw = Vec::new();
+        decoder
+            .by_ref()
+            .take(MAX_DECOMPRESSED_PACKAGE_BYTES + 1)
+            .read_to_end(&mut raw)
             .context("failed to Zstd-decompress mapped strings package")?;
+        if raw.len() as u64 > MAX_DECOMPRESSED_PACKAGE_BYTES {
+            bail!(
+                "mapped strings package decompressed size exceeds {MAX_DECOMPRESSED_PACKAGE_BYTES} byte limit"
+            );
+        }
 
         let digest = Blake2b256::digest(&raw);
         let mut hash = [0u8; 32];
@@ -123,8 +137,9 @@ impl MappedStrings {
             bail!("mapped strings package count {count} exceeds cap");
         }
 
-        let mut strings = Vec::with_capacity(count);
-        let mut lookup = HashMap::with_capacity(count);
+        let prealloc = count.min(raw.len().saturating_sub(pos)).min(4096);
+        let mut strings = Vec::with_capacity(prealloc);
+        let mut lookup = HashMap::with_capacity(prealloc);
         for i in 0..count {
             let len = read_varuint32_slice(&raw, &mut pos)? as usize;
             if len > MAX_MAPPED_STRING_BYTES {
@@ -859,7 +874,7 @@ impl<'a> NetSerReader<'a> {
         if len > MAX_DECODE_ITEMS {
             bail!("NetSerReader array length {len} exceeds cap {MAX_DECODE_ITEMS}");
         }
-        let mut out = Vec::with_capacity(len.min(4096));
+        let mut out = Vec::with_capacity(len.min(self.remaining()).min(4096));
         for _ in 0..len {
             out.push(read_elem(self)?);
         }

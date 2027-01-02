@@ -43,6 +43,9 @@ pub enum NetMessageType {
     Disconnect,
     ExpandMtuRequest,
     ExpandMtuSuccess,
+    /// Benign Lidgren library message types (`128`, `136..=139`, `142..=143`)
+    /// recognized and safely skipped during datagram decoding.
+    OtherLibrary(u8),
 }
 
 impl NetMessageType {
@@ -55,6 +58,7 @@ impl NetMessageType {
             34 => Ok(Self::UserReliableUnordered),
             35..=66 => Ok(Self::UserReliableSequenced(raw - 35)),
             67..=98 => Ok(Self::UserReliableOrdered(raw - 67)),
+            128 | 136..=139 | 142..=143 => Ok(Self::OtherLibrary(raw)),
             129 => Ok(Self::Ping),
             130 => Ok(Self::Pong),
             131 => Ok(Self::Connect),
@@ -87,6 +91,7 @@ impl NetMessageType {
             Self::Disconnect => 135,
             Self::ExpandMtuRequest => 140,
             Self::ExpandMtuSuccess => 141,
+            Self::OtherLibrary(raw) => raw,
         }
     }
 
@@ -309,13 +314,15 @@ pub fn decode_datagram(bytes: &[u8]) -> Result<Vec<LidgrenFrame>> {
                 bytes.len() - payload_start
             );
         }
-        frames.push(LidgrenFrame {
-            msg_type,
-            is_fragment,
-            seq,
-            payload_bit_len,
-            payload: bytes[payload_start..payload_end].to_vec(),
-        });
+        if !matches!(msg_type, NetMessageType::OtherLibrary(_)) {
+            frames.push(LidgrenFrame {
+                msg_type,
+                is_fragment,
+                seq,
+                payload_bit_len,
+                payload: bytes[payload_start..payload_end].to_vec(),
+            });
+        }
         offset = payload_end;
     }
 
@@ -413,5 +420,23 @@ mod tests {
         assert_eq!(relative_sequence_number(0, 1023), 1);
         assert_eq!(relative_sequence_number(5, 1020), 9);
         assert_eq!(relative_sequence_number(1020, 5), -9);
+    }
+
+    #[test]
+    fn benign_unknown_library_frames_are_skipped_without_aborting_datagram() {
+        for raw in [128u8, 136, 137, 138, 139, 142, 143] {
+            let unknown = LidgrenFrame::from_bytes(
+                NetMessageType::from_u8(raw).unwrap(),
+                0,
+                vec![0xAA, 0xBB, 0xCC],
+            )
+            .unwrap();
+            let trailing =
+                LidgrenFrame::from_bytes(NetMessageType::Ping, 0, vec![99]).unwrap();
+            let dgrams = encode_datagrams(&[unknown, trailing.clone()], 700).unwrap();
+            assert_eq!(dgrams.len(), 1);
+            let decoded = decode_datagram(&dgrams[0]).unwrap();
+            assert_eq!(decoded, vec![trailing]);
+        }
     }
 }

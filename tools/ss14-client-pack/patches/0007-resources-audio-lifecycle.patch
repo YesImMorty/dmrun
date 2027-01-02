@@ -1,0 +1,2282 @@
+# MIT License — Copyright (c) 2026 DMRun Contributors
+#
+# Patch 0007: Resource manager, DMI/OpenAL disposal, hot-reload, audio engine, and reconnect lifecycle
+
+diff --git a/OpenDreamClient/Audio/DreamSoundChannel.cs b/OpenDreamClient/Audio/DreamSoundChannel.cs
+index bda0a2f..b897080 100644
+--- a/OpenDreamClient/Audio/DreamSoundChannel.cs
++++ b/OpenDreamClient/Audio/DreamSoundChannel.cs
+@@ -4,14 +4,22 @@ using Robust.Shared.Audio.Components;
+ 
+ namespace OpenDreamClient.Audio;
+ 
+-public sealed class DreamSoundChannel(AudioSystem audioSystem, (EntityUid Entity, AudioComponent Component) source, SoundData soundData) {
++public sealed class DreamSoundChannel(AudioSystem audioSystem, (EntityUid Entity, AudioComponent Component) source, SoundData soundData, float lengthSeconds) {
+     public readonly (EntityUid Entity, AudioComponent Component) Source = source;
+     private SoundData _soundData = soundData;
++    private readonly float _lengthSeconds = float.IsFinite(lengthSeconds) && lengthSeconds >= 0f ? lengthSeconds : 0f;
+ 
+     public SoundData SoundData {
+         get {
+-            _soundData.Offset = Source.Component.PlaybackPosition;
+-            _soundData.Length = (float)audioSystem.GetAudioLength(Source.Component.FileName).TotalSeconds;
++            float offset;
++            try {
++                offset = Source.Component.PlaybackPosition;
++            } catch {
++                offset = 0f;
++            }
++
++            _soundData.Offset = float.IsFinite(offset) && offset >= 0f ? offset : 0f;
++            _soundData.Length = _lengthSeconds;
+             return _soundData;
+         }
+     }
+diff --git a/OpenDreamClient/Audio/DreamSoundEngine.cs b/OpenDreamClient/Audio/DreamSoundEngine.cs
+index e965afe..c72fd43 100644
+--- a/OpenDreamClient/Audio/DreamSoundEngine.cs
++++ b/OpenDreamClient/Audio/DreamSoundEngine.cs
+@@ -21,6 +21,8 @@ public sealed partial class DreamSoundEngine : IDreamSoundEngine {
+     private ISawmill _sawmill = default!;
+ 
+     private readonly DreamSoundChannel?[] _channels = new DreamSoundChannel[SoundChannelLimit];
++    private readonly ulong[] _channelGenerations = new ulong[SoundChannelLimit];
++    private ulong _allStopGeneration;
+ 
+     public void Initialize() {
+         _sawmill = _logManager.GetSawmill("opendream.audio");
+@@ -32,17 +34,43 @@ public sealed partial class DreamSoundEngine : IDreamSoundEngine {
+         _netManager.Disconnect += DisconnectedFromServer;
+     }
+ 
++    private bool IsChannelPlaying(DreamSoundChannel channel, AudioSystem liveAudioSystem) {
++        if (!ReferenceEquals(liveAudioSystem, _audioSystem))
++            return false;
++
++        var (ent, comp) = channel.Source;
++        if (_entityManager.Deleted(ent) || _entityManager.IsQueuedForDeletion(ent))
++            return false;
++
++        try {
++            return comp.Playing;
++        } catch {
++            return false;
++        }
++    }
++
+     public void PlaySound(SoundData soundData, MsgSound.FormatType format, ResourceSound sound) {
+-        if (_audioSystem == null)
+-            _entitySystemManager.Resolve(ref _audioSystem);
++        if (!_entitySystemManager.TryGetEntitySystem<AudioSystem>(out var audioSystem)) {
++            _audioSystem = null;
++            _sawmill.Warning($"AudioSystem is not available; skipping sound #{sound.Id}");
++            return;
++        }
++
++        _audioSystem = audioSystem;
+ 
+         var channel = (int)soundData.Channel;
+ 
+         if (channel == 0) {
+-            //First available channel
++            // First available channel (null, deleted, queued for deletion, or no longer playing)
+             for (int i = 0; i < _channels.Length; i++) {
+-                //if it's null, deleted, or queued for deletion, it's free
+-                if (_channels[i] == null || _entityManager.Deleted(_channels[i]!.Source.Entity) || _entityManager.IsQueuedForDeletion(_channels[i]!.Source.Entity) ) {
++                var existing = _channels[i];
++                if (existing == null || !IsChannelPlaying(existing, audioSystem)) {
++                    if (existing != null) {
++                        if (!_entityManager.Deleted(existing.Source.Entity))
++                            existing.Stop();
++                        _channels[i] = null;
++                    }
++
+                     channel = i + 1;
+                     break;
+                 }
+@@ -52,27 +80,36 @@ public sealed partial class DreamSoundEngine : IDreamSoundEngine {
+                 _sawmill.Error("Failed to find a free audio channel to play a sound on");
+                 return;
+             }
++
++            soundData.Channel = (ushort)channel;
+         } else if (channel < 0 || channel > _channels.Length) {
+             _sawmill.Warning($"Ignoring out-of-range audio channel {channel} in PlaySound (limit: {_channels.Length})");
+             return;
++        } else {
++            StopChannel(channel);
+         }
+ 
+-        StopChannel(channel);
+-
+         var stream = sound.GetStream(format, _audioManager);
+         if (stream == null) {
+-            _sawmill.Error($"Failed to load audio ${sound}");
++            _sawmill.Error($"Failed to load audio #{sound.Id}");
+             return;
+         }
+ 
+-        var db = 20 * MathF.Log10(soundData.Volume / 100.0f); // convert from DM volume (0-100) to OpenAL volume (db)
+-        var source = _audioSystem.PlayGlobal(stream, null, AudioParams.Default.WithVolume(db).WithPlayOffset(soundData.Offset).WithLoop(soundData.Repeat != 0)); // TODO: Positional audio.
++        var clampedVolume = Math.Clamp((int)soundData.Volume, 0, 100);
++        soundData.Volume = (ushort)clampedVolume;
++        var offset = float.IsFinite(soundData.Offset) && soundData.Offset >= 0f ? soundData.Offset : 0f;
++        soundData.Offset = offset;
++
++        var db = 20 * MathF.Log10(clampedVolume / 100.0f); // convert from DM volume (0-100) to OpenAL volume (db)
++        var source = audioSystem.PlayGlobal(stream, null, AudioParams.Default.WithVolume(db).WithPlayOffset(offset).WithLoop(soundData.Repeat != 0)); // TODO: Positional audio.
+         if (source == null) {
+-            _sawmill.Error($"Failed to play audio ${sound}");
++            _sawmill.Error($"Failed to play audio #{sound.Id}");
+             return;
+         }
+ 
+-        _channels[channel - 1] = new DreamSoundChannel(_audioSystem, source.Value, soundData);
++        var lengthSeconds = (float)stream.Length.TotalSeconds;
++        soundData.Length = float.IsFinite(lengthSeconds) && lengthSeconds >= 0f ? lengthSeconds : 0f;
++        _channels[channel - 1] = new DreamSoundChannel(audioSystem, source.Value, soundData, lengthSeconds);
+     }
+ 
+     public void StopChannel(int channel) {
+@@ -86,29 +123,81 @@ public sealed partial class DreamSoundEngine : IDreamSoundEngine {
+             return;
+         }
+ 
++        _channelGenerations[channel - 1]++;
+         ref DreamSoundChannel? ch = ref _channels[channel - 1];
+ 
+-        ch?.Stop();
+-        // This will null the corresponding index in the array.
+-        ch = null;
++        if (ch != null) {
++            if (_audioSystem != null &&
++                _entitySystemManager.TryGetEntitySystem<AudioSystem>(out var liveAudio) &&
++                ReferenceEquals(liveAudio, _audioSystem) &&
++                !_entityManager.Deleted(ch.Source.Entity)) {
++                ch.Stop();
++            }
++
++            // This will null the corresponding index in the array.
++            ch = null;
++        }
+     }
+ 
+     public void StopAllChannels() {
++        _allStopGeneration++;
++
++        var canStop = _audioSystem != null &&
++                      _entitySystemManager.TryGetEntitySystem<AudioSystem>(out var liveAudio) &&
++                      ReferenceEquals(liveAudio, _audioSystem);
++
+         for (int i = 0; i < SoundChannelLimit; i++) {
+-            StopChannel(i + 1);
++            _channelGenerations[i]++;
++            ref DreamSoundChannel? ch = ref _channels[i];
++            if (ch != null) {
++                if (canStop && !_entityManager.Deleted(ch.Source.Entity))
++                    ch.Stop();
++                ch = null;
++            }
+         }
+     }
+ 
+     private void RxSound(MsgSound msg) {
+         if (msg.ResourceId.HasValue) {
+-            _resourceManager.LoadResourceAsync<ResourceSound>(msg.ResourceId.Value,
+-                sound => PlaySound(msg.SoundData, msg.Format!.Value, sound));
++            if (!msg.Format.HasValue) {
++                _sawmill.Warning($"Ignoring MsgSound for resource #{msg.ResourceId.Value} with missing Format");
++                return;
++            }
++
++            var requestedChannel = (int)msg.SoundData.Channel;
++            if (requestedChannel < 0 || requestedChannel > _channels.Length) {
++                _sawmill.Warning($"Ignoring out-of-range audio channel {requestedChannel} in RxSound (limit: {_channels.Length})");
++                return;
++            }
++
++            var expectedAllStopGen = _allStopGeneration;
++            ulong expectedChannelGen = 0;
++            if (requestedChannel > 0) {
++                expectedChannelGen = ++_channelGenerations[requestedChannel - 1];
++            }
++
++            var soundData = msg.SoundData;
++            var format = msg.Format.Value;
++
++            _resourceManager.LoadResourceAsync<ResourceSound>(msg.ResourceId.Value, sound => {
++                if (!_netManager.IsConnected)
++                    return;
++                if (_allStopGeneration != expectedAllStopGen)
++                    return;
++                if (requestedChannel > 0 && _channelGenerations[requestedChannel - 1] != expectedChannelGen)
++                    return;
++
++                PlaySound(soundData, format, sound);
++            });
+         } else {
+             StopChannel(msg.SoundData.Channel);
+         }
+     }
+ 
+     private void RxSoundQuery(MsgSoundQuery soundQuery) {
++        if (!_netManager.IsConnected)
++            return;
++
+         var response = new MsgSoundQueryResponse {
+             PromptId = soundQuery.PromptId,
+             Sounds = GetSoundQuery()
+@@ -118,8 +207,22 @@ public sealed partial class DreamSoundEngine : IDreamSoundEngine {
+ 
+     public List<SoundData> GetSoundQuery() {
+         List<SoundData> result = new List<SoundData>();
+-        foreach (var channel in _channels) {
+-            if(channel is null) continue;
++        if (!_entitySystemManager.TryGetEntitySystem<AudioSystem>(out var liveAudio)) {
++            for (int i = 0; i < _channels.Length; i++)
++                _channels[i] = null;
++            return result;
++        }
++
++        for (int i = 0; i < _channels.Length; i++) {
++            var channel = _channels[i];
++            if (channel is null)
++                continue;
++
++            if (!IsChannelPlaying(channel, liveAudio)) {
++                _channels[i] = null;
++                continue;
++            }
++
+             result.Add(channel.SoundData);
+         }
+ 
+@@ -128,5 +231,6 @@ public sealed partial class DreamSoundEngine : IDreamSoundEngine {
+ 
+     private void DisconnectedFromServer(object? sender, NetDisconnectedArgs e) {
+         StopAllChannels();
++        _audioSystem = null;
+     }
+ }
+diff --git a/OpenDreamClient/EntryPoint.cs b/OpenDreamClient/EntryPoint.cs
+index 274c317..a7eb070 100644
+--- a/OpenDreamClient/EntryPoint.cs
++++ b/OpenDreamClient/EntryPoint.cs
+@@ -6,6 +6,7 @@ using OpenDreamClient.Rendering.Particles;
+ using OpenDreamClient.Resources;
+ using OpenDreamClient.States;
+ using OpenDreamShared;
++using OpenDreamShared.Dream;
+ using OpenDreamShared.Network.Messages;
+ using Robust.Client.Graphics;
+ using Robust.Client.UserInterface;
+@@ -30,6 +31,8 @@ public sealed partial class EntryPoint : GameClient {
+     private const string IEUserAgent =
+         "Mozilla/4.0 (compatible; MSIE 7.0; Windows NT 6.2; WOW64; Trident/7.0; .NET4.0C; .NET4.0E; .NET CLR 2.0.50727; .NET CLR 3.0.30729; .NET CLR 3.5.30729)";
+ 
++    private Dictionary<uint, ImmutableAppearance>? _pendingAllAppearances;
++
+     public override void PreInit() {
+         var config = IoCManager.Resolve<IConfigurationManager>();
+ 
+@@ -86,6 +89,7 @@ public sealed partial class EntryPoint : GameClient {
+         IoCManager.Resolve<IDreamSoundEngine>().Initialize();
+ 
+         _netManager.RegisterNetMessage<MsgAllAppearances>(RxAllAppearances);
++        _netManager.Disconnect += OnDisconnect;
+ 
+         if (_configurationManager.GetCVar(CVars.DisplayCompat))
+             _dreamInterface.OpenAlert(
+@@ -95,6 +99,14 @@ public sealed partial class EntryPoint : GameClient {
+     }
+ 
+     public override void Update(ModUpdateLevel level, FrameEventArgs frameEventArgs) {
++        if (_pendingAllAppearances != null &&
++            _entitySystemManager.TryGetEntitySystem<ClientAppearanceSystem>(out var clientAppearanceSystem)) {
++            var pending = _pendingAllAppearances;
++            _pendingAllAppearances = null;
++            Logger.GetSawmill("opendream").Debug($"Flushing buffered MsgAllAppearances ({pending.Count} appearances)");
++            clientAppearanceSystem.SetAllAppearances(pending);
++        }
++
+         switch (level) {
+             case ModUpdateLevel.FramePostEngine:
+                 _dreamInterface.FrameUpdate(frameEventArgs);
+@@ -105,12 +117,18 @@ public sealed partial class EntryPoint : GameClient {
+         }
+     }
+ 
++    private void OnDisconnect(object? sender, NetDisconnectedArgs e) {
++        _pendingAllAppearances = null;
++    }
++
+     private void RxAllAppearances(MsgAllAppearances message) {
+         if (!_entitySystemManager.TryGetEntitySystem<ClientAppearanceSystem>(out var clientAppearanceSystem)) {
+-            Logger.GetSawmill("opendream").Error("Received MsgAllAppearances before initializing entity systems");
++            Logger.GetSawmill("opendream").Debug($"Buffering MsgAllAppearances ({message.AllAppearances.Count} appearances) until ClientAppearanceSystem is initialized");
++            _pendingAllAppearances = message.AllAppearances;
+             return;
+         }
+ 
++        _pendingAllAppearances = null;
+         clientAppearanceSystem.SetAllAppearances(message.AllAppearances);
+     }
+ }
+diff --git a/OpenDreamClient/Resources/DreamResourceManager.cs b/OpenDreamClient/Resources/DreamResourceManager.cs
+index f00fa67..0e60e24 100644
+--- a/OpenDreamClient/Resources/DreamResourceManager.cs
++++ b/OpenDreamClient/Resources/DreamResourceManager.cs
+@@ -1,15 +1,14 @@
+-﻿using System.Collections.Concurrent;
+-using System.Diagnostics.CodeAnalysis;
++﻿using System.Diagnostics.CodeAnalysis;
+ using System.Text;
+ using System.Threading.Tasks;
+ using OpenDreamShared;
+ using OpenDreamShared.Network.Messages;
+ using OpenDreamClient.Resources.ResourceTypes;
++using Robust.Client.Graphics;
+ using Robust.Shared.Configuration;
+ using Robust.Shared.ContentPack;
+ using Robust.Shared.Network;
+ using Robust.Shared.Utility;
+-using System.Linq;
+ using SpaceWizards.Sodium;
+ 
+ namespace OpenDreamClient.Resources;
+@@ -18,6 +17,8 @@ public interface IDreamResourceManager {
+     void Initialize();
+     ResPath CreateCacheFile(string filename, string data);
+     ResPath CreateCacheFile(string filename, byte[] data);
++    ResPath StoreEphemeralBrowseHtml(string windowKey, byte[] data);
++    void RemoveEphemeralBrowseHtml(string windowKey);
+ 
+     /// <param name="resourceId">Integer ID of the resource, as assigned by the server.</param>
+     /// <param name="onLoadCallback">
+@@ -32,26 +33,39 @@ public interface IDreamResourceManager {
+ 
+     ResPath GetCacheFilePath(string filename);
+     bool TryReadCacheFile(string filename, [NotNullWhen(true)] out byte[]? data);
++    bool TryGetFromMemoryCache(string filename, [NotNullWhen(true)] out byte[]? data);
+     public bool EnsureCacheFile(string filename, int timeoutSeconds = 5);
+ }
+ 
+ internal sealed partial class DreamResourceManager : IDreamResourceManager {
++    private const long MaxMemoryCacheBytes = 64L * 1024 * 1024;
++
+     private readonly Dictionary<int, LoadingResourceEntry> _loadingResources = new();
+     private readonly Dictionary<int, DreamResource> _resourceCache = new();
+     private readonly Dictionary<string, PendingResourceLookup> _pendingResourceLookups = new();
+     private readonly Dictionary<string, int> _resourcePathToIdCache = new(); //note this can contain both \ref[]s and paths
++    private readonly HashSet<int> _invalidatedAczResources = new();
+ 
+     [Dependency] private IResourceManager _resourceManager = default!;
+     [Dependency] private IClientNetManager _netManager = default!;
+-    [Dependency] private IDynamicTypeFactory _typeFactory = default!;
+     [Dependency] private IConfigurationManager _cfg = default!;
++    [Dependency] private IClyde _clyde = default!;
+ 
++    private readonly object _cacheDirLock = new();
+     private ResPath _cacheDirectory;
+ 
+     private ISawmill _sawmill = default!;
++    private ulong _sessionGeneration;
++
++    private readonly object _browseRscLock = new();
++    private readonly Dictionary<string, ActiveBrowseRscRequest> _activeBrowseRscRequests = new();
+ 
+-    private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _activeBrowseRscRequests = new();
+-    private readonly ConcurrentDictionary<string, byte[]> _memoryCache = new();
++    private readonly object _memoryCacheLock = new();
++    private readonly Dictionary<string, MemoryCacheEntry> _memoryCache = new();
++    private readonly LinkedList<MemoryCacheEntry> _memoryCacheLru = new();
++    private long _memoryCacheBytes;
++    private readonly Dictionary<string, string> _ephemeralBrowseHtmlByWindow = new();
++    private ulong _ephemeralBrowseSeq;
+ 
+     public void Initialize() {
+         _sawmill = Logger.GetSawmill("opendream.res");
+@@ -63,155 +77,452 @@ internal sealed partial class DreamResourceManager : IDreamResourceManager {
+         _netManager.RegisterNetMessage<MsgLookupResourceResponse>(RxLookupResourceResponse);
+         _netManager.RegisterNetMessage<MsgResource>(RxResource);
+         _netManager.RegisterNetMessage<MsgNotifyResourceUpdate>(RxResourceUpdateNotification);
++        _netManager.Connected += OnConnected;
+         _netManager.Disconnect += OnDisconnect;
+     }
+ 
++    private void OnConnected(object? sender, NetChannelArgs e) {
++        try {
++            InitializeCacheDirectoryForChannel(e.Channel);
++        } catch (Exception ex) {
++            _sawmill.Error($"Failed to initialize cache directory on connect: {ex}");
++        }
++    }
++
+     private void OnDisconnect(object? sender, NetDisconnectedArgs e) {
++        _sessionGeneration++;
+         CancelAllActiveBrowseRscRequests();
++
++        foreach (var resource in _resourceCache.Values) {
++            try {
++                resource.Dispose();
++            } catch (Exception ex) {
++                _sawmill.Error($"Exception while disposing cached resource #{resource.Id}: {ex}");
++            }
++        }
++
++        _resourceCache.Clear();
++        _loadingResources.Clear();
++        _pendingResourceLookups.Clear();
++        _resourcePathToIdCache.Clear();
++        _invalidatedAczResources.Clear();
++        ClearMemoryCache();
++
++        lock (_cacheDirLock) {
++            _cacheDirectory = default;
++        }
+     }
+ 
+-    private void CompleteActiveBrowseRscRequest(string filename, bool result) {
+-        if (_activeBrowseRscRequests.TryRemove(filename, out var waiter)) {
+-            waiter.TrySetResult(result);
++    private static bool TrySanitizeCacheFilename(string? filename, [NotNullWhen(true)] out string? sanitized) {
++        sanitized = null;
++        if (string.IsNullOrWhiteSpace(filename))
++            return false;
++
++        // Normalize backslashes from DM/Windows paths; in BYOND everything except the leaf filename is ignored.
++        var normalized = filename.Replace('\\', '/');
++        var leaf = new ResPath(normalized).Filename;
++        if (string.IsNullOrEmpty(leaf) || leaf is "." or ".." || leaf.IndexOf('\0') >= 0)
++            return false;
++
++        sanitized = leaf;
++        return true;
++    }
++
++    private static string SanitizeCacheFilename(string filename) {
++        if (!TrySanitizeCacheFilename(filename, out var sanitized))
++            throw new ArgumentException($"Invalid cache filename: \"{filename}\"", nameof(filename));
++
++        return sanitized;
++    }
++
++    private static string SanitizeEphemeralWindowToken(string? windowKey) {
++        if (string.IsNullOrWhiteSpace(windowKey))
++            return "default";
++
++        var maxLen = Math.Min(windowKey.Length, 64);
++        var sb = new StringBuilder(maxLen);
++        for (int i = 0; i < maxLen; i++) {
++            var ch = windowKey[i];
++            if ((ch >= 'a' && ch <= 'z') ||
++                (ch >= 'A' && ch <= 'Z') ||
++                (ch >= '0' && ch <= '9') ||
++                ch == '_' || ch == '-') {
++                sb.Append(ch);
++            } else {
++                sb.Append('_');
++            }
++        }
++
++        var token = sb.ToString();
++        return string.IsNullOrEmpty(token) ? "default" : token;
++    }
++
++    private void CompleteActiveBrowseRscRequest(string cacheKey, bool result) {
++        ActiveBrowseRscRequest? req;
++        lock (_browseRscLock) {
++            if (!_activeBrowseRscRequests.Remove(cacheKey, out req))
++                return;
++        }
++
++        req.Waiter.TrySetResult(result);
++    }
++
++    private void CompleteActiveBrowseRscRequestIfMatch(string cacheKey, ActiveBrowseRscRequest expected, bool result) {
++        var removed = false;
++        lock (_browseRscLock) {
++            if (_activeBrowseRscRequests.TryGetValue(cacheKey, out var current) && ReferenceEquals(current, expected)) {
++                _activeBrowseRscRequests.Remove(cacheKey);
++                removed = true;
++            }
++        }
++
++        if (removed) {
++            expected.Waiter.TrySetResult(result);
+         }
+     }
+ 
+     private void CancelAllActiveBrowseRscRequests() {
+-        foreach (var key in _activeBrowseRscRequests.Keys) {
+-            if (_activeBrowseRscRequests.TryRemove(key, out var waiter)) {
+-                waiter.TrySetResult(false);
++        List<ActiveBrowseRscRequest>? cancelled = null;
++        lock (_browseRscLock) {
++            if (_activeBrowseRscRequests.Count > 0) {
++                cancelled = new List<ActiveBrowseRscRequest>(_activeBrowseRscRequests.Values);
++                _activeBrowseRscRequests.Clear();
++            }
++        }
++
++        if (cancelled != null) {
++            foreach (var req in cancelled) {
++                req.Waiter.TrySetResult(false);
+             }
+         }
+     }
+ 
+-    private void EnsureCacheDirectory() {
+-        if (_cacheDirectory != default)
++    private bool TryGetCacheDirectory(out ResPath cacheDir) {
++        lock (_cacheDirLock) {
++            cacheDir = _cacheDirectory;
++            return cacheDir != default;
++        }
++    }
++
++    private bool TryGetCacheFilePathSanitized(string sanitizedFilename, out ResPath path) {
++        if (TryGetCacheDirectory(out var cacheDir)) {
++            path = cacheDir / sanitizedFilename;
++            return true;
++        }
++
++        path = default;
++        return false;
++    }
++
++    private bool CacheFileExistsOnDisk(ResPath path) {
++        if (path == default)
++            return false;
++
++        lock (_cacheDirLock) {
++            return _cacheDirectory != default && _resourceManager.UserData.Exists(path);
++        }
++    }
++
++    internal void EnsureCacheDirectory() {
++        if (TryGetCacheDirectory(out _))
+             return;
+-        if (_netManager.ServerChannel is null)
++
++        var channel = _netManager.ServerChannel;
++        if (channel is null)
+             throw new Exception("Server doesn't appear to be connected, can't use cache right now!");
+ 
+-        var address = _netManager.ServerChannel.RemoteEndPoint.ToString();
+-        address = address.Replace(':', '.'); // colons aren't legal on Windows
++        InitializeCacheDirectoryForChannel(channel);
++    }
++
++    private void InitializeCacheDirectoryForChannel(INetChannel channel) {
++        var address = channel.RemoteEndPoint.ToString();
++        address = address.Replace(':', '.').Replace('/', '_').Replace('\\', '_'); // colons aren't legal on Windows
++        var dir = new ResPath($"/OpenDream/Cache/{address}");
++
++        lock (_cacheDirLock) {
++            if (_cacheDirectory != default)
++                return;
++
++            _resourceManager.UserData.CreateDir(dir);
++            if (!_resourceManager.UserData.Exists(dir))
++                throw new Exception($"Could not create cache directory at {dir}");
++
++            _cacheDirectory = dir;
++        }
++
++        _sawmill.Debug($"Cache directory is {dir}");
++    }
++
++    private ResPath GetCacheFilePathSanitized(string sanitizedFilename) {
++        lock (_cacheDirLock) {
++            if (_cacheDirectory == default)
++                throw new InvalidOperationException("Cache directory has not been initialized.");
++
++            return _cacheDirectory / sanitizedFilename;
++        }
++    }
++
++    private byte[] ReadFileBytesLocked(ResPath path) {
++        using var stream = _resourceManager.UserData.OpenRead(path);
++        var fileBytes = new byte[stream.Length];
++        stream.ReadToEnd(fileBytes.AsSpan());
++        return fileBytes;
++    }
+ 
+-        _cacheDirectory = new ResPath($"/OpenDream/Cache/{address}");
+-        _resourceManager.UserData.CreateDir(_cacheDirectory);
+-        if (!_resourceManager.UserData.Exists(_cacheDirectory))
+-            throw new Exception($"Could not create cache directory at {_cacheDirectory}");
++    private void WriteCacheFileLocked(ResPath path, byte[] data) {
++        lock (_cacheDirLock) {
++            if (_cacheDirectory == default)
++                throw new InvalidOperationException("Cache directory has not been initialized.");
+ 
+-        _sawmill.Debug($"Cache directory is {_cacheDirectory}");
++            _resourceManager.UserData.WriteAllBytes(path, data);
++        }
+     }
+ 
+     private void RxBrowseResource(MsgBrowseResource message) {
+         _sawmill.Verbose($"Received cache check for {message.Filename} hash: {BitConverter.ToString(message.DataHash)}");
++
++        if (!TrySanitizeCacheFilename(message.Filename, out var cacheKey)) {
++            _sawmill.Warning($"Ignoring MsgBrowseResource with invalid filename \"{message.Filename}\"");
++            return;
++        }
++
+         var serverChannel = _netManager.ServerChannel;
+         if (serverChannel == null) {
+-            CompleteActiveBrowseRscRequest(message.Filename, false);
++            CompleteActiveBrowseRscRequest(cacheKey, false);
+             return;
+         }
+ 
++        // Fast path: check in-memory LRU cache first to avoid disk I/O and BLAKE2b re-hashing.
++        if (TryGetFromMemoryCacheInternal(cacheKey, out var memData, out var memHash)) {
++            if (memHash == null) {
++                memHash = CryptoGenericHashBlake2B.Hash(32, memData, ReadOnlySpan<byte>.Empty);
++                TryUpdateMemoryCacheHash(cacheKey, memData, memHash);
++            }
++
++            if (memHash.AsSpan().SequenceEqual(message.DataHash)) {
++                CompleteActiveBrowseRscRequest(cacheKey, true);
++                _sawmill.Verbose($"Memory cache hit for {message.Filename}");
++                return;
++            }
++        }
++
++        ActiveBrowseRscRequest? createdReq = null;
+         try {
+             EnsureCacheDirectory();
+-            var cachePath = GetCacheFilePath(message.Filename);
+-            if (_resourceManager.UserData.Exists(cachePath)) {
+-                var fileBytes = ReadFileBytes(cachePath);
+-                var fileHash = CryptoGenericHashBlake2B.Hash(32, fileBytes, ReadOnlySpan<byte>.Empty);
+-                if (fileHash.SequenceEqual(message.DataHash)) {
+-                    StoreInMemoryCache(message.Filename, fileBytes);
+-                    CompleteActiveBrowseRscRequest(message.Filename, true);
+-                    _sawmill.Verbose($"Cache hit for {message.Filename}");
+-                    return;
++            var cachePath = GetCacheFilePathSanitized(cacheKey);
++
++            byte[]? diskBytes = null;
++            lock (_cacheDirLock) {
++                if (_cacheDirectory != default && _resourceManager.UserData.Exists(cachePath)) {
++                    diskBytes = ReadFileBytesLocked(cachePath);
+                 }
++            }
+ 
+-                if (_activeBrowseRscRequests.ContainsKey(message.Filename)) //we've already requested it, don't need to do it again
++            if (diskBytes != null) {
++                var fileHash = CryptoGenericHashBlake2B.Hash(32, diskBytes, ReadOnlySpan<byte>.Empty);
++                if (fileHash.AsSpan().SequenceEqual(message.DataHash)) {
++                    StoreInMemoryCache(cacheKey, diskBytes, fileHash);
++                    CompleteActiveBrowseRscRequest(cacheKey, true);
++                    _sawmill.Verbose($"Cache hit for {message.Filename}");
+                     return;
++                }
+ 
+                 _sawmill.Debug($"Cache hit for {message.Filename} but hashes did not match (hash: {BitConverter.ToString(fileHash)}). Re-requesting!");
+-                _resourceManager.UserData.Delete(cachePath);
+-                RemoveFromMemoryCache(message.Filename);
++                lock (_cacheDirLock) {
++                    if (_cacheDirectory != default && _resourceManager.UserData.Exists(cachePath)) {
++                        _resourceManager.UserData.Delete(cachePath);
++                    }
++                }
++                RemoveFromMemoryCache(cacheKey);
+             } else {
+-                if (_activeBrowseRscRequests.ContainsKey(message.Filename)) //we've already requested it, don't need to do it again
+-                    return;
+-
+                 _sawmill.Debug($"Cache miss for {message.Filename}, requesting from server.");
+-                RemoveFromMemoryCache(message.Filename);
++                RemoveFromMemoryCache(cacheKey);
+             }
+ 
+-            var waiter = new TaskCompletionSource<bool>();
+-            if (!_activeBrowseRscRequests.TryAdd(message.Filename, waiter))
+-                return;
++            lock (_browseRscLock) {
++                if (_activeBrowseRscRequests.TryGetValue(cacheKey, out var existing)) {
++                    var targetHash = existing.NeedsReRequest && existing.PendingHash != null
++                        ? existing.PendingHash
++                        : existing.ExpectedHash;
++
++                    if (!targetHash.AsSpan().SequenceEqual(message.DataHash)) {
++                        existing.NeedsReRequest = true;
++                        existing.PendingHash = message.DataHash.AsSpan().ToArray();
++                        existing.PendingWireFilename = message.Filename;
++                        _sawmill.Debug($"New hash arrived for in-flight browse_rsc \"{message.Filename}\"; marking for re-request.");
++                    }
++
++                    return;
++                }
++
++                createdReq = new ActiveBrowseRscRequest(message.Filename, message.DataHash.AsSpan().ToArray());
++                _activeBrowseRscRequests[cacheKey] = createdReq;
++            }
+ 
+             serverChannel = _netManager.ServerChannel;
+             if (serverChannel == null) {
+-                CompleteActiveBrowseRscRequest(message.Filename, false);
++                CompleteActiveBrowseRscRequestIfMatch(cacheKey, createdReq, false);
+                 return;
+             }
+ 
+             serverChannel.SendMessage(new MsgBrowseResourceRequest { Filename = message.Filename });
+-        } catch {
+-            CompleteActiveBrowseRscRequest(message.Filename, false);
+-            throw;
++        } catch (Exception e) {
++            _sawmill.Error($"Exception handling MsgBrowseResource for \"{message.Filename}\": {e}");
++            if (createdReq != null) {
++                CompleteActiveBrowseRscRequestIfMatch(cacheKey, createdReq, false);
++            } else {
++                CompleteActiveBrowseRscRequest(cacheKey, false);
++            }
+         }
+     }
+ 
+-    private byte[] ReadFileBytes(ResPath path) {
+-        using var stream = _resourceManager.UserData.OpenRead(path);
+-        var fileBytes = new byte[stream.Length];
+-        stream.ReadToEnd(fileBytes.AsSpan());
+-        return fileBytes;
+-    }
+-
+     private void RxBrowseResourceResponse(MsgBrowseResourceResponse message) {
+-        if (_activeBrowseRscRequests.TryGetValue(message.Filename, out var waiter)) {
+-            var succeeded = false;
++        if (!TrySanitizeCacheFilename(message.Filename, out var cacheKey)) {
++            _sawmill.Warning($"Ignoring MsgBrowseResourceResponse with invalid filename \"{message.Filename}\"");
++            return;
++        }
++
++        ActiveBrowseRscRequest? req;
++        lock (_browseRscLock) {
++            _activeBrowseRscRequests.TryGetValue(cacheKey, out req);
++        }
++
++        if (req == null) {
++            _sawmill.Warning($"Received a browse_rsc response for a file we didn't ask for: {message.Filename}");
++            return;
++        }
++
++        var dataHash = CryptoGenericHashBlake2B.Hash(32, message.Data, ReadOnlySpan<byte>.Empty);
++
++        string? reRequestWireFilename = null;
++        lock (_browseRscLock) {
++            if (!_activeBrowseRscRequests.TryGetValue(cacheKey, out var current) || !ReferenceEquals(current, req))
++                return;
++
++            if (req.NeedsReRequest && req.PendingHash != null) {
++                if (!dataHash.AsSpan().SequenceEqual(req.PendingHash)) {
++                    req.ExpectedHash = req.PendingHash;
++                    reRequestWireFilename = req.PendingWireFilename ?? req.WireFilename;
++                    req.PendingHash = null;
++                    req.PendingWireFilename = null;
++                    req.NeedsReRequest = false;
++                } else {
++                    req.NeedsReRequest = false;
++                    req.PendingHash = null;
++                    req.PendingWireFilename = null;
++                }
++            }
++        }
++
++        if (reRequestWireFilename != null) {
++            var serverChannel = _netManager.ServerChannel;
++            if (serverChannel == null) {
++                CompleteActiveBrowseRscRequestIfMatch(cacheKey, req, false);
++                return;
++            }
++
+             try {
+-                EnsureCacheDirectory();
+-                CreateCacheFile(message.Filename, message.Data);
+-                succeeded = true;
+-            } finally {
+-                _activeBrowseRscRequests.TryRemove(message.Filename, out _);
+-                waiter.TrySetResult(succeeded);
++                _sawmill.Debug($"Re-requesting updated browse_rsc file \"{reRequestWireFilename}\" after stale in-flight response.");
++                serverChannel.SendMessage(new MsgBrowseResourceRequest { Filename = reRequestWireFilename });
++            } catch (Exception e) {
++                _sawmill.Error($"Failed to re-request browse_rsc file \"{reRequestWireFilename}\": {e}");
++                CompleteActiveBrowseRscRequestIfMatch(cacheKey, req, false);
+             }
+-        } else {
+-            _sawmill.Error($"Received a browse_rsc response for a file we didn't ask for: {message.Filename}");
++            return;
++        }
++
++        var succeeded = false;
++        try {
++            EnsureCacheDirectory();
++            var cachePath = GetCacheFilePathSanitized(cacheKey);
++            WriteCacheFileLocked(cachePath, message.Data);
++            StoreInMemoryCache(cacheKey, message.Data, dataHash);
++            succeeded = true;
++        } catch (Exception e) {
++            _sawmill.Error($"Failed to cache browse_rsc file \"{message.Filename}\": {e}");
++        } finally {
++            CompleteActiveBrowseRscRequestIfMatch(cacheKey, req, succeeded);
+         }
+     }
+ 
+     private void RxResource(MsgResource message) {
+-        if (_loadingResources.ContainsKey(message.ResourceId)) {
+-            LoadingResourceEntry entry = _loadingResources[message.ResourceId];
+-            DreamResource resource;
+-            if (_resourceCache.ContainsKey(message.ResourceId)) {
+-                _resourceCache[message.ResourceId].UpdateData(message.ResourceData); //we update instead of replacing so we don't have to replace the handle in everything that uses it
+-                _resourceCache[message.ResourceId].OnUpdateCallbacks.ForEach(cb => cb.Invoke());
+-                resource = _resourceCache[message.ResourceId];
++        if (!_loadingResources.Remove(message.ResourceId, out var entry)) {
++            _sawmill.Warning($"Received unexpected resource packet for resource id {message.ResourceId}");
++            return;
++        }
++
++        DreamResource resource;
++        var isUpdate = false;
++        try {
++            if (_resourceCache.TryGetValue(message.ResourceId, out var existing)) {
++                isUpdate = true;
++                if (existing.GetType() == typeof(DreamResource) && entry.ResourceType != typeof(DreamResource)) {
++                    var upgraded = CreateResourceInstance(entry.ResourceType, message.ResourceId, message.ResourceData);
++                    foreach (var cb in existing.OnUpdateCallbacks) {
++                        upgraded.OnUpdateCallbacks.Add(cb);
++                    }
++                    _resourceCache[message.ResourceId] = upgraded;
++                    existing.Dispose();
++                    resource = upgraded;
++                } else {
++                    existing.UpdateData(message.ResourceData); // update instead of replacing so handles stay valid
++                    resource = existing;
++                }
+             } else {
+                 resource = LoadResourceFromData(
+                     entry.ResourceType,
+                     message.ResourceId,
+                     message.ResourceData);
+-                _resourceCache[message.ResourceId] = resource;
+             }
++        } catch (Exception e) {
++            _sawmill.Error($"Failed to load/update resource #{message.ResourceId} ({entry.ResourceType.Name}): {e}");
++            if (entry.NeedsReload && _netManager.IsConnected && !_loadingResources.ContainsKey(message.ResourceId)) {
++                StartResourceRequest(message.ResourceId, entry.ResourceType);
++            }
++            return;
++        }
+ 
+-            foreach (Action<DreamResource> callback in entry.LoadCallbacks) {
++        if (isUpdate && resource.OnUpdateCallbacks.Count > 0) {
++            var snapshot = new Action[resource.OnUpdateCallbacks.Count];
++            resource.OnUpdateCallbacks.CopyTo(snapshot);
++            foreach (var cb in snapshot) {
+                 try {
+-                    callback.Invoke(resource);
++                    cb.Invoke();
+                 } catch (Exception e) {
+-                    _sawmill.Fatal($"Exception while calling resource load callback: {e.Message}");
++                    _sawmill.Error($"Exception while calling resource update callback for resource #{message.ResourceId}: {e}");
+                 }
+             }
++        }
+ 
+-            _loadingResources.Remove(message.ResourceId);
+-        } else {
+-            throw new Exception($"Received unexpected resource packet for resource id {message.ResourceId}");
++        foreach (Action<DreamResource> callback in entry.LoadCallbacks) {
++            try {
++                callback.Invoke(resource);
++            } catch (Exception e) {
++                _sawmill.Error($"Exception while calling resource load callback for resource #{message.ResourceId}: {e}");
++            }
++        }
++
++        if (entry.NeedsReload && _netManager.IsConnected && !_loadingResources.ContainsKey(message.ResourceId)) {
++            _sawmill.Debug($"Re-requesting resource id {message.ResourceId} invalidated while in flight");
++            StartResourceRequest(message.ResourceId, resource.GetType());
+         }
+     }
+ 
+     private void RxResourceUpdateNotification(MsgNotifyResourceUpdate message) {
+-        if (!_loadingResources.ContainsKey(message.ResourceId) && _resourceCache.TryGetValue(message.ResourceId, out var cached)) { //either we're already requesting it, or we don't have it so don't need to update
++        _invalidatedAczResources.Add(message.ResourceId);
++
++        if (_loadingResources.TryGetValue(message.ResourceId, out var loadingEntry)) {
++            _sawmill.Debug($"Resource id {message.ResourceId} was updated while loading, marking for reload");
++            loadingEntry.NeedsReload = true;
++            return;
++        }
++
++        if (_resourceCache.TryGetValue(message.ResourceId, out var cached)) {
++            if (!_netManager.IsConnected)
++                return;
++
+             _sawmill.Debug($"Resource id {message.ResourceId} was updated, reloading");
+-            _loadingResources[message.ResourceId] = new LoadingResourceEntry(cached.GetType());
+-            var msg = new MsgRequestResource { ResourceId = message.ResourceId };
+-            _netManager.ClientSendMessage(msg);
++            StartResourceRequest(message.ResourceId, cached.GetType());
+         }
+     }
+ 
+@@ -219,134 +530,296 @@ internal sealed partial class DreamResourceManager : IDreamResourceManager {
+         if (_pendingResourceLookups.Remove(message.ResourcePathOrRef, out var pendingResourceLookup)) {
+             if (message.Success) {
+                 _resourcePathToIdCache[message.ResourcePathOrRef] = message.ResourceId;
+-                foreach (var successCallback in pendingResourceLookup.SuccessCallbacks)
+-                    successCallback.Invoke(message.ResourceId);
+-            } else
+-                foreach (var failureCallback in pendingResourceLookup.FailureCallbacks)
+-                    failureCallback.Invoke();
++                foreach (var successCallback in pendingResourceLookup.SuccessCallbacks) {
++                    try {
++                        successCallback.Invoke(message.ResourceId);
++                    } catch (Exception e) {
++                        _sawmill.Error($"Exception while calling resource lookup success callback for \"{message.ResourcePathOrRef}\": {e}");
++                    }
++                }
++            } else {
++                foreach (var failureCallback in pendingResourceLookup.FailureCallbacks) {
++                    try {
++                        failureCallback.Invoke();
++                    } catch (Exception e) {
++                        _sawmill.Error($"Exception while calling resource lookup failure callback for \"{message.ResourcePathOrRef}\": {e}");
++                    }
++                }
++            }
+         } else {
+-            throw new Exception($"Recieved unexpected resource lookup response for {message.ResourcePathOrRef} (id: {message.ResourceId})");
++            _sawmill.Warning($"Received unexpected resource lookup response for {message.ResourcePathOrRef} (id: {message.ResourceId})");
+         }
+     }
+ 
++    private LoadingResourceEntry StartResourceRequest(int resourceId, Type resourceType) {
++        var entry = new LoadingResourceEntry(resourceType);
++        _loadingResources[resourceId] = entry;
++
++        var msg = new MsgRequestResource { ResourceId = resourceId };
++        _netManager.ClientSendMessage(msg);
++
++        var timeout = _cfg.GetCVar(OpenDreamCVars.DownloadTimeout);
++        var sessionGen = _sessionGeneration;
++        Robust.Shared.Timing.Timer.Spawn(TimeSpan.FromSeconds(timeout), () => {
++            if (_sessionGeneration != sessionGen)
++                return;
++
++            if (_loadingResources.TryGetValue(resourceId, out var current) && ReferenceEquals(current, entry)) {
++                _sawmill.Warning(
++                    $"Resource id {resourceId} was requested, but is still not received {timeout} seconds later.");
++            }
++        });
++
++        return entry;
++    }
++
+     public void LoadResourceAsync<T>(int resourceId, Action<T> onLoadCallback) where T : DreamResource {
+         DreamResource? resource = GetCachedResource(resourceId);
+ 
+         if (resource != null) {
+-            onLoadCallback.Invoke((T)resource);
++            if (resource is T typedResource) {
++                onLoadCallback.Invoke(typedResource);
++                return;
++            }
++
++            if (resource.GetType() == typeof(DreamResource)) {
++                DreamResource upgraded;
++                try {
++                    upgraded = CreateResourceInstance(typeof(T), resourceId, resource.GetRawData());
++                    foreach (var cb in resource.OnUpdateCallbacks) {
++                        upgraded.OnUpdateCallbacks.Add(cb);
++                    }
++                    _resourceCache[resourceId] = upgraded;
++                    resource.Dispose();
++                } catch (Exception e) {
++                    _sawmill.Error($"Failed to upgrade cached resource #{resourceId} to {typeof(T).Name}: {e}");
++                    return;
++                }
++
++                onLoadCallback.Invoke((T)upgraded);
++                return;
++            }
++
++            _sawmill.Error($"Cached resource #{resourceId} has type {resource.GetType().Name}, cannot load as {typeof(T).Name}");
+             return;
+         }
+ 
+-        // Check if file exists in local Robust resources.
+-        if (_resourceManager.TryContentFileRead($"/Rsc/{resourceId}", out var stream)) {
+-            byte[] data;
+-            using (stream) {
+-                data = stream.CopyToArray();
+-            }
++        // Check if file exists in local Robust resources (unless invalidated by MsgNotifyResourceUpdate).
++        if (!_invalidatedAczResources.Contains(resourceId) &&
++            _resourceManager.TryContentFileRead($"/Rsc/{resourceId}", out var stream)) {
++            DreamResource localResource;
++            try {
++                byte[] data;
++                using (stream) {
++                    data = stream.CopyToArray();
++                }
+ 
+-            _sawmill.Verbose($"File existed locally, skipping server request: {resourceId}");
++                _sawmill.Verbose($"File existed locally, skipping server request: {resourceId}");
+ 
+-            resource = LoadResourceFromData(typeof(T), resourceId, data);
++                localResource = LoadResourceFromData(typeof(T), resourceId, data);
++            } catch (Exception e) {
++                _sawmill.Error($"Failed to load local resource /Rsc/{resourceId} as {typeof(T).Name}: {e}");
++                return;
++            }
+ 
+-            onLoadCallback((T)resource);
++            onLoadCallback.Invoke((T)localResource);
+             return;
+         }
+ 
+-        // File does not exist locally. Send a request to the server.
+-        if (!_loadingResources.ContainsKey(resourceId)) {
+-            _loadingResources[resourceId] = new LoadingResourceEntry(typeof(T));
+-
+-            var msg = new MsgRequestResource { ResourceId = resourceId };
+-            _netManager.ClientSendMessage(msg);
++        if (!_netManager.IsConnected) {
++            _sawmill.Debug($"Not connected; skipping server request for resource #{resourceId}");
++            return;
++        }
+ 
+-            var timeout = _cfg.GetCVar(OpenDreamCVars.DownloadTimeout);
+-            Robust.Shared.Timing.Timer.Spawn(TimeSpan.FromSeconds(timeout), () => {
+-                if (_loadingResources.ContainsKey(resourceId)) {
+-                    _sawmill.Warning(
+-                        $"Resource id {resourceId} was requested, but is still not received {timeout} seconds later.");
+-                }
+-            });
++        // File does not exist locally. Send a request to the server.
++        if (!_loadingResources.TryGetValue(resourceId, out var entry)) {
++            entry = StartResourceRequest(resourceId, typeof(T));
++        } else if (typeof(T) != entry.ResourceType) {
++            if (entry.ResourceType == typeof(DreamResource)) {
++                entry.ResourceType = typeof(T);
++            } else if (typeof(T) != typeof(DreamResource)) {
++                _sawmill.Error($"Resource #{resourceId} is already loading as {entry.ResourceType.Name}, cannot also load as {typeof(T).Name}");
++                return;
++            }
+         }
+ 
+-        _loadingResources[resourceId].LoadCallbacks.Add(loadedResource => {
+-            onLoadCallback.Invoke((T)loadedResource);
++        entry.LoadCallbacks.Add(loadedResource => {
++            if (loadedResource is T typed) {
++                onLoadCallback.Invoke(typed);
++            } else {
++                _sawmill.Error($"Loaded resource #{resourceId} as {loadedResource.GetType().Name}, expected {typeof(T).Name}");
++            }
+         });
+     }
+ 
+-    private DreamResource LoadResourceFromData(Type resourceType, int resourceId, byte[] data) {
+-        var resource = (DreamResource)_typeFactory.CreateInstance(resourceType,
+-            new object[] { resourceId, data });
++    private DreamResource CreateResourceInstance(Type resourceType, int resourceId, byte[] data) {
++        if (resourceType == typeof(DMIResource))
++            return new DMIResource(resourceId, data, _clyde);
++        if (resourceType == typeof(ResourceSound))
++            return new ResourceSound(resourceId, data);
++        if (resourceType == typeof(DreamResource))
++            return new DreamResource(resourceId, data);
+ 
++        throw new NotSupportedException($"Unsupported DreamResource type: {resourceType}");
++    }
++
++    private DreamResource LoadResourceFromData(Type resourceType, int resourceId, byte[] data) {
++        var resource = CreateResourceInstance(resourceType, resourceId, data);
+         _resourceCache[resourceId] = resource;
+         return resource;
+     }
+ 
+     public ResPath GetCacheFilePath(string filename) {
++        var sanitized = SanitizeCacheFilename(filename);
++        if (TryGetCacheDirectory(out var cacheDir)) {
++            return cacheDir / sanitized;
++        }
++
+         EnsureCacheDirectory();
++        return GetCacheFilePathSanitized(sanitized);
++    }
+ 
+-        return _cacheDirectory / new ResPath(filename).ToRelativePath();
++    private void StoreInMemoryCache(string sanitizedKey, byte[] data, byte[]? hash) {
++        lock (_memoryCacheLock) {
++            StoreInMemoryCacheLocked(sanitizedKey, data, hash, allowExceedMax: false);
++        }
+     }
+ 
+-    private static string GetCacheFilenameKey(string filename) {
+-        return new ResPath(filename).Filename;
++    private void StoreInMemoryCacheLocked(string sanitizedKey, byte[] data, byte[]? hash, bool allowExceedMax) {
++        if (!allowExceedMax && data.Length > MaxMemoryCacheBytes) {
++            RemoveFromMemoryCacheLocked(sanitizedKey);
++            return;
++        }
++
++        if (_memoryCache.TryGetValue(sanitizedKey, out var existing)) {
++            _memoryCacheBytes -= existing.Data.Length;
++            existing.Data = data;
++            existing.Hash = hash;
++            _memoryCacheBytes += data.Length;
++
++            if (existing.Node != _memoryCacheLru.First) {
++                _memoryCacheLru.Remove(existing.Node);
++                _memoryCacheLru.AddFirst(existing.Node);
++            }
++        } else {
++            var entry = new MemoryCacheEntry(sanitizedKey, data, hash);
++            _memoryCache[sanitizedKey] = entry;
++            _memoryCacheLru.AddFirst(entry.Node);
++            _memoryCacheBytes += data.Length;
++        }
++
++        while (_memoryCacheBytes > MaxMemoryCacheBytes && _memoryCacheLru.Count > 1) {
++            var tail = _memoryCacheLru.Last!;
++            _memoryCacheLru.RemoveLast();
++            _memoryCache.Remove(tail.Value.Key);
++            _memoryCacheBytes -= tail.Value.Data.Length;
++        }
+     }
+ 
+-    private static string GetCacheRelativeKey(string filename) {
+-        return new ResPath(filename).ToRelativePath().CanonPath;
++    private bool TryGetFromMemoryCacheInternal(string sanitizedKey, [NotNullWhen(true)] out byte[]? data, out byte[]? hash) {
++        lock (_memoryCacheLock) {
++            if (_memoryCache.TryGetValue(sanitizedKey, out var entry)) {
++                if (entry.Node != _memoryCacheLru.First) {
++                    _memoryCacheLru.Remove(entry.Node);
++                    _memoryCacheLru.AddFirst(entry.Node);
++                }
++
++                data = entry.Data;
++                hash = entry.Hash;
++                return true;
++            }
++        }
++
++        data = null;
++        hash = null;
++        return false;
+     }
+ 
+-    private void StoreInMemoryCache(string filename, byte[] data) {
+-        var fileKey = GetCacheFilenameKey(filename);
+-        if (!string.IsNullOrEmpty(fileKey))
+-            _memoryCache[fileKey] = data;
++    private void TryUpdateMemoryCacheHash(string sanitizedKey, byte[] expectedData, byte[] computedHash) {
++        lock (_memoryCacheLock) {
++            if (_memoryCache.TryGetValue(sanitizedKey, out var entry) && ReferenceEquals(entry.Data, expectedData)) {
++                entry.Hash = computedHash;
++            }
++        }
++    }
+ 
+-        var relKey = GetCacheRelativeKey(filename);
+-        if (!string.IsNullOrEmpty(relKey) && relKey != fileKey)
+-            _memoryCache[relKey] = data;
++    private void RemoveFromMemoryCache(string sanitizedKey) {
++        lock (_memoryCacheLock) {
++            RemoveFromMemoryCacheLocked(sanitizedKey);
++        }
+     }
+ 
+-    private void RemoveFromMemoryCache(string filename) {
+-        var fileKey = GetCacheFilenameKey(filename);
+-        if (!string.IsNullOrEmpty(fileKey))
+-            _memoryCache.TryRemove(fileKey, out _);
++    private void RemoveFromMemoryCacheLocked(string sanitizedKey) {
++        if (_memoryCache.Remove(sanitizedKey, out var entry)) {
++            _memoryCacheLru.Remove(entry.Node);
++            _memoryCacheBytes -= entry.Data.Length;
++        }
++    }
+ 
+-        var relKey = GetCacheRelativeKey(filename);
+-        if (!string.IsNullOrEmpty(relKey) && relKey != fileKey)
+-            _memoryCache.TryRemove(relKey, out _);
++    private void ClearMemoryCache() {
++        lock (_memoryCacheLock) {
++            _memoryCache.Clear();
++            _memoryCacheLru.Clear();
++            _memoryCacheBytes = 0;
++            _ephemeralBrowseHtmlByWindow.Clear();
++        }
+     }
+ 
+     public bool TryReadCacheFile(string filename, [NotNullWhen(true)] out byte[]? data) {
+-        var relKey = GetCacheRelativeKey(filename);
+-        if (!string.IsNullOrEmpty(relKey) && _memoryCache.TryGetValue(relKey, out data))
+-            return true;
++        if (!TrySanitizeCacheFilename(filename, out var cacheKey)) {
++            data = null;
++            return false;
++        }
+ 
+-        var fileKey = GetCacheFilenameKey(filename);
+-        if (!string.IsNullOrEmpty(fileKey) && fileKey != relKey && _memoryCache.TryGetValue(fileKey, out data))
+-            return true;
++        return TryGetFromMemoryCacheInternal(cacheKey, out data, out _);
++    }
+ 
+-        data = null;
+-        return false;
++    public bool TryGetFromMemoryCache(string filename, [NotNullWhen(true)] out byte[]? data) {
++        return TryReadCacheFile(filename, out data);
+     }
+ 
+-    public ResPath CreateCacheFile(string filename, string data) {
+-        EnsureCacheDirectory();
++    public ResPath StoreEphemeralBrowseHtml(string windowKey, byte[] data) {
++        var normalizedWindowKey = string.IsNullOrEmpty(windowKey) ? "__default__" : windowKey;
++        var safeToken = SanitizeEphemeralWindowToken(windowKey);
++
++        string filename;
++        lock (_memoryCacheLock) {
++            if (_ephemeralBrowseHtmlByWindow.TryGetValue(normalizedWindowKey, out var oldFilename)) {
++                RemoveFromMemoryCacheLocked(oldFilename);
++            }
++
++            _ephemeralBrowseSeq++;
++            filename = $"browse_{safeToken}_{_ephemeralBrowseSeq}.html";
++            _ephemeralBrowseHtmlByWindow[normalizedWindowKey] = filename;
++            StoreInMemoryCacheLocked(filename, data, hash: null, allowExceedMax: true);
++        }
+ 
+-        // in BYOND when filename is a path everything except the filename at the end gets ignored - meaning all resource files end up directly in the cache folder
+-        var path = _cacheDirectory / new ResPath(filename).Filename;
+-        var bytes = Encoding.UTF8.GetBytes(data);
+-        StoreInMemoryCache(filename, bytes);
+-        _resourceManager.UserData.WriteAllBytes(path, bytes);
+         return new ResPath(filename);
+     }
+ 
++    public void RemoveEphemeralBrowseHtml(string windowKey) {
++        var normalizedWindowKey = string.IsNullOrEmpty(windowKey) ? "__default__" : windowKey;
++
++        lock (_memoryCacheLock) {
++            if (_ephemeralBrowseHtmlByWindow.Remove(normalizedWindowKey, out var oldFilename)) {
++                RemoveFromMemoryCacheLocked(oldFilename);
++            }
++        }
++    }
++
++    public ResPath CreateCacheFile(string filename, string data) {
++        return CreateCacheFile(filename, Encoding.UTF8.GetBytes(data));
++    }
++
+     public ResPath CreateCacheFile(string filename, byte[] data) {
++        var sanitized = SanitizeCacheFilename(filename);
+         EnsureCacheDirectory();
+ 
+         // in BYOND when filename is a path everything except the filename at the end gets ignored - meaning all resource files end up directly in the cache folder
+-        var path = _cacheDirectory / new ResPath(filename).Filename;
+-        StoreInMemoryCache(filename, data);
+-        _resourceManager.UserData.WriteAllBytes(path, data);
+-        return new ResPath(filename);
++        var path = GetCacheFilePathSanitized(sanitized);
++        WriteCacheFileLocked(path, data);
++        StoreInMemoryCache(sanitized, data, hash: null);
++        return new ResPath(sanitized);
+     }
+ 
+     private static bool IsOptionalProbeOrFontFallback(ResPath path) {
+@@ -361,27 +834,12 @@ internal sealed partial class DreamResourceManager : IDreamResourceManager {
+     }
+ 
+     private bool TryGetActiveBrowseRscWaiter(
+-        string filename,
+-        ResPath actualPath,
+-        string relKey,
++        string sanitizedKey,
+         [NotNullWhen(true)] out TaskCompletionSource<bool>? waiter) {
+-        if (_activeBrowseRscRequests.TryGetValue(actualPath.Filename, out waiter))
+-            return true;
+-
+-        if (!string.IsNullOrEmpty(relKey) && relKey != actualPath.Filename &&
+-            _activeBrowseRscRequests.TryGetValue(relKey, out waiter))
+-            return true;
+-
+-        if (_activeBrowseRscRequests.TryGetValue(filename, out waiter))
+-            return true;
+-
+-        if (!_activeBrowseRscRequests.IsEmpty) {
+-            foreach (var kv in _activeBrowseRscRequests) {
+-                if (GetCacheFilenameKey(kv.Key) == actualPath.Filename ||
+-                    (!string.IsNullOrEmpty(relKey) && GetCacheRelativeKey(kv.Key) == relKey)) {
+-                    waiter = kv.Value;
+-                    return true;
+-                }
++        lock (_browseRscLock) {
++            if (_activeBrowseRscRequests.TryGetValue(sanitizedKey, out var req)) {
++                waiter = req.Waiter;
++                return true;
+             }
+         }
+ 
+@@ -396,32 +854,35 @@ internal sealed partial class DreamResourceManager : IDreamResourceManager {
+     /// <param name="timeoutSeconds">how long to block for while waiting for the resource. Default 5 seconds.</param>
+     /// <returns></returns>
+     public bool EnsureCacheFile(string filename, int timeoutSeconds = 5) {
+-        if (TryReadCacheFile(filename, out _)) {
++        if (!TrySanitizeCacheFilename(filename, out var cacheKey))
++            return false;
++
++        if (TryGetFromMemoryCacheInternal(cacheKey, out _, out _))
+             return true;
+-        }
+ 
+-        var actualPath = GetCacheFilePath(filename);
+-        if (_resourceManager.UserData.Exists(actualPath)) {
++        TryGetCacheFilePathSanitized(cacheKey, out var actualPath);
++        if (CacheFileExistsOnDisk(actualPath))
+             return true;
+-        }
+ 
+-        var relKey = GetCacheRelativeKey(filename);
+-        if (TryGetActiveBrowseRscWaiter(filename, actualPath, relKey, out var waiter)) {
++        if (TryGetActiveBrowseRscWaiter(cacheKey, out var waiter)) {
+             // Wait for the main game loop to pump MsgBrowseResourceResponse and complete the waiter.
+             // Never call _netManager.ProcessPackets() here: CEF invokes RequestHandler on its IO
+             // thread where [ThreadStatic] IoCManager.Instance is null.
+             if (timeoutSeconds > 0) {
+                 var deadline = DateTime.UtcNow.AddSeconds(timeoutSeconds);
+-                while (!TryReadCacheFile(filename, out _) && !_resourceManager.UserData.Exists(actualPath)) {
++                while (!TryGetFromMemoryCacheInternal(cacheKey, out _, out _) && !CacheFileExistsOnDisk(actualPath)) {
+                     var remaining = deadline - DateTime.UtcNow;
+                     if (remaining <= TimeSpan.Zero)
+                         break;
+ 
+                     if (waiter.Task.Wait(remaining)) {
+-                        if (TryReadCacheFile(filename, out _) || _resourceManager.UserData.Exists(actualPath))
++                        if (actualPath == default)
++                            TryGetCacheFilePathSanitized(cacheKey, out actualPath);
++
++                        if (TryGetFromMemoryCacheInternal(cacheKey, out _, out _) || CacheFileExistsOnDisk(actualPath))
+                             return true;
+ 
+-                        if (!TryGetActiveBrowseRscWaiter(filename, actualPath, relKey, out var nextWaiter) ||
++                        if (!TryGetActiveBrowseRscWaiter(cacheKey, out var nextWaiter) ||
+                             ReferenceEquals(nextWaiter, waiter))
+                             break;
+ 
+@@ -430,16 +891,22 @@ internal sealed partial class DreamResourceManager : IDreamResourceManager {
+                 }
+             }
+ 
+-            return TryReadCacheFile(filename, out _) || _resourceManager.UserData.Exists(actualPath);
++            if (actualPath == default)
++                TryGetCacheFilePathSanitized(cacheKey, out actualPath);
++
++            return TryGetFromMemoryCacheInternal(cacheKey, out _, out _) || CacheFileExistsOnDisk(actualPath);
+         }
+ 
+         // Re-check after missing _activeBrowseRscRequests in case RxBrowseResourceResponse
+         // populated the cache and removed the active waiter between our checks.
+-        if (TryReadCacheFile(filename, out _) || _resourceManager.UserData.Exists(actualPath)) {
++        if (actualPath == default)
++            TryGetCacheFilePathSanitized(cacheKey, out actualPath);
++
++        if (TryGetFromMemoryCacheInternal(cacheKey, out _, out _) || CacheFileExistsOnDisk(actualPath))
+             return true;
+-        }
+ 
+-        if (IsOptionalProbeOrFontFallback(actualPath)) {
++        var probePath = new ResPath(cacheKey);
++        if (IsOptionalProbeOrFontFallback(probePath)) {
+             _sawmill.Debug($"Cache was ensured for optional probe/font file ({filename}) that does not exist yet.");
+         } else {
+             _sawmill.Error($"Cache was ensured for a file ({filename}) that does not exist in cache and is not requested. Probably somebody called browse() without browse_rsc() first.");
+@@ -466,36 +933,79 @@ internal sealed partial class DreamResourceManager : IDreamResourceManager {
+             return;
+         }
+ 
+-        if (!_pendingResourceLookups.ContainsKey(resourcePathOrRef)) {
+-            _pendingResourceLookups[resourcePathOrRef] = new PendingResourceLookup();
+-            _pendingResourceLookups[resourcePathOrRef].SuccessCallbacks.Add(onSuccess);
+-            _pendingResourceLookups[resourcePathOrRef].FailureCallbacks.Add(onFailure);
++        if (!_netManager.IsConnected) {
++            _sawmill.Debug($"Not connected; failing resource lookup for \"{resourcePathOrRef}\"");
++            onFailure.Invoke();
++            return;
++        }
++
++        if (!_pendingResourceLookups.TryGetValue(resourcePathOrRef, out var pendingLookup)) {
++            pendingLookup = new PendingResourceLookup();
++            _pendingResourceLookups[resourcePathOrRef] = pendingLookup;
++            pendingLookup.SuccessCallbacks.Add(onSuccess);
++            pendingLookup.FailureCallbacks.Add(onFailure);
+ 
+             var msg = new MsgLookupResource { ResourcePathOrRef = resourcePathOrRef };
+             _netManager.ClientSendMessage(msg);
+ 
+             var timeout = _cfg.GetCVar(OpenDreamCVars.DownloadTimeout);
++            var sessionGen = _sessionGeneration;
++            var capturedLookup = pendingLookup;
+             Robust.Shared.Timing.Timer.Spawn(TimeSpan.FromSeconds(timeout), () => {
+-                if (_pendingResourceLookups.TryGetValue(resourcePathOrRef, out var pendingLookup)) {
++                if (_sessionGeneration != sessionGen)
++                    return;
++
++                if (_pendingResourceLookups.TryGetValue(resourcePathOrRef, out var current) &&
++                    ReferenceEquals(current, capturedLookup)) {
++                    _pendingResourceLookups.Remove(resourcePathOrRef);
+                     _sawmill.Warning(
+                         $"Resource id {resourcePathOrRef} lookup was requested, but is still not received {timeout} seconds later.");
+-                    foreach (var failureCallback in pendingLookup.FailureCallbacks)
+-                        failureCallback.Invoke();
++                    foreach (var failureCallback in capturedLookup.FailureCallbacks) {
++                        try {
++                            failureCallback.Invoke();
++                        } catch (Exception e) {
++                            _sawmill.Error($"Exception while calling resource lookup failure callback for \"{resourcePathOrRef}\": {e}");
++                        }
++                    }
+                 }
+             });
+         } else {
+-            _pendingResourceLookups[resourcePathOrRef].SuccessCallbacks.Add(onSuccess);
+-            _pendingResourceLookups[resourcePathOrRef].FailureCallbacks.Add(onFailure);
++            pendingLookup.SuccessCallbacks.Add(onSuccess);
++            pendingLookup.FailureCallbacks.Add(onFailure);
+         }
+     }
+ 
+-    private struct LoadingResourceEntry(Type resourceType) {
+-        public readonly Type ResourceType = resourceType;
++    private sealed class LoadingResourceEntry(Type resourceType) {
++        public Type ResourceType = resourceType;
+         public readonly List<Action<DreamResource>> LoadCallbacks = new();
++        public bool NeedsReload;
+     }
+ 
+-    private struct PendingResourceLookup() {
++    private sealed class PendingResourceLookup {
+         public readonly List<Action<int>> SuccessCallbacks = new();
+         public readonly List<Action> FailureCallbacks = new();
+     }
++
++    private sealed class ActiveBrowseRscRequest(string wireFilename, byte[] expectedHash) {
++        public readonly string WireFilename = wireFilename;
++        public readonly TaskCompletionSource<bool> Waiter = new();
++        public byte[] ExpectedHash = expectedHash;
++        public string? PendingWireFilename;
++        public byte[]? PendingHash;
++        public bool NeedsReRequest;
++    }
++
++    private sealed class MemoryCacheEntry {
++        public readonly string Key;
++        public byte[] Data;
++        public byte[]? Hash;
++        public readonly LinkedListNode<MemoryCacheEntry> Node;
++
++        public MemoryCacheEntry(string key, byte[] data, byte[]? hash) {
++            Key = key;
++            Data = data;
++            Hash = hash;
++            Node = new LinkedListNode<MemoryCacheEntry>(this);
++        }
++    }
+ }
+diff --git a/OpenDreamClient/Resources/ResourceTypes/DMIResource.cs b/OpenDreamClient/Resources/ResourceTypes/DMIResource.cs
+index 6a54698..e46ae8f 100644
+--- a/OpenDreamClient/Resources/ResourceTypes/DMIResource.cs
++++ b/OpenDreamClient/Resources/ResourceTypes/DMIResource.cs
+@@ -9,39 +9,64 @@ using SixLabors.ImageSharp.Processing;
+ namespace OpenDreamClient.Resources.ResourceTypes;
+ 
+ public sealed class DMIResource : DreamResource {
+-    public Texture Texture;
++    public Texture Texture = default!;
+     public Vector2i IconSize;
+-    public DMIParser.ParsedDMIDescription Description;
++    public DMIParser.ParsedDMIDescription Description = default!;
+ 
+-    private readonly Dictionary<string, State> _states;
++    private readonly IClyde _clyde;
++    private OwnedTexture? _ownedTexture;
++    private Dictionary<string, State> _states = new();
+ 
+-    public DMIResource(int id, byte[] data) : base(id, data) {
+-        _states = new Dictionary<string, State>();
+-        ProcessDMIData();
++    public DMIResource(int id, byte[] data) : this(id, data, IoCManager.Resolve<IClyde>()) { }
++
++    public DMIResource(int id, byte[] data, IClyde clyde) : base(id, data) {
++        _clyde = clyde;
++        ProcessDMIData(data);
+     }
+ 
+     public override void UpdateData(byte[] data) {
++        ProcessDMIData(data);
+         base.UpdateData(data);
+-        ProcessDMIData();
+     }
+ 
+-    private void ProcessDMIData() {
+-        using Stream dmiStream = new MemoryStream(Data);
++    public override void Dispose() {
++        _ownedTexture?.Dispose();
++        _ownedTexture = null;
++        base.Dispose();
++    }
++
++    private void ProcessDMIData(byte[] data) {
++        using Stream dmiStream = new MemoryStream(data, writable: false);
+         DMIParser.ParsedDMIDescription description = DMIParser.ParseDMI(dmiStream);
+ 
+         dmiStream.Seek(0, SeekOrigin.Begin);
+ 
+-        Image<Rgba32> image = Image.Load<Rgba32>(dmiStream);
+-        Texture = IoCManager.Resolve<IClyde>().LoadTextureFromImage(image, name: $"DMI Resource #{Id}");
+-        IconSize = new Vector2i(description.Width, description.Height);
+-        Description = description;
++        OwnedTexture newTexture;
++        using (Image<Rgba32> image = Image.Load<Rgba32>(dmiStream)) {
++            newTexture = _clyde.LoadTextureFromImage(image, name: $"DMI Resource #{Id}");
++        }
+ 
+-        _states.Clear();
+-        foreach (DMIParser.ParsedDMIState parsedState in description.States.Values) {
+-            State state = new State(Texture, parsedState, description.Width, description.Height);
++        Dictionary<string, State> newStates;
++        try {
++            newStates = new Dictionary<string, State>();
++            newStates.EnsureCapacity(description.States.Count);
+ 
+-            _states.Add(parsedState.Name, state);
++            foreach (DMIParser.ParsedDMIState parsedState in description.States.Values) {
++                State state = new State(newTexture, parsedState, description.Width, description.Height);
++                newStates[parsedState.Name] = state;
++            }
++        } catch {
++            newTexture.Dispose();
++            throw;
+         }
++
++        var oldTexture = _ownedTexture;
++        _ownedTexture = newTexture;
++        Texture = newTexture;
++        IconSize = new Vector2i(description.Width, description.Height);
++        Description = description;
++        _states = newStates;
++        oldTexture?.Dispose();
+     }
+ 
+     public State? GetState(string? stateName) {
+@@ -51,64 +76,195 @@ public sealed class DMIResource : DreamResource {
+         return _states.TryGetValue(string.Empty, out state) ? state : null; // Default state, if one exists
+     }
+ 
+-    public ICursor? GetStateAsImage(IClyde clyde, string? stateName) {
+-        using var dmiStream = new MemoryStream(Data);
+-        var description = DMIParser.ParseDMI(dmiStream);
++    private DMIParser.ParsedDMIState? LookupDescriptionState(string? stateName, bool allowDefaultFallback) {
++        if (allowDefaultFallback)
++            return Description.GetStateOrDefault(stateName);
+ 
+-        dmiStream.Seek(0, SeekOrigin.Begin);
++        if (stateName == null)
++            return null;
++
++        return Description.States.TryGetValue(stateName, out var state) ? state : null;
++    }
++
++    private Image<Rgba32>? TryCropStateImage(Image<Rgba32> image, DMIParser.ParsedDMIState state) {
++        if (!state.Directions.TryGetValue(AtomDirection.South, out var frames) || frames.Length == 0)
++            return null;
++
++        var frame = frames[0];
++        var x = Math.Clamp(frame.X, 0, image.Width);
++        var y = Math.Clamp(frame.Y, 0, image.Height);
++        var width = Math.Clamp(Description.Width, 0, image.Width - x);
++        var height = Math.Clamp(Description.Height, 0, image.Height - y);
++
++        if (width <= 0 || height <= 0)
++            return null;
+ 
+-        Image<Rgba32> image = Image.Load<Rgba32>(dmiStream);
+-        var state = description.GetStateOrDefault(stateName);
+-        if (!(state?.Directions.TryGetValue(AtomDirection.South, out var frames) ?? false))
++        var cropRect = new Rectangle(x, y, width, height);
++        return image.Clone(clone => clone.Crop(cropRect));
++    }
++
++    public Image<Rgba32>? GetStateAsImage(string? stateName, bool allowDefaultFallback = true) {
++        var state = LookupDescriptionState(stateName, allowDefaultFallback);
++        if (state == null || !state.Directions.TryGetValue(AtomDirection.South, out var frames) || frames.Length == 0)
+             return null;
+ 
+-        var stateImage = image.Clone(clone => {
+-            var frame = frames[0];
++        using var dmiStream = new MemoryStream(Data, writable: false);
++        using Image<Rgba32> image = Image.Load<Rgba32>(dmiStream);
++        return TryCropStateImage(image, state);
++    }
++
++    public Dictionary<string, Image<Rgba32>> GetStateImages(ReadOnlySpan<string> stateNames, bool allowDefaultFallback = false) {
++        var result = new Dictionary<string, Image<Rgba32>>();
++        if (stateNames.IsEmpty)
++            return result;
++
++        List<(string Key, DMIParser.ParsedDMIState State)>? matched = null;
++        foreach (var stateName in stateNames) {
++            if (stateName == null)
++                continue;
++
++            var duplicate = false;
++            if (matched != null) {
++                for (int i = 0; i < matched.Count; i++) {
++                    if (matched[i].Key == stateName) {
++                        duplicate = true;
++                        break;
++                    }
++                }
++            }
++            if (duplicate)
++                continue;
++
++            var state = LookupDescriptionState(stateName, allowDefaultFallback);
++            if (state == null || !state.Directions.TryGetValue(AtomDirection.South, out var frames) || frames.Length == 0)
++                continue;
++
++            matched ??= new List<(string, DMIParser.ParsedDMIState)>(stateNames.Length);
++            matched.Add((stateName, state));
++        }
++
++        if (matched == null || matched.Count == 0)
++            return result;
++
++        using var dmiStream = new MemoryStream(Data, writable: false);
++        using Image<Rgba32> image = Image.Load<Rgba32>(dmiStream);
++        result.EnsureCapacity(matched.Count);
++
++        try {
++            foreach (var (key, state) in matched) {
++                var stateImage = TryCropStateImage(image, state);
++                if (stateImage != null)
++                    result[key] = stateImage;
++            }
++        } catch {
++            foreach (var img in result.Values) {
++                img.Dispose();
++            }
++            throw;
++        }
+ 
+-            clone.Crop(new Rectangle(frame.X, frame.Y, frame.X + description.Width, frame.Y + description.Height));
+-        });
++        return result;
++    }
++
++    public ICursor? GetStateAsImage(IClyde clyde, string? stateName, bool allowDefaultFallback = true) {
++        var state = LookupDescriptionState(stateName, allowDefaultFallback);
++        if (state == null)
++            return null;
++
++        using var stateImage = GetStateAsImage(stateName, allowDefaultFallback);
++        if (stateImage == null)
++            return null;
+ 
+         var hotspot = state.Hotspot ?? (0, stateImage.Height - 1); // Default to the top-left
+-        var cursor = clyde.CreateCursor(stateImage, hotspot);
+-        return cursor;
++        return clyde.CreateCursor(stateImage, hotspot);
+     }
+ 
+-    public struct State {
+-        public Dictionary<AtomDirection, AtlasTexture[]> Frames;
++    public readonly struct State {
++        private const int DirectionTableLength = 11; // Highest DMI direction enum value is Southwest (10)
++
++        private readonly AtlasTexture[]? _singleDirFrames;
++        private readonly AtlasTexture[]?[]? _dirFrames;
++        private readonly AtlasTexture[] _fallbackFrames;
+ 
+         public State(Texture texture, DMIParser.ParsedDMIState parsedState, int width, int height) {
+-            Frames = new Dictionary<AtomDirection, AtlasTexture[]>();
++            if (parsedState.Directions.Count == 0) {
++                _singleDirFrames = null;
++                _dirFrames = null;
++                _fallbackFrames = Array.Empty<AtlasTexture>();
++                return;
++            }
+ 
+-            foreach (KeyValuePair<AtomDirection, DMIParser.ParsedDMIFrame[]> pair in parsedState.Directions) {
+-                AtomDirection dir = pair.Key;
+-                DMIParser.ParsedDMIFrame[] parsedFrames = pair.Value;
+-                AtlasTexture[] frames = new AtlasTexture[parsedFrames.Length];
++            if (parsedState.Directions.Count == 1) {
++                AtlasTexture[] singleFrames = Array.Empty<AtlasTexture>();
++                foreach (var pair in parsedState.Directions) {
++                    singleFrames = CreateAtlasFrames(texture, pair.Value, width, height);
++                    break;
++                }
+ 
+-                for (int i = 0; i < parsedFrames.Length; i++) {
+-                    DMIParser.ParsedDMIFrame parsedFrame = parsedFrames[i];
++                _singleDirFrames = singleFrames;
++                _dirFrames = null;
++                _fallbackFrames = singleFrames;
++                return;
++            }
++
++            var dirFrames = new AtlasTexture[]?[DirectionTableLength];
++            AtlasTexture[]? firstNonNull = null;
++
++            foreach (KeyValuePair<AtomDirection, DMIParser.ParsedDMIFrame[]> pair in parsedState.Directions) {
++                var idx = (int)pair.Key;
++                var frames = CreateAtlasFrames(texture, pair.Value, width, height);
++                firstNonNull ??= frames;
+ 
+-                    frames[i] = new AtlasTexture(texture, new UIBox2(parsedFrame.X, parsedFrame.Y, parsedFrame.X + width, parsedFrame.Y + height));
++                if ((uint)idx < DirectionTableLength) {
++                    dirFrames[idx] = frames;
+                 }
++            }
++
++            _singleDirFrames = null;
++            _dirFrames = dirFrames;
++            _fallbackFrames = dirFrames[(int)AtomDirection.South] ?? firstNonNull ?? Array.Empty<AtlasTexture>();
++        }
++
++        private static AtlasTexture[] CreateAtlasFrames(Texture texture, DMIParser.ParsedDMIFrame[] parsedFrames, int width, int height) {
++            if (parsedFrames.Length == 0)
++                return Array.Empty<AtlasTexture>();
+ 
+-                Frames.Add(dir, frames);
++            AtlasTexture[] frames = new AtlasTexture[parsedFrames.Length];
++            for (int i = 0; i < parsedFrames.Length; i++) {
++                DMIParser.ParsedDMIFrame parsedFrame = parsedFrames[i];
++                frames[i] = new AtlasTexture(texture, new UIBox2(parsedFrame.X, parsedFrame.Y, parsedFrame.X + width, parsedFrame.Y + height));
+             }
++
++            return frames;
+         }
+ 
+         public AtlasTexture[] GetFrames(AtomDirection direction) {
+-            if (Frames.TryGetValue(direction, out var frames))
+-                return frames;
++            if (_singleDirFrames != null)
++                return _singleDirFrames;
++
++            if (_dirFrames == null)
++                return _fallbackFrames ?? Array.Empty<AtlasTexture>();
++
++            var idx = (int)direction;
++            if ((uint)idx < DirectionTableLength) {
++                var frames = _dirFrames[idx];
++                if (frames != null)
++                    return frames;
++            }
+ 
+             // The diagonal directions attempt to use east/west
+             if (direction is AtomDirection.Northeast or AtomDirection.Southeast) {
+-                if (Frames.TryGetValue(AtomDirection.East, out frames))
+-                    return frames;
++                var east = _dirFrames[(int)AtomDirection.East];
++                if (east != null)
++                    return east;
+             } else if (direction is AtomDirection.Northwest or AtomDirection.Southwest) {
+-                if (Frames.TryGetValue(AtomDirection.West, out frames))
+-                    return frames;
++                var west = _dirFrames[(int)AtomDirection.West];
++                if (west != null)
++                    return west;
+             }
+ 
+-            // Use the south direction if the above still isn't valid
+-            return Frames[AtomDirection.South];
++            // Use the south direction (or safe fallback) if the above still isn't valid
++            return _fallbackFrames;
+         }
+     }
+ }
+diff --git a/OpenDreamClient/Resources/ResourceTypes/DreamResource.cs b/OpenDreamClient/Resources/ResourceTypes/DreamResource.cs
+index d1e6e77..195a20d 100644
+--- a/OpenDreamClient/Resources/ResourceTypes/DreamResource.cs
++++ b/OpenDreamClient/Resources/ResourceTypes/DreamResource.cs
+@@ -4,9 +4,9 @@ using JetBrains.Annotations;
+ namespace OpenDreamClient.Resources.ResourceTypes;
+ 
+ [Virtual]
+-public class DreamResource {
++public class DreamResource : IDisposable {
+     public readonly int Id;
+-    public List<Action> OnUpdateCallbacks = new();
++    public readonly HashSet<Action> OnUpdateCallbacks = new();
+ 
+     protected byte[] Data;
+ 
+@@ -16,6 +16,8 @@ public class DreamResource {
+         Data = data;
+     }
+ 
++    internal byte[] GetRawData() => Data;
++
+     public void WriteTo(Stream stream) {
+         stream.Write(Data);
+     }
+@@ -23,4 +25,6 @@ public class DreamResource {
+     public virtual void UpdateData(byte[] data) {
+         Data = data;
+     }
++
++    public virtual void Dispose() { }
+ }
+diff --git a/OpenDreamClient/Resources/ResourceTypes/ResourceSound.cs b/OpenDreamClient/Resources/ResourceTypes/ResourceSound.cs
+index eb34c92..93e36ed 100644
+--- a/OpenDreamClient/Resources/ResourceTypes/ResourceSound.cs
++++ b/OpenDreamClient/Resources/ResourceTypes/ResourceSound.cs
+@@ -8,22 +8,53 @@ namespace OpenDreamClient.Resources.ResourceTypes;
+ [UsedImplicitly]
+ public sealed class ResourceSound(int id, byte[] data) : DreamResource(id, data) {
+     private AudioStream? _stream;
++    private bool _loadFailed;
+ 
+     public AudioStream? GetStream(MsgSound.FormatType format, IAudioManager audioManager) {
+-        if (_stream == null) {
++        if (_stream != null)
++            return _stream;
++        if (_loadFailed)
++            return null;
++
++        try {
++            using var ms = new MemoryStream(Data, writable: false);
++            var debugName = $"DreamSound #{Id}";
++
+             switch (format) {
+                 case MsgSound.FormatType.Ogg:
+-                    _stream = audioManager.LoadAudioOggVorbis(new MemoryStream(Data));
++                    _stream = audioManager.LoadAudioOggVorbis(ms, debugName);
+                     break;
+                 case MsgSound.FormatType.Wav:
+-                    _stream = audioManager.LoadAudioWav(new MemoryStream(Data));
++                    _stream = audioManager.LoadAudioWav(ms, debugName);
+                     break;
+                 default:
+-                    Logger.GetSawmill("opendream.audio").Fatal("Only *.ogg and *.wav audio files are supported.");
+-                    break;
++                    _loadFailed = true;
++                    Logger.GetSawmill("opendream.audio").Error($"Unsupported audio format {format} for sound resource #{Id}. Only *.ogg and *.wav audio files are supported.");
++                    return null;
+             }
++
++            if (_stream == null)
++                _loadFailed = true;
++        } catch (Exception e) {
++            _loadFailed = true;
++            Logger.GetSawmill("opendream.audio").Error($"Failed to decode {format} audio for sound resource #{Id}: {e.Message}");
++            return null;
+         }
+ 
+         return _stream;
+     }
++
++    public override void UpdateData(byte[] data) {
++        base.UpdateData(data);
++        _loadFailed = false;
++        _stream?.Dispose();
++        _stream = null;
++    }
++
++    public override void Dispose() {
++        _stream?.Dispose();
++        _stream = null;
++        _loadFailed = false;
++        base.Dispose();
++    }
+ }
+diff --git a/OpenDreamClient/States/DreamUserInterfaceStateManager.cs b/OpenDreamClient/States/DreamUserInterfaceStateManager.cs
+index 46f8e70..f126bec 100644
+--- a/OpenDreamClient/States/DreamUserInterfaceStateManager.cs
++++ b/OpenDreamClient/States/DreamUserInterfaceStateManager.cs
+@@ -3,6 +3,8 @@ using OpenDreamClient.States.Connecting;
+ using OpenDreamClient.States.MainMenu;
+ using Robust.Client;
+ using Robust.Client.State;
++using Robust.Client.UserInterface;
++using Robust.Shared.Network;
+ 
+ namespace OpenDreamClient.States;
+ 
+@@ -11,44 +13,162 @@ namespace OpenDreamClient.States;
+ /// </summary>
+ [UsedImplicitly]
+ public sealed partial class DreamUserInterfaceStateManager {
++    private static readonly TimeSpan MinConnectedDurationForRedial = TimeSpan.FromSeconds(10);
++
+     [Dependency] private IGameController _gameController = default!;
+     [Dependency] private IStateManager _stateManager = default!;
+     [Dependency] private IBaseClient _client = default!;
++    [Dependency] private IClientNetManager _netManager = default!;
++    [Dependency] private IUserInterfaceManager _userInterfaceManager = default!;
++
++    private ISawmill _sawmill = default!;
++    private DateTime? _connectedAtUtc;
++    private bool _hasAttemptedRedial;
++    private bool _didRedial;
++    private bool _errorPopupShownForCurrentDisconnect;
++    private string? _pendingPopupTitle;
++    private string? _pendingPopupMessage;
+ 
+     public void Initialize() {
+-        _client.RunLevelChanged += ((_, args) => {
++        _sawmill = Logger.GetSawmill("opendream.state");
++
++        _netManager.ConnectFailed += OnConnectFailed;
++        _netManager.Disconnect += OnDisconnect;
++
++        _client.RunLevelChanged += (_, args) => {
+             switch (args.NewLevel) {
+                 case ClientRunLevel.InGame:
+                 case ClientRunLevel.Connected:
+                 case ClientRunLevel.SinglePlayerGame:
++                    _connectedAtUtc ??= DateTime.UtcNow;
++                    ClearPendingPopup();
++                    _errorPopupShownForCurrentDisconnect = false;
++                    _didRedial = false;
+                     _stateManager.RequestStateChange<InGameState>();
+                     break;
+ 
++                case ClientRunLevel.Connecting:
++                    _connectedAtUtc = null;
++                    ClearPendingPopup();
++                    _errorPopupShownForCurrentDisconnect = false;
++                    _didRedial = false;
++                    _stateManager.RequestStateChange<ConnectingState>();
++                    break;
++
+                 case ClientRunLevel.Initialize when args.OldLevel < ClientRunLevel.Connected:
++                    _connectedAtUtc = null;
+                     _stateManager.RequestStateChange<MainMenuState>();
+                     break;
+ 
++                case ClientRunLevel.Error: {
++                    // Never redial on ClientRunLevel.Error to avoid infinite launcher relaunch loops.
++                    _connectedAtUtc = null;
++                    var reason = _client.LastDisconnectReason;
++                    var msg = string.IsNullOrWhiteSpace(reason)
++                        ? "Disconnected due to a connection error."
++                        : $"Disconnected: {reason}";
++                    QueueOrShowMainMenuPopup("Disconnected", msg);
++                    _errorPopupShownForCurrentDisconnect = true;
++                    _stateManager.RequestStateChange<MainMenuState>();
++                    FlushPendingPopupIfOnMainMenu();
++                    break;
++                }
++
+                 // When we disconnect from the server:
+-                case ClientRunLevel.Error:
+-                case ClientRunLevel.Initialize when args.OldLevel >= ClientRunLevel.Connected:
+-                    // TODO: Reconnect without returning to the launcher
+-                    // The client currently believes its still connected at this point and will refuse
+-                    if (_gameController.LaunchState is {
++                case ClientRunLevel.Initialize when args.OldLevel >= ClientRunLevel.Connected: {
++                    var connectedAt = _connectedAtUtc;
++                    _connectedAtUtc = null;
++
++                    var connectedLongEnough = connectedAt.HasValue &&
++                                              (DateTime.UtcNow - connectedAt.Value) >= MinConnectedDurationForRedial;
++
++                    // Guard against infinite redial loops on rapid repeated disconnects or multiple redials.
++                    if (!_hasAttemptedRedial &&
++                        connectedLongEnough &&
++                        _gameController.LaunchState is {
+                             FromLauncher: true,
+                             Ss14Address: not null
+                         }) {
+-                        _gameController.Redial(_gameController.LaunchState.Ss14Address, "Connection lost; attempting reconnect");
++                        _hasAttemptedRedial = true;
++                        try {
++                            _gameController.Redial(_gameController.LaunchState.Ss14Address, "Connection lost; attempting reconnect");
++                            _didRedial = true;
++                            break;
++                        } catch (Exception e) {
++                            _sawmill.Warning($"Redial failed; returning to main menu: {e.Message}");
++                        }
++                    }
+ 
+-                        break;
++                    if (!string.IsNullOrWhiteSpace(_client.LastDisconnectReason)) {
++                        QueueOrShowMainMenuPopup("Disconnected", $"Disconnected: {_client.LastDisconnectReason}");
++                        _errorPopupShownForCurrentDisconnect = true;
+                     }
+ 
+                     _stateManager.RequestStateChange<MainMenuState>();
++                    FlushPendingPopupIfOnMainMenu();
+                     break;
+-
+-                case ClientRunLevel.Connecting:
+-                    _stateManager.RequestStateChange<ConnectingState>();
+-                    break;
++                }
+             }
+-        });
++        };
++    }
++
++    public bool TryConsumePendingPopup(out string title, out string message) {
++        if (_pendingPopupMessage == null) {
++            title = string.Empty;
++            message = string.Empty;
++            return false;
++        }
++
++        title = _pendingPopupTitle ?? "Connection error";
++        message = _pendingPopupMessage;
++        ClearPendingPopup();
++        return true;
++    }
++
++    private void ClearPendingPopup() {
++        _pendingPopupTitle = null;
++        _pendingPopupMessage = null;
++    }
++
++    private void QueueOrShowMainMenuPopup(string title, string message) {
++        _pendingPopupTitle = title;
++        _pendingPopupMessage = message;
++    }
++
++    private void FlushPendingPopupIfOnMainMenu() {
++        if (_stateManager.CurrentState is MainMenuState && TryConsumePendingPopup(out var title, out var message)) {
++            _userInterfaceManager.Popup(message, title);
++        }
++    }
++
++    private void OnConnectFailed(object? sender, NetConnectFailArgs args) {
++        var message = string.IsNullOrWhiteSpace(args.Reason)
++            ? "Failed to connect."
++            : $"Failed to connect: {args.Reason}";
++
++        _errorPopupShownForCurrentDisconnect = true;
++        if (_stateManager.CurrentState is MainMenuState) {
++            ClearPendingPopup();
++            _userInterfaceManager.Popup(message, "Connection failed");
++        } else {
++            QueueOrShowMainMenuPopup("Connection failed", message);
++        }
++    }
++
++    private void OnDisconnect(object? sender, NetDisconnectedArgs args) {
++        if (_didRedial || _errorPopupShownForCurrentDisconnect)
++            return;
++
++        if (string.IsNullOrWhiteSpace(args.Reason))
++            return;
++
++        var message = $"Disconnected: {args.Reason}";
++        _errorPopupShownForCurrentDisconnect = true;
++        if (_stateManager.CurrentState is MainMenuState) {
++            ClearPendingPopup();
++            _userInterfaceManager.Popup(message, "Disconnected");
++        } else {
++            QueueOrShowMainMenuPopup("Disconnected", message);
++        }
+     }
+ }
+diff --git a/OpenDreamClient/States/InGameState.cs b/OpenDreamClient/States/InGameState.cs
+index cb5b543..ce97c5d 100644
+--- a/OpenDreamClient/States/InGameState.cs
++++ b/OpenDreamClient/States/InGameState.cs
+@@ -1,3 +1,4 @@
++using OpenDreamClient.Interface;
+ using Robust.Client.State;
+ 
+ namespace OpenDreamClient.States;
+@@ -7,5 +8,6 @@ public sealed class InGameState : State {
+     }
+ 
+     protected override void Shutdown() {
++        IoCManager.Resolve<IDreamInterfaceManager>().Reset();
+     }
+ }
+diff --git a/OpenDreamClient/States/MainMenu/MainMenuState.cs b/OpenDreamClient/States/MainMenu/MainMenuState.cs
+index e23999e..506dead 100644
+--- a/OpenDreamClient/States/MainMenu/MainMenuState.cs
++++ b/OpenDreamClient/States/MainMenu/MainMenuState.cs
+@@ -1,3 +1,4 @@
++using System.Net;
+ using System.Text.RegularExpressions;
+ using Robust.Client;
+ using Robust.Client.ResourceManagement;
+@@ -7,7 +8,6 @@ using Robust.Client.UserInterface.Controls;
+ using Robust.Shared;
+ using Robust.Shared.AuthLib;
+ using Robust.Shared.Configuration;
+-using Robust.Shared.Network;
+ using Robust.Shared.Utility;
+ 
+ namespace OpenDreamClient.States.MainMenu;
+@@ -15,44 +15,44 @@ namespace OpenDreamClient.States.MainMenu;
+ public sealed partial class MainMenuState : State {
+     [Dependency] private IUserInterfaceManager _userInterfaceManager = default!;
+     [Dependency] private IBaseClient _client = default!;
+-    [Dependency] private IClientNetManager _netManager = default!;
+     [Dependency] private IResourceCache _resourceCache = default!;
+     [Dependency] private IConfigurationManager _configurationManager = default!;
+     [Dependency] private IGameController _controllerProxy = default!;
++    [Dependency] private DreamUserInterfaceStateManager _uiStateManager = default!;
+ 
+     private MainMenuControl _mainMenuControl = default!;
+     private bool _isConnecting;
++    private string _savedPlayerName = string.Empty;
+ 
+     // ReSharper disable once InconsistentNaming
+-    private static readonly Regex IPv6Regex = new(@"\[(.*:.*:.*)](?::(\d+))?");
++    private static readonly Regex IPv6Regex = new(@"^\[(.*:.*:.*)\](?::(\d+))?$");
+ 
+     protected override void Startup() {
++        _savedPlayerName = _configurationManager.GetCVar(CVars.PlayerName);
+         _mainMenuControl = new MainMenuControl(_resourceCache, _configurationManager);
+         _userInterfaceManager.StateRoot.AddChild(_mainMenuControl);
+ 
+         _mainMenuControl.QuitButton.OnPressed += QuitButtonPressed;
+         _mainMenuControl.ConnectButton.OnPressed += ConnectButtonPressed;
+         _mainMenuControl.AddressBox.OnTextEntered += AddressBoxEntered;
+-        _mainMenuControl.UserNameBox.OnTextChanged += UsernameBoxChanged;
+ 
+         _client.RunLevelChanged += RunLevelChanged;
++
++        if (_uiStateManager.TryConsumePendingPopup(out var title, out var message)) {
++            _userInterfaceManager.Popup(message, title);
++        }
+     }
+ 
+     protected override void Shutdown() {
+         _client.RunLevelChanged -= RunLevelChanged;
+-        _netManager.ConnectFailed -= _onConnectFailed;
++        _isConnecting = false;
+ 
+         _mainMenuControl.Dispose();
+     }
+ 
+-    private void UsernameBoxChanged(LineEdit.LineEditEventArgs args) {
+-        _configurationManager.SetCVar(CVars.PlayerName, _mainMenuControl.UserNameBox.Text);
+-    }
+-
+     private void RunLevelChanged(object? obj, RunLevelChangedEventArgs args) {
+         if (args.NewLevel == ClientRunLevel.Initialize) {
+             _setConnectingState(false);
+-            _netManager.ConnectFailed -= _onConnectFailed;
+         }
+     }
+ 
+@@ -61,6 +61,10 @@ public sealed partial class MainMenuState : State {
+     }
+ 
+     private void ConnectButtonPressed(BaseButton.ButtonEventArgs args) {
++        if (_isConnecting) {
++            return;
++        }
++
+         var input = _mainMenuControl.AddressBox;
+         TryConnect(input.Text);
+     }
+@@ -83,32 +87,39 @@ public sealed partial class MainMenuState : State {
+             return;
+         }
+ 
+-        var configName = _configurationManager.GetCVar(CVars.PlayerName);
+-        if (_mainMenuControl.UserNameBox.Text != configName) {
++        if (inputName != _savedPlayerName || _configurationManager.GetCVar(CVars.PlayerName) != inputName) {
+             _configurationManager.SetCVar(CVars.PlayerName, inputName);
+             _configurationManager.SaveToFile();
++            _savedPlayerName = inputName;
+         }
+ 
+         _setConnectingState(true);
+-        _netManager.ConnectFailed += _onConnectFailed;
+         try {
+             ParseAddress(address, out var ip, out var port);
+             _client.ConnectToServer(ip, port);
+-        } catch (ArgumentException e) {
++        } catch (Exception e) {
+             _userInterfaceManager.Popup($"Unable to connect: {e.Message}", "Connection error.");
+             Logger.GetSawmill("opendream").Warning(e.ToString());
+-            _netManager.ConnectFailed -= _onConnectFailed;
+             _setConnectingState(false);
+         }
+     }
+ 
+     private void ParseAddress(string address, out string ip, out ushort port) {
++        address = address.Trim();
++        if (string.IsNullOrEmpty(address)) {
++            throw new ArgumentException("Address cannot be empty.");
++        }
++
+         var match6 = IPv6Regex.Match(address);
+-        if (match6 != Match.Empty) {
+-            ip = match6.Groups[1].Value;
++        if (match6.Success) {
++            ip = match6.Groups[1].Value.Trim();
++            if (string.IsNullOrEmpty(ip)) {
++                throw new ArgumentException("Host cannot be empty.");
++            }
++
+             if (!match6.Groups[2].Success) {
+                 port = _client.DefaultPort;
+-            } else if (!ushort.TryParse(match6.Groups[2].Value, out port)) {
++            } else if (!ushort.TryParse(match6.Groups[2].Value, out port) || port == 0) {
+                 throw new ArgumentException("Not a valid port.");
+             }
+ 
+@@ -117,26 +128,34 @@ public sealed partial class MainMenuState : State {
+ 
+         // See if the IP includes a port.
+         var split = address.Split(':');
+-        ip = address;
+         port = _client.DefaultPort;
+         if (split.Length > 2) {
+-            throw new ArgumentException("Not a valid Address.");
++            if (IPAddress.TryParse(address, out _)) {
++                ip = address;
++                return;
++            }
++
++            throw new ArgumentException("Not a valid address.");
+         }
+ 
+         // IP:port format.
+         if (split.Length == 2) {
+-            ip = split[0];
+-            if (!ushort.TryParse(split[1], out port)) {
++            ip = split[0].Trim();
++            if (string.IsNullOrEmpty(ip)) {
++                throw new ArgumentException("Host cannot be empty.");
++            }
++
++            if (!ushort.TryParse(split[1].Trim(), out port) || port == 0) {
+                 throw new ArgumentException("Not a valid port.");
+             }
+-        }
+-    }
+ 
++            return;
++        }
+ 
+-    private void _onConnectFailed(object? _, NetConnectFailArgs args) {
+-        _userInterfaceManager.Popup($"Failed to connect: {args.Reason}");
+-        _netManager.ConnectFailed -= _onConnectFailed;
+-        _setConnectingState(false);
++        ip = split[0].Trim();
++        if (string.IsNullOrEmpty(ip)) {
++            throw new ArgumentException("Host cannot be empty.");
++        }
+     }
+ 
+     private void _setConnectingState(bool state) {

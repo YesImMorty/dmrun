@@ -14,6 +14,7 @@ const STATE_FILE_NAME: &str = "studio-state.json";
 pub const VALID_DEPLOY_MODES: &[&str] = &["hot_reload", "round_end", "immediate", "manual"];
 pub const VALID_AUTH_MODES: &[&str] = &["legacy", "pubkey", "email", "email-verify", "sso"];
 pub const VALID_BYOND_HUB_VISIBILITIES: &[&str] = &["auto", "visible", "hidden"];
+pub const VALID_SS14_AUTH_MODES: &[&str] = &["optional", "required", "disabled"];
 
 fn deserialize_optional_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
@@ -21,6 +22,41 @@ where
     T: serde::Deserialize<'de>,
 {
     Deserialize::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_optional_string_list<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrVec {
+        Vec(Vec<String>),
+        Str(String),
+    }
+
+    match Option::<StringOrVec>::deserialize(deserializer)? {
+        None => Ok(Some(Vec::new())),
+        Some(StringOrVec::Vec(items)) => Ok(Some(items)),
+        Some(StringOrVec::Str(raw)) => {
+            if raw
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            {
+                return Err(serde::de::Error::custom(
+                    "list string must not contain control characters",
+                ));
+            }
+            let items = raw
+                .split(['\n', '\r', ','])
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            Ok(Some(items))
+        }
+    }
 }
 
 fn default_branch() -> String {
@@ -116,6 +152,20 @@ pub struct InstanceConfig {
     pub byond_hub_password: Option<String>,
     #[serde(default)]
     pub byond_hub_address: Option<String>,
+    #[serde(default)]
+    pub ss14_port: Option<u16>,
+    #[serde(default)]
+    pub ss14_client_pack: Option<String>,
+    #[serde(default)]
+    pub ss14_auth: Option<String>,
+    #[serde(default)]
+    pub ss14_public_address: Option<String>,
+    #[serde(default)]
+    pub ss14_hub_urls: Vec<String>,
+    #[serde(default)]
+    pub ss14_tags: Vec<String>,
+    #[serde(default)]
+    pub ss14_desc: Option<String>,
     #[serde(default = "default_true")]
     pub lenient: bool,
     #[serde(default = "default_true")]
@@ -429,6 +479,20 @@ pub struct CreateInstanceRequest {
     #[serde(default)]
     pub byond_hub_address: Option<String>,
     #[serde(default)]
+    pub ss14_port: Option<u16>,
+    #[serde(default)]
+    pub ss14_client_pack: Option<String>,
+    #[serde(default)]
+    pub ss14_auth: Option<String>,
+    #[serde(default)]
+    pub ss14_public_address: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_string_list")]
+    pub ss14_hub_urls: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_optional_string_list")]
+    pub ss14_tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub ss14_desc: Option<String>,
+    #[serde(default)]
     pub lenient: Option<bool>,
     #[serde(default)]
     pub fast_init: Option<bool>,
@@ -527,6 +591,20 @@ pub struct UpdateInstanceRequest {
     pub clear_byond_hub_password: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_optional_nullable")]
     pub byond_hub_address: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    pub ss14_port: Option<Option<u16>>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    pub ss14_client_pack: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    pub ss14_auth: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    pub ss14_public_address: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_optional_string_list")]
+    pub ss14_hub_urls: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_optional_string_list")]
+    pub ss14_tags: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    pub ss14_desc: Option<Option<String>>,
     pub lenient: Option<bool>,
     pub fast_init: Option<bool>,
     pub no_cache: Option<bool>,
@@ -622,18 +700,39 @@ fn checkout_path(path: &Path) -> anyhow::Result<PathBuf> {
 // A second config must not reserve a listener already assigned to another
 // instance. Check only on create/update, not while loading old state. This
 // leaves existing pairs manageable so an operator can correct either one.
-fn listener_owner<'a>(state: &'a StudioState, cfg: &InstanceConfig) -> Option<&'a str> {
-    let normalize = |value: &str| match value.trim().trim_matches(['[', ']']) {
+fn normalize_bind_host(value: &str) -> String {
+    match value.trim().trim_matches(['[', ']']) {
         "localhost" => "127.0.0.1".to_string(),
         v => v.to_ascii_lowercase(),
-    };
-    let host = normalize(&cfg.bind_addr);
+    }
+}
+
+fn binds_overlap(a: &str, b: &str) -> bool {
+    let ha = normalize_bind_host(a);
+    let hb = normalize_bind_host(b);
     let wildcard = |s: &str| matches!(s, "" | "*" | "0.0.0.0" | "::");
+    ha == hb || wildcard(&ha) || wildcard(&hb)
+}
+
+fn listener_owner<'a>(state: &'a StudioState, cfg: &InstanceConfig) -> Option<&'a str> {
     state.instances.values().find_map(|r| {
         let other = &r.config;
-        let bind = normalize(&other.bind_addr);
-        (other.id != cfg.id && other.http_port == cfg.http_port
-            && (host == bind || wildcard(&host) || wildcard(&bind)))
+        let same_port = other.http_port == cfg.http_port
+            || other.ss14_port.filter(|&p| p > 0) == Some(cfg.http_port);
+        (other.id != cfg.id && same_port && binds_overlap(&cfg.bind_addr, &other.bind_addr))
+            .then_some(other.id.as_str())
+    })
+}
+
+fn ss14_listener_owner<'a>(state: &'a StudioState, cfg: &InstanceConfig) -> Option<&'a str> {
+    let ss14_port = cfg.ss14_port.filter(|&p| p > 0)?;
+    state.instances.values().find_map(|r| {
+        let other = &r.config;
+        let same_port = other.http_port == ss14_port
+            || other.ss14_port.filter(|&p| p > 0) == Some(ss14_port)
+            || other.byond_native_port.filter(|&p| p > 0) == Some(ss14_port)
+            || other.byond_topic_port.filter(|&p| p > 0) == Some(ss14_port);
+        (other.id != cfg.id && same_port && binds_overlap(&cfg.bind_addr, &other.bind_addr))
             .then_some(other.id.as_str())
     })
 }
@@ -1022,6 +1121,34 @@ impl Store {
             .map(|v| validate_byond_hub_text("byond_hub_address", v))
             .transpose()?
             .flatten();
+        let ss14_port = req.ss14_port.filter(|&p| p > 0);
+        let ss14_client_pack = req
+            .ss14_client_pack
+            .as_deref()
+            .map(|v| validate_ss14_text("ss14_client_pack", v))
+            .transpose()?
+            .flatten();
+        let ss14_auth = req
+            .ss14_auth
+            .as_deref()
+            .map(validate_ss14_auth_opt)
+            .transpose()?
+            .flatten();
+        let ss14_public_address = req
+            .ss14_public_address
+            .as_deref()
+            .map(|v| validate_ss14_text("ss14_public_address", v))
+            .transpose()?
+            .flatten();
+        let ss14_hub_urls =
+            validate_ss14_list("ss14_hub_urls", req.ss14_hub_urls.unwrap_or_default())?;
+        let ss14_tags = validate_ss14_list("ss14_tags", req.ss14_tags.unwrap_or_default())?;
+        let ss14_desc = req
+            .ss14_desc
+            .as_deref()
+            .map(|v| validate_ss14_text("ss14_desc", v))
+            .transpose()?
+            .flatten();
 
         let config = InstanceConfig {
             id: id.clone(),
@@ -1045,6 +1172,13 @@ impl Store {
             byond_hub_visibility,
             byond_hub_password,
             byond_hub_address,
+            ss14_port,
+            ss14_client_pack,
+            ss14_auth,
+            ss14_public_address,
+            ss14_hub_urls,
+            ss14_tags,
+            ss14_desc,
             lenient: req.lenient.unwrap_or(true),
             fast_init: req.fast_init.unwrap_or(true),
             no_cache: req.no_cache.unwrap_or(false),
@@ -1122,12 +1256,24 @@ impl Store {
             bail!("instance '{id}' already exists");
         }
         self.validate_checkout(&record.config, &guard)?;
-        while let Some(owner) = listener_owner(&guard, &record.config) {
-            if req.http_port.is_some() {
-                bail!("HTTP listener already configured for instance '{owner}'");
+        loop {
+            if let Some(owner) = listener_owner(&guard, &record.config) {
+                if req.http_port.is_some() {
+                    bail!("HTTP listener already configured for instance '{owner}'");
+                }
+            } else if req.http_port.is_none()
+                && record.config.ss14_port == Some(record.config.http_port)
+            {
+                // Skip past an explicit ss14_port when picking a default http_port.
+            } else {
+                break;
             }
             record.config.http_port = record.config.http_port.checked_add(1)
                 .context("no default HTTP port available")?;
+        }
+        validate_ss14_ports(&record.config)?;
+        if let Some(owner) = ss14_listener_owner(&guard, &record.config) {
+            bail!("SS14 listener already configured for instance '{owner}'");
         }
         guard.instances.insert(id.clone(), record.clone());
         if let Err(error) = self.persist_locked(&guard) {
@@ -1229,6 +1375,39 @@ impl Store {
         if let Some(addr) = patch.byond_hub_address {
             rec.config.byond_hub_address = match addr {
                 Some(raw) => validate_byond_hub_text("byond_hub_address", &raw)?,
+                None => None,
+            };
+        }
+        if let Some(port) = patch.ss14_port {
+            rec.config.ss14_port = port.filter(|&p| p > 0);
+        }
+        if let Some(pack) = patch.ss14_client_pack {
+            rec.config.ss14_client_pack = match pack {
+                Some(raw) => validate_ss14_text("ss14_client_pack", &raw)?,
+                None => None,
+            };
+        }
+        if let Some(auth) = patch.ss14_auth {
+            rec.config.ss14_auth = match auth {
+                Some(raw) => validate_ss14_auth_opt(&raw)?,
+                None => None,
+            };
+        }
+        if let Some(addr) = patch.ss14_public_address {
+            rec.config.ss14_public_address = match addr {
+                Some(raw) => validate_ss14_text("ss14_public_address", &raw)?,
+                None => None,
+            };
+        }
+        if let Some(urls) = patch.ss14_hub_urls {
+            rec.config.ss14_hub_urls = validate_ss14_list("ss14_hub_urls", urls)?;
+        }
+        if let Some(tags) = patch.ss14_tags {
+            rec.config.ss14_tags = validate_ss14_list("ss14_tags", tags)?;
+        }
+        if let Some(desc) = patch.ss14_desc {
+            rec.config.ss14_desc = match desc {
+                Some(raw) => validate_ss14_text("ss14_desc", &raw)?,
                 None => None,
             };
         }
@@ -1348,6 +1527,24 @@ impl Store {
         if (current.http_port, &current.bind_addr) != (rec.config.http_port, &rec.config.bind_addr) {
             if let Some(owner) = listener_owner(&guard, &rec.config) {
                 bail!("HTTP listener already configured for instance '{owner}'");
+            }
+        }
+        if (
+            current.ss14_port,
+            current.http_port,
+            current.byond_native_port,
+            current.byond_topic_port,
+        ) != (
+            rec.config.ss14_port,
+            rec.config.http_port,
+            rec.config.byond_native_port,
+            rec.config.byond_topic_port,
+        ) {
+            validate_ss14_ports(&rec.config)?;
+        }
+        if (current.ss14_port, &current.bind_addr) != (rec.config.ss14_port, &rec.config.bind_addr) {
+            if let Some(owner) = ss14_listener_owner(&guard, &rec.config) {
+                bail!("SS14 listener already configured for instance '{owner}'");
             }
         }
         let prior = guard.instances.insert(id.to_string(), rec.clone()).unwrap();
@@ -1709,6 +1906,71 @@ fn validate_byond_hub_password(raw: &str) -> anyhow::Result<Option<String>> {
         bail!("byond_hub_password must not contain NUL or newline characters");
     }
     Ok((!raw.is_empty()).then(|| raw.to_string()))
+}
+
+pub fn validate_ss14_auth(auth: &str) -> anyhow::Result<String> {
+    if auth.chars().any(char::is_control) {
+        bail!("ss14_auth must not contain control characters");
+    }
+    let normalized = auth.trim().to_ascii_lowercase();
+    if !VALID_SS14_AUTH_MODES.contains(&normalized.as_str()) {
+        bail!(
+            "invalid ss14_auth '{auth}'; expected one of: {}",
+            VALID_SS14_AUTH_MODES.join(", ")
+        );
+    }
+    Ok(normalized)
+}
+
+fn validate_ss14_auth_opt(raw: &str) -> anyhow::Result<Option<String>> {
+    if raw.chars().any(char::is_control) {
+        bail!("ss14_auth must not contain control characters");
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    validate_ss14_auth(trimmed).map(Some)
+}
+
+fn validate_ss14_text(field: &str, raw: &str) -> anyhow::Result<Option<String>> {
+    if raw.chars().any(char::is_control) {
+        bail!("{field} must not contain control characters");
+    }
+    let trimmed = raw.trim();
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+}
+
+fn validate_ss14_list(field: &str, items: Vec<String>) -> anyhow::Result<Vec<String>> {
+    let mut out = Vec::new();
+    for raw in items {
+        if raw.chars().any(char::is_control) {
+            bail!("{field} entries must not contain control characters");
+        }
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn validate_ss14_ports(config: &InstanceConfig) -> anyhow::Result<()> {
+    let Some(ss14_port) = config.ss14_port.filter(|&p| p > 0) else {
+        return Ok(());
+    };
+    if ss14_port == config.http_port {
+        bail!("ss14_port ({ss14_port}) conflicts with http_port");
+    }
+    if config.byond_native_port.filter(|&p| p > 0) == Some(ss14_port) {
+        bail!("ss14_port ({ss14_port}) conflicts with byond_native_port");
+    }
+    if config.byond_topic_port.filter(|&p| p > 0) == Some(ss14_port) {
+        bail!("ss14_port ({ss14_port}) conflicts with byond_topic_port");
+    }
+    Ok(())
 }
 
 fn slugify_id(name: &str) -> String {
@@ -2191,5 +2453,184 @@ mod tests {
         assert!(!after_empty.byond_hub_password_configured);
         assert_eq!(after_empty.config.byond_hub, None);
         assert_eq!(reopened.get("hub-test").unwrap().config.byond_hub_password, None);
+    }
+
+    #[test]
+    fn ss14_settings_validate_persist_patch_and_detect_port_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let created = store
+            .create(CreateInstanceRequest {
+                id: Some("ss14-test".into()),
+                name: "SS14 Test".into(),
+                http_port: Some(18510),
+                byond_native_port: Some(18511),
+                ss14_port: Some(12121),
+                ss14_client_pack: Some("  data/ss14/Content.Client.zip  ".into()),
+                ss14_auth: Some("  Required  ".into()),
+                ss14_public_address: Some(" ss14://play.example.org:12121 ".into()),
+                ss14_hub_urls: Some(vec![
+                    " https://hub.spacestation14.com/ ".into(),
+                    "".into(),
+                    "https://hub.spacestation14.com/".into(),
+                    "https://alt.hub.example/".into(),
+                ]),
+                ss14_tags: Some(vec![
+                    " lang:zh, region:asia_e ".into(),
+                    "rp:med".into(),
+                    "".into(),
+                    "lang:zh".into(),
+                ]),
+                ss14_desc: Some("  Classic SS13 on DMRun  ".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert_eq!(created.config.ss14_port, Some(12121));
+        assert_eq!(
+            created.config.ss14_client_pack.as_deref(),
+            Some("data/ss14/Content.Client.zip")
+        );
+        assert_eq!(created.config.ss14_auth.as_deref(), Some("required"));
+        assert_eq!(
+            created.config.ss14_public_address.as_deref(),
+            Some("ss14://play.example.org:12121")
+        );
+        assert_eq!(
+            created.config.ss14_hub_urls,
+            vec![
+                "https://hub.spacestation14.com/".to_string(),
+                "https://alt.hub.example/".to_string(),
+            ]
+        );
+        assert_eq!(
+            created.config.ss14_tags,
+            vec!["lang:zh".to_string(), "region:asia_e".to_string(), "rp:med".to_string()]
+        );
+        assert_eq!(
+            created.config.ss14_desc.as_deref(),
+            Some("Classic SS13 on DMRun")
+        );
+
+        // Invalid ss14_auth, control chars, and port collisions are rejected without mutating state.
+        assert!(store
+            .update(
+                "ss14-test",
+                UpdateInstanceRequest {
+                    ss14_auth: Some(Some("strict".into())),
+                    ..Default::default()
+                },
+            )
+            .is_err());
+        assert!(store
+            .update(
+                "ss14-test",
+                UpdateInstanceRequest {
+                    ss14_desc: Some(Some("line1\nline2".into())),
+                    ..Default::default()
+                },
+            )
+            .is_err());
+        assert!(store
+            .update(
+                "ss14-test",
+                UpdateInstanceRequest {
+                    ss14_client_pack: Some(Some("bad\0path".into())),
+                    ..Default::default()
+                },
+            )
+            .is_err());
+        assert!(store
+            .update(
+                "ss14-test",
+                UpdateInstanceRequest {
+                    ss14_port: Some(Some(18510)), // conflicts with http_port
+                    ..Default::default()
+                },
+            )
+            .is_err());
+        assert!(store
+            .update(
+                "ss14-test",
+                UpdateInstanceRequest {
+                    ss14_port: Some(Some(18511)), // conflicts with byond_native_port
+                    ..Default::default()
+                },
+            )
+            .is_err());
+
+        // Cross-instance SS14 port collision is rejected.
+        assert!(store
+            .create(CreateInstanceRequest {
+                id: Some("ss14-clash".into()),
+                name: "SS14 Clash".into(),
+                http_port: Some(18520),
+                ss14_port: Some(12121),
+                ..Default::default()
+            })
+            .is_err());
+
+        // Comma/newline-separated string deserialization works for ss14_hub_urls and ss14_tags.
+        let string_patch: UpdateInstanceRequest = serde_json::from_str(
+            r#"{
+                "ss14_auth": "DISABLED",
+                "ss14_hub_urls": "https://hub1.example/\nhttps://hub2.example/, https://hub1.example/",
+                "ss14_tags": "lang:en, rp:low"
+            }"#,
+        )
+        .unwrap();
+        let patched = store.update("ss14-test", string_patch).unwrap();
+        assert_eq!(patched.config.ss14_auth.as_deref(), Some("disabled"));
+        assert_eq!(
+            patched.config.ss14_hub_urls,
+            vec!["https://hub1.example/", "https://hub2.example/"]
+        );
+        assert_eq!(patched.config.ss14_tags, vec!["lang:en", "rp:low"]);
+
+        // Reopen from disk and verify persistence + legacy config deserialization without ss14_* fields.
+        drop(store);
+        let reopened = Store::open(dir.path()).unwrap();
+        let reloaded = reopened.get_view("ss14-test").unwrap();
+        assert_eq!(reloaded.config.ss14_port, Some(12121));
+        assert_eq!(reloaded.config.ss14_auth.as_deref(), Some("disabled"));
+        assert_eq!(
+            reloaded.config.ss14_hub_urls,
+            vec!["https://hub1.example/", "https://hub2.example/"]
+        );
+        assert_eq!(reloaded.config.ss14_tags, vec!["lang:en", "rp:low"]);
+
+        // Clearing via port 0 / null / empty string works cleanly.
+        let clear_patch: UpdateInstanceRequest = serde_json::from_str(
+            r#"{
+                "ss14_port": 0,
+                "ss14_client_pack": "",
+                "ss14_auth": null,
+                "ss14_public_address": "   ",
+                "ss14_hub_urls": [],
+                "ss14_tags": "",
+                "ss14_desc": null
+            }"#,
+        )
+        .unwrap();
+        let cleared = reopened.update("ss14-test", clear_patch).unwrap();
+        assert_eq!(cleared.config.ss14_port, None);
+        assert_eq!(cleared.config.ss14_client_pack, None);
+        assert_eq!(cleared.config.ss14_auth, None);
+        assert_eq!(cleared.config.ss14_public_address, None);
+        assert!(cleared.config.ss14_hub_urls.is_empty());
+        assert!(cleared.config.ss14_tags.is_empty());
+        assert_eq!(cleared.config.ss14_desc, None);
+
+        // Existing saved Studio configs without ss14_* fields deserialize cleanly with defaults.
+        let legacy: InstanceConfig =
+            serde_json::from_value(serde_json::json!({"id": "old", "name": "Old"})).unwrap();
+        assert_eq!(legacy.ss14_port, None);
+        assert_eq!(legacy.ss14_client_pack, None);
+        assert_eq!(legacy.ss14_auth, None);
+        assert_eq!(legacy.ss14_public_address, None);
+        assert!(legacy.ss14_hub_urls.is_empty());
+        assert!(legacy.ss14_tags.is_empty());
+        assert_eq!(legacy.ss14_desc, None);
     }
 }

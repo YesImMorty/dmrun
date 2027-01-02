@@ -1,0 +1,2722 @@
+# MIT License — Copyright (c) 2026 DMRun Contributors
+#
+# Patch 0008: Input, stuck-key/macro fixes, mouse pick coalescing, verbs, context menu, stat panel, and viewport
+
+diff --git a/OpenDreamClient/ClientVerbSystem.cs b/OpenDreamClient/ClientVerbSystem.cs
+index 7336a99..0d61249 100644
+--- a/OpenDreamClient/ClientVerbSystem.cs
++++ b/OpenDreamClient/ClientVerbSystem.cs
+@@ -7,6 +7,8 @@ using Robust.Client.GameObjects;
+ using Robust.Client.Graphics;
+ using Robust.Client.Player;
+ using Robust.Shared.Asynchronous;
++using Robust.Shared.Map.Components;
++using Robust.Shared.Network;
+ using Robust.Shared.Timing;
+ 
+ namespace OpenDreamClient;
+@@ -17,11 +19,14 @@ public sealed partial class ClientVerbSystem : VerbSystem {
+     [Dependency] private IEntityManager _entityManager = default!;
+     [Dependency] private ITaskManager _taskManager = default!;
+     [Dependency] private IOverlayManager _overlayManager = default!;
++    [Dependency] private IClientNetManager _netManager = default!;
+     [Dependency] private TransformSystem _transformSystem = default!;
++    [Dependency] private SharedMapSystem _mapSystem = default!;
+ 
+     private EntityQuery<TransformComponent> _xformQuery;
+     private EntityQuery<DMISpriteComponent> _spriteQuery;
+     private EntityQuery<DreamMobSightComponent> _sightQuery;
++    private EntityQuery<MapGridComponent> _gridQuery;
+ 
+     private readonly Dictionary<int, VerbInfo> _verbs = new();
+     private List<int>? _clientVerbs;
+@@ -30,6 +35,7 @@ public sealed partial class ClientVerbSystem : VerbSystem {
+         _spriteQuery = _entityManager.GetEntityQuery<DMISpriteComponent>();
+         _sightQuery = _entityManager.GetEntityQuery<DreamMobSightComponent>();
+         _xformQuery = _entityManager.GetEntityQuery<TransformComponent>();
++        _gridQuery = _entityManager.GetEntityQuery<MapGridComponent>();
+ 
+         SubscribeNetworkEvent<AllVerbsEvent>(OnAllVerbsEvent);
+         SubscribeNetworkEvent<RegisterVerbEvent>(OnRegisterVerbEvent);
+@@ -41,15 +47,64 @@ public sealed partial class ClientVerbSystem : VerbSystem {
+         _clientVerbs = null;
+     }
+ 
++    public static bool TakesAtomTarget(VerbInfo verbInfo) {
++        return verbInfo.Arguments.Length != 0 &&
++               (verbInfo.Arguments[0].Types & DreamValueType.AllAtomTypes) != 0;
++    }
++
+     /// <summary>
+     /// Prompt the user for the arguments to a verb, then ask the server to execute it
+     /// </summary>
+     /// <param name="src">The target of the verb</param>
+     /// <param name="verbId">ID of the verb to execute</param>
+     public async void ExecuteVerb(ClientObjectReference src, int verbId) {
+-        var verbInfo = _verbs[verbId];
++        try {
++            if (!_verbs.TryGetValue(verbId, out var verbInfo)) {
++                Log.Warning($"Attempted to execute unknown verb {verbId} on {src}");
++                return;
++            }
++
++            var arguments = await PromptVerbArguments(verbInfo);
++            if (arguments == null || !_netManager.IsConnected)
++                return;
++
++            RaiseNetworkEvent(new ExecuteVerbEvent(src, verbId, arguments));
++        } catch (Exception e) {
++            Log.Error($"Exception while executing verb {verbId} on {src}: {e}");
++        }
++    }
++
++    /// <summary>
++    /// Execute a verb selected from a right-click context menu on <paramref name="target"/>,
++    /// prefilling argument 0 when the verb expects an atom target and prompting for any remaining arguments.
++    /// </summary>
++    public async void ExecuteVerbWithTarget(ClientObjectReference src, int verbId, ClientObjectReference target) {
++        try {
++            if (!_verbs.TryGetValue(verbId, out var verbInfo)) {
++                Log.Warning($"Attempted to execute unknown verb {verbId} on {src}");
++                return;
++            }
++
++            object?[]? arguments;
++            if (TakesAtomTarget(verbInfo)) {
++                var prefilled = new object?[verbInfo.Arguments.Length];
++                prefilled[0] = target;
++                arguments = verbInfo.Arguments.Length > 1
++                    ? await PromptVerbArguments(verbInfo, startIndex: 1, prefilled: prefilled)
++                    : prefilled;
++            } else {
++                arguments = verbInfo.Arguments.Length > 0
++                    ? await PromptVerbArguments(verbInfo)
++                    : Array.Empty<object?>();
++            }
+ 
+-        RaiseNetworkEvent(new ExecuteVerbEvent(src, verbId, await PromptVerbArguments(verbInfo)));
++            if (arguments == null || !_netManager.IsConnected)
++                return;
++
++            RaiseNetworkEvent(new ExecuteVerbEvent(src, verbId, arguments));
++        } catch (Exception e) {
++            Log.Error($"Exception while executing verb {verbId} on {src} with target {target}: {e}");
++        }
+     }
+ 
+     /// <summary>
+@@ -60,6 +115,9 @@ public sealed partial class ClientVerbSystem : VerbSystem {
+     /// <param name="arguments">Arguments to the verb</param>
+     /// <remarks>The server will not execute the verb if the arguments are invalid</remarks> // TODO: I think the server actually just errors, fix that
+     public void ExecuteVerb(ClientObjectReference src, int verbId, object?[] arguments) {
++        if (!_netManager.IsConnected)
++            return;
++
+         RaiseNetworkEvent(new ExecuteVerbEvent(src, verbId, arguments));
+     }
+ 
+@@ -88,12 +146,14 @@ public sealed partial class ClientVerbSystem : VerbSystem {
+             seeInvisibility = mobSight?.SeeInvisibility;
+         }
+ 
++        var effectiveSeeInvisibility = seeInvisibility ?? 0;
++
+         // First, the verbs attached to our client
+         if (_clientVerbs != null) {
+             foreach (var verbId in _clientVerbs) {
+                 if (!_verbs.TryGetValue(verbId, out var verb))
+                     continue;
+-                if (verb.IsHidden(ignoreHiddenAttr, seeInvisibility ?? 0))
++                if (verb.IsHidden(ignoreHiddenAttr, effectiveSeeInvisibility))
+                     continue; // TODO: How do invisible client verbs work when you don't have a mob?
+ 
+                 yield return (verbId, ClientObjectReference.Client, verb);
+@@ -101,7 +161,9 @@ public sealed partial class ClientVerbSystem : VerbSystem {
+         }
+ 
+         // Then, the verbs on objects around us
+-        var viewOverlay = _overlayManager.GetOverlay<DreamViewOverlay>();
++        if (!_overlayManager.TryGetOverlay<DreamViewOverlay>(out var viewOverlay))
++            yield break;
++
+         foreach (var entity in viewOverlay.EntitiesInView) {
+             if (!_spriteQuery.TryGetComponent(entity, out var sprite))
+                 continue;
+@@ -111,7 +173,7 @@ public sealed partial class ClientVerbSystem : VerbSystem {
+             foreach (var verbId in appearance.Verbs) {
+                 if (!_verbs.TryGetValue(verbId, out var verb))
+                     continue;
+-                if (verb.IsHidden(ignoreHiddenAttr, seeInvisibility!.Value))
++                if (verb.IsHidden(ignoreHiddenAttr, effectiveSeeInvisibility))
+                     continue;
+ 
+                 // Check the verb's "set src" allows us to execute this
+@@ -123,7 +185,8 @@ public sealed partial class ClientVerbSystem : VerbSystem {
+                         break;
+                     }
+                     case VerbAccessibility.InUsr: {
+-                        if (_transformSystem.GetParentUid(entity) != _playerManager.LocalEntity)
++                        if (_playerManager.LocalEntity is not { } localEnt ||
++                            _transformSystem.GetParentUid(entity) != localEnt)
+                             continue;
+ 
+                         break;
+@@ -151,34 +214,30 @@ public sealed partial class ClientVerbSystem : VerbSystem {
+                     case VerbAccessibility.InRange:
+                     case VerbAccessibility.ORange:
+                     case VerbAccessibility.InORange: {
+-                        if(_playerManager.LocalEntity is not null)
++                        if (_playerManager.LocalEntity is not { } usrUid)
+                             continue;
+-                        if(verb.Range < 0)
++                        if (verb.Range < 0)
+                             continue;
+ 
+-                        var usrUid = _playerManager.LocalEntity;
+                         var srcUid = entity;
++                        if (!_xformQuery.TryGetComponent(usrUid, out var usrXform) || !_xformQuery.TryGetComponent(srcUid, out var srcXform))
++                            continue;
+ 
+-                        if(!_xformQuery.TryGetComponent(usrUid, out var usrXform) || !_xformQuery.TryGetComponent(srcUid, out var srcXform))
++                        if (verb.Accessibility.IsO() && (srcUid == usrUid || srcXform.ParentUid == usrUid))
+                             continue;
+ 
+-                        if(usrXform.GridUid != srcXform.GridUid)
++                        if (usrXform.GridUid is not { } gridUid || srcXform.GridUid != gridUid)
++                            continue;
++                        if (!_gridQuery.TryGetComponent(gridUid, out var grid))
+                             continue;
+-                        if(usrXform.ParentUid == srcXform.ParentUid) {
+-                            var usrPos = _transformSystem.GetWorldPosition(usrXform);
+-                            var srcPos = _transformSystem.GetWorldPosition(srcXform);
+-
+-                            if(usrPos != srcPos && (Math.Abs(usrPos.X - srcPos.X) > verb.Range || Math.Abs(usrPos.Y - srcPos.Y) > verb.Range))
+-                                continue;
+-                        } else {
+-                            if(srcXform.ParentUid == usrUid) {
+-                                if(verb.Accessibility.IsO())
+-                                    continue;
+-                            } else if(usrXform.ParentUid != srcUid)
+-                                continue;
+-                        }
+ 
+-                        if(verb.Accessibility.IsView()) {
++                        var usrTile = _mapSystem.WorldToTile(gridUid, grid, _transformSystem.GetWorldPosition(usrXform));
++                        var srcTile = _mapSystem.WorldToTile(gridUid, grid, _transformSystem.GetWorldPosition(srcXform));
++                        var distance = Math.Max(Math.Abs(usrTile.X - srcTile.X), Math.Abs(usrTile.Y - srcTile.Y));
++                        if (distance > verb.Range)
++                            continue;
++
++                        if (verb.Accessibility.IsView()) {
+                             // TODO
+                         }
+ 
+@@ -186,7 +245,10 @@ public sealed partial class ClientVerbSystem : VerbSystem {
+                     }
+                 }
+ 
+-                var src = new ClientObjectReference(_entityManager.GetNetEntity(entity));
++                if (!_entityManager.TryGetNetEntity(entity, out var netEntity) || netEntity.Value == NetEntity.Invalid)
++                    continue;
++
++                var src = new ClientObjectReference(netEntity.Value);
+                 yield return (verbId, src, verb);
+             }
+         }
+@@ -201,37 +263,32 @@ public sealed partial class ClientVerbSystem : VerbSystem {
+     /// <returns>The ID, src, and information of every executable verb</returns>
+     public IEnumerable<(int Id, ClientObjectReference Src, VerbInfo VerbInfo)> GetExecutableVerbs(ClientObjectReference target) {
+         foreach (var verb in GetExecutableVerbs()) {
+-            DreamValueType? targetType = verb.VerbInfo.GetTargetType();
+-            if (targetType == null) {
+-                // Verbs without a target but an "in view()/range()" accessibility will still show
+-                if (verb.Src.Equals(target) &&
+-                    verb.VerbInfo.Accessibility
+-                        is VerbAccessibility.InRange or VerbAccessibility.InORange
+-                        or VerbAccessibility.InView or VerbAccessibility.InOView)
++            if (!TakesAtomTarget(verb.VerbInfo)) {
++                // Verbs without an atom-typed first argument belong only on their own src atom
++                if (verb.Src.Equals(target))
+                     yield return verb;
+ 
+                 continue;
+             }
+ 
+-            if (targetType == DreamValueType.Anything) {
+-                yield return verb;
+-            } else {
+-                switch (target.Type) {
+-                    case ClientObjectReference.RefType.Entity:
+-                        var entity = _entityManager.GetEntity(target.Entity);
+-                        var isMob = _entityManager.HasComponent<DreamMobSightComponent>(entity);
++            var atomTargetTypes = verb.VerbInfo.Arguments[0].Types & DreamValueType.AllAtomTypes;
++            switch (target.Type) {
++                case ClientObjectReference.RefType.Entity: {
++                    if (!_entityManager.TryGetEntity(target.Entity, out var entity))
++                        break;
+ 
+-                        if ((targetType & DreamValueType.Mob) != 0x0 && isMob)
+-                            yield return verb;
+-                        if ((targetType & DreamValueType.Obj) != 0x0 && !isMob)
+-                            yield return verb;
++                    var isMob = _entityManager.HasComponent<DreamMobSightComponent>(entity.Value);
++                    if (((atomTargetTypes & DreamValueType.Mob) != 0 && isMob) ||
++                        ((atomTargetTypes & DreamValueType.Obj) != 0 && !isMob))
++                        yield return verb;
+ 
+-                        break;
+-                    case ClientObjectReference.RefType.Turf:
+-                        if ((targetType & DreamValueType.Turf) != 0x0)
+-                            yield return verb;
++                    break;
++                }
++                case ClientObjectReference.RefType.Turf: {
++                    if ((atomTargetTypes & DreamValueType.Turf) != 0)
++                        yield return verb;
+ 
+-                        break;
++                    break;
+                 }
+             }
+         }
+@@ -255,41 +312,49 @@ public sealed partial class ClientVerbSystem : VerbSystem {
+     /// Open prompt windows for the user to enter the arguments to a verb
+     /// </summary>
+     /// <param name="verbInfo">The verb to get arguments for</param>
+-    /// <returns>The values the user gives</returns>
+-    private async Task<object?[]> PromptVerbArguments(VerbInfo verbInfo) {
++    /// <param name="startIndex">First argument index to prompt for</param>
++    /// <param name="prefilled">Optional prefilled argument array</param>
++    /// <returns>The values the user gives, or null if cancelled/disconnected</returns>
++    private async Task<object?[]?> PromptVerbArguments(VerbInfo verbInfo, int startIndex = 0, object?[]? prefilled = null) {
+         var argumentCount = verbInfo.Arguments.Length;
+-        var arguments = (argumentCount > 0) ? new object?[argumentCount] : Array.Empty<object?>();
++        var arguments = prefilled ?? ((argumentCount > 0) ? new object?[argumentCount] : Array.Empty<object?>());
+ 
+-        for (int i = 0; i < argumentCount; i++) {
++        for (int i = startIndex; i < argumentCount; i++) {
+             var arg = verbInfo.Arguments[i];
+-            var tcs = new TaskCompletionSource<object?>();
++            var tcs = new TaskCompletionSource<(DreamValueType ResponseType, object? Value)>();
+ 
+             _taskManager.RunOnMainThread(() => {
+-                _interfaceManager.Prompt(arg.Types, verbInfo.Name, arg.Name, string.Empty, (_, value) => {
+-                    tcs.SetResult(value);
++                _interfaceManager.Prompt(arg.Types, verbInfo.Name, arg.Name, string.Empty, (responseType, value) => {
++                    tcs.TrySetResult((responseType, value));
+                 });
+             });
+ 
+-            arguments[i] = await tcs.Task; // Wait for this prompt to finish before moving on to the next
++            var (responseType, value) = await tcs.Task; // Wait for this prompt to finish before moving on to the next
++            if (!_netManager.IsConnected)
++                return null;
++
++            if (responseType == DreamValueType.Null && (arg.Types & DreamValueType.Null) == 0)
++                return null;
++
++            arguments[i] = value;
+         }
+ 
+         return arguments;
+     }
+ 
+     private void OnAllVerbsEvent(AllVerbsEvent e) {
++        _verbs.Clear();
+         _verbs.EnsureCapacity(e.Verbs.Count);
+ 
+         for (int i = 0; i < e.Verbs.Count; i++) {
+-            var verb = e.Verbs[i];
+-
+-            _verbs.Add(i, verb);
++            _verbs[i] = e.Verbs[i];
+         }
+ 
+         _interfaceManager.DefaultInfo?.RefreshVerbs(this);
+     }
+ 
+     private void OnRegisterVerbEvent(RegisterVerbEvent e) {
+-        _verbs.Add(e.VerbId, e.VerbInfo);
++        _verbs[e.VerbId] = e.VerbInfo;
+     }
+ 
+     private void OnUpdateClientVerbsEvent(UpdateClientVerbsEvent e) {
+diff --git a/OpenDreamClient/Input/ContextMenu/ContextMenuItem.xaml.cs b/OpenDreamClient/Input/ContextMenu/ContextMenuItem.xaml.cs
+index 026172e..87948f8 100644
+--- a/OpenDreamClient/Input/ContextMenu/ContextMenuItem.xaml.cs
++++ b/OpenDreamClient/Input/ContextMenu/ContextMenuItem.xaml.cs
+@@ -16,7 +16,6 @@ internal sealed partial class ContextMenuItem : PanelContainer {
+     private readonly ContextMenuPopup _menu;
+ 
+     public ContextMenuItem(ContextMenuPopup menu, ClientObjectReference target, string name, DreamIcon icon) {
+-        IoCManager.InjectDependencies(this);
+         RobustXamlLoader.Load(this);
+ 
+         Target = target;
+diff --git a/OpenDreamClient/Input/ContextMenu/ContextMenuPopup.xaml b/OpenDreamClient/Input/ContextMenu/ContextMenuPopup.xaml
+index 7c78977..1b427bd 100644
+--- a/OpenDreamClient/Input/ContextMenu/ContextMenuPopup.xaml
++++ b/OpenDreamClient/Input/ContextMenu/ContextMenuPopup.xaml
+@@ -1,4 +1,4 @@
+-<Popup xmlns="https://spacestation14.io">
++<Popup xmlns="https://spacestation14.io" MaxHeight="400">
+     <PanelContainer StyleClasses="ContextMenuBackground">
+         <ScrollContainer HScrollEnabled="False" ReturnMeasure="True">
+             <BoxContainer Name="ContextMenu" Orientation="Vertical">
+diff --git a/OpenDreamClient/Input/ContextMenu/ContextMenuPopup.xaml.cs b/OpenDreamClient/Input/ContextMenu/ContextMenuPopup.xaml.cs
+index 718c4e0..2570573 100644
+--- a/OpenDreamClient/Input/ContextMenu/ContextMenuPopup.xaml.cs
++++ b/OpenDreamClient/Input/ContextMenu/ContextMenuPopup.xaml.cs
+@@ -1,3 +1,4 @@
++using OpenDreamClient.Interface;
+ using OpenDreamClient.Interface.Controls.UI;
+ using OpenDreamClient.Rendering;
+ using OpenDreamShared.Dream;
+@@ -19,6 +20,7 @@ internal sealed partial class ContextMenuPopup : Popup {
+     [Dependency] private IEntityManager _entityManager = default!;
+     [Dependency] private IEntitySystemManager _entitySystemManager = default!;
+     [Dependency] private IUserInterfaceManager _uiManager = default!;
++    [Dependency] private IDreamInterfaceManager _interfaceManager = default!;
+     private readonly ClientAppearanceSystem _appearanceSystem;
+     private readonly ClientVerbSystem _verbSystem;
+     private readonly DMISpriteSystem _spriteSystem;
+@@ -46,15 +48,35 @@ internal sealed partial class ContextMenuPopup : Popup {
+         _spriteQuery = _entityManager.GetEntityQuery<DMISpriteComponent>();
+         _xformQuery = _entityManager.GetEntityQuery<TransformComponent>();
+         _mobSightQuery = _entityManager.GetEntityQuery<DreamMobSightComponent>();
++
++        OnPopupHide += CloseVerbMenu;
+     }
+ 
+     public void RepopulateEntities(ScalingViewport viewport, Vector2 relativePos, ScreenCoordinates pointerLocation) {
++        CloseVerbMenu();
+         ContextMenu.RemoveAllChildren();
++        MaxHeight = _uiManager.ModalRoot.Size.Y > 0
++            ? Math.Min(400f, _uiManager.ModalRoot.Size.Y * 0.75f)
++            : 400f;
+ 
+         var mapCoords = viewport.ScreenToMap(pointerLocation.Position);
++        var seeInvisible = GetSeeInvisible();
++
++        // Add the screen object directly under the mouse first (renders on top of world entities)
++        var atomUnderMouse = _mouseInputSystem.GetAtomUnderMouse(viewport, relativePos, pointerLocation);
++        if (atomUnderMouse is { IsScreen: true }) {
++            if (_entityManager.TryGetEntity(atomUnderMouse.Value.Atom.Entity, out var uid) &&
++                _spriteQuery.TryGetComponent(uid.Value, out var sprite) &&
++                sprite.Icon.Appearance is { MouseOpacity: not MouseOpacity.Transparent }) {
++                var reference = atomUnderMouse.Value.Atom;
++                var name = _appearanceSystem.GetNameUnformatted(reference);
++                ContextMenu.AddChild(new ContextMenuItem(this, reference, name, sprite.Icon));
++            }
++        }
+ 
+         // TODO: Even quite distant entities could have transformed bounding boxes that intersect with mapCoords. 10 tile radius is good for now...
+         var entities = _lookupSystem.GetEntitiesInRange(mapCoords, 10f, LookupFlags.Uncontained | LookupFlags.Approximate);
++        var matchedEntities = new List<(EntityUid Uid, DMISpriteComponent Sprite, ImmutableAppearance Appearance)>();
+         foreach (var uid in entities) {
+             if (!_xformQuery.TryGetComponent(uid, out var transform)) // Has a transform
+                 continue;
+@@ -62,38 +84,48 @@ internal sealed partial class ContextMenuPopup : Popup {
+                 continue;
+             if (!_spriteQuery.TryGetComponent(uid, out var sprite)) // Has a sprite
+                 continue;
+-            if (sprite.Icon.Appearance?.MouseOpacity == MouseOpacity.Transparent) // Not transparent to mouse clicks
++            if (sprite.Icon.Appearance is not { } appearance)
+                 continue;
+-            if (!_spriteSystem.IsVisible(sprite, transform, GetSeeInvisible(), null)) // Not invisible
++            if (appearance.MouseOpacity == MouseOpacity.Transparent) // Not transparent to mouse clicks
+                 continue;
+-            if (!IconTransformedBoundingBoxContainsPoint(transform, sprite, mapCoords)) // Check the transform's deformations
++            if (!_spriteSystem.IsVisible(sprite, transform, seeInvisible, null)) // Not invisible
++                continue;
++            if (!IconTransformedBoundingBoxContainsPoint(transform, sprite, appearance, mapCoords)) // Check the transform's deformations
+                 continue;
+ 
+-            var reference = new ClientObjectReference(_entityManager.GetNetEntity(uid));
+-            var name = _appearanceSystem.GetNameUnformatted(reference);
+-            ContextMenu.AddChild(new ContextMenuItem(this, reference, name, sprite.Icon));
++            matchedEntities.Add((uid, sprite, appearance));
+         }
+ 
+-        // Add the screen object directly under the mouse, if any
+-        var atomUnderMouse = _mouseInputSystem.GetAtomUnderMouse(viewport, relativePos, pointerLocation);
+-        if (atomUnderMouse is { IsScreen: true }) {
+-            var uid = _entityManager.GetEntity(atomUnderMouse.Value.Atom.Entity);
++        // Sort world entities top-most rendered first (higher plane, higher layer, higher uid)
++        matchedEntities.Sort(static (a, b) => {
++            var cmp = b.Appearance.Plane.CompareTo(a.Appearance.Plane);
++            if (cmp != 0)
++                return cmp;
+ 
+-            if (_spriteQuery.TryGetComponent(uid, out var sprite) &&
+-                sprite.Icon.Appearance?.MouseOpacity != MouseOpacity.Transparent) {
+-                var reference = new ClientObjectReference(_entityManager.GetNetEntity(uid));
+-                var name = _appearanceSystem.GetNameUnformatted(reference);
+-                ContextMenu.AddChild(new ContextMenuItem(this, reference, name, sprite.Icon));
+-            }
++            cmp = b.Appearance.Layer.CompareTo(a.Appearance.Layer);
++            if (cmp != 0)
++                return cmp;
++
++            return b.Uid.CompareTo(a.Uid);
++        });
++
++        foreach (var (uid, sprite, _) in matchedEntities) {
++            if (!_entityManager.TryGetNetEntity(uid, out var netEntity) || netEntity.Value == NetEntity.Invalid)
++                continue;
++
++            var reference = new ClientObjectReference(netEntity.Value);
++            var name = _appearanceSystem.GetNameUnformatted(reference);
++            ContextMenu.AddChild(new ContextMenuItem(this, reference, name, sprite.Icon));
+         }
+ 
+         // Append the turf to the end of the context menu
+         var turfUnderMouse = _mouseInputSystem.GetTurfUnderMouse(mapCoords, out var turfId)?.Atom;
+         if (turfUnderMouse is not null && turfId is not null) {
+-            var name = _appearanceSystem.GetNameUnformatted(turfUnderMouse.Value);
+             var icon = _appearanceSystem.GetTurfIcon(turfId.Value);
+-
+-            ContextMenu.AddChild(new ContextMenuItem(this, turfUnderMouse.Value, name, icon));
++            if (icon.Appearance?.MouseOpacity != MouseOpacity.Transparent) {
++                var name = _appearanceSystem.GetNameUnformatted(turfUnderMouse.Value);
++                ContextMenu.AddChild(new ContextMenuItem(this, turfUnderMouse.Value, name, icon));
++            }
+         }
+ 
+         //TODO filter entities by the valid verbs that exist on them
+@@ -104,7 +136,7 @@ internal sealed partial class ContextMenuPopup : Popup {
+     }
+ 
+     // Determines if the given point falls inside the transformed bounding box of the given sprite's icon and its entity transform
+-    private bool IconTransformedBoundingBoxContainsPoint(TransformComponent transform, DMISpriteComponent sprite, MapCoordinates mapCoords) {
++    private bool IconTransformedBoundingBoxContainsPoint(TransformComponent transform, DMISpriteComponent sprite, ImmutableAppearance appearance, MapCoordinates mapCoords) {
+         // Find center of icon in case it's not the same size as a tile
+         var worldPos = _transformSystem.GetWorldPosition(transform);
+         Box2? worldAABB = null;
+@@ -115,8 +147,12 @@ internal sealed partial class ContextMenuPopup : Popup {
+         var centerWorldPos = worldAABB.Value.Center;
+ 
+         // Inverse transform on the point and check if it's in the icon's AABB
+-        var iconTransform = sprite.Icon.Appearance!.Transform;
+-        Matrix3x2 t = new(iconTransform[0], iconTransform[1], iconTransform[2], iconTransform[3], iconTransform[4], iconTransform[5]);
++        var iconTransform = appearance.Transform;
++        float iconSize = Math.Max(_interfaceManager.IconSize, 1);
++        Matrix3x2 t = new(
++            iconTransform[0], iconTransform[2],
++            iconTransform[1], iconTransform[3],
++            iconTransform[4] / iconSize, iconTransform[5] / iconSize);
+         if (!Matrix3x2.Invert(t, out var invT))
+             return false;
+ 
+@@ -126,19 +162,36 @@ internal sealed partial class ContextMenuPopup : Popup {
+     }
+ 
+     public void SetActiveItem(ContextMenuItem item) {
+-        if (_currentVerbMenu != null) {
+-            _currentVerbMenu.Close();
+-            _uiManager.ModalRoot.RemoveChild(_currentVerbMenu);
+-        }
++        CloseVerbMenu();
+ 
+-        _currentVerbMenu = new VerbMenuPopup(_verbSystem, GetSeeInvisible(), item.Target);
++        var verbMenu = new VerbMenuPopup(_verbSystem, GetSeeInvisible(), item.Target);
++        if (verbMenu.VerbCount == 0)
++            return;
+ 
++        _currentVerbMenu = verbMenu;
+         _currentVerbMenu.OnVerbSelected += Close;
++        _currentVerbMenu.MaxHeight = _uiManager.ModalRoot.Size.Y > 0
++            ? Math.Min(400f, _uiManager.ModalRoot.Size.Y * 0.75f)
++            : 400f;
++
++        _uiManager.ModalRoot.AddChild(_currentVerbMenu);
++        _currentVerbMenu.Measure(_uiManager.ModalRoot.Size);
+ 
+         Vector2 desiredSize = _currentVerbMenu.DesiredSize;
+         Vector2 verbMenuPos = item.GlobalPosition with { X = item.GlobalPosition.X + item.Size.X };
+-        _uiManager.ModalRoot.AddChild(_currentVerbMenu);
+-        _currentVerbMenu.Open(UIBox2.FromDimensions(verbMenuPos, desiredSize));
++        _currentVerbMenu.Open(UIBox2.FromDimensions(verbMenuPos, desiredSize), altPos: item.GlobalPosition);
++    }
++
++    private void CloseVerbMenu() {
++        if (_currentVerbMenu == null)
++            return;
++
++        var verbMenu = _currentVerbMenu;
++        _currentVerbMenu = null;
++        verbMenu.OnVerbSelected -= Close;
++        verbMenu.Close();
++        if (verbMenu.Parent != null)
++            verbMenu.Orphan();
+     }
+ 
+     /// <returns>The see_invisible of our current mob</returns>
+diff --git a/OpenDreamClient/Input/ContextMenu/VerbMenuPopup.xaml b/OpenDreamClient/Input/ContextMenu/VerbMenuPopup.xaml
+index 12291ef..fddf5cb 100644
+--- a/OpenDreamClient/Input/ContextMenu/VerbMenuPopup.xaml
++++ b/OpenDreamClient/Input/ContextMenu/VerbMenuPopup.xaml
+@@ -1,11 +1,9 @@
+-<Popup xmlns="https://spacestation14.io">
++<Popup xmlns="https://spacestation14.io" MaxHeight="400">
+     <PanelContainer StyleClasses="ContextMenuBackground">
+-        <BoxContainer Orientation="Vertical">
+-            <ScrollContainer HScrollEnabled="False" ReturnMeasure="True">
+-                <BoxContainer Name="VerbMenu" Orientation="Vertical">
+-                    <!-- Verb buttons go here -->
+-                </BoxContainer>
+-            </ScrollContainer>
+-        </BoxContainer>
++        <ScrollContainer HScrollEnabled="False" ReturnMeasure="True">
++            <BoxContainer Name="VerbMenu" Orientation="Vertical">
++                <!-- Verb buttons go here -->
++            </BoxContainer>
++        </ScrollContainer>
+     </PanelContainer>
+ </Popup>
+diff --git a/OpenDreamClient/Input/ContextMenu/VerbMenuPopup.xaml.cs b/OpenDreamClient/Input/ContextMenu/VerbMenuPopup.xaml.cs
+index 94ea9f3..d6fd3e6 100644
+--- a/OpenDreamClient/Input/ContextMenu/VerbMenuPopup.xaml.cs
++++ b/OpenDreamClient/Input/ContextMenu/VerbMenuPopup.xaml.cs
+@@ -18,6 +18,8 @@ internal sealed partial class VerbMenuPopup : Popup {
+ 
+     public VerbSelectedHandler? OnVerbSelected;
+ 
++    public int VerbCount => VerbMenu.ChildCount;
++
+     private readonly ClientVerbSystem? _verbSystem;
+ 
+     private readonly ClientObjectReference _target;
+@@ -95,10 +97,9 @@ internal sealed partial class VerbMenuPopup : Popup {
+ 
+     private void AddVerb(int verbId, ClientObjectReference verbSrc, VerbSystem.VerbInfo verbInfo) {
+         var button = AddButton(verbInfo.Name);
+-        var takesTargetArg = verbInfo.GetTargetType() != null;
+ 
+         button.OnPressed += _ => {
+-            _verbSystem?.ExecuteVerb(verbSrc, verbId, takesTargetArg ? [_target] : []);
++            _verbSystem?.ExecuteVerbWithTarget(verbSrc, verbId, _target);
+         };
+     }
+ 
+diff --git a/OpenDreamClient/Input/MouseInputSystem.cs b/OpenDreamClient/Input/MouseInputSystem.cs
+index 497409a..1eb1354 100644
+--- a/OpenDreamClient/Input/MouseInputSystem.cs
++++ b/OpenDreamClient/Input/MouseInputSystem.cs
+@@ -32,13 +32,27 @@ internal sealed partial class MouseInputSystem : SharedMouseInputSystem {
+     private ISawmill _sawmill = default!;
+ 
+     private DreamViewOverlay? _dreamViewOverlay;
+-    private ContextMenuPopup _contextMenu = default!;
++    private ContextMenuPopup? _contextMenu;
+     private EntityClickInformation? _selectedEntity;
+-
+-    private sealed class EntityClickInformation(ClientObjectReference atom, ScreenCoordinates initialMousePos, ClickParams clickParams) {
++    private bool _mouseLeftDown;
++
++    private bool _hasCachedPick;
++    private ulong _cachedPickVersion;
++    private int _cachedPickPx;
++    private int _cachedPickPy;
++    private (ClientObjectReference Atom, Vector2i IconPosition, bool IsScreen)? _cachedPickResult;
++
++    private sealed class EntityClickInformation(
++        ClientObjectReference atom,
++        ScreenCoordinates initialMousePos,
++        ClickParams clickParams,
++        Keyboard.Key mouseButton,
++        ScalingViewport viewport) {
+         public readonly ClientObjectReference Atom = atom;
+         public readonly ScreenCoordinates InitialMousePos = initialMousePos;
+         public readonly ClickParams ClickParams = clickParams;
++        public readonly Keyboard.Key MouseButton = mouseButton;
++        public readonly ScalingViewport Viewport = viewport;
+         public bool IsDrag; // If the current click is considered a drag (if the mouse has moved after the click)
+     }
+ 
+@@ -48,26 +62,55 @@ internal sealed partial class MouseInputSystem : SharedMouseInputSystem {
+ 
+         _contextMenu = new ContextMenuPopup();
+         _userInterfaceManager.ModalRoot.AddChild(_contextMenu);
++        _inputManager.FirstChanceOnKeyEvent += OnFirstChanceKeyEvent;
++    }
++
++    private void OnFirstChanceKeyEvent(KeyEventArgs args, KeyEventType type) {
++        if (args.Key == Keyboard.Key.MouseLeft) {
++            _mouseLeftDown = type != KeyEventType.Up;
++        }
+     }
+ 
+     public override void Update(float frameTime) {
+         if (_selectedEntity == null)
+             return;
+ 
++        if (!_inputManager.IsKeyDown(_selectedEntity.MouseButton)) {
++            var viewport = _selectedEntity.Viewport;
++            var mouseScreenPos = _inputManager.MouseScreenPosition;
++            var relPixelPos = mouseScreenPos.Position - viewport.GlobalPixelPosition;
++            CompleteRelease(viewport, relPixelPos, mouseScreenPos);
++            return;
++        }
++
+         if (!_selectedEntity.IsDrag) {
+             var currentMousePos = _inputManager.MouseScreenPosition.Position;
+             var distance = (currentMousePos - _selectedEntity.InitialMousePos.Position).Length();
++            var dragThreshold = 3f * Math.Max(_selectedEntity.Viewport.UIScale, 1f);
+ 
+-            if (distance > 3f) {
++            if (distance > dragThreshold) {
+                 _selectedEntity.IsDrag = true;
+-                if (_dreamInterfaceManager.DefaultMap is { } map)
+-                    UpdateMouseCursor(map.Viewport, _selectedEntity.Atom);
++                UpdateMouseCursor(_selectedEntity.Viewport, _selectedEntity.Atom);
+             }
+         }
+     }
+ 
+     public override void Shutdown() {
+         CommandBinds.Unregister<MouseInputSystem>();
++        _inputManager.FirstChanceOnKeyEvent -= OnFirstChanceKeyEvent;
++
++        if (_contextMenu != null) {
++            _contextMenu.Close();
++            if (_contextMenu.Parent != null)
++                _contextMenu.Orphan();
++            _contextMenu = null;
++        }
++
++        _selectedEntity = null;
++        _dreamViewOverlay = null;
++        _hasCachedPick = false;
++        _cachedPickResult = null;
++        _mouseLeftDown = false;
+     }
+ 
+     public bool HandleViewportEvent(ScalingViewport viewport, GUIBoundKeyEventArgs args, ControlDescriptor descriptor) {
+@@ -93,12 +136,12 @@ internal sealed partial class MouseInputSystem : SharedMouseInputSystem {
+         RaiseNetworkEvent(new MouseEnteredEvent(atomRef, CreateClickParams(viewport, relativePos, iconPos)));
+     }
+ 
+-    public void HandleAtomMouseExited(ScalingViewport viewport, ClientObjectReference atomRef) {
++    public void HandleAtomMouseExited(ScalingViewport viewport, ClientObjectReference atomRef, Vector2 relativePos) {
+         UpdateMouseCursor(viewport, null);
+         if (!HasMouseEventEnabled(atomRef, AtomMouseEvents.Exit))
+             return;
+ 
+-        RaiseNetworkEvent(new MouseExitedEvent(atomRef, CreateClickParams(viewport, Vector2.Zero, Vector2i.Zero)));
++        RaiseNetworkEvent(new MouseExitedEvent(atomRef, CreateClickParams(viewport, relativePos, Vector2i.Zero)));
+     }
+ 
+     public void HandleAtomMouseMove(ScalingViewport viewport, Vector2 relativePos, ClientObjectReference atomRef, Vector2i iconPos) {
+@@ -109,38 +152,76 @@ internal sealed partial class MouseInputSystem : SharedMouseInputSystem {
+     }
+ 
+     public (ClientObjectReference Atom, Vector2i IconPosition, bool IsScreen)? GetAtomUnderMouse(ScalingViewport viewport, Vector2 relativePos, ScreenCoordinates globalPos) {
+-        _dreamViewOverlay ??= _overlayManager.GetOverlay<DreamViewOverlay>();
+-        if(_dreamViewOverlay.MouseMap == null)
++        if (_dreamViewOverlay == null && !_overlayManager.TryGetOverlay(out _dreamViewOverlay))
++            return null;
++
++        var mouseMap = _dreamViewOverlay.MouseMap;
++        if (mouseMap == null)
+             return null;
+ 
+         var viewportBox = viewport.GetDrawBox();
++        if (viewportBox.Width <= 0 || viewportBox.Height <= 0)
++            return null;
+         if (!viewportBox.Contains((int)relativePos.X, (int)relativePos.Y))
+             return null; // Was outside of the viewport
+ 
+-        var mapCoords = viewport.ScreenToMap(globalPos.Position);
+         var mousePos = (relativePos - viewportBox.TopLeft) / viewportBox.Size * viewport.ViewportSize;
+-        if (mousePos.X >= _dreamViewOverlay.MouseMap.Size.X || mousePos.Y >= _dreamViewOverlay.MouseMap.Size.Y)
++        var px = (int)mousePos.X;
++        var py = (int)mousePos.Y;
++        if ((uint)px >= (uint)mouseMap.Size.X || (uint)py >= (uint)mouseMap.Size.Y)
+             return null;
+ 
+-        if(_configurationManager.GetCVar(CVars.DisplayCompat))
+-            return null; //Compat mode causes crashes with RT's GetPixel because OpenGL ES doesn't support GetTexImage()
+-        var lookupColor = _dreamViewOverlay.MouseMap.GetPixel((int)mousePos.X, (int)mousePos.Y);
+-        var underMouse = _dreamViewOverlay.MouseMapLookup.GetValueOrDefault(lookupColor);
+-        if (underMouse == null)
++        var mouseMapVersion = _dreamViewOverlay.MouseMapVersion;
++        if (_hasCachedPick &&
++            _cachedPickVersion == mouseMapVersion &&
++            _cachedPickPx == px &&
++            _cachedPickPy == py) {
++            return _cachedPickResult;
++        }
++
++        if (_configurationManager.GetCVar(CVars.DisplayCompat))
++            return null; // Compat mode causes crashes with RT's GetPixel because OpenGL ES doesn't support GetTexImage()
++
++        var lookupColor = mouseMap.GetPixel(px, py);
++        if (!_dreamViewOverlay.TryGetMouseMapSprite(lookupColor, out var underMouse)) {
++            CachePick(mouseMapVersion, px, py, null);
+             return null;
++        }
++
++        var mapCoords = viewport.ScreenToMap(globalPos.Position);
++        (ClientObjectReference Atom, Vector2i IconPosition, bool IsScreen)? result;
+ 
+         if (underMouse.ClickUid == EntityUid.Invalid) { // A turf
+             var turf = GetTurfUnderMouse(mapCoords, out _);
+-            if (turf == null)
++            result = turf == null ? null : (turf.Value.Atom, turf.Value.IconPosition, false);
++        } else {
++            if (!_entityManager.TryGetNetEntity(underMouse.ClickUid, out var netEntity) ||
++                netEntity.Value == NetEntity.Invalid) {
++                CachePick(mouseMapVersion, px, py, null);
+                 return null;
++            }
+ 
+-            return (turf.Value.Atom, turf.Value.IconPosition, false);
+-        } else {
+-            var iconPosition = (Vector2i) ((mapCoords.Position - underMouse.Position) * _dreamInterfaceManager.IconSize);
+-            var reference = new ClientObjectReference(_entityManager.GetNetEntity(underMouse.ClickUid));
++            var iconSize = Math.Max(_dreamInterfaceManager.IconSize, 1);
++            var localPixel = (mapCoords.Position - (underMouse.Position + underMouse.RenderPosOffset)) * iconSize
++                             - (underMouse.MainIcon?.TextureRenderOffset ?? Vector2.Zero);
++            var iconPosition = new Vector2i(
++                Math.Clamp((int)MathF.Floor(localPixel.X) + 1, 1, iconSize),
++                Math.Clamp((int)MathF.Floor(localPixel.Y) + 1, 1, iconSize));
++            var reference = new ClientObjectReference(netEntity.Value);
+ 
+-            return (reference, iconPosition, underMouse.IsScreen);
++            result = (reference, iconPosition, underMouse.IsScreen);
+         }
++
++        CachePick(mouseMapVersion, px, py, result);
++        return result;
++    }
++
++    private void CachePick(ulong version, int px, int py, (ClientObjectReference Atom, Vector2i IconPosition, bool IsScreen)? result) {
++        _hasCachedPick = true;
++        _cachedPickVersion = version;
++        _cachedPickPx = px;
++        _cachedPickPy = py;
++        _cachedPickResult = result;
+     }
+ 
+     public (ClientObjectReference Atom, Vector2i IconPosition)? GetTurfUnderMouse(MapCoordinates mapCoords, out uint? turfId) {
+@@ -151,7 +232,11 @@ internal sealed partial class MouseInputSystem : SharedMouseInputSystem {
+             Vector2i position = _mapSystem.CoordinatesToTile(gridEntity, grid, _mapSystem.MapToGrid(gridEntity, mapCoords));
+             _mapSystem.TryGetTile(grid, position, out Tile tile);
+             turfId = (uint)tile.TypeId;
+-            Vector2i turfIconPosition = (Vector2i) ((mapCoords.Position - position) * _dreamInterfaceManager.IconSize);
++            var iconSize = Math.Max(_dreamInterfaceManager.IconSize, 1);
++            var turfOffset = (mapCoords.Position - position) * iconSize;
++            var turfIconPosition = new Vector2i(
++                Math.Clamp((int)MathF.Floor(turfOffset.X) + 1, 1, iconSize),
++                Math.Clamp((int)MathF.Floor(turfOffset.Y) + 1, 1, iconSize));
+             MapCoordinates worldPosition = _mapSystem.GridTileToWorld(gridEntity, grid, position);
+ 
+             return (new(position, (int)worldPosition.MapId), turfIconPosition);
+@@ -162,53 +247,101 @@ internal sealed partial class MouseInputSystem : SharedMouseInputSystem {
+     }
+ 
+     private bool OnPress(ScalingViewport viewport, GUIBoundKeyEventArgs args, ControlDescriptor descriptor) {
+-        //either turf or atom was clicked, and it was a right-click, and the popup menu is enabled, and the right-click parameter is disabled
++        // Either turf or atom was clicked, and it was a right-click, and the popup menu is enabled, and the right-click parameter is disabled
+         if (args.Function == EngineKeyFunctions.UIRightClick && _dreamInterfaceManager.ShowPopupMenus && !descriptor.RightClick.Value) {
+-            _contextMenu.RepopulateEntities(viewport, args.RelativePosition, args.PointerLocation);
+-            if (_contextMenu.EntityCount != 0) { //don't open a 1x1 empty context menu
+-                var contextMenuLocation = args.PointerLocation.Position / _userInterfaceManager.ModalRoot.UIScale; // Take scaling into account
+-
+-                _contextMenu.Measure(_userInterfaceManager.ModalRoot.Size);
+-                _contextMenu.Open(UIBox2.FromDimensions(contextMenuLocation, _contextMenu.DesiredSize));
++            if (_contextMenu != null) {
++                _contextMenu.Close();
++                _contextMenu.RepopulateEntities(viewport, args.RelativePixelPosition, args.PointerLocation);
++                if (_contextMenu.EntityCount != 0) { // Don't open a 1x1 empty context menu
++                    var modalRoot = _userInterfaceManager.ModalRoot;
++                    var contextMenuLocation = args.PointerLocation.Position / modalRoot.UIScale; // Take scaling into account
++                    _contextMenu.MaxHeight = modalRoot.Size.Y > 0
++                        ? Math.Min(400f, modalRoot.Size.Y * 0.75f)
++                        : 400f;
++                    _contextMenu.Measure(modalRoot.Size);
++                    _contextMenu.Open(UIBox2.FromDimensions(contextMenuLocation, _contextMenu.DesiredSize));
++                }
+             }
+ 
+             return true;
+         }
+ 
++        // Prevent cross-button overwrite while a click/drag is already in progress
++        if (_selectedEntity != null)
++            return false;
++
+         var underMouse = GetAtomUnderMouse(viewport, args.RelativePixelPosition, args.PointerLocation);
+         if (underMouse == null)
+             return false;
+ 
+         var atom = underMouse.Value.Atom;
+         var clickParams = CreateClickParams(viewport, args, underMouse.Value.IconPosition); // If client.show_popup_menu is disabled, this will handle sending right clicks
++        var mouseButton = GetMouseButton(args.Function);
++        if (mouseButton == Keyboard.Key.MouseLeft)
++            _mouseLeftDown = true;
+ 
+-        _selectedEntity = new(atom, args.PointerLocation, clickParams);
++        _selectedEntity = new(atom, args.PointerLocation, clickParams, mouseButton, viewport);
+         return true;
+     }
+ 
+     private bool OnRelease(ScalingViewport viewport, GUIBoundKeyEventArgs args) {
++        // Releasing Shift during a Shift+Left click/drag fires TextCursorSelect Up while MouseLeft is still held
++        if (args.Function == EngineKeyFunctions.TextCursorSelect &&
++            _mouseLeftDown &&
++            _inputManager.IsKeyDown(Keyboard.Key.MouseLeft)) {
++            return false;
++        }
++
+         if (_selectedEntity == null) {
+             UpdateMouseCursor(viewport, null);
+             return false;
+         }
+ 
+-        var overAtom = GetAtomUnderMouse(viewport, args.RelativePixelPosition, args.PointerLocation);
+-        if (!_selectedEntity.IsDrag) {
+-            RaiseNetworkEvent(new AtomClickedEvent(_selectedEntity.Atom, _selectedEntity.ClickParams));
++        // Ignore releases from other mouse buttons
++        if (GetMouseButton(args.Function) != _selectedEntity.MouseButton)
++            return false;
++
++        CompleteRelease(viewport, args.RelativePixelPosition, args.PointerLocation);
++        return true;
++    }
++
++    private void CompleteRelease(ScalingViewport viewport, Vector2 relativePixelPos, ScreenCoordinates pointerLocation) {
++        if (_selectedEntity == null)
++            return;
++
++        var selected = _selectedEntity;
++        _selectedEntity = null;
++
++        var overAtom = GetAtomUnderMouse(viewport, relativePixelPos, pointerLocation);
++        if (!selected.IsDrag) {
++            RaiseNetworkEvent(new AtomClickedEvent(selected.Atom, selected.ClickParams));
+         } else {
+-            RaiseNetworkEvent(new AtomDraggedEvent(_selectedEntity.Atom, overAtom?.Atom, _selectedEntity.ClickParams));
++            RaiseNetworkEvent(new AtomDraggedEvent(selected.Atom, overAtom?.Atom, selected.ClickParams));
+         }
+ 
+-        _selectedEntity = null;
+         UpdateMouseCursor(viewport, overAtom?.Atom);
+-        return true;
++    }
++
++    private static Keyboard.Key GetMouseButton(BoundKeyFunction function) {
++        if (function == EngineKeyFunctions.UIRightClick)
++            return Keyboard.Key.MouseRight;
++        if (function == OpenDreamKeyFunctions.MouseMiddle)
++            return Keyboard.Key.MouseMiddle;
++
++        return Keyboard.Key.MouseLeft;
+     }
+ 
+     private void UpdateMouseCursor(ScalingViewport viewport, ClientObjectReference? mouseOver) {
+         var isDragging = _selectedEntity?.IsDrag ?? false;
+         if (!mouseOver.HasValue || !_appearanceSystem.TryGetAppearance(mouseOver.Value, out var mouseOverAppearance)) {
+-            if (!isDragging)
++            if (isDragging) {
++                if (_appearanceSystem.TryGetAppearance(_selectedEntity!.Atom, out var draggingAppearance))
++                    SetCursorFromDefine(draggingAppearance.MouseDragPointer, _dreamInterfaceManager.Cursors.DragCursor, viewport);
++                else
++                    SetCursorFromDefine(1, _dreamInterfaceManager.Cursors.DragCursor, viewport);
++            } else {
+                 SetCursorFromDefine(1, _dreamInterfaceManager.Cursors.BaseCursor, viewport);
++            }
+             return;
+         }
+ 
+@@ -231,12 +364,11 @@ internal sealed partial class MouseInputSystem : SharedMouseInputSystem {
+     }
+ 
+     private void SetCursorFromDefine(int define, ICursor? activeCursor, ScalingViewport viewport) {
+-        _sawmill.Verbose($"SetCursor {define} {activeCursor}");
+-
++        ICursor? targetCursor;
+         if (_dreamInterfaceManager.Cursors.AllStateSet) {
+-            viewport.CustomCursorShape = _dreamInterfaceManager.Cursors.BaseCursor;
++            targetCursor = _dreamInterfaceManager.Cursors.BaseCursor;
+         } else {
+-            viewport.CustomCursorShape = define switch {
++            targetCursor = define switch {
+                 0 => _dreamInterfaceManager.Cursors.BaseCursor, //MOUSE_INACTIVE_POINTER
+                 1 => activeCursor, //MOUSE_ACTIVE_POINTER
+                 //skipping 2 is intentional, it's what byond does
+@@ -249,36 +381,45 @@ internal sealed partial class MouseInputSystem : SharedMouseInputSystem {
+             };
+         }
+ 
+-        _clyde.SetCursor(viewport.CustomCursorShape);
++        if (viewport.CustomCursorShape != targetCursor) {
++            _sawmill.Verbose($"SetCursor {define} {activeCursor}");
++            viewport.CustomCursorShape = targetCursor;
++        }
+     }
+ 
+     private ClickParams CreateClickParams(ScalingViewport viewport, GUIBoundKeyEventArgs args, Vector2i iconPos) {
+         bool right = args.Function == EngineKeyFunctions.UIRightClick;
+         bool middle = args.Function == OpenDreamKeyFunctions.MouseMiddle;
+-        bool shift = _inputManager.IsKeyDown(Keyboard.Key.Shift);
+-        bool ctrl = _inputManager.IsKeyDown(Keyboard.Key.Control);
+-        bool alt = _inputManager.IsKeyDown(Keyboard.Key.Alt);
+-        UIBox2i viewportBox = viewport.GetDrawBox();
+-        Vector2 screenLocPos = (args.RelativePixelPosition - viewportBox.TopLeft) / viewportBox.Size * viewport.ViewportSize;
+-        float screenLocY = viewport.ViewportSize.Y - screenLocPos.Y; // Flip the Y
+-        ScreenLocation screenLoc = new ScreenLocation((int)screenLocPos.X, (int)screenLocY, 32); // TODO: icon_size other than 32
+-
+-        // TODO: Take icon transformations into account for iconPos
+-        return new(screenLoc, right, middle, shift, ctrl, alt, iconPos.X, iconPos.Y);
++        return CreateClickParamsInternal(viewport, args.RelativePixelPosition, iconPos, right, middle);
+     }
+ 
+     /// <summary>
+     /// <see cref="CreateClickParams(OpenDreamClient.Interface.Controls.UI.ScalingViewport,Robust.Client.UserInterface.GUIBoundKeyEventArgs,Robust.Shared.Maths.Vector2i)"/>
+-    /// but without information about mouse/keyboard buttons
++    /// for hover/move/exit events with live modifier keys and no mouse buttons pressed
+     /// </summary>
+     private ClickParams CreateClickParams(ScalingViewport viewport, Vector2 relativePos, Vector2i iconPos) {
++        return CreateClickParamsInternal(viewport, relativePos, iconPos, right: false, middle: false);
++    }
++
++    private ClickParams CreateClickParamsInternal(ScalingViewport viewport, Vector2 relativePos, Vector2i iconPos, bool right, bool middle) {
++        bool shift = _inputManager.IsKeyDown(Keyboard.Key.Shift);
++        bool ctrl = _inputManager.IsKeyDown(Keyboard.Key.Control);
++        bool alt = _inputManager.IsKeyDown(Keyboard.Key.Alt);
++        int iconSize = Math.Max(_dreamInterfaceManager.IconSize, 1);
++
+         UIBox2i viewportBox = viewport.GetDrawBox();
+-        Vector2 screenLocPos = (relativePos - viewportBox.TopLeft) / viewportBox.Size * viewport.ViewportSize;
+-        float screenLocY = viewport.ViewportSize.Y - screenLocPos.Y; // Flip the Y
+-        ScreenLocation screenLoc = new ScreenLocation((int) screenLocPos.X, (int) screenLocY, 32); // TODO: icon_size other than 32
++        int screenLocX = 0;
++        int screenLocY = 0;
++        if (viewportBox.Width > 0 && viewportBox.Height > 0 && viewport.ViewportSize.X > 0 && viewport.ViewportSize.Y > 0) {
++            Vector2 screenLocPos = (relativePos - viewportBox.TopLeft) / viewportBox.Size * viewport.ViewportSize;
++            screenLocX = Math.Clamp((int)screenLocPos.X, 0, viewport.ViewportSize.X - 1);
++            screenLocY = Math.Clamp((int)(viewport.ViewportSize.Y - screenLocPos.Y), 0, viewport.ViewportSize.Y - 1);
++        }
++
++        ScreenLocation screenLoc = new ScreenLocation(screenLocX, screenLocY, iconSize);
+ 
+         // TODO: Take icon transformations into account for iconPos
+-        return new(screenLoc, false, false, false, false, false, iconPos.X, iconPos.Y);
++        return new(screenLoc, right, middle, shift, ctrl, alt, iconPos.X, iconPos.Y);
+     }
+ 
+     private bool HasMouseEventEnabled(ClientObjectReference atomRef, AtomMouseEvents mouseEvent) {
+diff --git a/OpenDreamClient/Interface/Controls/ControlInfo.cs b/OpenDreamClient/Interface/Controls/ControlInfo.cs
+index 5868726..90a6550 100644
+--- a/OpenDreamClient/Interface/Controls/ControlInfo.cs
++++ b/OpenDreamClient/Interface/Controls/ControlInfo.cs
+@@ -1,4 +1,3 @@
+-using System.Linq;
+ using OpenDreamShared.Network.Messages;
+ using OpenDreamClient.Input;
+ using OpenDreamClient.Interface.Controls.UI;
+@@ -36,10 +35,14 @@ internal sealed class StatPanel : InfoPanel {
+         private readonly IEntitySystemManager _entitySystemManager;
+         private readonly FormattedMessage _nameText = new();
+         private readonly FormattedMessage _valueText = new();
++        private string _rawName = string.Empty;
++        private string _rawValue = string.Empty;
+         private string _name = string.Empty;
+         private string _value = string.Empty;
+         private string? _atomRef;
+         private Color _textColor = Color.Black;
++        private bool _allowHtml;
++        private bool _isCleared = true;
+ 
+         public StatEntry(ControlInfo owner, IEntitySystemManager entitySystemManager) {
+             _owner = owner;
+@@ -47,37 +50,70 @@ internal sealed class StatPanel : InfoPanel {
+ 
+             // TODO: Change color when the mouse is hovering (if clickable)
+             //       I couldn't find a way to do this without recreating the FormattedMessage
++            NameLabel.MouseFilter = MouseFilterMode.Stop;
++            NameLabel.OnKeyBindDown += OnKeyBindDown;
+             ValueLabel.MouseFilter = MouseFilterMode.Stop;
+             ValueLabel.OnKeyBindDown += OnKeyBindDown;
+-            if (_owner.InfoDescriptor.TextColor.Value != Color.Black) {
+-                _textColor = _owner.InfoDescriptor.TextColor.Value;
+-            }
++
++            NameLabel.Visible = false;
++            ValueLabel.Visible = false;
++
++            _allowHtml = _owner.InfoDescriptor.AllowHtml.Value;
++            _textColor = (_owner.InfoDescriptor.TextColor.Value != Color.Transparent)
++                ? _owner.InfoDescriptor.TextColor.Value
++                : Color.Black;
+         }
+ 
+         public void Clear() {
++            if (_isCleared)
++                return;
++
++            _isCleared = true;
++            _rawName = string.Empty;
++            _rawValue = string.Empty;
++            _name = string.Empty;
++            _value = string.Empty;
+             _atomRef = null;
+             _nameText.Clear();
+             _valueText.Clear();
+ 
+-            NameLabel.SetMessage(_nameText);
+-            ValueLabel.SetMessage(_valueText);
++            NameLabel.Visible = false;
++            ValueLabel.Visible = false;
++            NameLabel.SetMessage(_nameText, HtmlParser.AllowedHtmlTags);
++            ValueLabel.SetMessage(_valueText, HtmlParser.AllowedHtmlTags);
+         }
+ 
+         public void SetTextColor(Color textColor) {
+-            if (_textColor == textColor)
++            var allowHtml = _owner.InfoDescriptor.AllowHtml.Value;
++            if (_textColor == textColor && _allowHtml == allowHtml)
+                 return;
+ 
+             _textColor = textColor;
+-            UpdateLabels();
++            _allowHtml = allowHtml;
++            if (!_isCleared)
++                UpdateLabels();
+         }
+ 
+         public void SetLabels(string name, string value, string? atomRef) {
++            var allowHtml = _owner.InfoDescriptor.AllowHtml.Value;
++            if (!_isCleared && _rawName == name && _rawValue == value && _allowHtml == allowHtml) {
++                _atomRef = atomRef;
++                return;
++            }
++
++            _isCleared = false;
++            _rawName = name;
++            _rawValue = value;
++            _allowHtml = allowHtml;
++
+             // TODO: Tabs should align with each other.
+             //       Probably should be done by RT, but it just ignores them currently.
+             _name = name.Replace("\t", "    ");
+             _value = value.Replace("\t", "    ");
+             _atomRef = atomRef;
+ 
++            NameLabel.Visible = true;
++            ValueLabel.Visible = true;
+             UpdateLabels();
+         }
+ 
+@@ -91,7 +127,7 @@ internal sealed class StatPanel : InfoPanel {
+             _nameText.PushTag(new MarkupNode("font", null, null));
+             _valueText.PushTag(new MarkupNode("font", null, null));
+ 
+-            if (_owner.InfoDescriptor.AllowHtml.Value) {
++            if (_allowHtml) {
+                 // TODO: Look into using RobustToolbox's markup parser once it's customizable enough
+                 HtmlParser.Parse(_name, _nameText);
+                 HtmlParser.Parse(_value, _valueText);
+@@ -100,12 +136,19 @@ internal sealed class StatPanel : InfoPanel {
+                 _valueText.AddText(_value);
+             }
+ 
+-            NameLabel.SetMessage(_nameText);
+-            ValueLabel.SetMessage(_valueText);
++            _nameText.Pop();
++            _nameText.Pop();
++            _valueText.Pop();
++            _valueText.Pop();
++
++            NameLabel.SetMessage(_nameText, HtmlParser.AllowedHtmlTags);
++            ValueLabel.SetMessage(_valueText, HtmlParser.AllowedHtmlTags);
+         }
+ 
+         private void OnKeyBindDown(GUIBoundKeyEventArgs e) {
+-            if (e.Function != EngineKeyFunctions.Use && e.Function != OpenDreamKeyFunctions.MouseMiddle &&
++            if (e.Function != EngineKeyFunctions.Use &&
++                e.Function != EngineKeyFunctions.UIRightClick &&
++                e.Function != OpenDreamKeyFunctions.MouseMiddle &&
+                 e.Function != EngineKeyFunctions.TextCursorSelect)
+                 return;
+             if (_atomRef == null)
+@@ -179,11 +222,15 @@ internal sealed class StatPanel : InfoPanel {
+ internal sealed partial class VerbPanel : InfoPanel {
+     public static readonly string DefaultVerbPanel = "Verbs"; // TODO: default_verb_category
+ 
++    private static readonly StyleBoxEmpty VerbButtonStyleBox = new();
++
+     [Dependency] private IEntitySystemManager _entitySystemManager = default!;
+     private readonly ClientVerbSystem? _verbSystem;
+ 
+     private readonly VerbPanelGrid _grid;
+     private readonly Dictionary<(int VerbId, ClientObjectReference Src), Button> _verbButtons = new();
++    private readonly HashSet<(int VerbId, ClientObjectReference Src)> _seenKeys = new();
++    private readonly List<(int VerbId, ClientObjectReference Src)> _keysToRemove = new();
+ 
+     private Color _highlightColor;
+     private Color _textColor;
+@@ -218,19 +265,34 @@ internal sealed partial class VerbPanel : InfoPanel {
+         }
+     }
+ 
+-    public void RefreshVerbs(IEnumerable<(int, ClientObjectReference, VerbSystem.VerbInfo)> verbs) {
+-        var panelVerbs = verbs
+-            .Where(v => v.Item3.GetCategoryOrDefault(DefaultVerbPanel) == PanelName)
+-            .Order(VerbNameComparer.OrdinalInstance);
++    public void RefreshVerbs(List<(int Id, ClientObjectReference Src, VerbSystem.VerbInfo VerbInfo)> panelVerbs) {
++        panelVerbs.Sort(VerbNameComparer.OrdinalInstance);
++
++        _seenKeys.Clear();
++        foreach (var (verbId, src, _) in panelVerbs) {
++            _seenKeys.Add((verbId, src));
++        }
+ 
+-        var seenKeys = new HashSet<(int, ClientObjectReference)>();
++        _keysToRemove.Clear();
++        foreach (var key in _verbButtons.Keys) {
++            if (!_seenKeys.Contains(key))
++                _keysToRemove.Add(key);
++        }
++
++        foreach (var key in _keysToRemove) {
++            _grid.RemoveChild(_verbButtons[key]);
++            _verbButtons.Remove(key);
++        }
++
++        _seenKeys.Clear();
+         var gridIndex = 0;
+         foreach (var (verbId, src, verbInfo) in panelVerbs) {
+             var key = (verbId, src);
+-            seenKeys.Add(key);
++            if (!_seenKeys.Add(key))
++                continue;
+ 
+-            if (!_verbButtons.ContainsKey(key)) {
+-                var verbButton = new Button {
++            if (!_verbButtons.TryGetValue(key, out var verbButton)) {
++                verbButton = new Button {
+                     Margin = new Thickness(2),
+                     Text = verbInfo.Name,
+                     TextAlign = Label.AlignMode.Center
+@@ -238,10 +300,12 @@ internal sealed partial class VerbPanel : InfoPanel {
+ 
+                 verbButton.Label.Margin = new Thickness(6, 0, 6, 2);
+                 verbButton.Label.FontColorOverride = _textColor;
+-                verbButton.StyleBoxOverride = new StyleBoxEmpty();
++                verbButton.StyleBoxOverride = VerbButtonStyleBox;
+ 
+-                verbButton.OnButtonDown += _ => {
+-                    _verbSystem?.ExecuteVerb(src, verbId);
++                var capturedSrc = src;
++                var capturedVerbId = verbId;
++                verbButton.OnPressed += _ => {
++                    _verbSystem?.ExecuteVerb(capturedSrc, capturedVerbId);
+                 };
+ 
+                 verbButton.OnMouseEntered += _ => {
+@@ -254,17 +318,12 @@ internal sealed partial class VerbPanel : InfoPanel {
+ 
+                 _verbButtons[key] = verbButton;
+                 _grid.AddChild(verbButton);
+-                verbButton.SetPositionInParent(gridIndex);
+             }
+ 
+-            gridIndex++;
+-        }
+-
+-        foreach (var key in _verbButtons.Keys) {
+-            if (seenKeys.Contains(key)) continue;
++            if (verbButton.GetPositionInParent() != gridIndex)
++                verbButton.SetPositionInParent(gridIndex);
+ 
+-            _grid.RemoveChild(_verbButtons[key]);
+-            _verbButtons.Remove(key);
++            gridIndex++;
+         }
+     }
+ }
+@@ -281,7 +340,11 @@ public sealed partial class ControlInfo : InterfaceControl {
+     private TabContainer _tabControl;
+     private readonly Dictionary<string, StatPanel> _statPanels = new();
+     private readonly SortedDictionary<string, VerbPanel> _verbPanels = new();
++    private readonly Dictionary<string, List<(int Id, ClientObjectReference Src, VerbSystem.VerbInfo VerbInfo)>> _verbsByCategory = new();
++    private readonly List<string> _panelsToRemove = new();
+ 
++    private ClientVerbSystem? _pendingRefreshVerbSystem;
++    private bool _suppressTabChanged;
+     private bool _defaultPanelSent;
+ 
+     public ControlInfo(ControlDescriptor controlDescriptor, ControlWindow window) : base(controlDescriptor, window) {
+@@ -299,8 +362,13 @@ public sealed partial class ControlInfo : InterfaceControl {
+         _tabControl.OnTabChanged += OnSelectionChanged;
+ 
+         _tabControl.OnVisibilityChanged += args => {
+-            if (args.Visible) {
++            if (args.VisibleInTree) {
+                 OnShowEvent();
++                if (_pendingRefreshVerbSystem != null) {
++                    RefreshVerbs(_pendingRefreshVerbSystem);
++                } else if (_entitySystemManager.TryGetEntitySystem(out ClientVerbSystem? verbSystem)) {
++                    RefreshVerbs(verbSystem);
++                }
+             } else {
+                 OnHideEvent();
+             }
+@@ -337,43 +405,119 @@ public sealed partial class ControlInfo : InterfaceControl {
+     }
+ 
+     public void RefreshVerbs(ClientVerbSystem verbSystem) {
+-        IEnumerable<(int, ClientObjectReference, VerbSystem.VerbInfo)> verbs = verbSystem.GetExecutableVerbs();
++        if (!UIElement.VisibleInTree) {
++            _pendingRefreshVerbSystem = verbSystem;
++            return;
++        }
++
++        _pendingRefreshVerbSystem = null;
++
++        foreach (var list in _verbsByCategory.Values) {
++            list.Clear();
++        }
+ 
+-        foreach (var (_, _, verb) in verbs) {
+-            var category = verb.GetCategoryOrDefault(VerbPanel.DefaultVerbPanel);
++        foreach (var verbEntry in verbSystem.GetExecutableVerbs()) {
++            var category = verbEntry.VerbInfo.GetCategoryOrDefault(VerbPanel.DefaultVerbPanel);
++            if (!_verbsByCategory.TryGetValue(category, out var list)) {
++                list = new List<(int, ClientObjectReference, VerbSystem.VerbInfo)>();
++                _verbsByCategory[category] = list;
++            }
++
++            list.Add(verbEntry);
++        }
++
++        bool panelsChanged = false;
++
++        foreach (var (category, list) in _verbsByCategory) {
++            if (list.Count == 0)
++                continue;
++
++            if (!_verbPanels.ContainsKey(category)) {
++                var panel = new VerbPanel(category);
++                panel.UpdateElementDescriptor(InfoDescriptor);
++                _verbPanels.Add(category, panel);
++                panelsChanged = true;
++            }
++        }
+ 
+-            if (!HasVerbPanel(category)) {
+-                CreateVerbPanel(category);
++        _panelsToRemove.Clear();
++        foreach (var category in _verbPanels.Keys) {
++            if (!_verbsByCategory.TryGetValue(category, out var list) || list.Count == 0) {
++                _panelsToRemove.Add(category);
+             }
+         }
+ 
+-        foreach (var panel in _verbPanels) {
+-            _verbPanels[panel.Key].RefreshVerbs(verbs);
++        foreach (var category in _panelsToRemove) {
++            _verbPanels.Remove(category);
++            panelsChanged = true;
++        }
++
++        if (panelsChanged) {
++            SortPanels();
++        }
++
++        foreach (var (category, panel) in _verbPanels) {
++            if (_verbsByCategory.TryGetValue(category, out var list)) {
++                panel.RefreshVerbs(list);
++            }
+         }
+     }
+ 
+     public void SelectStatPanel(string statPanelName) {
+-        if (_statPanels.TryGetValue(statPanelName, out var panel))
+-            _tabControl.CurrentTab = panel.GetPositionInParent();
++        InfoPanel? panel = null;
++        if (_statPanels.TryGetValue(statPanelName, out var statPanel))
++            panel = statPanel;
++        else if (_verbPanels.TryGetValue(statPanelName, out var verbPanel))
++            panel = verbPanel;
++
++        if (panel == null || panel.Parent != _tabControl)
++            return;
++
++        var tabIndex = panel.GetPositionInParent();
++        if (tabIndex < 0 || tabIndex >= _tabControl.ChildCount)
++            return;
++
++        _suppressTabChanged = true;
++        try {
++            _tabControl.CurrentTab = tabIndex;
++        } finally {
++            _suppressTabChanged = false;
++        }
+     }
+ 
+     public void UpdateStatPanels(MsgUpdateStatPanels pUpdateStatPanels) {
+-        //Remove any panels the packet doesn't contain
+-        foreach (KeyValuePair<string, StatPanel> existingPanel in _statPanels) {
+-            if (!pUpdateStatPanels.StatPanels.ContainsKey(existingPanel.Key)) {
+-                _tabControl.RemoveChild(existingPanel.Value);
+-                _statPanels.Remove(existingPanel.Key);
++        bool panelsChanged = false;
++
++        // Remove any panels the packet doesn't contain
++        _panelsToRemove.Clear();
++        foreach (var existingPanel in _statPanels.Keys) {
++            if (!pUpdateStatPanels.StatPanels.ContainsKey(existingPanel)) {
++                _panelsToRemove.Add(existingPanel);
+             }
+         }
+ 
++        foreach (var key in _panelsToRemove) {
++            _statPanels.Remove(key);
++            panelsChanged = true;
++        }
++
+         foreach (var updatingPanel in pUpdateStatPanels.StatPanels) {
+             if (!_statPanels.TryGetValue(updatingPanel.Key, out var panel)) {
+-                panel = CreateStatPanel(updatingPanel.Key);
++                panel = new StatPanel(this, _entitySystemManager, updatingPanel.Key) {
++                    Margin = new Thickness(20, 2)
++                };
++                panel.UpdateElementDescriptor(InfoDescriptor);
++                _statPanels.Add(updatingPanel.Key, panel);
++                panelsChanged = true;
+             }
+ 
+             panel.UpdateLines(updatingPanel.Value);
+         }
+ 
++        if (panelsChanged) {
++            SortPanels();
++        }
++
+         // Tell the server we're ready to receive data
+         if (!_defaultPanelSent && _tabControl.ChildCount > 0) {
+             var msg = new MsgSelectStatPanel() {
+@@ -396,28 +540,48 @@ public sealed partial class ControlInfo : InterfaceControl {
+         SortPanels();
+     }
+ 
+-    private StatPanel CreateStatPanel(string name) {
+-        var panel = new StatPanel(this, _entitySystemManager, name);
+-        panel.Margin = new Thickness(20, 2);
+-        panel.UpdateElementDescriptor(InfoDescriptor);
+-        _statPanels.Add(name, panel);
+-        SortPanels();
+-        return panel;
+-    }
+-
+     private void SortPanels() {
+-        _tabControl.Children.Clear();
+-        foreach (var (_, statPanel) in _statPanels) {
+-            _tabControl.AddChild(statPanel);
+-        }
++        _suppressTabChanged = true;
++        try {
++            InfoPanel? activePanel = null;
++            if (_tabControl.CurrentTab >= 0 && _tabControl.CurrentTab < _tabControl.ChildCount) {
++                activePanel = _tabControl.GetChild(_tabControl.CurrentTab) as InfoPanel;
++            }
+ 
+-        foreach (var (_, verbPanel) in _verbPanels) {
+-            _tabControl.AddChild(verbPanel);
++            // Reset CurrentTab to 0 while all existing children are still present so
++            // TabContainer._currentTab never remains out-of-range after shrinking ChildCount.
++            if (_tabControl.ChildCount > 0 && _tabControl.CurrentTab != 0) {
++                _tabControl.CurrentTab = 0;
++            }
++
++            _tabControl.Children.Clear();
++            foreach (var (_, statPanel) in _statPanels) {
++                _tabControl.AddChild(statPanel);
++            }
++
++            foreach (var (_, verbPanel) in _verbPanels) {
++                _tabControl.AddChild(verbPanel);
++            }
++
++            if (activePanel != null && activePanel.Parent == _tabControl) {
++                var newIndex = activePanel.GetPositionInParent();
++                if (newIndex >= 0 && newIndex < _tabControl.ChildCount) {
++                    _tabControl.CurrentTab = newIndex;
++                }
++            }
++        } finally {
++            _suppressTabChanged = false;
+         }
+     }
+ 
+     private void OnSelectionChanged(int tabIndex) {
+-        InfoPanel panel = (InfoPanel)_tabControl.GetChild(tabIndex);
++        if (_suppressTabChanged)
++            return;
++        if (tabIndex < 0 || tabIndex >= _tabControl.ChildCount)
++            return;
++        if (_tabControl.GetChild(tabIndex) is not InfoPanel panel)
++            return;
++
+         var msg = new MsgSelectStatPanel() {
+             StatPanel = panel.PanelName
+         };
+diff --git a/OpenDreamClient/Interface/Controls/ControlInput.cs b/OpenDreamClient/Interface/Controls/ControlInput.cs
+index 154bf05..1931375 100644
+--- a/OpenDreamClient/Interface/Controls/ControlInput.cs
++++ b/OpenDreamClient/Interface/Controls/ControlInput.cs
+@@ -8,6 +8,7 @@ namespace OpenDreamClient.Interface.Controls;
+ 
+ internal sealed class ControlInput(ControlDescriptor controlDescriptor, ControlWindow window) : InterfaceControl(controlDescriptor, window) {
+     private LineEdit _textBox = default!;
++    private string? _lastCommand;
+ 
+     private ControlDescriptorInput InputDescriptor => (ControlDescriptorInput)ControlDescriptor;
+ 
+@@ -19,7 +20,7 @@ internal sealed class ControlInput(ControlDescriptor controlDescriptor, ControlW
+     }
+ 
+     private void TextBox_OnSubmit(LineEdit.LineEditEventArgs lineEditEventArgs) {
+-        if (InputDescriptor.NoCommand.Value)
++        if (InputDescriptor.NoCommand.Value || InputDescriptor.IsDisabled.Value)
+             return;
+ 
+         ResetText();
+@@ -35,11 +36,20 @@ internal sealed class ControlInput(ControlDescriptor controlDescriptor, ControlW
+     protected override void UpdateElementDescriptor() {
+         base.UpdateElementDescriptor();
+ 
+-        ResetText();
++        _textBox.Editable = !InputDescriptor.IsDisabled.Value;
++
++        var command = InputDescriptor.Command.Value;
++        if (_lastCommand != command) {
++            _lastCommand = command;
++            ResetText();
++        }
+     }
+ 
+     public override bool TryGetProperty(string property, [NotNullWhen(true)] out IDMFProperty? value) {
+         switch (property) {
++            case "focus":
++                value = new DMFPropertyBool(_textBox.HasKeyboardFocus());
++                return true;
+             case "text":
+                 value = new DMFPropertyString(_textBox.Text);
+                 return true;
+@@ -54,6 +64,8 @@ internal sealed class ControlInput(ControlDescriptor controlDescriptor, ControlW
+                 var focusValue = new DMFPropertyBool(value);
+                 if (focusValue.Value)
+                     _textBox.GrabKeyboardFocus();
++                else
++                    _textBox.ReleaseKeyboardFocus();
+                 break;
+             case "text":
+                 _textBox.Text = value;
+diff --git a/OpenDreamClient/Interface/Controls/ControlMap.cs b/OpenDreamClient/Interface/Controls/ControlMap.cs
+index 018b5c6..1d0e29a 100644
+--- a/OpenDreamClient/Interface/Controls/ControlMap.cs
++++ b/OpenDreamClient/Interface/Controls/ControlMap.cs
+@@ -9,6 +9,7 @@ using Robust.Client.Graphics;
+ using Robust.Client.UserInterface;
+ using Robust.Client.UserInterface.Controls;
+ using Robust.Shared.Input;
++using Robust.Shared.Map;
+ 
+ namespace OpenDreamClient.Interface.Controls;
+ 
+@@ -16,12 +17,16 @@ public sealed partial class ControlMap(ControlDescriptor controlDescriptor, Cont
+     public ScalingViewport Viewport { get; private set; }
+ 
+     [Dependency] private IEntitySystemManager _entitySystemManager = default!;
++    [Dependency] private IUserInterfaceManager _uiManager = default!;
+     private MouseInputSystem? _mouseInput;
+     private ClientAppearanceSystem? _appearanceSystem;
+ 
+     private ControlDescriptorMap MapDescriptor => (ControlDescriptorMap)ElementDescriptor;
+ 
+     private ClientObjectReference? _atomUnderMouse;
++    private bool _pendingHoverPick;
++    private Vector2 _pendingHoverRelativePixelPos;
++    private ScreenCoordinates _pendingHoverGlobalPixelPos;
+ 
+     protected override void UpdateElementDescriptor() {
+         base.UpdateElementDescriptor();
+@@ -29,14 +34,23 @@ public sealed partial class ControlMap(ControlDescriptor controlDescriptor, Cont
+         // Don't attempt to render any non-main viewports
+         Viewport.Visible = MapDescriptor.IsDefault.Value;
+ 
+-        Viewport.StretchMode = MapDescriptor.ZoomMode.Value switch {
+-            "blur" => ScalingViewportStretchMode.Bilinear,
+-            "distort" => ScalingViewportStretchMode.Nearest,
+-
+-            // TODO: "tries to keep the look of individual pixels,
+-            //          but will adjust to non-integer zooms (like 1.1x) by blending neighboring pixels"
+-            "normal" or _ => ScalingViewportStretchMode.Nearest
+-        };
++        switch (MapDescriptor.ZoomMode.Value.ToLowerInvariant()) {
++            case "blur":
++                Viewport.RenderScaleMode = ScalingViewportRenderScaleMode.Fixed;
++                Viewport.FixedRenderScale = 1;
++                Viewport.StretchMode = ScalingViewportStretchMode.Bilinear;
++                break;
++            case "distort":
++                Viewport.RenderScaleMode = ScalingViewportRenderScaleMode.Fixed;
++                Viewport.FixedRenderScale = 1;
++                Viewport.StretchMode = ScalingViewportStretchMode.Nearest;
++                break;
++            case "normal":
++            default:
++                Viewport.RenderScaleMode = ScalingViewportRenderScaleMode.CeilInt;
++                Viewport.StretchMode = ScalingViewportStretchMode.Bilinear;
++                break;
++        }
+ 
+         UpdateViewRange(InterfaceManager.View);
+     }
+@@ -44,16 +58,23 @@ public sealed partial class ControlMap(ControlDescriptor controlDescriptor, Cont
+     public void UpdateViewRange(ViewRange view) {
+         var viewWidth = Math.Max(view.Width, 1);
+         var viewHeight = Math.Max(view.Height, 1);
++        var worldIconSize = Math.Max(InterfaceManager.IconSize, 1);
+ 
+-        Viewport.ViewportSize = new Vector2i(viewWidth, viewHeight) * InterfaceManager.IconSize;
+-        if (MapDescriptor.IconSize.Value != 0) {
++        Viewport.ViewportSize = new Vector2i(viewWidth, viewHeight) * worldIconSize;
++        if (MapDescriptor.Zoom.Value > 0) {
++            var baseIconSize = MapDescriptor.IconSize.Value > 0 ? MapDescriptor.IconSize.Value : worldIconSize;
++            var zoom = MapDescriptor.Zoom.Value;
++
++            Viewport.SetWidth = baseIconSize * zoom * viewWidth;
++            Viewport.SetHeight = baseIconSize * zoom * viewHeight;
++        } else if (MapDescriptor.IconSize.Value != 0) {
+             // BYOND supports a negative number here (flips the view), but we're gonna enforce a positive number instead
+             var iconSize = Math.Max(MapDescriptor.IconSize.Value, 1);
+ 
+             Viewport.SetWidth = iconSize * viewWidth;
+             Viewport.SetHeight = iconSize * viewHeight;
+         } else {
+-            // icon-size of 0 means stretch to fit the available space
++            // icon-size of 0 and zoom of 0 means stretch to fit the available space
+             Viewport.SetWidth = float.NaN;
+             Viewport.SetHeight = float.NaN;
+         }
+@@ -65,6 +86,7 @@ public sealed partial class ControlMap(ControlDescriptor controlDescriptor, Cont
+         Viewport.OnKeyBindUp += OnViewportKeyBindEvent;
+         Viewport.OnMouseMove += OnViewportMouseMoveEvent;
+         Viewport.OnMouseExited += OnViewportMouseExitedEvent;
++        Viewport.OnFrameUpdate += OnViewportFrameUpdate;
+         Viewport.OnVisibilityChanged += (args) => {
+             if (args.Visible) {
+                 OnShowEvent();
+@@ -86,7 +108,8 @@ public sealed partial class ControlMap(ControlDescriptor controlDescriptor, Cont
+     private void OnViewportKeyBindEvent(GUIBoundKeyEventArgs e) {
+         if (e.Function == EngineKeyFunctions.Use || e.Function == EngineKeyFunctions.TextCursorSelect ||
+             e.Function == EngineKeyFunctions.UIRightClick || e.Function == OpenDreamKeyFunctions.MouseMiddle) {
+-            _entitySystemManager.Resolve(ref _mouseInput);
++            if (_mouseInput == null && !_entitySystemManager.TryGetEntitySystem(out _mouseInput))
++                return;
+ 
+             if (_mouseInput.HandleViewportEvent(Viewport, e, ControlDescriptor)) {
+                 e.Handle();
+@@ -95,15 +118,33 @@ public sealed partial class ControlMap(ControlDescriptor controlDescriptor, Cont
+     }
+ 
+     private void OnViewportMouseMoveEvent(GUIMouseMoveEventArgs e) {
+-        if (_mouseInput == null)
++        _pendingHoverRelativePixelPos = e.RelativePixelPosition;
++        _pendingHoverGlobalPixelPos = e.GlobalPixelPosition;
++        _pendingHoverPick = true;
++    }
++
++    private void OnViewportFrameUpdate() {
++        if (!_pendingHoverPick)
++            return;
++
++        _pendingHoverPick = false;
++        if (!Viewport.VisibleInTree)
+             return;
+ 
+-        var underMouse = _mouseInput.GetAtomUnderMouse(Viewport, e.RelativePixelPosition, e.GlobalPixelPosition);
+-        UpdateAtomUnderMouse(underMouse?.Atom, e.RelativePixelPosition, underMouse?.IconPosition ?? Vector2i.Zero);
++        if (_mouseInput == null && !_entitySystemManager.TryGetEntitySystem(out _mouseInput))
++            return;
++
++        var underMouse = _mouseInput.GetAtomUnderMouse(Viewport, _pendingHoverRelativePixelPos, _pendingHoverGlobalPixelPos);
++        UpdateAtomUnderMouse(underMouse?.Atom, _pendingHoverRelativePixelPos, underMouse?.IconPosition ?? Vector2i.Zero);
+     }
+ 
+     private void OnViewportMouseExitedEvent(GUIMouseHoverEventArgs e) {
+-        UpdateAtomUnderMouse(null, Vector2.Zero, Vector2i.Zero);
++        _pendingHoverPick = false;
++        if (_mouseInput == null)
++            _entitySystemManager.TryGetEntitySystem(out _mouseInput);
++
++        var currentRelativePixelPos = (_uiManager.MousePositionScaled.Position - Viewport.GlobalPosition) * Viewport.UIScale;
++        UpdateAtomUnderMouse(null, currentRelativePixelPos, Vector2i.Zero);
+     }
+ 
+     public void OnShowEvent() {
+@@ -120,18 +161,46 @@ public sealed partial class ControlMap(ControlDescriptor controlDescriptor, Cont
+         }
+     }
+ 
++    public override void SetProperty(string property, string value, bool manualWinset = false) {
++        if (property == "focus") {
++            var focusValue = new DMFPropertyBool(value);
++            if (focusValue.Value)
++                _uiManager.ReleaseKeyboardFocus();
++            return;
++        }
++
++        base.SetProperty(property, value, manualWinset);
++    }
++
+     public override bool TryGetProperty(string property, [NotNullWhen(true)] out IDMFProperty? value) {
+         switch (property) {
+-            case "view-size": // Size of the final viewport (resized and all) rather than the whole container
+-                value = new DMFPropertyVec2(Viewport.GetDrawBox().Size);
++            case "focus":
++                value = new DMFPropertyBool(_uiManager.KeyboardFocused == null);
+                 return true;
+-            case "mouse-pos":
+-            case "inner-mouse-pos":
+-                var mousePos = IoCManager.Resolve<IUserInterfaceManager>().MousePositionScaled.Position;
+-                mousePos -= Viewport.GlobalPosition;
+-
++            case "size":
++                if (UIElement.Size.X > 0 && UIElement.Size.Y > 0) {
++                    value = new DMFPropertySize(UIElement.Size);
++                    return true;
++                }
++                return base.TryGetProperty(property, out value);
++            case "view-size": { // Size of the final viewport (resized and all) rather than the whole container
++                var scale = Viewport.UIScale;
++                var drawBoxSize = Viewport.GetDrawBox().Size;
++                value = new DMFPropertyVec2(scale > 0 ? drawBoxSize / scale : drawBoxSize);
++                return true;
++            }
++            case "mouse-pos": {
++                var mousePos = _uiManager.MousePositionScaled.Position - Viewport.GlobalPosition;
+                 value = new DMFPropertyVec2(mousePos);
+                 return true;
++            }
++            case "inner-mouse-pos": {
++                var scale = Viewport.UIScale;
++                var drawBoxTopLeft = scale > 0 ? Viewport.GetDrawBox().TopLeft / scale : Viewport.GetDrawBox().TopLeft;
++                var mousePos = _uiManager.MousePositionScaled.Position - Viewport.GlobalPosition - drawBoxTopLeft;
++                value = new DMFPropertyVec2(mousePos);
++                return true;
++            }
+             default:
+                 return base.TryGetProperty(property, out value);
+         }
+@@ -139,12 +208,16 @@ public sealed partial class ControlMap(ControlDescriptor controlDescriptor, Cont
+ 
+     private void UpdateAtomUnderMouse(ClientObjectReference? atom, Vector2 relativePos, Vector2i iconPos) {
+         if (!_atomUnderMouse.Equals(atom)) {
+-            _entitySystemManager.Resolve(ref _appearanceSystem);
+-            var name = (atom != null) ? _appearanceSystem.GetNameUnformatted(atom.Value) : string.Empty;
++            if (_appearanceSystem == null)
++                _entitySystemManager.TryGetEntitySystem(out _appearanceSystem);
++
++            var name = (atom != null && _appearanceSystem != null)
++                ? _appearanceSystem.GetNameUnformatted(atom.Value)
++                : string.Empty;
+             Window?.SetStatus(name);
+ 
+             if (_atomUnderMouse != null)
+-                _mouseInput?.HandleAtomMouseExited(Viewport, _atomUnderMouse.Value);
++                _mouseInput?.HandleAtomMouseExited(Viewport, _atomUnderMouse.Value, relativePos);
+             if (atom != null) {
+                 _mouseInput?.HandleAtomMouseEntered(Viewport, relativePos, atom.Value, iconPos);
+             }
+diff --git a/OpenDreamClient/Interface/Controls/UI/ScalingViewport.cs b/OpenDreamClient/Interface/Controls/UI/ScalingViewport.cs
+index a57b180..0fd50ba 100644
+--- a/OpenDreamClient/Interface/Controls/UI/ScalingViewport.cs
++++ b/OpenDreamClient/Interface/Controls/UI/ScalingViewport.cs
+@@ -4,6 +4,7 @@ using Robust.Client.UserInterface;
+ using Robust.Client.UserInterface.CustomControls;
+ using Robust.Shared.Graphics;
+ using Robust.Shared.Map;
++using Robust.Shared.Timing;
+ using Robust.Shared.Utility;
+ using SixLabors.ImageSharp.PixelFormats;
+ 
+@@ -16,6 +17,7 @@ public sealed partial class ScalingViewport : Control, IViewportControl {
+     public delegate void MouseMoveHandler(GUIMouseMoveEventArgs args);
+ 
+     public event MouseMoveHandler? OnMouseMove;
++    public event Action? OnFrameUpdate;
+ 
+     [Dependency] private IClyde _clyde = default!;
+     [Dependency] private IInputManager _inputManager = default!;
+@@ -56,6 +58,9 @@ public sealed partial class ScalingViewport : Control, IViewportControl {
+     public Vector2i ViewportSize {
+         get => _viewportSize;
+         set {
++            if (_viewportSize == value)
++                return;
++
+             _viewportSize = value;
+             InvalidateViewport();
+         }
+@@ -69,6 +74,9 @@ public sealed partial class ScalingViewport : Control, IViewportControl {
+     public ScalingViewportStretchMode StretchMode {
+         get => _stretchMode;
+         set {
++            if (_stretchMode == value)
++                return;
++
+             _stretchMode = value;
+             InvalidateViewport();
+         }
+@@ -78,6 +86,9 @@ public sealed partial class ScalingViewport : Control, IViewportControl {
+     public ScalingViewportRenderScaleMode RenderScaleMode {
+         get => _renderScaleMode;
+         set {
++            if (_renderScaleMode == value)
++                return;
++
+             _renderScaleMode = value;
+             InvalidateViewport();
+         }
+@@ -87,6 +98,9 @@ public sealed partial class ScalingViewport : Control, IViewportControl {
+     public int FixedRenderScale {
+         get => _fixedRenderScale;
+         set {
++            if (_fixedRenderScale == value)
++                return;
++
+             _fixedRenderScale = value;
+             InvalidateViewport();
+         }
+@@ -97,6 +111,12 @@ public sealed partial class ScalingViewport : Control, IViewportControl {
+         RectClipContent = true;
+     }
+ 
++    protected override void FrameUpdate(FrameEventArgs args) {
++        base.FrameUpdate(args);
++
++        OnFrameUpdate?.Invoke();
++    }
++
+     protected override void KeyBindDown(GUIBoundKeyEventArgs args) {
+         base.KeyBindDown(args);
+ 
+@@ -116,6 +136,9 @@ public sealed partial class ScalingViewport : Control, IViewportControl {
+     }
+ 
+     protected override void Draw(IRenderHandle handle) {
++        if (ViewportSize.X <= 0 || ViewportSize.Y <= 0 || PixelSize.X <= 0 || PixelSize.Y <= 0)
++            return;
++
+         EnsureViewportCreated();
+ 
+         DebugTools.AssertNotNull(_viewport);
+@@ -135,6 +158,9 @@ public sealed partial class ScalingViewport : Control, IViewportControl {
+         }
+ 
+         var drawBox = GetDrawBox();
++        if (drawBox.Width <= 0 || drawBox.Height <= 0)
++            return;
++
+         var drawBoxGlobal = drawBox.Translated(GlobalPixelPosition);
+         _viewport.RenderScreenOverlaysBelow(handle, this, drawBoxGlobal);
+         handle.DrawingHandleScreen.DrawTextureRect(_viewport.RenderTarget.Texture, drawBox);
+@@ -147,14 +173,21 @@ public sealed partial class ScalingViewport : Control, IViewportControl {
+ 
+     // Draw box in pixel coords to draw the viewport at.
+     public UIBox2i GetDrawBox() {
+-        DebugTools.AssertNotNull(_viewport);
++        if (ViewportSize.X <= 0 || ViewportSize.Y <= 0 || PixelSize.X <= 0 || PixelSize.Y <= 0)
++            return UIBox2i.FromDimensions(Vector2i.Zero, Vector2i.Zero);
++
++        EnsureViewportCreated();
+ 
+         var vpSize = _viewport!.Size;
+         var ourSize = (Vector2)PixelSize;
++        if (vpSize.X <= 0 || vpSize.Y <= 0 || ourSize.X <= 0 || ourSize.Y <= 0)
++            return UIBox2i.FromDimensions(Vector2i.Zero, Vector2i.Zero);
+ 
+         if (FixedStretchSize == null) {
+             var (ratioX, ratioY) = ourSize / vpSize;
+             var ratio = Math.Min(ratioX, ratioY);
++            if (!float.IsFinite(ratio) || ratio <= 0f)
++                return UIBox2i.FromDimensions(Vector2i.Zero, Vector2i.Zero);
+ 
+             var size = vpSize * ratio;
+             // Size
+@@ -162,26 +195,31 @@ public sealed partial class ScalingViewport : Control, IViewportControl {
+ 
+             return (UIBox2i)UIBox2.FromDimensions(pos, size);
+         } else {
++            var fixedSize = FixedStretchSize.Value;
++            if (fixedSize.X <= 0 || fixedSize.Y <= 0)
++                return UIBox2i.FromDimensions(Vector2i.Zero, Vector2i.Zero);
++
+             // Center only, no scaling.
+-            var pos = (ourSize - FixedStretchSize.Value) / 2;
+-            return (UIBox2i)UIBox2.FromDimensions(pos, FixedStretchSize.Value);
++            var pos = (ourSize - fixedSize) / 2;
++            return (UIBox2i)UIBox2.FromDimensions(pos, fixedSize);
+         }
+     }
+ 
+-    private void RegenerateViewport() {
+-        DebugTools.AssertNull(_viewport);
+-
++    private int CalculateRenderScale() {
+         var vpSizeBase = ViewportSize;
++        if (vpSizeBase.X <= 0 || vpSizeBase.Y <= 0)
++            return 1;
++
+         var ourSize = PixelSize;
+-        var (ratioX, ratioY) = ourSize / (Vector2) vpSizeBase;
++        var (ratioX, ratioY) = ourSize / (Vector2)vpSizeBase;
+         var ratio = Math.Min(ratioX, ratioY);
+         var renderScale = 1;
+         switch (_renderScaleMode) {
+             case ScalingViewportRenderScaleMode.CeilInt:
+-                renderScale = (int) Math.Ceiling(ratio);
++                renderScale = (int)Math.Ceiling(ratio);
+                 break;
+             case ScalingViewportRenderScaleMode.FloorInt:
+-                renderScale = (int) Math.Floor(ratio);
++                renderScale = (int)Math.Floor(ratio);
+                 break;
+             case ScalingViewportRenderScaleMode.Fixed:
+                 renderScale = _fixedRenderScale;
+@@ -189,12 +227,19 @@ public sealed partial class ScalingViewport : Control, IViewportControl {
+         }
+ 
+         // Always has to be at least one to avoid passing 0,0 to the viewport constructor
+-        renderScale = Math.Max(1, renderScale);
++        return Math.Max(1, renderScale);
++    }
++
++    private void RegenerateViewport() {
++        DebugTools.AssertNull(_viewport);
++
++        var vpSizeBase = new Vector2i(Math.Max(ViewportSize.X, 1), Math.Max(ViewportSize.Y, 1));
++        var renderScale = CalculateRenderScale();
+ 
+         _curRenderScale = renderScale;
+ 
+         _viewport = _clyde.CreateViewport(
+-            ViewportSize * renderScale,
++            vpSizeBase * renderScale,
+             new TextureSampleParameters {
+                 Filter = StretchMode == ScalingViewportStretchMode.Bilinear,
+             });
+@@ -207,6 +252,14 @@ public sealed partial class ScalingViewport : Control, IViewportControl {
+     protected override void Resized() {
+         base.Resized();
+ 
++        if (_viewport == null || CalculateRenderScale() != _curRenderScale) {
++            InvalidateViewport();
++        }
++    }
++
++    protected override void ExitedTree() {
++        base.ExitedTree();
++
+         InvalidateViewport();
+     }
+ 
+@@ -221,7 +274,9 @@ public sealed partial class ScalingViewport : Control, IViewportControl {
+ 
+         EnsureViewportCreated();
+ 
+-        Matrix3x2.Invert(LocalToScreenMatrix(), out var matrix);
++        if (!Matrix3x2.Invert(LocalToScreenMatrix(), out var matrix))
++            return default;
++
+         coords = Vector2.Transform(coords, matrix);
+ 
+         return _viewport!.LocalToWorld(coords);
+@@ -233,7 +288,9 @@ public sealed partial class ScalingViewport : Control, IViewportControl {
+ 
+         EnsureViewportCreated();
+ 
+-        Matrix3x2.Invert(GetLocalToScreenMatrix(), out var matrix);
++        if (!Matrix3x2.Invert(GetLocalToScreenMatrix(), out var matrix))
++            return default;
++
+         coords = Vector2.Transform(coords, matrix);
+ 
+         var ev = new PixelToMapEvent(coords, this, _viewport!);
+@@ -259,9 +316,12 @@ public sealed partial class ScalingViewport : Control, IViewportControl {
+         DebugTools.AssertNotNull(_viewport);
+ 
+         var drawBox = GetDrawBox();
+-        var scaleFactor = drawBox.Size / (Vector2)_viewport!.Size;
++        if (_viewport!.Size.X <= 0 || _viewport.Size.Y <= 0)
++            return Matrix3x2.Identity;
++
++        var scaleFactor = drawBox.Size / (Vector2)_viewport.Size;
+ 
+-        if (scaleFactor == Vector2.Zero)
++        if (scaleFactor.X == 0 || scaleFactor.Y == 0 || !float.IsFinite(scaleFactor.X) || !float.IsFinite(scaleFactor.Y))
+             // Basically a nonsense scenario, at least make sure to return something that can be inverted.
+             return Matrix3x2.Identity;
+ 
+@@ -288,9 +348,12 @@ public sealed partial class ScalingViewport : Control, IViewportControl {
+         EnsureViewportCreated();
+ 
+         var drawBox = GetDrawBox();
+-        var scaleFactor = drawBox.Size / (Vector2)_viewport!.Size;
++        if (_viewport!.Size.X <= 0 || _viewport.Size.Y <= 0)
++            return Matrix3x2.Identity;
++
++        var scaleFactor = drawBox.Size / (Vector2)_viewport.Size;
+ 
+-        if (scaleFactor.X == 0 || scaleFactor.Y == 0)
++        if (scaleFactor.X == 0 || scaleFactor.Y == 0 || !float.IsFinite(scaleFactor.X) || !float.IsFinite(scaleFactor.Y))
+             // Basically a nonsense scenario, at least make sure to return something that can be inverted.
+             return Matrix3x2.Identity;
+ 
+diff --git a/OpenDreamClient/Interface/Controls/UI/VerbPanelGrid.cs b/OpenDreamClient/Interface/Controls/UI/VerbPanelGrid.cs
+index 8561c17..50bba78 100644
+--- a/OpenDreamClient/Interface/Controls/UI/VerbPanelGrid.cs
++++ b/OpenDreamClient/Interface/Controls/UI/VerbPanelGrid.cs
+@@ -7,7 +7,7 @@ namespace OpenDreamClient.Interface.Controls.UI;
+ /// Necessary because RT's grid control can't dynamically adjust the amount of columns
+ /// </summary>
+ public sealed class VerbPanelGrid : Container {
+-    private int _columns;
++    private int _columns = 1;
+     private Vector2 _cellSize;
+ 
+     protected override Vector2 MeasureOverride(Vector2 availableSize) {
+@@ -22,51 +22,63 @@ public sealed class VerbPanelGrid : Container {
+             childCount++;
+         }
+ 
+-        if (childCount == 0)
++        if (childCount == 0) {
++            _columns = 1;
++            _cellSize = Vector2.Zero;
+             return Vector2.Zero;
++        }
+ 
+         // Find the maximum amount of columns we can fit in the available space
+-        if (float.IsPositiveInfinity(availableSize.X)) {
+-            // Just go with 3 if we have infinite horizontal space
+-            _columns = 3;
++        if (!float.IsFinite(availableSize.X)) {
++            // Just go with up to 3 columns if we have infinite horizontal space, and keep a finite cell width
++            _columns = Math.Clamp(3, 1, childCount);
++            _cellSize = largest;
+         } else {
+-            _columns = Math.Min(
+-                (int)(availableSize.X / largest.X),
+-                childCount
+-            );
+-        }
++            int fitColumns = largest.X > 0f
++                ? (int)(availableSize.X / largest.X)
++                : childCount;
++            _columns = Math.Clamp(fitColumns, 1, childCount);
+ 
+-        // The size of each cell with the given columns
+-        _cellSize = largest with {
+-            X = availableSize.X / _columns
+-        };
++            // The size of each cell with the given columns
++            _cellSize = largest with {
++                X = Math.Max(availableSize.X / _columns, 0f)
++            };
++        }
+ 
+         // Amount of rows is the number of children divided by the columns, rounded up
+-        int rows = (int)Math.Ceiling((double)childCount / _columns);
++        int rows = (childCount + _columns - 1) / _columns;
+ 
+         return new Vector2(_cellSize.X * _columns, _cellSize.Y * rows);
+     }
+ 
+     protected override Vector2 ArrangeOverride(Vector2 finalSize) {
++        int childCount = ChildCount;
++        if (childCount == 0)
++            return Vector2.Zero;
++
++        int columns = Math.Max(_columns, 1);
++        float cellWidth = finalSize.X > 0f && float.IsFinite(finalSize.X)
++            ? finalSize.X / columns
++            : _cellSize.X;
++        Vector2 cellSize = new Vector2(cellWidth, _cellSize.Y);
++
+         Vector2 cellPosition = Vector2.Zero;
+         int currentColumn = 0;
+-        int currentRow = 1;
+ 
+         foreach (var child in Children) {
+-            child.Arrange(UIBox2.FromDimensions(cellPosition, _cellSize));
++            child.Arrange(UIBox2.FromDimensions(cellPosition, cellSize));
+ 
+             currentColumn++;
+-            if (currentColumn == _columns) {
++            if (currentColumn == columns) {
+                 currentColumn = 0;
+-                currentRow++;
+-
+                 cellPosition.X = 0;
+-                cellPosition.Y += _cellSize.Y;
++                cellPosition.Y += cellSize.Y;
+             } else {
+-                cellPosition.X += _cellSize.X;
++                cellPosition.X += cellSize.X;
+             }
+         }
+ 
+-        return new Vector2(_cellSize.X * _columns, _cellSize.Y * currentRow);
++        int rows = (childCount + columns - 1) / columns;
++        return new Vector2(cellSize.X * columns, cellSize.Y * rows);
+     }
+ }
+diff --git a/OpenDreamClient/Interface/InterfaceMacro.cs b/OpenDreamClient/Interface/InterfaceMacro.cs
+index 8b9d405..668dc95 100644
+--- a/OpenDreamClient/Interface/InterfaceMacro.cs
++++ b/OpenDreamClient/Interface/InterfaceMacro.cs
+@@ -1,4 +1,6 @@
+-﻿using OpenDreamShared.Interface.Descriptors;
++﻿using System.Diagnostics.CodeAnalysis;
++using OpenDreamShared.Interface.Descriptors;
++using OpenDreamShared.Interface.DMF;
+ using Robust.Client.Input;
+ using Robust.Client.UserInterface;
+ using Robust.Shared.Input;
+@@ -13,12 +15,18 @@ public sealed class InterfaceMacroSet : InterfaceElement {
+ 
+     private const string InputContextPrefix = "macroSet_";
+ 
++    private static InterfaceMacroSet? _activeMacroSet;
++
+     private readonly IInputManager _inputManager;
+     private readonly IInputCmdContext _inputContext;
+     private readonly IUserInterfaceManager _uiManager;
+ 
+     private readonly string _inputContextName;
+ 
++    private readonly HashSet<Key> _heldAnyKeys = new();
++    private readonly HashSet<string> _activeRepeatingCommands = new();
++    private InterfaceMacro? _anyUpMacro;
++
+     private readonly ISawmill _sawmill = Logger.GetSawmill("opendream.macroset");
+ 
+     public InterfaceMacroSet(MacroSetDescriptor descriptor, IInputManager inputManager, IUserInterfaceManager uiManager) : base(descriptor) {
+@@ -41,10 +49,89 @@ public sealed class InterfaceMacroSet : InterfaceElement {
+         if (descriptor is not MacroDescriptor macroDescriptor)
+             throw new ArgumentException($"Attempted to add a {descriptor} to a macro set", nameof(descriptor));
+ 
+-        Macros.Add(macroDescriptor.Id.AsRaw(), new InterfaceMacro(_inputContextName, macroDescriptor, _inputManager, _inputContext, _uiManager));
++        var id = macroDescriptor.Id.AsRaw();
++        if (Macros.TryGetValue(id, out var existingMacro)) {
++            if (_anyUpMacro == existingMacro)
++                _anyUpMacro = null;
++
++            existingMacro.Shutdown();
++        }
++
++        var macro = new InterfaceMacro(_inputContextName, macroDescriptor, _inputManager, _inputContext, _uiManager, this);
++        Macros[id] = macro;
++
++        if (macro.IsAnyUp) {
++            _anyUpMacro = macro;
++        } else if (_anyUpMacro == null) {
++            foreach (var candidate in Macros.Values) {
++                if (candidate.IsAnyUp) {
++                    _anyUpMacro = candidate;
++                    break;
++                }
++            }
++        }
++    }
++
++    public void ReleaseHeldKeys() {
++        if (_heldAnyKeys.Count > 0) {
++            var anyUp = _anyUpMacro;
++            var keysToRelease = new Key[_heldAnyKeys.Count];
++            _heldAnyKeys.CopyTo(keysToRelease);
++            _heldAnyKeys.Clear();
++
++            if (anyUp is { IsDisabled: false } && !string.IsNullOrEmpty(anyUp.Command)) {
++                foreach (var key in keysToRelease) {
++                    anyUp.FireAnyForKey(key);
++                }
++            }
++        }
++
++        if (_activeRepeatingCommands.Count > 0) {
++            var commandsToStop = new string[_activeRepeatingCommands.Count];
++            _activeRepeatingCommands.CopyTo(commandsToStop);
++            _activeRepeatingCommands.Clear();
++
++            foreach (var command in commandsToStop) {
++                InterfaceManager.StopRepeatingCommand(command);
++            }
++        }
++
++        foreach (var macro in Macros.Values) {
++            macro.ClearRepeatingHeldState();
++        }
+     }
+ 
++    public override void Shutdown() {
++        ReleaseHeldKeys();
++
++        if (_activeMacroSet == this)
++            _activeMacroSet = null;
++
++        foreach (var macro in Macros.Values) {
++            macro.Shutdown();
++        }
++
++        Macros.Clear();
++        _anyUpMacro = null;
++        _heldAnyKeys.Clear();
++        _activeRepeatingCommands.Clear();
++    }
++
++    internal bool TryAddHeldAnyKey(Key key) => _heldAnyKeys.Add(key);
++
++    internal bool TryRemoveHeldAnyKey(Key key) => _heldAnyKeys.Remove(key);
++
++    internal void TrackRepeatingCommand(string command) => _activeRepeatingCommands.Add(command);
++
++    internal void UntrackRepeatingCommand(string command) => _activeRepeatingCommands.Remove(command);
++
+     public static void SetActive(IInputManager inputManager, InterfaceMacroSet? macroSet) {
++        if (_activeMacroSet != null && _activeMacroSet != macroSet) {
++            _activeMacroSet.ReleaseHeldKeys();
++        }
++
++        _activeMacroSet = macroSet;
++
+         if (macroSet is not null) {
+             macroSet._sawmill.Verbose($"Activating macroset {macroSet.Id}");
+             inputManager.Contexts.SetActiveContext($"{InputContextPrefix}{macroSet.Id}");
+@@ -116,6 +203,15 @@ internal struct ParsedKeybind {
+         {"F13", Keyboard.Key.F13},
+         {"F14", Keyboard.Key.F14},
+         {"F15", Keyboard.Key.F15},
++        {"F16", Keyboard.Key.F16},
++        {"F17", Keyboard.Key.F17},
++        {"F18", Keyboard.Key.F18},
++        {"F19", Keyboard.Key.F19},
++        {"F20", Keyboard.Key.F20},
++        {"F21", Keyboard.Key.F21},
++        {"F22", Keyboard.Key.F22},
++        {"F23", Keyboard.Key.F23},
++        {"F24", Keyboard.Key.F24},
+         {"Numpad0", Keyboard.Key.NumpadNum0},
+         {"Numpad1", Keyboard.Key.NumpadNum1},
+         {"Numpad2", Keyboard.Key.NumpadNum2},
+@@ -146,7 +242,7 @@ internal struct ParsedKeybind {
+         //{"Snapshot", Keyboard.Key.PrintScreen},
+         {"LWin", Keyboard.Key.LSystem},
+         {"RWin", Keyboard.Key.RSystem},
+-        //{"Apps", Keyboard.Key.Apps},
++        {"Apps", Keyboard.Key.Menu},
+         {"Multiply", Keyboard.Key.NumpadMultiply},
+         {"Add", Keyboard.Key.NumpadAdd},
+         {"Subtract", Keyboard.Key.NumpadSubtract},
+@@ -195,7 +291,7 @@ internal struct ParsedKeybind {
+         bool foundKey = false;
+         string[] parts = keybind.ToUpperInvariant().Split('+');
+         foreach (string part in parts) {
+-            switch (part.ToUpperInvariant()) {
++            switch (part) {
+                 case "UP":
+                     parsed.Up = true;
+                     break;
+@@ -230,23 +326,25 @@ internal struct ParsedKeybind {
+             }
+         }
+ 
+-        // If we haven't found a key and the first part is a modifier, treat it as the keybind instead of a modifier
++        // If we haven't found a key and one of the parts is a modifier (e.g. "SHIFT", "UP+SHIFT", "REP+CTRL", "CTRL+SHIFT+UP"),
++        // treat the last modifier part as the base key instead of a modifier.
+         if (!foundKey) {
+-            string key = parts[0];
+-
+-            switch (key.ToUpperInvariant()) {
+-                case "SHIFT":
+-                    parsed.Key = GetKey(key);
+-                    parsed.Shift = false;
+-                    break;
+-                case "CTRL":
+-                    parsed.Key = GetKey(key);
+-                    parsed.Ctrl = false;
+-                    break;
+-                case "ALT":
+-                    parsed.Key = GetKey(key);
+-                    parsed.Alt = false;
+-                    break;
++            for (int i = parts.Length - 1; i >= 0; i--) {
++                string key = parts[i];
++                switch (key) {
++                    case "SHIFT":
++                        parsed.Key = GetKey(key);
++                        parsed.Shift = false;
++                        return parsed;
++                    case "CTRL":
++                        parsed.Key = GetKey(key);
++                        parsed.Ctrl = false;
++                        return parsed;
++                    case "ALT":
++                        parsed.Key = GetKey(key);
++                        parsed.Alt = false;
++                        return parsed;
++                }
+             }
+         }
+ 
+@@ -256,26 +354,43 @@ internal struct ParsedKeybind {
+ 
+ public sealed class InterfaceMacro : InterfaceElement {
+     public string Command => MacroDescriptor.Command.Value;
++    public bool IsDisabled => _isDisabled;
++    internal bool IsAnyUp => _isAny && _isRelease;
+ 
+     private MacroDescriptor MacroDescriptor => (MacroDescriptor)ElementDescriptor;
+     private readonly IUserInterfaceManager _uiManager;
+     private readonly IInputCmdContext _inputContext;
+     private readonly IInputManager _inputManager;
++    private readonly InterfaceMacroSet? _macroSet;
+ 
+     private readonly bool _isRepeating;
+     private readonly bool _isRelease;
+     private readonly bool _isAny;
+ 
+-    public InterfaceMacro(string contextName, MacroDescriptor descriptor, IInputManager inputManager, IInputCmdContext inputContext, IUserInterfaceManager uiManager) : base(descriptor) {
++    private BoundKeyFunction? _boundFunction;
++    private IKeyBinding? _registeredBinding;
++    private bool _subscribedFirstChance;
++    private bool _pressAccepted;
++    private bool _isDisabled;
++    private string? _activeRepeatingCommand;
++
++    public InterfaceMacro(string contextName, MacroDescriptor descriptor, IInputManager inputManager, IInputCmdContext inputContext, IUserInterfaceManager uiManager, InterfaceMacroSet? macroSet = null) : base(descriptor) {
+         _uiManager = uiManager;
+         _inputContext = inputContext;
+         _inputManager = inputManager;
++        _macroSet = macroSet;
+ 
+         BoundKeyFunction function = new BoundKeyFunction($"{contextName}_{Id}");
+         ParsedKeybind parsedKeybind;
+ 
+         try {
+             parsedKeybind = ParsedKeybind.Parse(descriptor.Name.AsRaw());
++
++            if (parsedKeybind.IsAny && (parsedKeybind.Shift || parsedKeybind.Ctrl || parsedKeybind.Alt || parsedKeybind.Rep))
++                throw new Exception("ANY can only be combined with the +UP modifier");
++
++            if (parsedKeybind.Rep && parsedKeybind.Up)
++                throw new Exception("A macro cannot be both +REP and +UP");
+         } catch (Exception e) {
+             Logger.GetSawmill("opendream.macro").Warning($"Invalid keybind for macro {Id}: {e.Message}");
+             return;
+@@ -285,14 +400,9 @@ public sealed class InterfaceMacro : InterfaceElement {
+         _isRelease = parsedKeybind.Up;
+         _isAny = parsedKeybind.IsAny;
+ 
+-        if (_isAny && (parsedKeybind.Shift || parsedKeybind.Ctrl || parsedKeybind.Alt || parsedKeybind.Rep))
+-            throw new Exception("ANY can only be combined with the +UP modifier");
+-
+-        if (_isRepeating && _isRelease)
+-            throw new Exception("A macro cannot be both +REP and +UP");
+-
+         if (_isAny) {
+             inputManager.FirstChanceOnKeyEvent += FirstChanceKeyHandler;
++            _subscribedFirstChance = true;
+             return;
+         }
+ 
+@@ -301,12 +411,92 @@ public sealed class InterfaceMacro : InterfaceElement {
+         if (binding == null)
+             return;
+ 
++        _boundFunction = function;
+         inputContext.AddFunction(function);
+-        inputManager.RegisterBinding(in binding);
++        _registeredBinding = inputManager.RegisterBinding(in binding);
+         inputManager.SetInputCommand(function, InputCmdHandler.FromDelegate(OnMacroPress, OnMacroRelease, outsidePrediction: false));
+     }
+ 
++    public override void SetProperty(string property, string value, bool manualWinset = false) {
++        if (property == "is-disabled") {
++            _isDisabled = new DMFPropertyBool(value).Value;
++            if (_isDisabled && _isRepeating && _pressAccepted) {
++                StopActiveRepeatingCommand();
++            }
++            return;
++        }
++
++        base.SetProperty(property, value, manualWinset);
++    }
++
++    public override bool TryGetProperty(string property, [NotNullWhen(true)] out IDMFProperty? value) {
++        if (property == "is-disabled") {
++            value = new DMFPropertyBool(_isDisabled);
++            return true;
++        }
++
++        return base.TryGetProperty(property, out value);
++    }
++
++    public override void Shutdown() {
++        if (_isRepeating && _pressAccepted) {
++            StopActiveRepeatingCommand();
++        }
++
++        _pressAccepted = false;
++        _activeRepeatingCommand = null;
++
++        if (_subscribedFirstChance) {
++            _inputManager.FirstChanceOnKeyEvent -= FirstChanceKeyHandler;
++            _subscribedFirstChance = false;
++        }
++
++        if (_registeredBinding != null) {
++            if (_boundFunction != null && _inputManager.TryGetKeyBinding(_boundFunction.Value, out _)) {
++                _inputManager.RemoveBinding(_registeredBinding);
++            }
++            _registeredBinding = null;
++        }
++
++        if (_boundFunction != null) {
++            _inputManager.SetInputCommand(_boundFunction.Value, null);
++            _inputContext.RemoveFunction(_boundFunction.Value);
++            _boundFunction = null;
++        }
++    }
++
++    internal void FireAnyForKey(Key key) {
++        if (_isDisabled || string.IsNullOrEmpty(Command))
++            return;
++
++        string? keyName = ParsedKeybind.KeyToKeyName(key);
++        if (keyName == null)
++            return;
++
++        InterfaceManager.RunCommand(Command.Replace("[[*]]", keyName));
++    }
++
++    internal void ClearRepeatingHeldState() {
++        if (_isRepeating) {
++            _pressAccepted = false;
++            _activeRepeatingCommand = null;
++        }
++    }
++
++    private void StopActiveRepeatingCommand() {
++        _pressAccepted = false;
++        var cmd = _activeRepeatingCommand ?? Command;
++        _activeRepeatingCommand = null;
++
++        if (!string.IsNullOrEmpty(cmd)) {
++            _macroSet?.UntrackRepeatingCommand(cmd);
++            InterfaceManager.StopRepeatingCommand(cmd);
++        }
++    }
++
+     private void FirstChanceKeyHandler(KeyEventArgs args, KeyEventType type) {
++        if (_isDisabled)
++            return;
+         if (_inputManager.Contexts.ActiveContext != _inputContext) // don't trigger macro if we're not in the right context / macro set
+             return;
+         if (!_isAny) // this is where we handle only the ANY macros
+@@ -315,36 +505,72 @@ public sealed class InterfaceMacro : InterfaceElement {
+             return;
+         if (string.IsNullOrEmpty(Command))
+             return;
+-        if (_uiManager.KeyboardFocused != null) {
+-            // don't trigger  macros if we're typing somewhere
+-            // Ideally this would be way more robust and would instead go through the RT keybind pipeline, most importantly passing through control.KeyBindDown.
+-            // However, currently it all seems to be internal, protected or protected internal so no luck.
+-            return;
+-        }
+ 
+-        string? keyName = ParsedKeybind.KeyToKeyName(args.Key);
+-        if (keyName == null)
+-            return;
+-        string command = Command.Replace("[[*]]", keyName);
+-        InterfaceManager.RunCommand(command);
++        if (!_isRelease) {
++            if (_uiManager.KeyboardFocused != null) {
++                // don't trigger macros if we're typing somewhere
++                return;
++            }
++
++            string? keyName = ParsedKeybind.KeyToKeyName(args.Key);
++            if (keyName == null)
++                return;
++
++            if (_macroSet != null && !_macroSet.TryAddHeldAnyKey(args.Key))
++                return;
++
++            string command = Command.Replace("[[*]]", keyName);
++            InterfaceManager.RunCommand(command);
++        } else {
++            // If this key was pressed while the map had focus, release it even if a text control
++            // gained keyboard focus in the meantime (prevents stuck movement keys when opening chat).
++            bool wasHeld = _macroSet?.TryRemoveHeldAnyKey(args.Key) ?? false;
++            if (!wasHeld && _uiManager.KeyboardFocused != null)
++                return;
++
++            string? keyName = ParsedKeybind.KeyToKeyName(args.Key);
++            if (keyName == null)
++                return;
++
++            string command = Command.Replace("[[*]]", keyName);
++            InterfaceManager.RunCommand(command);
++        }
+         // args.Handle() omitted on purpose, in BYOND both the "specific" keybind and the ANY keybind are triggered
+     }
+ 
+     private void OnMacroPress(ICommonSession? session) {
++        if (_isDisabled)
++            return;
+         if (string.IsNullOrEmpty(Command))
+             return;
++
++        _pressAccepted = true;
+         if (_isRelease)
+             return;
++
++        if (_isRepeating) {
++            _activeRepeatingCommand = Command;
++            _macroSet?.TrackRepeatingCommand(_activeRepeatingCommand);
++        }
++
+         InterfaceManager.RunCommand(Command, _isRepeating);
+     }
+ 
+     private void OnMacroRelease(ICommonSession? session) {
+-        if (string.IsNullOrEmpty(Command))
++        if (!_pressAccepted)
+             return;
+ 
++        _pressAccepted = false;
++
+         if (_isRepeating) {
+-            InterfaceManager.StopRepeatingCommand(Command);
+-        } else if (_isRelease) {
++            var cmd = _activeRepeatingCommand ?? Command;
++            _activeRepeatingCommand = null;
++
++            if (!string.IsNullOrEmpty(cmd)) {
++                _macroSet?.UntrackRepeatingCommand(cmd);
++                InterfaceManager.StopRepeatingCommand(cmd);
++            }
++        } else if (_isRelease && !_isDisabled && !string.IsNullOrEmpty(Command)) {
+             InterfaceManager.RunCommand(Command);
+         }
+     }
+@@ -361,6 +587,7 @@ public sealed class InterfaceMacro : InterfaceElement {
+             Mod1 = keybind.Shift ? Key.Shift : Key.Unknown,
+             Mod2 = keybind.Ctrl ? Key.Control : Key.Unknown,
+             Mod3 = keybind.Alt ? Key.Alt : Key.Unknown,
++            AllowSubCombs = true
+         };
+     }
+ }
+diff --git a/OpenDreamClient/Interface/InterfaceMenu.cs b/OpenDreamClient/Interface/InterfaceMenu.cs
+index aed1263..058f691 100644
+--- a/OpenDreamClient/Interface/InterfaceMenu.cs
++++ b/OpenDreamClient/Interface/InterfaceMenu.cs
+@@ -1,4 +1,5 @@
+-﻿using OpenDreamShared.Interface.Descriptors;
++﻿using System.Text;
++using OpenDreamShared.Interface.Descriptors;
+ using OpenDreamShared.Interface.DMF;
+ using Robust.Client.UserInterface.Controls;
+ using Robust.Shared.Serialization.Manager;
+@@ -41,29 +42,63 @@ public sealed class InterfaceMenu : InterfaceElement {
+         if (descriptor is not MenuElementDescriptor elementDescriptor)
+             throw new ArgumentException($"Attempted to add a {descriptor} to a menu", nameof(descriptor));
+ 
+-        MenuElement element;
+-        if (string.IsNullOrEmpty(elementDescriptor.Category.Value)) {
+-            element = new(elementDescriptor, this);
+-        } else {
++        var id = elementDescriptor.Id.AsRaw();
++        MenuElementsById.TryGetValue(id, out var existing);
++
++        var element = new MenuElement(elementDescriptor, this);
++        if (existing != null) {
++            foreach (var child in existing.Children) {
++                child.Parent = element;
++                element.Children.Add(child);
++            }
++            existing.Children.Clear();
++        }
++
++        if (!string.IsNullOrEmpty(elementDescriptor.Category.Value)) {
+             if (!MenuElementsById.TryGetValue(elementDescriptor.Category.Value, out var parentMenu) &&
+                 !MenuElementsByName.TryGetValue(elementDescriptor.Category.Value, out parentMenu)) {
+-                //if category is set but the parent element doesn't exist, create it
++                // If category is set but the parent element doesn't exist, create it
+                 var parentMenuDescriptor = new MenuElementDescriptor {
+                     Id = elementDescriptor.Category,
+                     Name = elementDescriptor.Category
+                 };
+ 
+                 parentMenu = new(parentMenuDescriptor, this);
+-                MenuElementsById.Add(parentMenu.Id.AsRaw(), parentMenu);
++                MenuElementsById[parentMenu.Id.AsRaw()] = parentMenu;
++                MenuElementsByName[parentMenu.MenuElementDescriptor.Name.AsRaw()] = parentMenu;
++            }
++
++            if (parentMenu != existing && parentMenu != element) {
++                element.Parent = parentMenu;
++                if (existing != null && existing.Parent == parentMenu) {
++                    var existingIndex = parentMenu.Children.IndexOf(existing);
++                    if (existingIndex >= 0)
++                        parentMenu.Children[existingIndex] = element;
++                    else
++                        parentMenu.Children.Add(element);
++                } else {
++                    existing?.Parent?.Children.Remove(existing);
++                    parentMenu.Children.Add(element);
++                }
++            } else {
++                existing?.Parent?.Children.Remove(existing);
+             }
++        } else {
++            existing?.Parent?.Children.Remove(existing);
++        }
++
++        MenuElementsById[id] = element;
++
++        var name = element.MenuElementDescriptor.Name.AsRaw();
++        if (!string.IsNullOrEmpty(name))
++            MenuElementsByName[name] = element;
+ 
+-            //now add this as a child
+-            element = new MenuElement(elementDescriptor, this);
+-            parentMenu.Children.Add(element);
++        if (existing != null) {
++            var oldName = existing.MenuElementDescriptor.Name.AsRaw();
++            if (oldName != name && MenuElementsByName.TryGetValue(oldName, out var mapped) && mapped == existing)
++                MenuElementsByName[oldName] = element;
+         }
+ 
+-        MenuElementsById.Add(element.Id.AsRaw(), element);
+-        MenuElementsByName[element.MenuElementDescriptor.Name.AsRaw()] = element;
+         CreateMenu(); // Update the menu to include the new child
+     }
+ 
+@@ -78,12 +113,9 @@ public sealed class InterfaceMenu : InterfaceElement {
+                 continue;
+ 
+             MenuBar.Menu menu = new() {
+-                Title = menuElement.MenuElementDescriptor.Name.AsRaw()
++                Title = DecodeMnemonic(menuElement.MenuElementDescriptor.Name.AsRaw())
+             };
+ 
+-            // TODO: Character after '&' becomes a selection shortcut
+-            menu.Title = menu.Title.Replace("&", string.Empty);
+-
+             MenuBar.Menus.Add(menu);
+             //visit each node in the tree, populating the menu from that
+             foreach (MenuElement child in menuElement.Children)
+@@ -91,23 +123,59 @@ public sealed class InterfaceMenu : InterfaceElement {
+         }
+     }
+ 
++    private static string DecodeMnemonic(string text) {
++        if (!text.Contains('&'))
++            return text;
++
++        var sb = new StringBuilder(text.Length);
++        for (int i = 0; i < text.Length; i++) {
++            if (text[i] == '&') {
++                if (i + 1 < text.Length && text[i + 1] == '&') {
++                    sb.Append('&');
++                    i++;
++                }
++                // Otherwise skip single '&' Win32 mnemonic prefix
++            } else {
++                sb.Append(text[i]);
++            }
++        }
++
++        return sb.ToString();
++    }
++
+     public sealed class MenuElement(MenuElementDescriptor data, InterfaceMenu menu) : InterfaceElement(data) {
+         public readonly List<MenuElement> Children = new();
++        internal MenuElement? Parent;
+ 
+         public MenuElementDescriptor MenuElementDescriptor => (MenuElementDescriptor) ElementDescriptor;
+         public DMFPropertyString Category => MenuElementDescriptor.Category;
+         public DMFPropertyString Command => MenuElementDescriptor.Command;
+ 
++        protected override void UpdateElementDescriptor() {
++            base.UpdateElementDescriptor();
++
++            var name = MenuElementDescriptor.Name.AsRaw();
++            if (!string.IsNullOrEmpty(name))
++                menu.MenuElementsByName[name] = this;
++
++            if (MenuElementDescriptor.CanCheck.Value &&
++                MenuElementDescriptor.IsChecked.Value &&
++                !string.IsNullOrEmpty(MenuElementDescriptor.Group.Value)) {
++                menu.SetGroupChecked(MenuElementDescriptor.Group.Value, MenuElementDescriptor.Id.AsRaw());
++            }
++
++            menu.CreateMenu();
++        }
++
+         public MenuBar.MenuEntry CreateMenuEntry() {
+-            string text = MenuElementDescriptor.Name.AsRaw();
+-            text = text.Replace("&", string.Empty); // TODO: Character after '&' becomes a selection shortcut
++            string text = DecodeMnemonic(MenuElementDescriptor.Name.AsRaw());
+ 
+-            if(Children.Count > 0) {
++            if (Children.Count > 0) {
+                 MenuBar.SubMenu subMenu = new() {
+                     Text = text
+                 };
+ 
+-                foreach(MenuElement child in Children)
++                foreach (MenuElement child in Children)
+                     subMenu.Entries.Add(child.CreateMenuEntry());
+ 
+                 return subMenu;
+@@ -116,22 +184,22 @@ public sealed class InterfaceMenu : InterfaceElement {
+             if (string.IsNullOrEmpty(text))
+                 return new MenuBar.MenuSeparator();
+ 
+-            if(MenuElementDescriptor.CanCheck.Value)
+-                if(MenuElementDescriptor.IsChecked.Value)
+-                    text += " ☑";
++            if (MenuElementDescriptor.CanCheck.Value && MenuElementDescriptor.IsChecked.Value)
++                text = "[x] " + text;
+ 
+             MenuBar.MenuButton menuButton = new() {
+                 Text = text
+             };
+ 
+             menuButton.OnPressed += () => {
+-                if(MenuElementDescriptor.CanCheck.Value)
+-                    if(!string.IsNullOrEmpty(MenuElementDescriptor.Group.Value))
++                if (MenuElementDescriptor.CanCheck.Value) {
++                    if (!string.IsNullOrEmpty(MenuElementDescriptor.Group.Value))
+                         menu.SetGroupChecked(MenuElementDescriptor.Group.Value, MenuElementDescriptor.Id.AsRaw());
+                     else
+                         MenuElementDescriptor.IsChecked = new DMFPropertyBool(!MenuElementDescriptor.IsChecked.Value);
++                }
+                 menu.CreateMenu();
+-                if(!string.IsNullOrEmpty(MenuElementDescriptor.Command.Value))
++                if (!string.IsNullOrEmpty(MenuElementDescriptor.Command.Value))
+                     InterfaceManager.RunCommand(Command.AsRaw());
+             };
+             return menuButton;

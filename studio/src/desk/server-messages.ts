@@ -74,6 +74,7 @@ srv_sec_hot|热重载|Hot reload|熱重載|ホットリロード|핫 리로드|�
 srv_sec_recordings|录像|Recordings|錄影|記録|녹화|Записи|Grabaciones
 srv_sec_network|网络|Network|網路|ネットワーク|네트워크|Сеть|Red
 srv_sec_byond_hub|BYOND Hub|BYOND Hub|BYOND Hub|BYOND Hub|BYOND Hub|BYOND Hub|BYOND Hub
+srv_sec_ss14|SS14 / OpenDream|SS14 / OpenDream|SS14 / OpenDream|SS14 / OpenDream|SS14 / OpenDream|SS14 / OpenDream|SS14 / OpenDream
 srv_sec_runtime|运行|Runtime|執行|実行環境|런타임|Среда выполнения|Ejecución
 srv_sec_community|社区|Community|社群|コミュニティ|커뮤니티|Сообщество|Comunidad
 srv_never|尚未同步|Not synced yet|尚未同步|まだ同期していません|아직 동기화하지 않음|Ещё не было|Aún sin sincronizar
@@ -130,6 +131,16 @@ srv_byondHub_error|注册错误|Error|註冊錯誤|エラー|오류|Ошибка
 srv_byondHub_disabled|未启用|Disabled|未啟用|無効|비활성화|Отключён|Desactivado
 srv_byondHub_configured|已配置|Configured|已設定|設定済み|설정됨|Настроен|Configurado
 srv_byondHub_heartbeat|{n} 秒前心跳|Heartbeat {n}s ago|{n} 秒前心跳|{n} 秒前にハートビート|{n}초 전 하트비트|Отклик {n} с назад|Latido hace {n} s
+srv_f_ss14_port|SS14 端口|SS14 port|SS14 連接埠|SS14 ポート|SS14 포트|Порт SS14|Puerto SS14
+srv_f_ss14_auth|认证模式|Auth mode|認證模式|認証モード|인증 모드|Режим авторизации|Modo de autenticación
+srv_f_ss14_client_pack|客户端包路径|Client pack path|用戶端封包路徑|クライアントパックパス|클라이언트 팩 경로|Путь к пакету клиента|Ruta del paquete de cliente
+srv_f_ss14_public_address|公开地址|Public address|公開位址|公開アドレス|공개 주소|Публичный адрес|Dirección pública
+srv_f_ss14_hub_urls|SS14 Hub 地址（每行一个）|SS14 Hub URLs (one per line)|SS14 Hub 位址（每行一個）|SS14 Hub URL（1 行に 1 件）|SS14 Hub URL(한 줄에 하나)|URL SS14 Hub (по одному на строку)|URLs de SS14 Hub (una por línea)
+srv_f_ss14_tags|Hub 标签|Hub tags|Hub 標籤|Hub タグ|Hub 태그|Теги Hub|Etiquetas de Hub
+srv_f_ss14_desc|Hub 服务器简介|Hub description|Hub 伺服器簡介|Hub サーバー説明|Hub 서버 설명|Описание для Hub|Descripción para Hub
+srv_ss14Auth_optional|可选（账号与访客）|Optional (accounts & guests)|可選（帳號與訪客）|任意（アカウントとゲスト）|선택(계정 및 게스트)|Опционально (аккаунты и гости)|Opcional (cuentas e invitados)
+srv_ss14Auth_required|强制（仅已验证 SS14 账号）|Required (verified SS14 accounts)|強制（僅已驗證 SS14 帳號）|必須（認証済み SS14 アカウント）|필수(인증된 SS14 계정만)|Обязательно (только аккаунты SS14)|Obligatoria (solo cuentas SS14)
+srv_ss14Auth_disabled|关闭（仅访客）|Disabled (guests only)|停用（僅訪客）|無効（ゲストのみ）|비활성화(게스트만)|Отключена (только гости)|Desactivada (solo invitados)
 srv_f_name|在 Studio 中的名称|Name in Studio|在 Studio 中的名稱|Studio での名前|Studio에서의 이름|Имя в Studio|Nombre en Studio
 srv_f_dme_path|.dme 文件|.dme file|.dme 檔案|.dme ファイル|.dme 파일|Файл .dme|Archivo .dme
 srv_f_worktree_dir|工作目录|Working folder|工作目錄|作業フォルダー|작업 폴더|Рабочая папка|Carpeta de trabajo

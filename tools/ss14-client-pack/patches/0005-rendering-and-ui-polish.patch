@@ -1,0 +1,1326 @@
+# MIT License — Copyright (c) 2026 DMRun Contributors
+#
+# Patch 0005: Audio channel-0 crash fix, plane-master sorting/alpha fixes,
+#             WinSet/.configure log cleanup, and rendering hot-path polish
+#
+# - Fixes DreamSoundEngine.StopChannel(0) crashing with IndexOutOfRangeException
+#   when MsgSound arrives with ResourceId == null and Channel == 0 (BYOND's
+#   sound(null) stop-all): dispatches channel == 0 to StopAllChannels() and
+#   guards channel bounds (< 0 || > _channels.Length) in StopChannel & PlaySound.
+# - Fixes RendererMetaData.CompareTo self-comparison bug
+#   (IsPlaneMaster.CompareTo(IsPlaneMaster) -> IsPlaneMaster.CompareTo(other.IsPlaneMaster)),
+#   makes RenderSource/RenderTarget ordering anti-symmetric, and resets Flick in Reset().
+# - Fixes DreamPlane.Draw dropping Master.AlphaToApply and double-applying
+#   Master.ColorMatrixToApply when rendering plane masters into a temporary render target;
+#   avoids double-applying Master color/alpha/filters for non-'*' render-target plane
+#   masters in DreamViewOverlay.DrawPlanes.
+# - Downgrades benign WinSet "Invalid element ..." logs (e.g. TGStation tgui-panel theme
+#   updates targeting optional skin controls) from Error to Debug and handles BYOND's
+#   built-in ".configure" command cleanly at Debug level instead of Warning.
+# - Fixes DreamViewOverlay.EntitiesInView unbounded growth leak (clears before each frame's
+#   GetEntitiesIntersecting lookup) and ClientAppearanceSystem._appearanceLoadCallbacks
+#   callback retention leak after appearance loads complete.
+# - Eliminates per-frame GC allocations & redundant work in rendering hot paths:
+#   - Replaces per-frame Planes.Keys.Order() LINQ calls with a reused sorted List<int>.
+#   - Caches plane-master ShaderInstances in DreamViewOverlay instead of duplicating them
+#     every frame.
+#   - Pools ViewAlgorithm.Tile instances in DreamViewOverlay.TileVisibility (and clears
+#     _tileInfo to fix stale grid-boundary tiles), pools vis_contents EntityUid lists and
+#     KeepTogetherGroup lists, and skips KeepTogether flattening when unnested.
+#   - Removes the unused AlphaToApply check from DreamIcon.GetTexture canSkipFullRender
+#     (avoiding GPU FBO allocation and identity blit passes for semi-transparent sprites),
+#     caches Appearance locally across ProcessIconComponents / DreamIcon / TileVisibility,
+#     replaces frames.Aggregate LINQ in GetAnimationFrame with a tick-sum loop, removes
+#     per-icon IoCManager.Resolve<IDreamResourceManager>() in UpdateIcon, and guards
+#     frame/scale bounds.
+#   - Fast-paths Matrix3x2.IsIdentity in CalculateDrawingMatrix, checks ParentUid != GridUid
+#     first in DMISpriteSystem.IsVisible while returning worldPos once, avoids dirtying map
+#     tile visibility on screen-only state updates, uses _spriteQuery for screen objects,
+#     and replaces double dictionary lookups in DMIResource with TryGetValue.
+#
+diff --git a/OpenDreamClient/Audio/DreamSoundEngine.cs b/OpenDreamClient/Audio/DreamSoundEngine.cs
+index 763365d..e965afe 100644
+--- a/OpenDreamClient/Audio/DreamSoundEngine.cs
++++ b/OpenDreamClient/Audio/DreamSoundEngine.cs
+@@ -52,6 +52,9 @@ public sealed partial class DreamSoundEngine : IDreamSoundEngine {
+                 _sawmill.Error("Failed to find a free audio channel to play a sound on");
+                 return;
+             }
++        } else if (channel < 0 || channel > _channels.Length) {
++            _sawmill.Warning($"Ignoring out-of-range audio channel {channel} in PlaySound (limit: {_channels.Length})");
++            return;
+         }
+ 
+         StopChannel(channel);
+@@ -73,6 +76,16 @@ public sealed partial class DreamSoundEngine : IDreamSoundEngine {
+     }
+ 
+     public void StopChannel(int channel) {
++        if (channel == 0) {
++            StopAllChannels();
++            return;
++        }
++
++        if (channel < 0 || channel > _channels.Length) {
++            _sawmill.Warning($"Ignoring out-of-range audio channel {channel} in StopChannel (limit: {_channels.Length})");
++            return;
++        }
++
+         ref DreamSoundChannel? ch = ref _channels[channel - 1];
+ 
+         ch?.Stop();
+diff --git a/OpenDreamClient/Interface/DreamInterfaceManager.cs b/OpenDreamClient/Interface/DreamInterfaceManager.cs
+index 06da78b..682e0f3 100644
+--- a/OpenDreamClient/Interface/DreamInterfaceManager.cs
++++ b/OpenDreamClient/Interface/DreamInterfaceManager.cs
+@@ -543,8 +543,10 @@ internal sealed partial class DreamInterfaceManager : IDreamInterfaceManager {
+                 SaveScreenshot(split.Length == 1 || split[1] != "auto");
+                 break;
+ 
+-            case not null when fullCommand.StartsWith(".configure"):
+-                _sawmill.Warning(".configure command is not implemented");
++            case not null when fullCommand.StartsWith(".configure", StringComparison.OrdinalIgnoreCase):
++                // BYOND built-in client preferences command (e.g. ".configure graphics-hwmode on").
++                // OpenDream always runs hardware-accelerated graphics and does not expose DreamSeeker's config dialog.
++                _sawmill.Debug($"Ignoring BYOND .configure command: {fullCommand}");
+                 break;
+ 
+             case not null when fullCommand.StartsWith(".winset"):
+@@ -750,7 +752,7 @@ internal sealed partial class DreamInterfaceManager : IDreamInterfaceManager {
+                     if(parsed.TrueStatements is not null) {
+                         InterfaceElement? conditionalElement = FindElementWithId(elementId);
+                         if(conditionalElement is null)
+-                            _sawmill.Error($"Invalid element on ternary condition \"{elementId}\"");
++                            _sawmill.Debug($"Invalid element on ternary condition \"{elementId}\"");
+                         else
+                             if(conditionalElement.TryGetProperty(parsed.Attribute, out var conditionalCheckValue) && conditionalCheckValue.Equals(parsed.Value)) {
+                                 foreach(DMFWinSet statement in parsed.TrueStatements) {
+@@ -759,7 +761,7 @@ internal sealed partial class DreamInterfaceManager : IDreamInterfaceManager {
+                                     if(statementElement is not null) {
+                                         statementElement.SetProperty(statement.Attribute, HandleEmbeddedWinget(statementElementId, statement.Value, out _), manualWinset: true);
+                                     } else {
+-                                        _sawmill.Error($"Invalid element on ternary \"{statementElementId}\"");
++                                        _sawmill.Debug($"Invalid element on ternary \"{statementElementId}\"");
+                                     }
+                                 }
+                             } else if (parsed.FalseStatements is not null){
+@@ -769,7 +771,7 @@ internal sealed partial class DreamInterfaceManager : IDreamInterfaceManager {
+                                     if(statementElement is not null) {
+                                         statementElement.SetProperty(statement.Attribute, HandleEmbeddedWinget(statementElementId, statement.Value, out _), manualWinset: true);
+                                     } else {
+-                                        _sawmill.Error($"Invalid element on ternary \"{statementElementId}\"");
++                                        _sawmill.Debug($"Invalid element on ternary \"{statementElementId}\"");
+                                     }
+                                 }
+                             }
+@@ -779,7 +781,7 @@ internal sealed partial class DreamInterfaceManager : IDreamInterfaceManager {
+                         if (element != null) {
+                             element.SetProperty(parsed.Attribute, HandleEmbeddedWinget(elementId, parsed.Value, out _), manualWinset: true);
+                         } else {
+-                            _sawmill.Error($"Invalid element \"{elementId}\"");
++                            _sawmill.Debug($"Invalid element \"{elementId}\"");
+                         }
+                     }
+                 }
+@@ -808,7 +810,7 @@ internal sealed partial class DreamInterfaceManager : IDreamInterfaceManager {
+                     element.SetProperty(attribute.Key, attribute.Value, manualWinset: true);
+                 }
+             } else {
+-                _sawmill.Error($"Invalid element \"{controlId}\"");
++                _sawmill.Debug($"Invalid element \"{controlId}\"");
+             }
+         }
+     }
+diff --git a/OpenDreamClient/Rendering/ClientAppearanceSystem.cs b/OpenDreamClient/Rendering/ClientAppearanceSystem.cs
+index 98d0dc0..7a2c931 100644
+--- a/OpenDreamClient/Rendering/ClientAppearanceSystem.cs
++++ b/OpenDreamClient/Rendering/ClientAppearanceSystem.cs
+@@ -63,6 +63,7 @@ internal sealed partial class ClientAppearanceSystem : SharedAppearanceSystem {
+ 
+     [Dependency] private IEntityManager _entityManager = default!;
+     [Dependency] private IDreamResourceManager _dreamResourceManager = default!;
++    internal IDreamResourceManager ResourceManager => _dreamResourceManager;
+     [Dependency] private IDreamInterfaceManager _interfaceManager = default!;
+     [Dependency] private TransformSystem _transformSystem = default!;
+     [Dependency] private IGameTiming _gameTiming = default!;
+@@ -123,12 +124,23 @@ internal sealed partial class ClientAppearanceSystem : SharedAppearanceSystem {
+         }
+ 
+         // Callbacks called in another pass to ensure all appearances are initialized first
+-        foreach (var callbackPair in _appearanceLoadCallbacks) {
+-            if (!_appearances.TryGetValue(callbackPair.Key, out var appearance))
+-                continue;
++        if (_appearanceLoadCallbacks.Count > 0) {
++            List<(ImmutableAppearance Appearance, List<Action<ImmutableAppearance>> Callbacks)>? ready = null;
++            foreach (var callbackPair in _appearanceLoadCallbacks) {
++                if (!_appearances.TryGetValue(callbackPair.Key, out var appearance))
++                    continue;
++
++                ready ??= new();
++                ready.Add((appearance, callbackPair.Value));
++                _appearanceLoadCallbacks.Remove(callbackPair.Key);
++            }
+ 
+-            foreach (var callback in callbackPair.Value)
+-                callback(appearance);
++            if (ready != null) {
++                foreach (var (appearance, callbacks) in ready) {
++                    foreach (var callback in callbacks)
++                        callback(appearance);
++                }
++            }
+         }
+     }
+ 
+@@ -167,10 +179,11 @@ internal sealed partial class ClientAppearanceSystem : SharedAppearanceSystem {
+ 
+             // If we haven't received the MsgAllAppearances yet, leave this initialization for later
+             if (_receivedAllAppearancesMsg) {
+-                _appearances[appearanceId].ResolveOverlays(this);
++                appearance.ResolveOverlays(this);
+ 
+-                if (_appearanceLoadCallbacks.TryGetValue(appearanceId, out var callbacks)) {
+-                    foreach (var callback in callbacks) callback(_appearances[appearanceId]);
++                if (_appearanceLoadCallbacks.Remove(appearanceId, out var callbacks)) {
++                    foreach (var callback in callbacks)
++                        callback(appearance);
+                 }
+             }
+         }
+diff --git a/OpenDreamClient/Rendering/DMISpriteSystem.cs b/OpenDreamClient/Rendering/DMISpriteSystem.cs
+index 0db09c2..fbe7ce2 100644
+--- a/OpenDreamClient/Rendering/DMISpriteSystem.cs
++++ b/OpenDreamClient/Rendering/DMISpriteSystem.cs
+@@ -52,21 +52,30 @@ internal sealed partial class DMISpriteSystem : EntitySystem {
+     /// <param name="seeInvisibility">The eye's see_invisibility var</param>
+     /// <param name="worldAABB">The box visible to the viewport</param>
+     public bool IsVisible(DMISpriteComponent sprite, TransformComponent? transform, int? seeInvisibility, Box2? worldAABB) {
++        if (transform != null)
++            return IsVisible(sprite, transform, seeInvisibility, worldAABB, out _);
++
++        return !(sprite.Icon.Appearance?.Invisibility > seeInvisibility);
++    }
++
++    public bool IsVisible(DMISpriteComponent sprite, TransformComponent transform, int? seeInvisibility, Box2? worldAABB, out Vector2 worldPos) {
++        worldPos = default;
++
++        // Only render movables not inside another movable's contents (parented to the grid)
++        // Check this cheap condition before evaluating appearance/AABB/world position.
++        //TODO: Use RobustToolbox's container system/components?
++        if (transform.ParentUid != transform.GridUid)
++            return false;
++
+         var icon = sprite.Icon;
+         if (icon.Appearance?.Invisibility > seeInvisibility)
+             return false;
+ 
+-        if (transform != null) {
+-            if (worldAABB != null) {
+-                Box2? aabb = null;
+-                icon.GetWorldAABB(_transformSystem.GetWorldPosition(transform), ref aabb);
+-                if (aabb.HasValue && !worldAABB.Value.Intersects(aabb.Value))
+-                    return false;
+-            }
+-
+-            //Only render movables not inside another movable's contents (parented to the grid)
+-            //TODO: Use RobustToolbox's container system/components?
+-            if (transform.ParentUid != transform.GridUid)
++        worldPos = _transformSystem.GetWorldPosition(transform);
++        if (worldAABB != null) {
++            Box2? aabb = null;
++            icon.GetWorldAABB(worldPos, ref aabb);
++            if (aabb.HasValue && !worldAABB.Value.Intersects(aabb.Value))
+                 return false;
+         }
+ 
+@@ -90,7 +99,8 @@ internal sealed partial class DMISpriteSystem : EntitySystem {
+         if (state == null)
+             return;
+ 
+-        _mapOverlay.DirtyTileVisibility(); // Our icon's opacity may have changed
++        if (component.ScreenLocation == null || state.ScreenLocation == null)
++            _mapOverlay.DirtyTileVisibility(); // Our icon's opacity may have changed
+         component.ScreenLocation = state.ScreenLocation;
+         component.Icon.SetAppearance(state.AppearanceId);
+     }
+diff --git a/OpenDreamClient/Rendering/DreamIcon.cs b/OpenDreamClient/Rendering/DreamIcon.cs
+index 7f0014f..756fe56 100644
+--- a/OpenDreamClient/Rendering/DreamIcon.cs
++++ b/OpenDreamClient/Rendering/DreamIcon.cs
+@@ -99,9 +99,10 @@ internal sealed class DreamIcon(RenderTargetPool renderTargetPool, IDreamInterfa
+ 
+     public Texture? GetTexture(DreamViewOverlay viewOverlay, DrawingHandleWorld handle, RendererMetaData iconMetaData, Texture? textureOverride, ClientAppearanceSystem.Flick? flick) {
+         Texture? frame;
++        var appearance = Appearance;
+ 
+         if (textureOverride == null) {
+-            if (Appearance == null || DMI == null)
++            if (appearance == null || DMI == null)
+                 return null;
+ 
+             var dmi = flick?.Icon ?? DMI;
+@@ -113,29 +114,32 @@ internal sealed class DreamIcon(RenderTargetPool renderTargetPool, IDreamInterfa
+                 return CachedTexture.Texture;
+ 
+             _textureDirty = false;
+-            frame = dmi.GetState(iconState)?.GetFrames(_direction)[animationFrame];
++            var frames = dmi.GetState(iconState)?.GetFrames(_direction);
++            frame = frames != null && (uint)animationFrame < (uint)frames.Length ? frames[animationFrame] : null;
+         } else {
+             frame = textureOverride;
+         }
+ 
+-        var canSkipFullRender = Appearance?.Filters.Length is 0 or null &&
+-                                    iconMetaData.ColorMatrixToApply.Equals(ColorMatrix.Identity) &&
+-                                    iconMetaData.AlphaToApply.Equals(1.0f);
++        // FullRenderTexture only applies ColorMatrix and Filters; alpha is applied via DrawTextureRect modulation.
++        var canSkipFullRender = appearance?.Filters.Length is 0 or null &&
++                                iconMetaData.ColorMatrixToApply.Equals(ColorMatrix.Identity);
+ 
+         if (frame == null) {
+             CachedTexture = null;
+         } else if (canSkipFullRender) {
++            if (textureOverride == null && CachedTexture != null)
++                CachedTexture = null;
+             TextureRenderOffset = Vector2.Zero;
+             return frame;
+         } else {
+             if (textureOverride is not null) { //no caching in the presence of overrides
+-                var texture = FullRenderTexture(viewOverlay, handle, iconMetaData, frame);
++                var texture = FullRenderTexture(viewOverlay, handle, iconMetaData, appearance, frame);
+ 
+                 renderTargetPool.ReturnAtEndOfFrame(texture);
+                 return texture.Texture;
+             }
+ 
+-            CachedTexture = FullRenderTexture(viewOverlay, handle, iconMetaData, frame);
++            CachedTexture = FullRenderTexture(viewOverlay, handle, iconMetaData, appearance, frame);
+         }
+ 
+         return CachedTexture?.Texture;
+@@ -213,9 +217,10 @@ internal sealed class DreamIcon(RenderTargetPool renderTargetPool, IDreamInterfa
+     }
+ 
+     public void GetWorldAABB(Vector2 worldPos, ref Box2? aabb) {
+-        if (DMI != null && Appearance != null) {
++        var appearance = Appearance;
++        if (DMI != null && appearance != null) {
+             var size = DMI.IconSize / (float)interfaceManager.IconSize;
+-            var pixelOffset = Appearance.TotalPixelOffset / (float)interfaceManager.IconSize;
++            var pixelOffset = appearance.TotalPixelOffset / (float)interfaceManager.IconSize;
+ 
+             worldPos += pixelOffset;
+ 
+@@ -235,11 +240,11 @@ internal sealed class DreamIcon(RenderTargetPool renderTargetPool, IDreamInterfa
+     public int GetAnimationFrame() => GetAnimationFrame(_iconState, _direction);
+ 
+     public int GetAnimationFrame(string? iconState, AtomDirection dir) {
+-        if(DMI == null || Appearance == null || _animationComplete)
++        if (DMI == null || _appearance == null || _animationComplete)
+             return _animationFrame;
+ 
+         DMIParser.ParsedDMIState? dmiState = DMI.Description.GetStateOrDefault(iconState);
+-        if(dmiState == null)
++        if (dmiState == null)
+             return _animationFrame;
+         DMIParser.ParsedDMIFrame[] frames = dmiState.GetFrames(dir);
+ 
+@@ -249,12 +254,21 @@ internal sealed class DreamIcon(RenderTargetPool renderTargetPool, IDreamInterfa
+         var noLoop = !dmiState.Loop;
+         var oldFrame = _animationFrame;
+         var animationTick = gameTiming.CurTime.Ticks - (noLoop ? _lastAppearanceChange.Ticks : 0);
+-        var sequenceDuration = frames.Aggregate(TimeSpan.Zero, (duration, frame) => duration + frame.Delay);
+-        var durationDiff = new TimeSpan(animationTick % sequenceDuration.Ticks);
++        long sequenceDurationTicks = 0;
++        for (int i = 0; i < frames.Length; i++) {
++            sequenceDurationTicks += frames[i].Delay.Ticks;
++        }
++
++        if (sequenceDurationTicks <= 0)
++            return 0;
++
++        var durationDiffTicks = animationTick % sequenceDurationTicks;
++        if (durationDiffTicks < 0)
++            durationDiffTicks += sequenceDurationTicks;
+ 
+         _animationFrame = 0;
+-        while (durationDiff >= frames[_animationFrame].Delay) {
+-            durationDiff -= frames[_animationFrame].Delay;
++        while (durationDiffTicks >= frames[_animationFrame].Delay.Ticks) {
++            durationDiffTicks -= frames[_animationFrame].Delay.Ticks;
+ 
+             _animationFrame++;
+ 
+@@ -490,16 +504,17 @@ internal sealed class DreamIcon(RenderTargetPool renderTargetPool, IDreamInterfa
+ 
+         DirtyTexture();
+ 
+-        if (Appearance == null) {
++        var appearance = Appearance;
++        if (appearance == null) {
+             DMI = null;
+             return;
+         }
+ 
+-        if (Appearance.Icon == null) {
++        if (appearance.Icon == null) {
+             DMI = null;
+         } else {
+-            IoCManager.Resolve<IDreamResourceManager>().LoadResourceAsync<DMIResource>(Appearance.Icon.Value, dmi => {
+-                if (_disposed || dmi.Id != Appearance.Icon) return; //Disposed or icon changed while resource was loading
++            appearanceSystem.ResourceManager.LoadResourceAsync<DMIResource>(appearance.Icon.Value, dmi => {
++                if (_disposed || dmi.Id != Appearance?.Icon) return; //Disposed or icon changed while resource was loading
+                 dmi.OnUpdateCallbacks.Add(DirtyTexture);
+                 DMI = dmi;
+                 _animationFrame = 0;
+@@ -508,19 +523,25 @@ internal sealed class DreamIcon(RenderTargetPool renderTargetPool, IDreamInterfa
+         }
+ 
+         DisposeIcons(Overlays);
+-        foreach (var overlayAppearance in Appearance.Overlays) {
+-            DreamIcon overlay = new DreamIcon(renderTargetPool, interfaceManager, gameTiming, clyde, appearanceSystem, overlayAppearance.MustGetId(), _direction, _iconState);
+-            overlay.SizeChanged += CheckSizeChange;
++        if (appearance.Overlays.Length > 0) {
++            Overlays.EnsureCapacity(appearance.Overlays.Length);
++            foreach (var overlayAppearance in appearance.Overlays) {
++                DreamIcon overlay = new DreamIcon(renderTargetPool, interfaceManager, gameTiming, clyde, appearanceSystem, overlayAppearance.MustGetId(), _direction, _iconState);
++                overlay.SizeChanged += CheckSizeChange;
+ 
+-            Overlays.Add(overlay);
++                Overlays.Add(overlay);
++            }
+         }
+ 
+         DisposeIcons(Underlays);
+-        foreach (var underlayAppearance in Appearance.Underlays) {
+-            DreamIcon underlay = new DreamIcon(renderTargetPool, interfaceManager, gameTiming, clyde, appearanceSystem, underlayAppearance.MustGetId(), _direction, _iconState);
+-            underlay.SizeChanged += CheckSizeChange;
++        if (appearance.Underlays.Length > 0) {
++            Underlays.EnsureCapacity(appearance.Underlays.Length);
++            foreach (var underlayAppearance in appearance.Underlays) {
++                DreamIcon underlay = new DreamIcon(renderTargetPool, interfaceManager, gameTiming, clyde, appearanceSystem, underlayAppearance.MustGetId(), _direction, _iconState);
++                underlay.SizeChanged += CheckSizeChange;
+ 
+-            Underlays.Add(underlay);
++                Underlays.Add(underlay);
++            }
+         }
+     }
+ 
+@@ -530,13 +551,16 @@ internal sealed class DreamIcon(RenderTargetPool renderTargetPool, IDreamInterfa
+     /// <remarks>In a separate method to avoid closure allocations when not executed</remarks>
+     /// <returns>The final texture</returns>
+     [SuppressMessage("ReSharper", "AccessToModifiedClosure")] // RenderInRenderTarget executes immediately, shouldn't be an issue
+-    private IRenderTexture FullRenderTexture(DreamViewOverlay viewOverlay, DrawingHandleWorld handle, RendererMetaData iconMetaData, Texture frame) {
++    private IRenderTexture FullRenderTexture(DreamViewOverlay viewOverlay, DrawingHandleWorld handle, RendererMetaData iconMetaData, ImmutableAppearance? appearance, Texture frame) {
++        var filters = appearance?.Filters;
+         Vector2 requiredRenderSpace = frame.Size;
+-        foreach (var filter in iconMetaData.MainIcon!.Appearance!.Filters) {
+-            var requiredSpace = filter.CalculateRequiredRenderSpace(frame.Size,
+-                renderSource => viewOverlay.RenderSourceLookup.GetValueOrDefault(renderSource)?.Size ?? new(0, 0));
++        if (filters != null) {
++            foreach (var filter in filters) {
++                var requiredSpace = filter.CalculateRequiredRenderSpace(frame.Size,
++                    renderSource => viewOverlay.RenderSourceLookup.GetValueOrDefault(renderSource)?.Size ?? new(0, 0));
+ 
+-            requiredRenderSpace = Vector2.Max(requiredRenderSpace, requiredSpace);
++                requiredRenderSpace = Vector2.Max(requiredRenderSpace, requiredSpace);
++            }
+         }
+ 
+         var ping = renderTargetPool.Rent((Vector2i)requiredRenderSpace);
+@@ -557,21 +581,9 @@ internal sealed class DreamIcon(RenderTargetPool renderTargetPool, IDreamInterfa
+             handle.DrawTextureRect(frame, new Box2(Vector2.Zero, frame.Size));
+         }, Color.Black.WithAlpha(0));
+ 
+-        foreach (DreamFilter filterId in iconMetaData.MainIcon!.Appearance!.Filters) {
+-            ShaderInstance s = appearanceSystem.GetFilterShader(filterId, viewOverlay.RenderSourceLookup);
+-
+-            handle.RenderInRenderTarget(ping, () => {
+-                handle.UseShader(s);
+-
+-                // Technically this should be ping.Size, but they are the same size so avoid the extra closure alloc
+-                handle.SetTransform(DreamViewOverlay.CreateRenderTargetFlipMatrix(pong.Size, Vector2.Zero));
+-                handle.DrawTextureRect(pong.Texture, new Box2(Vector2.Zero, pong.Size));
+-            }, Color.Black.WithAlpha(0));
+-
+-            // The blur filter runs a more performant two passes
+-            if (filterId.FilterType == "blur") {
+-                s = appearanceSystem.GetFilterShader(filterId with {FilterType = "blur_vertical"}, viewOverlay.RenderSourceLookup);
+-                (ping, pong) = (pong, ping);
++        if (filters != null) {
++            foreach (DreamFilter filterId in filters) {
++                ShaderInstance s = appearanceSystem.GetFilterShader(filterId, viewOverlay.RenderSourceLookup);
+ 
+                 handle.RenderInRenderTarget(ping, () => {
+                     handle.UseShader(s);
+@@ -580,9 +592,23 @@ internal sealed class DreamIcon(RenderTargetPool renderTargetPool, IDreamInterfa
+                     handle.SetTransform(DreamViewOverlay.CreateRenderTargetFlipMatrix(pong.Size, Vector2.Zero));
+                     handle.DrawTextureRect(pong.Texture, new Box2(Vector2.Zero, pong.Size));
+                 }, Color.Black.WithAlpha(0));
+-            }
+ 
+-            (ping, pong) = (pong, ping);
++                // The blur filter runs a more performant two passes
++                if (filterId.FilterType == "blur") {
++                    s = appearanceSystem.GetFilterShader(filterId with {FilterType = "blur_vertical"}, viewOverlay.RenderSourceLookup);
++                    (ping, pong) = (pong, ping);
++
++                    handle.RenderInRenderTarget(ping, () => {
++                        handle.UseShader(s);
++
++                        // Technically this should be ping.Size, but they are the same size so avoid the extra closure alloc
++                        handle.SetTransform(DreamViewOverlay.CreateRenderTargetFlipMatrix(pong.Size, Vector2.Zero));
++                        handle.DrawTextureRect(pong.Texture, new Box2(Vector2.Zero, pong.Size));
++                    }, Color.Black.WithAlpha(0));
++                }
++
++                (ping, pong) = (pong, ping);
++            }
+         }
+ 
+         renderTargetPool.Return(ping);
+diff --git a/OpenDreamClient/Rendering/DreamPlane.cs b/OpenDreamClient/Rendering/DreamPlane.cs
+index c6ce329..b611281 100644
+--- a/OpenDreamClient/Rendering/DreamPlane.cs
++++ b/OpenDreamClient/Rendering/DreamPlane.cs
+@@ -6,6 +6,7 @@ namespace OpenDreamClient.Rendering;
+ 
+ internal sealed class DreamPlane(IRenderTexture mainRenderTarget) : IDisposable {
+     public IRenderTexture RenderTarget => _temporaryRenderTarget ?? mainRenderTarget;
++    public bool HasTemporaryRenderTarget => _temporaryRenderTarget != null;
+     public RendererMetaData? Master;
+     public bool Enabled = true;
+ 
+@@ -50,9 +51,8 @@ internal sealed class DreamPlane(IRenderTexture mainRenderTarget) : IDisposable
+             if (!Enabled) // Inside the RenderInRenderTarget() to ensure it gets cleared
+                 return;
+ 
++            var positionOffset = -worldAABB.BottomLeft;
+             foreach (var sprite in Sprites) {
+-                var positionOffset = -worldAABB.BottomLeft;
+-
+                 if (sprite.HasRenderSource && overlay.RenderSourceLookup.TryGetValue(sprite.RenderSource!, out var renderSourceTexture)) {
+                     sprite.TextureOverride = renderSourceTexture.Texture;
+                 }
+@@ -62,7 +62,7 @@ internal sealed class DreamPlane(IRenderTexture mainRenderTarget) : IDisposable
+         }, new Color());
+ 
+         if (_temporaryRenderTarget != null) {
+-            // Draw again, but with the color applied
++            // Draw again, but with the color and alpha applied
+             handle.RenderInRenderTarget(_temporaryRenderTarget, () => {
+                 if (Master == null || !Enabled)
+                     return;
+@@ -73,9 +73,11 @@ internal sealed class DreamPlane(IRenderTexture mainRenderTarget) : IDisposable
+                 if (texture == null)
+                     return;
+ 
+-                handle.UseShader(overlay.GetBlendAndColorShader(Master, useOverlayMode: true));
++                handle.UseShader(overlay.GetBlendAndColorShader(Master, ignoreColor: true, useOverlayMode: true));
+                 handle.SetTransform(DreamViewOverlay.CreateRenderTargetFlipMatrix(_temporaryRenderTarget.Size, Master.MainIcon?.TextureRenderOffset ?? Vector2.Zero));
+-                handle.DrawTextureRect(texture, new Box2(Vector2.Zero, texture.Size), Master.ColorToApply);
++                var colorToApply = Master.ColorToApply;
++                colorToApply.A *= Master.AlphaToApply;
++                handle.DrawTextureRect(texture, new Box2(Vector2.Zero, texture.Size), colorToApply);
+             }, new Color());
+         }
+     }
+@@ -84,9 +86,11 @@ internal sealed class DreamPlane(IRenderTexture mainRenderTarget) : IDisposable
+     /// Draws this plane's mouse map onto the current render target
+     /// </summary>
+     public void DrawMouseMap(DrawingHandleWorld handle, DreamViewOverlay overlay, Vector2i renderTargetSize, Box2 worldAABB) {
+-        if (Master?.MouseOpacity == MouseOpacity.Transparent || !Enabled)
++        if (Master?.MouseOpacity == MouseOpacity.Transparent || !Enabled || Sprites.Count == 0)
+             return;
+ 
++        var basePosOffset = -worldAABB.BottomLeft;
++        var iconSize = overlay.IconSize;
+         handle.UseShader(overlay.BlockColorInstance);
+         foreach (var sprite in Sprites) {
+             if (sprite.MouseOpacity == MouseOpacity.Transparent || sprite.ShouldPassMouse)
+@@ -102,9 +106,9 @@ internal sealed class DreamPlane(IRenderTexture mainRenderTarget) : IDisposable
+                 texture = Texture.White;
+             }
+ 
+-            var posOffset = -worldAABB.BottomLeft + sprite.RenderPosOffset;
++            var posOffset = basePosOffset + sprite.RenderPosOffset;
+ 
+-            var pos = (sprite.Position + posOffset) * overlay.IconSize;
++            var pos = (sprite.Position + posOffset) * iconSize;
+             if (sprite.MainIcon != null)
+                 pos += sprite.MainIcon.TextureRenderOffset;
+ 
+diff --git a/OpenDreamClient/Rendering/DreamViewOverlay.TileVisibility.cs b/OpenDreamClient/Rendering/DreamViewOverlay.TileVisibility.cs
+index f4f13e3..47dae21 100644
+--- a/OpenDreamClient/Rendering/DreamViewOverlay.TileVisibility.cs
++++ b/OpenDreamClient/Rendering/DreamViewOverlay.TileVisibility.cs
+@@ -6,6 +6,7 @@ namespace OpenDreamClient.Rendering;
+ 
+ internal partial class DreamViewOverlay {
+     private ViewAlgorithm.Tile?[,]? _tileInfo;
++    private ViewAlgorithm.Tile[,]? _tilePool;
+     private bool _tileInfoDirty;
+ 
+     public void DirtyTileVisibility() {
+@@ -16,20 +17,30 @@ internal partial class DreamViewOverlay {
+         using var _ = _prof.Group("visible turfs");
+ 
+         var viewRange = _interfaceManager.View;
+-        if (_tileInfo == null || _tileInfo.GetLength(0) != viewRange.Width + 2 ||
+-            _tileInfo.GetLength(1) != viewRange.Height + 2) {
++        var width = viewRange.Width + 2;
++        var height = viewRange.Height + 2;
++        if (_tileInfo == null || _tilePool == null || _tileInfo.GetLength(0) != width ||
++            _tileInfo.GetLength(1) != height) {
+             // _tileInfo hasn't been created yet or view range has changed, so create a new array.
+             // Leave a 1 tile buffer on each side
+-            _tileInfo = new ViewAlgorithm.Tile[viewRange.Width + 2, viewRange.Height + 2];
++            _tileInfo = new ViewAlgorithm.Tile?[width, height];
++            _tilePool = new ViewAlgorithm.Tile[width, height];
++            for (var x = 0; x < width; x++) {
++                for (var y = 0; y < height; y++) {
++                    _tilePool[x, y] = new ViewAlgorithm.Tile();
++                }
++            }
+             _tileInfoDirty = true;
+         }
+ 
+         if (!_tileInfoDirty)
+             return _tileInfo;
+ 
++        Array.Clear(_tileInfo);
++
+         var eyeWorldPos = _mapSystem.GridTileToWorld(gridUid, grid, eyeTile.GridIndices);
+         var tileRefs = _mapSystem.GetTilesEnumerator(gridUid, grid,
+-            Box2.CenteredAround(eyeWorldPos.Position, new Vector2(_tileInfo.GetLength(0), _tileInfo.GetLength(1))));
++            Box2.CenteredAround(eyeWorldPos.Position, new Vector2(width, height)));
+ 
+         // Gather up all the data the view algorithm needs
+         while (tileRefs.MoveNext(out var tileRef)) {
+@@ -40,15 +51,18 @@ internal partial class DreamViewOverlay {
+ 
+             int xIndex = delta.X + viewRange.CenterX + 1;
+             int yIndex = delta.Y + viewRange.CenterY + 1;
+-            if (xIndex < 0 || yIndex < 0 || xIndex >= _tileInfo.GetLength(0) || yIndex >= _tileInfo.GetLength(1))
++            if (xIndex < 0 || yIndex < 0 || xIndex >= width || yIndex >= height)
+                 continue;
+ 
+-            var tile = new ViewAlgorithm.Tile {
+-                Opaque = appearance.Opacity,
+-                Luminosity = 0,
+-                DeltaX = delta.X,
+-                DeltaY = delta.Y
+-            };
++            var tile = _tilePool[xIndex, yIndex];
++            tile.Opaque = appearance.Opacity;
++            tile.Luminosity = 0;
++            tile.InfraredLuminosity = 0;
++            tile.DeltaX = delta.X;
++            tile.DeltaY = delta.Y;
++            tile.Vis = 0;
++            tile.Vis2 = 0;
++            tile.Visibility = default;
+ 
+             _tileInfo[xIndex, yIndex] = tile;
+         }
+@@ -60,20 +74,20 @@ internal partial class DreamViewOverlay {
+                 continue;
+ 
+             var transform = _xformQuery.GetComponent(entity);
+-            if (!_spriteSystem.IsVisible(sprite, transform, seeVis, null))
++            if (!_spriteSystem.IsVisible(sprite, transform, seeVis, null, out var worldPos))
+                 continue;
+-            if (sprite.Icon.Appearance == null) //appearance hasn't loaded yet
++
++            var spriteAppearance = sprite.Icon.Appearance;
++            if (spriteAppearance == null) //appearance hasn't loaded yet
+                 continue;
+ 
+-            var worldPos = _transformSystem.GetWorldPosition(transform);
+             var tilePos = _mapSystem.WorldToTile(gridUid, grid, worldPos) - eyeTile.GridIndices + viewRange.Center + 1;
+-            if (tilePos.X < 0 || tilePos.Y < 0 || tilePos.X >= _tileInfo.GetLength(0) ||
+-                tilePos.Y >= _tileInfo.GetLength(1))
++            if (tilePos.X < 0 || tilePos.Y < 0 || tilePos.X >= width || tilePos.Y >= height)
+                 continue;
+ 
+             var tile = _tileInfo[tilePos.X, tilePos.Y];
+             if (tile != null)
+-                tile.Opaque |= sprite.Icon.Appearance.Opacity;
++                tile.Opaque |= spriteAppearance.Opacity;
+         }
+ 
+         ViewAlgorithm.CalculateVisibility(_tileInfo);
+diff --git a/OpenDreamClient/Rendering/DreamViewOverlay.cs b/OpenDreamClient/Rendering/DreamViewOverlay.cs
+index 0b1fcfb..5a1a885 100644
+--- a/OpenDreamClient/Rendering/DreamViewOverlay.cs
++++ b/OpenDreamClient/Rendering/DreamViewOverlay.cs
+@@ -65,14 +65,18 @@ internal sealed partial class DreamViewOverlay : Overlay {
+     private readonly EntityQuery<DreamMobSightComponent> _mobSightQuery;
+ 
+     private readonly List<RendererMetaData> _spriteContainer = new();
++    private readonly List<int> _sortedPlaneIndices = new();
+ 
+     private readonly Dictionary<BlendMode, ShaderInstance> _blendModeInstances;
++    private readonly Dictionary<BlendMode, ShaderInstance> _planeMasterBlendModeInstances;
+ 
+     private IRenderTexture? _mouseMapRenderTarget;
+     private IRenderTexture? _baseRenderTarget;
+     private readonly RenderTargetPool _renderTargetPool;
+     private readonly Stack<RendererMetaData> _rendererMetaDataRental = new();
+     private readonly Stack<RendererMetaData> _rendererMetaDataToReturn = new();
++    private readonly Stack<List<EntityUid>> _entityListPool = new();
++    private readonly Stack<List<RendererMetaData>> _metaDataListPool = new();
+     private readonly MapTextRenderer _mapTextRenderer;
+ 
+     private static readonly Matrix3x2 FlipMatrix = Matrix3x2.Identity with {
+@@ -119,10 +123,17 @@ internal sealed partial class DreamViewOverlay : Overlay {
+         };
+ 
+         // Set the default parameters for each blend mode
+-        foreach (var shader in _blendModeInstances.Values) {
++        _planeMasterBlendModeInstances = new(6);
++        foreach (var (blendMode, shader) in _blendModeInstances) {
+             shader.SetParameter("colorMatrix", ColorMatrix.Identity.GetMatrix4());
+             shader.SetParameter("offsetVector", ColorMatrix.Identity.GetOffsetVector());
+             shader.SetParameter("isPlaneMaster", false);
++
++            var planeMasterShader = shader.Duplicate();
++            planeMasterShader.SetParameter("colorMatrix", ColorMatrix.Identity.GetMatrix4());
++            planeMasterShader.SetParameter("offsetVector", ColorMatrix.Identity.GetOffsetVector());
++            planeMasterShader.SetParameter("isPlaneMaster", true);
++            _planeMasterBlendModeInstances.Add(blendMode, planeMasterShader);
+         }
+ 
+         _mapTextRenderer = new(_resourceCache, _tagManager);
+@@ -152,8 +163,14 @@ internal sealed partial class DreamViewOverlay : Overlay {
+         _renderTargetPool.HandleEndOfFrame();
+ 
+         //RendererMetaData objects get reused instead of garbage collected
+-        while (_rendererMetaDataToReturn.Count > 0)
+-            _rendererMetaDataRental.Push(_rendererMetaDataToReturn.Pop());
++        while (_rendererMetaDataToReturn.Count > 0) {
++            var meta = _rendererMetaDataToReturn.Pop();
++            if (meta.KeepTogetherGroup != null) {
++                ReturnMetaDataList(meta.KeepTogetherGroup);
++                meta.KeepTogetherGroup = null;
++            }
++            _rendererMetaDataRental.Push(meta);
++        }
+     }
+ 
+     private void DrawAll(OverlayDrawArgs args, EntityUid eye, Vector2i viewportSize) {
+@@ -174,6 +191,7 @@ internal sealed partial class DreamViewOverlay : Overlay {
+         using (_prof.Group("lookup")) {
+             //TODO use a sprite tree.
+             //the scaling is to attempt to prevent pop-in, by getting sprites that are *just* offscreen
++            EntitiesInView.Clear();
+             _lookupSystem.GetEntitiesIntersecting(args.MapId, worldAABB.Scale(1.2f), EntitiesInView, MapLookupFlags);
+         }
+ 
+@@ -210,73 +228,81 @@ internal sealed partial class DreamViewOverlay : Overlay {
+         Vector3? turfCoords = null,
+         ClientAppearanceSystem.Flick? flick = null
+     ) {
+-        if (icon.Appearance is null) //in the event that appearance hasn't loaded yet
++        var appearance = icon.Appearance;
++        if (appearance is null) //in the event that appearance hasn't loaded yet
+             return;
+-        if ((isVisChild || (parentIcon?.IsVisContent ?? false)) && (icon.Appearance.VisFlags & VisFlags.Hide) != 0)
++        if ((isVisChild || (parentIcon?.IsVisContent ?? false)) && (appearance.VisFlags & VisFlags.Hide) != 0)
+             return;
+ 
+         result.EnsureCapacity(result.Count + icon.Underlays.Count + icon.Overlays.Count + 1);
+         RendererMetaData current = RentRendererMetaData();
+         current.MainIcon = icon;
+-        current.Position = position + (icon.Appearance.TotalPixelOffset / (float)IconSize);
++        current.Position = position + (appearance.TotalPixelOffset / (float)IconSize);
+         current.Uid = uid;
+         current.ClickUid = uid;
+         current.IsScreen = isScreen;
+         current.TieBreaker = tieBreaker;
+-        current.RenderSource = icon.Appearance.RenderSource;
+-        current.RenderTarget = icon.Appearance.RenderTarget;
+-        current.VisFlags = icon.Appearance.VisFlags;
++        current.RenderSource = appearance.RenderSource;
++        current.RenderTarget = appearance.RenderTarget;
++        current.VisFlags = appearance.VisFlags;
+         current.IsVisContent = parentIcon?.IsVisContent ?? false;
+-        current.AppearanceFlags = icon.Appearance.AppearanceFlags;
+-        current.BlendMode = icon.Appearance.BlendMode;
++        current.AppearanceFlags = appearance.AppearanceFlags;
++        current.BlendMode = appearance.BlendMode;
+         current.Flick = flick;
+ 
+         //reverse rotation transforms because of 180 flip from RenderTarget->world transform
++        var transform = appearance.Transform;
+         Matrix3x2 iconAppearanceTransformMatrix = new Matrix3x2(
+-            icon.Appearance.Transform[0], -icon.Appearance.Transform[2],
+-            -icon.Appearance.Transform[1], icon.Appearance.Transform[3],
+-            icon.Appearance.Transform[4], icon.Appearance.Transform[5]
++            transform[0], -transform[2],
++            -transform[1], transform[3],
++            transform[4], transform[5]
+         );
+ 
+         if (parentIcon != null) {
+-            if(isVisChild) {
++            if (isVisChild) {
+                 current.IsVisContent = true;
+                 var visFlags = current.VisFlags;
+                 current.ClickUid = (visFlags & VisFlags.InheritId) != 0 ? parentIcon.ClickUid : current.ClickUid;
+-                current.MouseOpacity = (visFlags & VisFlags.InheritId) != 0 ? parentIcon.MouseOpacity : icon.Appearance.MouseOpacity;
++                current.MouseOpacity = (visFlags & VisFlags.InheritId) != 0 ? parentIcon.MouseOpacity : appearance.MouseOpacity;
+ 
+-                if((visFlags & (VisFlags.InheritIcon | VisFlags.InheritIconState | VisFlags.InheritDir)) != 0) {
++                if ((visFlags & (VisFlags.InheritIcon | VisFlags.InheritIconState | VisFlags.InheritDir)) != 0) {
++                    var parentAppearance = parentIcon.MainIcon!.Appearance!;
+                     var usedIcon = (visFlags & VisFlags.InheritIcon) != 0 ? parentIcon.MainIcon! : current.MainIcon;
+-                    var usedIconState = (visFlags & VisFlags.InheritIconState) != 0 ? parentIcon.MainIcon!.Appearance!.IconState : current.MainIcon.Appearance.IconState;
+-                    var usedDir = (visFlags & VisFlags.InheritDir) != 0 ? parentIcon.MainIcon!.Appearance!.Direction : current.MainIcon.Appearance.Direction;
+-
+-                    current.TextureOverride = usedIcon.DMI?.GetState(usedIconState)?.GetFrames(usedDir).ElementAtOrDefault(usedIcon.GetAnimationFrame(usedIconState, usedDir));
++                    var usedIconState = (visFlags & VisFlags.InheritIconState) != 0 ? parentAppearance.IconState : appearance.IconState;
++                    var usedDir = (visFlags & VisFlags.InheritDir) != 0 ? parentAppearance.Direction : appearance.Direction;
++
++                    var frames = usedIcon.DMI?.GetState(usedIconState)?.GetFrames(usedDir);
++                    if (frames != null) {
++                        var animFrame = usedIcon.GetAnimationFrame(usedIconState, usedDir);
++                        if ((uint)animFrame < (uint)frames.Length)
++                            current.TextureOverride = frames[animFrame];
++                    }
+                 }
+             } else {
+                 current.ClickUid = parentIcon.ClickUid;
+                 current.MouseOpacity = parentIcon.MouseOpacity;
+             }
+ 
+-            if ((icon.Appearance.AppearanceFlags & AppearanceFlags.ResetColor) != 0 || keepTogether) { //RESET_COLOR
+-                current.ColorToApply = icon.Appearance.Color;
+-                current.ColorMatrixToApply = icon.Appearance.ColorMatrix;
++            if ((appearance.AppearanceFlags & AppearanceFlags.ResetColor) != 0 || keepTogether) { //RESET_COLOR
++                current.ColorToApply = appearance.Color;
++                current.ColorMatrixToApply = appearance.ColorMatrix;
+             } else {
+-                current.ColorToApply = parentIcon.ColorToApply * icon.Appearance.Color;
+-                ColorMatrix.Multiply(in parentIcon.ColorMatrixToApply, in icon.Appearance.ColorMatrix, out current.ColorMatrixToApply);
++                current.ColorToApply = parentIcon.ColorToApply * appearance.Color;
++                ColorMatrix.Multiply(in parentIcon.ColorMatrixToApply, in appearance.ColorMatrix, out current.ColorMatrixToApply);
+             }
+ 
+-            if ((icon.Appearance.AppearanceFlags & AppearanceFlags.ResetAlpha) != 0 || keepTogether) //RESET_ALPHA
+-                current.AlphaToApply = icon.Appearance.Alpha / 255.0f;
++            if ((appearance.AppearanceFlags & AppearanceFlags.ResetAlpha) != 0 || keepTogether) //RESET_ALPHA
++                current.AlphaToApply = appearance.Alpha / 255.0f;
+             else
+-                current.AlphaToApply = parentIcon.AlphaToApply * (icon.Appearance.Alpha / 255.0f);
++                current.AlphaToApply = parentIcon.AlphaToApply * (appearance.Alpha / 255.0f);
+ 
+-            if ((icon.Appearance.AppearanceFlags & AppearanceFlags.ResetTransform) != 0 || keepTogether) //RESET_TRANSFORM
++            if ((appearance.AppearanceFlags & AppearanceFlags.ResetTransform) != 0 || keepTogether) //RESET_TRANSFORM
+                 current.TransformToApply = iconAppearanceTransformMatrix;
+             else
+                 current.TransformToApply = iconAppearanceTransformMatrix * parentIcon.TransformToApply;
+ 
+-            var effectivePlane = (isVisChild && (current.VisFlags & VisFlags.InheritPlane) != 0) ? parentIcon.Plane : icon.Appearance.Plane;
+-            var effectiveLayer = (isVisChild && (current.VisFlags & VisFlags.InheritLayer) != 0) ? parentIcon.Layer : icon.Appearance.Layer;
++            var effectivePlane = (isVisChild && (current.VisFlags & VisFlags.InheritPlane) != 0) ? parentIcon.Plane : appearance.Plane;
++            var effectiveLayer = (isVisChild && (current.VisFlags & VisFlags.InheritLayer) != 0) ? parentIcon.Layer : appearance.Layer;
+ 
+             if ((effectivePlane < -10000)) //FLOAT_PLANE - Note: yes, this really is how it works. Yes it's dumb as shit.
+                 current.Plane = parentIcon.Plane + (effectivePlane + 32767);
+@@ -289,13 +315,13 @@ internal sealed partial class DreamViewOverlay : Overlay {
+             if (current.BlendMode == BlendMode.Default)
+                 current.BlendMode = parentIcon.BlendMode;
+         } else {
+-            current.ColorToApply = icon.Appearance.Color;
+-            current.ColorMatrixToApply = icon.Appearance.ColorMatrix;
+-            current.AlphaToApply = icon.Appearance.Alpha / 255.0f;
++            current.ColorToApply = appearance.Color;
++            current.ColorMatrixToApply = appearance.ColorMatrix;
++            current.AlphaToApply = appearance.Alpha / 255.0f;
+             current.TransformToApply = iconAppearanceTransformMatrix;
+-            current.Plane = icon.Appearance.Plane;
+-            current.Layer = Math.Max(0, icon.Appearance.Layer); //float layers are invalid for icons with no parent
+-            current.MouseOpacity = icon.Appearance.MouseOpacity;
++            current.Plane = appearance.Plane;
++            current.Layer = Math.Max(0, appearance.Layer); //float layers are invalid for icons with no parent
++            current.MouseOpacity = appearance.MouseOpacity;
+         }
+ 
+         //special handling for EFFECTS_LAYER and BACKGROUND_LAYER
+@@ -330,51 +356,55 @@ internal sealed partial class DreamViewOverlay : Overlay {
+         }
+ 
+         // vis_contents are split with VIS_UNDERLAY, so we need to do this early
+-        var visContents = icon.Appearance.VisContents;
++        var visContents = appearance.VisContents;
+         List<EntityUid>? underContents = null;
+         List<EntityUid>? overContents = null;
+-        foreach(var visContent in visContents) {
+-            EntityUid visContentEntity = _entityManager.GetEntity(visContent);
+-            if (!_spriteQuery.TryGetComponent(visContentEntity, out var sprite))
+-                continue;
++        if (visContents.Length > 0) {
++            foreach (var visContent in visContents) {
++                EntityUid visContentEntity = _entityManager.GetEntity(visContent);
++                if (!_spriteQuery.TryGetComponent(visContentEntity, out var sprite))
++                    continue;
+ 
+-            var appearance = sprite.Icon.Appearance;
+-            if(appearance is null || (appearance.VisFlags & VisFlags.Hide) != 0) // don't waste our time
+-                continue;
+-            if (!_spriteSystem.IsVisible(sprite, null, seeVis, null))
+-                continue;
++                var visAppearance = sprite.Icon.Appearance;
++                if (visAppearance is null || (visAppearance.VisFlags & VisFlags.Hide) != 0) // don't waste our time
++                    continue;
++                if (!_spriteSystem.IsVisible(sprite, null, seeVis, null))
++                    continue;
+ 
+-            if((appearance.VisFlags & VisFlags.Underlay) == 0)
+-                (overContents ??= new(visContents.Length)).Add(visContentEntity);
+-            else
+-                (underContents ??= new(visContents.Length)).Add(visContentEntity);
++                if ((visAppearance.VisFlags & VisFlags.Underlay) == 0)
++                    (overContents ??= RentEntityList(visContents.Length)).Add(visContentEntity);
++                else
++                    (underContents ??= RentEntityList(visContents.Length)).Add(visContentEntity);
++            }
+         }
+ 
+         //underlay vis_contents are rendered first, before the underlays even
+-        if(underContents is not null) {
+-            foreach(var visContentEntity in underContents) {
++        if (underContents is not null) {
++            foreach (var visContentEntity in underContents) {
+                 var sprite = _spriteQuery.GetComponent(visContentEntity);
+                 ProcessIconComponents(sprite.Icon, position, visContentEntity, false, true, ref tieBreaker, result, seeVis, current, keepTogether);
+             }
++            ReturnEntityList(underContents);
+         }
+ 
+         //underlays - colour, alpha, and transform are inherited, but filters aren't
+         //underlays are sorted in reverse order to overlays
+-        for(int underlayIndex = icon.Underlays.Count-1; underlayIndex >= 0; underlayIndex--) {
++        for (int underlayIndex = icon.Underlays.Count - 1; underlayIndex >= 0; underlayIndex--) {
+             DreamIcon underlay = icon.Underlays[underlayIndex];
+-            if (underlay.Appearance == null)
++            var underlayAppearance = underlay.Appearance;
++            if (underlayAppearance == null)
+                 continue;
+ 
+             tieBreaker++;
+ 
+             // KEEP_APART flag or on a different plane than the parent atom (implicitly treated as KEEP_APART)
+-            var keepApart = underlay.Appearance.Plane != icon.Appearance.Plane ||
+-                            (underlay.Appearance.AppearanceFlags & AppearanceFlags.KeepApart) != 0;
++            var keepApart = underlayAppearance.Plane != appearance.Plane ||
++                            (underlayAppearance.AppearanceFlags & AppearanceFlags.KeepApart) != 0;
+ 
+             if (!keepTogether || keepApart) { //KEEP_TOGETHER wasn't set on our parent, or KEEP_APART
+                 ProcessIconComponents(underlay, current.Position, uid, isScreen, false, ref tieBreaker, result, seeVis, current);
+             } else {
+-                current.KeepTogetherGroup ??= new();
++                current.KeepTogetherGroup ??= RentMetaDataList(4);
+                 ProcessIconComponents(underlay, current.Position, uid, isScreen, false, ref tieBreaker, current.KeepTogetherGroup, seeVis, current, keepTogether);
+             }
+         }
+@@ -384,19 +414,20 @@ internal sealed partial class DreamViewOverlay : Overlay {
+ 
+         //overlays - colour, alpha, and transform are inherited, but filters aren't
+         foreach (DreamIcon overlay in icon.Overlays) {
+-            if (overlay.Appearance == null)
++            var overlayAppearance = overlay.Appearance;
++            if (overlayAppearance == null)
+                 continue;
+ 
+             tieBreaker++;
+ 
+             // KEEP_APART flag or on a different plane than the parent atom (implicitly treated as KEEP_APART)
+-            var keepApart = overlay.Appearance.Plane != icon.Appearance.Plane ||
+-                            (overlay.Appearance.AppearanceFlags & AppearanceFlags.KeepApart) != 0;
++            var keepApart = overlayAppearance.Plane != appearance.Plane ||
++                            (overlayAppearance.AppearanceFlags & AppearanceFlags.KeepApart) != 0;
+ 
+             if (!keepTogether || keepApart) { //KEEP_TOGETHER wasn't set on our parent, or KEEP_APART
+                 ProcessIconComponents(overlay, current.Position, uid, isScreen, false, ref tieBreaker, result, seeVis, current);
+             } else {
+-                current.KeepTogetherGroup ??= new();
++                current.KeepTogetherGroup ??= RentMetaDataList(4);
+                 ProcessIconComponents(overlay, current.Position, uid, isScreen, false, ref tieBreaker, current.KeepTogetherGroup, seeVis, current, keepTogether);
+             }
+         }
+@@ -404,31 +435,33 @@ internal sealed partial class DreamViewOverlay : Overlay {
+         //client images act as either an overlay or replace the main icon
+         //notably they cannot be applied to overlays, so don't check for them if this is an under/overlay
+         //note also that we use turfCoords and not current.Position because we want world-coordinates, not screen coordinates. This is only used for turfs.
+-        if(parentIcon == null && _imagesSystem.TryGetClientImages(current.Uid, turfCoords, out List<NetEntity>? attachedClientImages)){
+-            foreach(NetEntity ciNetEntity in attachedClientImages) {
++        if (parentIcon == null && _imagesSystem.TryGetClientImages(current.Uid, turfCoords, out List<NetEntity>? attachedClientImages)) {
++            foreach (NetEntity ciNetEntity in attachedClientImages) {
+                 EntityUid imageEntity = _entityManager.GetEntity(ciNetEntity);
+                 if (!_spriteQuery.TryGetComponent(imageEntity, out var sprite))
+                     continue;
+-                if(sprite.Icon.Appearance == null)
++                var imageAppearance = sprite.Icon.Appearance;
++                if (imageAppearance == null)
+                     continue;
+-                if(sprite.Icon.Appearance.Override) {
++                if (imageAppearance.Override) {
+                     current.MainIcon = sprite.Icon;
+-                    current.Position += (sprite.Icon.Appearance.TotalPixelOffset / (float)IconSize);
++                    current.Position += (imageAppearance.TotalPixelOffset / (float)IconSize);
+                 } else
+                     ProcessIconComponents(sprite.Icon, current.Position, uid, isScreen, false, ref tieBreaker, result, seeVis, current);
+             }
+         }
+ 
+         // overlay vis_contents are rendered last
+-        if(overContents is not null) {
+-            foreach(var visContentEntity in overContents) {
++        if (overContents is not null) {
++            foreach (var visContentEntity in overContents) {
+                 var sprite = _spriteQuery.GetComponent(visContentEntity);
+                 ProcessIconComponents(sprite.Icon, position, visContentEntity, false, true, ref tieBreaker, result, seeVis, current, keepTogether);
+             }
++            ReturnEntityList(overContents);
+         }
+ 
+         //maptext is basically just an image of rendered text added as an overlay
+-        if(icon.Appearance.Maptext != null){ //if has maptext
++        if (appearance.Maptext != null) { //if has maptext
+             RendererMetaData maptext = RentRendererMetaData();
+             maptext.MainIcon = icon;
+             maptext.Position = current.Position;
+@@ -451,30 +484,43 @@ internal sealed partial class DreamViewOverlay : Overlay {
+             maptext.AppearanceFlags = current.AppearanceFlags;
+             maptext.AppearanceFlags &= ~AppearanceFlags.PlaneMaster; //doesn't make sense for maptext
+ 
+-            maptext.Maptext = icon.Appearance.Maptext;
+-            maptext.MaptextSize = icon.Appearance.MaptextSize;
+-            maptext.Position += icon.Appearance.MaptextOffset/(float)IconSize;
++            maptext.Maptext = appearance.Maptext;
++            maptext.MaptextSize = appearance.MaptextSize;
++            maptext.Position += appearance.MaptextOffset / (float)IconSize;
+             result.Add(maptext);
+         }
+ 
+         //query entity for particles component - check for parent to make sure this is the top level entity
+-        if(parentIcon is null && _particlesManager.TryGetParticleSystem(uid, out var particlesSystem)){
++        if (parentIcon is null && _particlesManager.TryGetParticleSystem(uid, out var particlesSystem)) {
+             current.Particles = particlesSystem;
+         }
+ 
+         //flatten KeepTogetherGroup. Done here so we get implicit recursive iteration down the tree.
+-        if (current.KeepTogetherGroup?.Count > 0) {
+-            List<RendererMetaData> flatKeepTogetherGroup = new List<RendererMetaData>(current.KeepTogetherGroup.Count);
++        if (current.KeepTogetherGroup is { Count: > 0 } ktGroup) {
++            var hasNestedGroup = false;
++            foreach (var ktItem in ktGroup) {
++                if (ktItem.KeepTogetherGroup != null) {
++                    hasNestedGroup = true;
++                    break;
++                }
++            }
+ 
+-            foreach (RendererMetaData ktItem in current.KeepTogetherGroup) {
+-                if (ktItem.KeepTogetherGroup != null)
+-                    flatKeepTogetherGroup.AddRange(ktItem.KeepTogetherGroup);
++            if (hasNestedGroup) {
++                var flatKeepTogetherGroup = RentMetaDataList(ktGroup.Count);
+ 
+-                flatKeepTogetherGroup.Add(ktItem);
+-                ktItem.KeepTogetherGroup = null; //might need to be Clear()
+-            }
++                foreach (RendererMetaData ktItem in ktGroup) {
++                    if (ktItem.KeepTogetherGroup != null) {
++                        flatKeepTogetherGroup.AddRange(ktItem.KeepTogetherGroup);
++                        ReturnMetaDataList(ktItem.KeepTogetherGroup);
++                        ktItem.KeepTogetherGroup = null;
++                    }
+ 
+-            current.KeepTogetherGroup = flatKeepTogetherGroup;
++                    flatKeepTogetherGroup.Add(ktItem);
++                }
++
++                ReturnMetaDataList(ktGroup);
++                current.KeepTogetherGroup = flatKeepTogetherGroup;
++            }
+         }
+ 
+         result.Add(current);
+@@ -489,9 +535,13 @@ internal sealed partial class DreamViewOverlay : Overlay {
+         else
+             colorMatrix = iconMetaData.ColorMatrixToApply;
+ 
++        if (colorMatrix.Equals(ColorMatrix.Identity)) { // We can get away with no duplication
++            return iconMetaData.IsPlaneMaster
++                ? _planeMasterBlendModeInstances[blendMode]
++                : _blendModeInstances[blendMode];
++        }
++
+         var blendAndColor = _blendModeInstances[blendMode];
+-        if (!iconMetaData.IsPlaneMaster && colorMatrix.Equals(ColorMatrix.Identity)) // We can get away with no duplication
+-            return blendAndColor;
+ 
+         // RT's batching is a little broken and so we must duplicate the shader if we modify its parameters
+         blendAndColor = blendAndColor.Duplicate();
+@@ -569,10 +619,10 @@ internal sealed partial class DreamViewOverlay : Overlay {
+             foreach (var (planeId, plane) in Planes) {
+                 plane.SetMainRenderTarget(_clyde.CreateRenderTarget(size, new(RenderTargetColorFormat.Rgba8Srgb), name: $"Plane {planeId}"));
+             }
+-        } else {
+-            // Clear the mouse map lookup dictionary
+-            MouseMapLookup.Clear();
+         }
++
++        // Always clear the mouse map lookup dictionary every frame
++        MouseMapLookup.Clear();
+     }
+ 
+     private void ClearPlanes() {
+@@ -653,9 +703,15 @@ internal sealed partial class DreamViewOverlay : Overlay {
+     }
+ 
+     private void DrawPlanes(DrawingHandleWorld handle, Box2 worldAABB) {
++        _sortedPlaneIndices.Clear();
++        foreach (var planeIndex in Planes.Keys) {
++            _sortedPlaneIndices.Add(planeIndex);
++        }
++        _sortedPlaneIndices.Sort();
++
+         using (var _ = _prof.Group("draw planes map")) {
+             handle.RenderInRenderTarget(_baseRenderTarget!, () => {
+-                foreach (int planeIndex in Planes.Keys.Order()) {
++                foreach (int planeIndex in _sortedPlaneIndices) {
+                     var plane = Planes[planeIndex];
+ 
+                     plane.Draw(this, handle, worldAABB);
+@@ -665,8 +721,16 @@ internal sealed partial class DreamViewOverlay : Overlay {
+                         if (plane.Master.RenderTarget?.StartsWith('*') is true)
+                             continue;
+ 
+-                        plane.Master.TextureOverride = plane.RenderTarget.Texture;
+-                        DrawIcon(handle, _baseRenderTarget!.Size, plane.Master, Vector2.Zero);
++                        if (plane.HasTemporaryRenderTarget) {
++                            // Color, alpha, filters, and color matrix were already applied into the temporary render target
++                            var tex = plane.RenderTarget.Texture;
++                            handle.UseShader(GetBlendAndColorShader(plane.Master, ignoreColor: true));
++                            handle.SetTransform(CalculateDrawingMatrix(plane.Master.TransformToApply, Vector2.Zero, tex.Size, _baseRenderTarget!.Size));
++                            handle.DrawTextureRect(tex, Box2.FromDimensions(Vector2.Zero, tex.Size), Color.White);
++                        } else {
++                            plane.Master.TextureOverride = plane.RenderTarget.Texture;
++                            DrawIcon(handle, _baseRenderTarget!.Size, plane.Master, Vector2.Zero);
++                        }
+                     } else {
+                         handle.UseShader(null);
+                         handle.SetTransform(CreateRenderTargetFlipMatrix(_baseRenderTarget!.Size, Vector2.Zero));
+@@ -679,7 +743,7 @@ internal sealed partial class DreamViewOverlay : Overlay {
+         // TODO: Can this only be done once the user clicks?
+         using (_prof.Group("draw planes mouse map")) {
+             handle.RenderInRenderTarget(_mouseMapRenderTarget!, () => {
+-                foreach (int planeIndex in Planes.Keys.Order())
++                foreach (int planeIndex in _sortedPlaneIndices)
+                     Planes[planeIndex].DrawMouseMap(handle, this, _mouseMapRenderTarget!.Size, worldAABB);
+             }, new Color());
+         }
+@@ -718,11 +782,9 @@ internal sealed partial class DreamViewOverlay : Overlay {
+                     continue;
+ 
+                 var transform = _xformQuery.GetComponent(entity);
+-                if (!_spriteSystem.IsVisible(sprite, transform, seeVis, worldAABB))
++                if (!_spriteSystem.IsVisible(sprite, transform, seeVis, worldAABB, out var worldPos))
+                     continue;
+ 
+-                var worldPos = _transformSystem.GetWorldPosition(transform);
+-
+                 // Check for visibility if the eye doesn't have SEE_OBJS or SEE_MOBS
+                 // TODO: Differentiate between objs and mobs
+                 if ((sight & (SightFlags.SeeObjs|SightFlags.SeeMobs)) == 0 && _tileInfo != null) {
+@@ -747,7 +809,7 @@ internal sealed partial class DreamViewOverlay : Overlay {
+             using var _ = _prof.Group("screen objects");
+ 
+             foreach (EntityUid uid in _screenOverlaySystem.ScreenObjects) {
+-                if (!_entityManager.TryGetComponent(uid, out DMISpriteComponent? sprite) || sprite.ScreenLocation == null)
++                if (!_spriteQuery.TryGetComponent(uid, out var sprite) || sprite.ScreenLocation == null)
+                     continue;
+                 if (!_spriteSystem.IsVisible(sprite, null, seeVis, null))
+                     continue;
+@@ -784,6 +846,34 @@ internal sealed partial class DreamViewOverlay : Overlay {
+         return result;
+     }
+ 
++    private List<EntityUid> RentEntityList(int minCapacity) {
++        if (_entityListPool.TryPop(out var list)) {
++            list.EnsureCapacity(minCapacity);
++            return list;
++        }
++
++        return new List<EntityUid>(minCapacity);
++    }
++
++    private void ReturnEntityList(List<EntityUid> list) {
++        list.Clear();
++        _entityListPool.Push(list);
++    }
++
++    private List<RendererMetaData> RentMetaDataList(int minCapacity) {
++        if (_metaDataListPool.TryPop(out var list)) {
++            list.EnsureCapacity(minCapacity);
++            return list;
++        }
++
++        return new List<RendererMetaData>(minCapacity);
++    }
++
++    private void ReturnMetaDataList(List<RendererMetaData> list) {
++        list.Clear();
++        _metaDataListPool.Push(list);
++    }
++
+     /// <summary>
+     /// Collect all of an icon's keep-together group and render them into one texture.
+     /// </summary>
+@@ -799,11 +889,11 @@ internal sealed partial class DreamViewOverlay : Overlay {
+         iconMetaData.AlphaToApply = 1f;
+         iconMetaData.BlendMode = BlendMode.Default;
+ 
+-        List<RendererMetaData> ktItems = new List<RendererMetaData>(iconMetaData.KeepTogetherGroup!.Count + 1) {
+-            iconMetaData
+-        };
++        var ktItems = RentMetaDataList(iconMetaData.KeepTogetherGroup!.Count + 1);
++        ktItems.Add(iconMetaData);
+         ktItems.AddRange(iconMetaData.KeepTogetherGroup);
+-        iconMetaData.KeepTogetherGroup.Clear();
++        ReturnMetaDataList(iconMetaData.KeepTogetherGroup);
++        iconMetaData.KeepTogetherGroup = null;
+ 
+         ktItems.Sort();
+         //draw it onto an additional render target that we can return immediately for correction of transform
+@@ -816,6 +906,8 @@ internal sealed partial class DreamViewOverlay : Overlay {
+             }
+         }, Color.Transparent);
+ 
++        ReturnMetaDataList(ktItems);
++
+         //but keep the handle to the final KT group's render target so we don't override it later in the render cycle
+         IRenderTexture ktTexture = _renderTargetPool.Rent(tempTexture.Size);
+         handle.RenderInRenderTarget(ktTexture, () => {
+@@ -852,15 +944,22 @@ internal sealed partial class DreamViewOverlay : Overlay {
+     }
+ 
+     public static Matrix3x2 CalculateDrawingMatrix(Matrix3x2 transform, Vector2 pixelPosition, Vector2i frameSize, Vector2i renderTargetSize) {
++        if (transform.IsIdentity)
++            return CreateRenderTargetFlipMatrix(renderTargetSize, pixelPosition);
++
+         //extract scale component of transform
+         Vector2 scaleFactors = new Vector2(
+-            MathF.Sqrt(MathF.Pow(transform.M11,2) + MathF.Pow(transform.M12,2)),
+-            MathF.Sqrt(MathF.Pow(transform.M21,2) + MathF.Pow(transform.M22,2))
++            MathF.Sqrt(transform.M11 * transform.M11 + transform.M12 * transform.M12),
++            MathF.Sqrt(transform.M21 * transform.M21 + transform.M22 * transform.M22)
+         );
+-        transform.M11 /= scaleFactors.X;
+-        transform.M12 /= scaleFactors.X;
+-        transform.M21 /= scaleFactors.Y;
+-        transform.M22 /= scaleFactors.Y;
++        if (scaleFactors.X != 0f) {
++            transform.M11 /= scaleFactors.X;
++            transform.M12 /= scaleFactors.X;
++        }
++        if (scaleFactors.Y != 0f) {
++            transform.M21 /= scaleFactors.Y;
++            transform.M22 /= scaleFactors.Y;
++        }
+ 
+         return
+             Matrix3x2.CreateTranslation(-frameSize/2)  //translate to origin
+diff --git a/OpenDreamClient/Rendering/RendererMetaData.cs b/OpenDreamClient/Rendering/RendererMetaData.cs
+index 7445014..e552c25 100644
+--- a/OpenDreamClient/Rendering/RendererMetaData.cs
++++ b/OpenDreamClient/Rendering/RendererMetaData.cs
+@@ -66,6 +66,7 @@ internal sealed class RendererMetaData : IComparable<RendererMetaData> {
+         Maptext = null;
+         MaptextSize = null;
+         Particles = null;
++        Flick = null;
+     }
+ 
+     public Texture? GetTexture(DreamViewOverlay viewOverlay, DrawingHandleWorld handle) {
+@@ -89,8 +90,10 @@ internal sealed class RendererMetaData : IComparable<RendererMetaData> {
+         }
+ 
+         //Anything with a render source which points to a render target must come *after* that render_target
+-        if (HasRenderSource && RenderSource == other.RenderTarget) {
+-            return 1;
++        bool thisDependsOnOther = HasRenderSource && RenderSource == other.RenderTarget;
++        bool otherDependsOnThis = other.HasRenderSource && other.RenderSource == RenderTarget;
++        if (thisDependsOnOther != otherDependsOnThis) {
++            return thisDependsOnOther ? 1 : -1;
+         }
+ 
+         //We now return to your regularly scheduled sprite render order
+@@ -102,9 +105,9 @@ internal sealed class RendererMetaData : IComparable<RendererMetaData> {
+         }
+ 
+         //Plane master objects go first for any given plane
+-        val = IsPlaneMaster.CompareTo(IsPlaneMaster);
++        val = IsPlaneMaster.CompareTo(other.IsPlaneMaster);
+         if (val != 0) {
+-            return -val; //sign flip because we want 1 < -1
++            return -val; //sign flip because we want true (plane master) before false
+         }
+ 
+         //sub-plane (ie, HUD vs not HUD)
+diff --git a/OpenDreamClient/Resources/ResourceTypes/DMIResource.cs b/OpenDreamClient/Resources/ResourceTypes/DMIResource.cs
+index d18d163..6a54698 100644
+--- a/OpenDreamClient/Resources/ResourceTypes/DMIResource.cs
++++ b/OpenDreamClient/Resources/ResourceTypes/DMIResource.cs
+@@ -45,10 +45,10 @@ public sealed class DMIResource : DreamResource {
+     }
+ 
+     public State? GetState(string? stateName) {
+-        if (stateName == null || !_states.ContainsKey(stateName))
+-            return _states.TryGetValue(string.Empty, out var state) ? state : null; // Default state, if one exists
++        if (stateName != null && _states.TryGetValue(stateName, out var state))
++            return state;
+ 
+-        return _states[stateName];
++        return _states.TryGetValue(string.Empty, out state) ? state : null; // Default state, if one exists
+     }
+ 
+     public ICursor? GetStateAsImage(IClyde clyde, string? stateName) {
+@@ -95,20 +95,20 @@ public sealed class DMIResource : DreamResource {
+         }
+ 
+         public AtlasTexture[] GetFrames(AtomDirection direction) {
+-            // Find another direction to use if this one doesn't exist
+-            if (!Frames.ContainsKey(direction)) {
+-                // The diagonal directions attempt to use east/west
+-                if (direction is AtomDirection.Northeast or AtomDirection.Southeast)
+-                    direction = AtomDirection.East;
+-                else if (direction is AtomDirection.Northwest or AtomDirection.Southwest)
+-                    direction = AtomDirection.West;
+-
+-                // Use the south direction if the above still isn't valid
+-                if (!Frames.ContainsKey(direction))
+-                    direction = AtomDirection.South;
++            if (Frames.TryGetValue(direction, out var frames))
++                return frames;
++
++            // The diagonal directions attempt to use east/west
++            if (direction is AtomDirection.Northeast or AtomDirection.Southeast) {
++                if (Frames.TryGetValue(AtomDirection.East, out frames))
++                    return frames;
++            } else if (direction is AtomDirection.Northwest or AtomDirection.Southwest) {
++                if (Frames.TryGetValue(AtomDirection.West, out frames))
++                    return frames;
+             }
+ 
+-            return Frames[direction];
++            // Use the south direction if the above still isn't valid
++            return Frames[AtomDirection.South];
+         }
+     }
+ }

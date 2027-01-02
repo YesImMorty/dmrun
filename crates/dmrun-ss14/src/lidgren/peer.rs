@@ -17,11 +17,11 @@ use crypto_box::aead::rand_core::RngCore;
 use crypto_box::aead::OsRng;
 
 use crate::bitbuf::{BitReader, BitWriter};
-use crate::crypto::NetEncryption;
+use crate::crypto::{DecryptErrorKind, NetEncryption};
 
 use super::fragment::{
     fragment_payload, needs_fragmentation, next_fragment_group_id, FragmentReassembler,
-    DEFAULT_IPV4_MTU, DEFAULT_IPV6_MTU,
+    DEFAULT_IPV4_MTU, DEFAULT_IPV6_MTU, DEFAULT_MAX_SERVER_PENDING_FRAGMENT_BYTES,
 };
 use super::packet::{
     decode_datagram, encode_datagrams, relative_sequence_number, LidgrenFrame, NetDeliveryMethod,
@@ -43,6 +43,35 @@ pub const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(4);
 /// Default incomplete handshake timeout (10 seconds).
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Default cap on simultaneous half-open `RespondedConnect` handshakes.
+const DEFAULT_MAX_PENDING_HANDSHAKES: usize = 64;
+
+/// Default cap on simultaneous peers from a single non-loopback IP address.
+const DEFAULT_MAX_PEERS_PER_IP: usize = 16;
+
+/// Default cap on queued outbound reliable frames per peer before disconnecting a stalled reader.
+/// Sized to comfortably handle cold-cache SS13/TGStation `browse_rsc` bursts (TGUI bundles, fonts,
+/// and large title banners) while still bounding memory against stalled peers.
+const DEFAULT_MAX_QUEUED_RELIABLE_FRAMES: usize = 131_072;
+
+/// Default cap on queued outbound reliable payload bytes per peer (64 MiB).
+const DEFAULT_MAX_QUEUED_RELIABLE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum datagrams drained in a single [`LidgrenServer::poll`] call.
+const MAX_POLL_DATAGRAMS: usize = 1024;
+
+/// Maximum UDP bytes drained in a single [`LidgrenServer::poll`] call (4 MiB).
+const MAX_POLL_BYTES: usize = 4 * 1024 * 1024;
+
+/// Number of higher-sequence ACKs past an unacked frame before triggering immediate fast-retransmit.
+const FAST_RETRANSMIT_HOLE_THRESHOLD: u8 = 3;
+
+/// Maximum per-frame retransmit backoff delay (4 seconds).
+const MAX_RETRANSMIT_BACKOFF_SECS: f64 = 4.0;
+
+/// Window during which a spoofed `Connect` with a different UID cannot hijack an active `Connected` peer.
+const ACTIVE_PEER_CONNECT_PROTECT: Duration = Duration::from_secs(5);
+
 /// Unique server-assigned identifier for a connected Lidgren peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PeerId(pub u64);
@@ -58,6 +87,11 @@ pub struct LidgrenConfig {
     pub handshake_timeout: Duration,
     pub ping_interval: Duration,
     pub max_peers: usize,
+    pub max_pending_handshakes: usize,
+    pub max_peers_per_ip: usize,
+    pub max_server_pending_fragment_bytes: usize,
+    pub max_queued_reliable_frames: usize,
+    pub max_queued_reliable_bytes: usize,
 }
 
 impl Default for LidgrenConfig {
@@ -73,6 +107,11 @@ impl Default for LidgrenConfig {
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             ping_interval: DEFAULT_PING_INTERVAL,
             max_peers: 256,
+            max_pending_handshakes: DEFAULT_MAX_PENDING_HANDSHAKES,
+            max_peers_per_ip: DEFAULT_MAX_PEERS_PER_IP,
+            max_server_pending_fragment_bytes: DEFAULT_MAX_SERVER_PENDING_FRAGMENT_BYTES,
+            max_queued_reliable_frames: DEFAULT_MAX_QUEUED_RELIABLE_FRAMES,
+            max_queued_reliable_bytes: DEFAULT_MAX_QUEUED_RELIABLE_BYTES,
         }
     }
 }
@@ -118,6 +157,7 @@ struct InFlightFrame {
     sent_at: Instant,
     last_resend: Instant,
     send_count: u32,
+    holes_seen: u8,
     acked: bool,
 }
 
@@ -128,6 +168,7 @@ struct ReliableSender {
     next_seq: u16,
     in_flight: Vec<Option<InFlightFrame>>,
     queued: VecDeque<QueuedReliableFrame>,
+    queued_bytes: usize,
 }
 
 impl ReliableSender {
@@ -138,10 +179,22 @@ impl ReliableSender {
             next_seq: 0,
             in_flight: vec![None; RELIABLE_WINDOW_SIZE],
             queued: VecDeque::new(),
+            queued_bytes: 0,
         }
     }
 
+    #[inline]
+    fn queued_len(&self) -> usize {
+        self.queued.len()
+    }
+
+    #[inline]
+    fn queued_bytes(&self) -> usize {
+        self.queued_bytes
+    }
+
     fn enqueue(&mut self, frame: QueuedReliableFrame, now: Instant, out: &mut Vec<LidgrenFrame>) {
+        self.queued_bytes = self.queued_bytes.saturating_add(frame.payload.len());
         self.queued.push_back(frame);
         self.pump_window(now, out);
     }
@@ -153,6 +206,7 @@ impl ReliableSender {
             let Some(q) = self.queued.pop_front() else {
                 break;
             };
+            self.queued_bytes = self.queued_bytes.saturating_sub(q.payload.len());
             let seq = self.next_seq;
             self.next_seq = (self.next_seq + 1) % NUM_SEQUENCE_NUMBERS;
             let frame = LidgrenFrame {
@@ -168,13 +222,15 @@ impl ReliableSender {
                 sent_at: now,
                 last_resend: now,
                 send_count: 1,
+                holes_seen: 0,
                 acked: false,
             });
             out.push(frame);
         }
     }
 
-    /// Mark `seq` as acknowledged. Returns an RTT sample if this packet was never retransmitted.
+    /// Mark `seq` as acknowledged. Returns an RTT sample if this packet was never retransmitted,
+    /// and triggers hole-in-sequence fast-retransmit for earlier unacked frames.
     fn on_ack(&mut self, seq: u16, now: Instant, out: &mut Vec<LidgrenFrame>) -> Option<Duration> {
         let rel = relative_sequence_number(seq, self.window_start);
         if rel < 0 || (rel as usize) >= RELIABLE_WINDOW_SIZE {
@@ -182,12 +238,35 @@ impl ReliableSender {
         }
         let slot = (seq as usize) % RELIABLE_WINDOW_SIZE;
         let mut rtt_sample = None;
+        let mut newly_acked = false;
         if let Some(entry) = self.in_flight[slot].as_mut() {
             if entry.frame.seq == seq && !entry.acked {
                 entry.acked = true;
+                newly_acked = true;
                 if entry.send_count == 1 {
                     rtt_sample = Some(now.saturating_duration_since(entry.sent_at));
                 }
+            }
+        }
+
+        // Hole-in-sequence fast-retransmit: when higher-sequence frames are ACKed ahead of
+        // an unacked frame, fast-retransmit once FAST_RETRANSMIT_HOLE_THRESHOLD holes accumulate.
+        if newly_acked && rel > 0 {
+            let mut s = self.window_start;
+            while s != seq {
+                let hole_slot = (s as usize) % RELIABLE_WINDOW_SIZE;
+                if let Some(entry) = self.in_flight[hole_slot].as_mut() {
+                    if entry.frame.seq == s && !entry.acked {
+                        entry.holes_seen = entry.holes_seen.saturating_add(1);
+                        if entry.holes_seen >= FAST_RETRANSMIT_HOLE_THRESHOLD {
+                            entry.holes_seen = 0;
+                            entry.last_resend = now;
+                            entry.send_count = entry.send_count.saturating_add(1);
+                            out.push(entry.frame.clone());
+                        }
+                    }
+                }
+                s = (s + 1) % NUM_SEQUENCE_NUMBERS;
             }
         }
 
@@ -211,18 +290,25 @@ impl ReliableSender {
     fn collect_retransmits(
         &mut self,
         now: Instant,
-        resend_delay: Duration,
+        base_resend_delay: Duration,
         out: &mut Vec<LidgrenFrame>,
     ) {
+        let base_secs = base_resend_delay.as_secs_f64();
         let mut seq = self.window_start;
         while seq != self.next_seq {
             let slot = (seq as usize) % RELIABLE_WINDOW_SIZE;
             if let Some(entry) = self.in_flight[slot].as_mut() {
-                if !entry.acked && now.saturating_duration_since(entry.last_resend) >= resend_delay
-                {
-                    entry.last_resend = now;
-                    entry.send_count = entry.send_count.saturating_add(1);
-                    out.push(entry.frame.clone());
+                if !entry.acked {
+                    let exp = entry.send_count.saturating_sub(1).min(12) as i32;
+                    let delay_secs =
+                        (base_secs * 1.5_f64.powi(exp)).min(MAX_RETRANSMIT_BACKOFF_SECS);
+                    let frame_delay = Duration::from_secs_f64(delay_secs);
+                    if now.saturating_duration_since(entry.last_resend) >= frame_delay {
+                        entry.last_resend = now;
+                        entry.holes_seen = 0;
+                        entry.send_count = entry.send_count.saturating_add(1);
+                        out.push(entry.frame.clone());
+                    }
                 }
             }
             seq = (seq + 1) % NUM_SEQUENCE_NUMBERS;
@@ -352,8 +438,10 @@ pub struct LidgrenPeer {
     reassembler: FragmentReassembler,
     encryption: Option<NetEncryption>,
     decrypt_errors: u64,
+    fatal_disconnect: Option<String>,
 
     // Outgoing channels
+    unreliable_send_seq: u16,
     unreliable_seq_send: [u16; NUM_CHANNELS as usize],
     rel_unordered_send: ReliableSender,
     rel_sequenced_send: [Option<Box<ReliableSender>>; NUM_CHANNELS as usize],
@@ -390,6 +478,8 @@ impl LidgrenPeer {
             reassembler: FragmentReassembler::default(),
             encryption: None,
             decrypt_errors: 0,
+            fatal_disconnect: None,
+            unreliable_send_seq: 0,
             unreliable_seq_send: [0; NUM_CHANNELS as usize],
             rel_unordered_send: ReliableSender::new(NetMessageType::UserReliableUnordered),
             rel_sequenced_send: std::array::from_fn(|_| None),
@@ -481,6 +571,20 @@ impl LidgrenPeer {
         }
     }
 
+    fn total_queued_reliable(&self) -> (usize, usize) {
+        let mut frames = self.rel_unordered_send.queued_len();
+        let mut bytes = self.rel_unordered_send.queued_bytes();
+        for sender in self.rel_sequenced_send.iter().flatten() {
+            frames = frames.saturating_add(sender.queued_len());
+            bytes = bytes.saturating_add(sender.queued_bytes());
+        }
+        for sender in self.rel_ordered_send.iter().flatten() {
+            frames = frames.saturating_add(sender.queued_len());
+            bytes = bytes.saturating_add(sender.queued_bytes());
+        }
+        (frames, bytes)
+    }
+
     fn queue_application_message(
         &mut self,
         method: NetDeliveryMethod,
@@ -488,7 +592,9 @@ impl LidgrenPeer {
         payload: &[u8],
         payload_bits: usize,
         now: Instant,
+        max_queued: (usize, usize),
     ) -> Result<()> {
+        let (max_queued_frames, max_queued_bytes) = max_queued;
         let msg_type = NetMessageType::from_delivery(method, channel)?;
         let required_bytes = payload_bits.div_ceil(8);
         if payload.len() < required_bytes {
@@ -523,10 +629,12 @@ impl LidgrenPeer {
         match method {
             NetDeliveryMethod::Unreliable => {
                 for (is_fragment, bit_len, data) in pieces {
+                    let seq = self.unreliable_send_seq;
+                    self.unreliable_send_seq = (seq + 1) % NUM_SEQUENCE_NUMBERS;
                     self.outgoing_frames.push(LidgrenFrame {
                         msg_type,
                         is_fragment,
-                        seq: 0,
+                        seq,
                         payload_bit_len: bit_len,
                         payload: data,
                     });
@@ -548,6 +656,24 @@ impl LidgrenPeer {
             NetDeliveryMethod::ReliableUnordered
             | NetDeliveryMethod::ReliableSequenced
             | NetDeliveryMethod::ReliableOrdered => {
+                let (cur_frames, cur_bytes) = self.total_queued_reliable();
+                let add_frames = pieces.len();
+                let add_bytes: usize = pieces.iter().map(|(_, _, d)| d.len()).sum();
+                if cur_frames.saturating_add(add_frames) > max_queued_frames
+                    || cur_bytes.saturating_add(add_bytes) > max_queued_bytes
+                {
+                    bail!(
+                        "peer {:?} reliable send queue overflow ({} + {} frames > {} or {} + {} bytes > {})",
+                        self.id,
+                        cur_frames,
+                        add_frames,
+                        max_queued_frames,
+                        cur_bytes,
+                        add_bytes,
+                        max_queued_bytes
+                    );
+                }
+
                 // Split borrow: temporarily move outgoing_frames out, enqueue into sender, restore.
                 let mut out = std::mem::take(&mut self.outgoing_frames);
                 let sender = self
@@ -636,17 +762,23 @@ impl LidgrenPeer {
         &mut self,
         frame: LidgrenFrame,
         now: Instant,
+        server_frag_budget: usize,
         events: &mut Vec<LidgrenEvent>,
     ) {
+        if self.fatal_disconnect.is_some() {
+            return;
+        }
         let Some((method, channel)) = frame.msg_type.delivery_method_and_channel() else {
             return;
         };
 
         let (payload, bit_len) = if frame.is_fragment {
-            match self
-                .reassembler
-                .insert(&frame.payload, frame.payload_bit_len, now)
-            {
+            match self.reassembler.insert_with_budget(
+                &frame.payload,
+                frame.payload_bit_len,
+                now,
+                server_frag_budget,
+            ) {
                 Ok(Some(reassembled)) => (reassembled.payload, reassembled.bit_len),
                 Ok(None) => return,
                 Err(_) => return,
@@ -656,13 +788,23 @@ impl LidgrenPeer {
         };
 
         let (final_payload, final_bit_len) = if let Some(enc) = self.encryption.as_mut() {
-            match enc.decrypt(&payload) {
+            match enc.decrypt_typed(&payload) {
                 Ok(plain) => {
                     let bits = plain.len() * 8;
                     (plain, bits)
                 }
-                Err(_) => {
+                Err(DecryptErrorKind::Replay) => {
                     self.decrypt_errors = self.decrypt_errors.saturating_add(1);
+                    return;
+                }
+                Err(kind) => {
+                    self.decrypt_errors = self.decrypt_errors.saturating_add(1);
+                    eprintln!(
+                        "[dmrun-ss14::lidgren] peer {:?} ({}) fatal AEAD decrypt failure: {:?}",
+                        self.id, self.addr, kind
+                    );
+                    self.fatal_disconnect =
+                        Some("Transport encryption authentication failed".to_string());
                     return;
                 }
             }
@@ -683,6 +825,7 @@ impl LidgrenPeer {
         &mut self,
         frame: LidgrenFrame,
         now: Instant,
+        server_frag_budget: usize,
         events: &mut Vec<LidgrenEvent>,
     ) {
         match frame.msg_type {
@@ -692,7 +835,7 @@ impl LidgrenPeer {
                 // (including client MsgStateAck). Match NetUnreliableUnorderedReceiver.cs:18.
                 self.pending_acks
                     .push((frame.msg_type.to_u8(), frame.seq));
-                self.release_data_frame(frame, now, events);
+                self.release_data_frame(frame, now, server_frag_budget, events);
             }
             NetMessageType::UserSequenced(ch) => {
                 // Match NetUnreliableSequencedReceiver.cs:19 — always ACK even when late/dropped.
@@ -705,7 +848,7 @@ impl LidgrenPeer {
                 };
                 if accept {
                     *last = Some(frame.seq);
-                    self.release_data_frame(frame, now, events);
+                    self.release_data_frame(frame, now, server_frag_budget, events);
                 }
             }
             NetMessageType::UserReliableUnordered => {
@@ -715,7 +858,7 @@ impl LidgrenPeer {
                         .push((frame.msg_type.to_u8(), frame.seq));
                 }
                 if should_deliver {
-                    self.release_data_frame(frame, now, events);
+                    self.release_data_frame(frame, now, server_frag_budget, events);
                 }
             }
             NetMessageType::UserReliableSequenced(ch) => {
@@ -726,7 +869,7 @@ impl LidgrenPeer {
                         .push((frame.msg_type.to_u8(), frame.seq));
                     if rel >= 0 {
                         *win_start = (frame.seq + 1) % NUM_SEQUENCE_NUMBERS;
-                        self.release_data_frame(frame, now, events);
+                        self.release_data_frame(frame, now, server_frag_budget, events);
                     }
                 }
             }
@@ -740,7 +883,10 @@ impl LidgrenPeer {
                     self.pending_acks.push((orig_type, seq));
                 }
                 for rel_frame in released {
-                    self.release_data_frame(rel_frame, now, events);
+                    self.release_data_frame(rel_frame, now, server_frag_budget, events);
+                    if self.fatal_disconnect.is_some() {
+                        break;
+                    }
                 }
             }
             _ => {}
@@ -757,6 +903,10 @@ pub struct LidgrenServer {
     peers: HashMap<PeerId, LidgrenPeer>,
     addr_to_peer: HashMap<SocketAddr, PeerId>,
     recv_buf: Vec<u8>,
+    pending_fragment_bytes: usize,
+    pending_events: Vec<LidgrenEvent>,
+    datagrams_sent: u64,
+    bytes_sent: u64,
 }
 
 impl LidgrenServer {
@@ -780,7 +930,45 @@ impl LidgrenServer {
             peers: HashMap::new(),
             addr_to_peer: HashMap::new(),
             recv_buf: vec![0u8; 65_536],
+            pending_fragment_bytes: 0,
+            pending_events: Vec::new(),
+            datagrams_sent: 0,
+            bytes_sent: 0,
         })
+    }
+
+    fn remove_peer_internal(&mut self, peer_id: PeerId) -> Option<LidgrenPeer> {
+        let peer = self.peers.remove(&peer_id)?;
+        self.addr_to_peer.remove(&peer.addr);
+        self.pending_fragment_bytes = self
+            .pending_fragment_bytes
+            .saturating_sub(peer.reassembler.buffered_bytes());
+        Some(peer)
+    }
+
+    #[inline]
+    fn adjust_pending_fragment_bytes(&mut self, before: usize, after: usize) {
+        if after >= before {
+            self.pending_fragment_bytes = self
+                .pending_fragment_bytes
+                .saturating_add(after - before);
+        } else {
+            self.pending_fragment_bytes = self
+                .pending_fragment_bytes
+                .saturating_sub(before - after);
+        }
+    }
+
+    /// Total UDP datagrams transmitted by this Lidgren server.
+    #[inline]
+    pub fn datagrams_sent(&self) -> u64 {
+        self.datagrams_sent
+    }
+
+    /// Total UDP datagram payload bytes transmitted by this Lidgren server.
+    #[inline]
+    pub fn bytes_sent(&self) -> u64 {
+        self.bytes_sent
     }
 
     /// Bound local UDP address.
@@ -828,6 +1016,110 @@ impl LidgrenServer {
         }
     }
 
+    /// Enqueue an application payload (`payload_bits` exact bit length) onto `peer_id`
+    /// without immediately flushing UDP datagrams. Call [`Self::flush_peer_now`] or
+    /// [`Self::flush_all_peers`] to transmit queued frames packed into minimal datagrams.
+    pub fn queue(
+        &mut self,
+        peer_id: PeerId,
+        method: NetDeliveryMethod,
+        channel: u8,
+        payload: &[u8],
+        payload_bits: usize,
+    ) -> Result<()> {
+        self.queue_at(peer_id, method, channel, payload, payload_bits, Instant::now())
+    }
+
+    /// Convenience wrapper around [`Self::queue`] for byte-aligned payloads.
+    pub fn queue_bytes(
+        &mut self,
+        peer_id: PeerId,
+        method: NetDeliveryMethod,
+        channel: u8,
+        payload: &[u8],
+    ) -> Result<()> {
+        self.queue(peer_id, method, channel, payload, payload.len() * 8)
+    }
+
+    /// Enqueue an application payload using an explicit timestamp `now` without flushing.
+    pub fn queue_at(
+        &mut self,
+        peer_id: PeerId,
+        method: NetDeliveryMethod,
+        channel: u8,
+        payload: &[u8],
+        payload_bits: usize,
+        now: Instant,
+    ) -> Result<()> {
+        let max_frames = self.config.max_queued_reliable_frames;
+        let max_bytes = self.config.max_queued_reliable_bytes;
+        let peer = self
+            .peers
+            .get_mut(&peer_id)
+            .ok_or_else(|| anyhow!("unknown peer {peer_id:?}"))?;
+        if peer.state != PeerState::Connected {
+            bail!("cannot send Data to peer {peer_id:?} before ConnectionEstablished");
+        }
+        match peer.queue_application_message(
+            method,
+            channel,
+            payload,
+            payload_bits,
+            now,
+            (max_frames, max_bytes),
+        ) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if err.to_string().contains("reliable send queue overflow") {
+                    eprintln!("[dmrun-ss14::lidgren] {err}; disconnecting stalled peer");
+                    let reason = "Send queue overflow (stalled reader)";
+                    if let Some(mut dropped) = self.remove_peer_internal(peer_id) {
+                        if let Ok(frame) = encode_disconnect_frame(reason) {
+                            dropped.outgoing_frames.push(frame);
+                            let (dgrams, bytes) = Self::flush_peer(&self.socket, &mut dropped);
+                            self.datagrams_sent = self.datagrams_sent.saturating_add(dgrams);
+                            self.bytes_sent = self.bytes_sent.saturating_add(bytes);
+                        }
+                        if dropped.state == PeerState::Connected {
+                            self.pending_events.push(LidgrenEvent::Disconnected {
+                                peer_id,
+                                reason: reason.to_string(),
+                            });
+                        }
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Flush all queued outgoing frames for `peer_id` into MTU-packed UDP datagrams.
+    /// Returns `(datagrams_sent, bytes_sent)` for this flush.
+    pub fn flush_peer_now(&mut self, peer_id: PeerId) -> (u64, u64) {
+        let Some(peer) = self.peers.get_mut(&peer_id) else {
+            return (0, 0);
+        };
+        let (dgrams, bytes) = Self::flush_peer(&self.socket, peer);
+        self.datagrams_sent = self.datagrams_sent.saturating_add(dgrams);
+        self.bytes_sent = self.bytes_sent.saturating_add(bytes);
+        (dgrams, bytes)
+    }
+
+    /// Flush all queued outgoing frames for every connected peer.
+    /// Returns total `(datagrams_sent, bytes_sent)` for this flush.
+    pub fn flush_all_peers(&mut self) -> (u64, u64) {
+        let mut total_dgrams = 0u64;
+        let mut total_bytes = 0u64;
+        for peer in self.peers.values_mut() {
+            let (dgrams, bytes) = Self::flush_peer(&self.socket, peer);
+            total_dgrams = total_dgrams.saturating_add(dgrams);
+            total_bytes = total_bytes.saturating_add(bytes);
+        }
+        self.datagrams_sent = self.datagrams_sent.saturating_add(total_dgrams);
+        self.bytes_sent = self.bytes_sent.saturating_add(total_bytes);
+        (total_dgrams, total_bytes)
+    }
+
     /// Send an application payload (`payload_bits` exact bit length) to `peer_id`
     /// and immediately flush its outgoing UDP datagrams.
     pub fn send(
@@ -862,51 +1154,68 @@ impl LidgrenServer {
         payload_bits: usize,
         now: Instant,
     ) -> Result<()> {
-        let peer = self
-            .peers
-            .get_mut(&peer_id)
-            .ok_or_else(|| anyhow!("unknown peer {peer_id:?}"))?;
-        if peer.state != PeerState::Connected {
-            bail!("cannot send Data to peer {peer_id:?} before ConnectionEstablished");
-        }
-        peer.queue_application_message(method, channel, payload, payload_bits, now)?;
-        Self::flush_peer(&self.socket, peer);
+        self.queue_at(peer_id, method, channel, payload, payload_bits, now)?;
+        self.flush_peer_now(peer_id);
         Ok(())
     }
 
     /// Send a `Disconnect(reason)` control frame to `peer_id` and remove the peer.
     pub fn disconnect(&mut self, peer_id: PeerId, reason: &str) -> Result<()> {
-        let Some(mut peer) = self.peers.remove(&peer_id) else {
+        let Some(mut peer) = self.remove_peer_internal(peer_id) else {
             bail!("unknown peer {peer_id:?}");
         };
-        self.addr_to_peer.remove(&peer.addr);
         let frame = encode_disconnect_frame(reason)?;
         peer.outgoing_frames.push(frame);
-        Self::flush_peer(&self.socket, &mut peer);
+        let (dgrams, bytes) = Self::flush_peer(&self.socket, &mut peer);
+        self.datagrams_sent = self.datagrams_sent.saturating_add(dgrams);
+        self.bytes_sent = self.bytes_sent.saturating_add(bytes);
         Ok(())
     }
 
     /// Poll the UDP socket, advance timers (retransmits, keepalive pings, idle timeouts,
     /// fragment TTLs), flush outgoing datagrams, and return all resulting [`LidgrenEvent`]s.
     pub fn poll(&mut self, now: Instant) -> Vec<LidgrenEvent> {
-        let mut events = Vec::new();
+        let mut events = std::mem::take(&mut self.pending_events);
 
-        // 1. Drain all available UDP datagrams without blocking.
-        loop {
-            match self.socket.recv_from(&mut self.recv_buf) {
+        // 1. Drain available UDP datagrams without blocking (bounded per poll, zero per-datagram Vec alloc).
+        let mut recv_buf = std::mem::take(&mut self.recv_buf);
+        if recv_buf.len() < 65_536 {
+            recv_buf.resize(65_536, 0);
+        }
+        let mut drained_dgrams = 0usize;
+        let mut drained_bytes = 0usize;
+        while drained_dgrams < MAX_POLL_DATAGRAMS && drained_bytes < MAX_POLL_BYTES {
+            match self.socket.recv_from(&mut recv_buf) {
                 Ok((len, addr)) => {
-                    let datagram = self.recv_buf[..len].to_vec();
-                    self.handle_datagram(addr, &datagram, now, &mut events);
+                    drained_dgrams += 1;
+                    drained_bytes = drained_bytes.saturating_add(len);
+                    self.handle_datagram(addr, &recv_buf[..len], now, &mut events);
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::Interrupted
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    drained_dgrams += 1;
+                    continue;
+                }
                 Err(_) => break,
             }
         }
+        self.recv_buf = recv_buf;
 
         // 2. Drive per-peer timers (timeouts, keepalive pings, retransmits, fragment expiry).
         let mut timed_out: Vec<(PeerId, String, bool)> = Vec::new();
+        let mut evicted_frag_bytes = 0usize;
         for peer in self.peers.values_mut() {
+            let frag_before = peer.reassembler.buffered_bytes();
             peer.reassembler.evict_expired(now);
+            let frag_after = peer.reassembler.buffered_bytes();
+            evicted_frag_bytes = evicted_frag_bytes.saturating_add(frag_before.saturating_sub(frag_after));
 
             match peer.state {
                 PeerState::RespondedConnect => {
@@ -944,16 +1253,16 @@ impl LidgrenServer {
             }
 
             peer.drain_acks_into_outgoing();
-            Self::flush_peer(&self.socket, peer);
+            let (dgrams, bytes) = Self::flush_peer(&self.socket, peer);
+            self.datagrams_sent = self.datagrams_sent.saturating_add(dgrams);
+            self.bytes_sent = self.bytes_sent.saturating_add(bytes);
         }
+        self.pending_fragment_bytes = self.pending_fragment_bytes.saturating_sub(evicted_frag_bytes);
 
         // 3. Remove timed-out peers and emit Disconnected for established peers.
         for (peer_id, reason, was_connected) in timed_out {
-            if let Some(peer) = self.peers.remove(&peer_id) {
-                self.addr_to_peer.remove(&peer.addr);
-                if was_connected {
-                    events.push(LidgrenEvent::Disconnected { peer_id, reason });
-                }
+            if self.remove_peer_internal(peer_id).is_some() && was_connected {
+                events.push(LidgrenEvent::Disconnected { peer_id, reason });
             }
         }
 
@@ -978,6 +1287,22 @@ impl LidgrenServer {
                 }
                 NetMessageType::ConnectionEstablished => {
                     if let Some(&peer_id) = self.addr_to_peer.get(&addr) {
+                        let connected_count = self
+                            .peers
+                            .values()
+                            .filter(|p| p.state == PeerState::Connected)
+                            .count();
+                        let should_reject_full = self
+                            .peers
+                            .get(&peer_id)
+                            .is_some_and(|p| {
+                                p.state == PeerState::RespondedConnect
+                                    && connected_count >= self.config.max_peers
+                            });
+                        if should_reject_full {
+                            let _ = self.disconnect(peer_id, "Server full");
+                            break;
+                        }
                         if let Some(peer) = self.peers.get_mut(&peer_id) {
                             peer.last_heard = now;
                             if peer.state == PeerState::RespondedConnect {
@@ -1030,8 +1355,8 @@ impl LidgrenServer {
                     }
                 }
                 NetMessageType::Disconnect => {
-                    if let Some(peer_id) = self.addr_to_peer.remove(&addr) {
-                        if let Some(peer) = self.peers.remove(&peer_id) {
+                    if let Some(&peer_id) = self.addr_to_peer.get(&addr) {
+                        if let Some(peer) = self.remove_peer_internal(peer_id) {
                             let reason = decode_disconnect_reason(&frame);
                             if peer.state == PeerState::Connected {
                                 events.push(LidgrenEvent::Disconnected { peer_id, reason });
@@ -1040,22 +1365,23 @@ impl LidgrenServer {
                     }
                 }
                 NetMessageType::ExpandMtuRequest => {
-                    let default_mtu = self.default_mtu_for(addr);
                     if let Some(&peer_id) = self.addr_to_peer.get(&addr) {
                         if let Some(peer) = self.peers.get_mut(&peer_id) {
                             peer.last_heard = now;
-                            let proposed = (frame.payload.len() + FRAME_HEADER_BYTES)
-                                .clamp(default_mtu, DEFAULT_IPV6_MTU);
-                            if proposed > peer.mtu {
-                                peer.mtu = proposed;
+                            let probe_len = frame.payload.len();
+                            if probe_len == 0 || probe_len > 8190 {
+                                continue;
                             }
-                            let mut w = BitWriter::with_capacity_bytes(2);
-                            w.write_u16(peer.mtu as u16);
+                            // Lidgren ExpandMTUSuccess carries a 4-byte i32 probe length (32 bits).
+                            // Keep server send MTU conservative (700 IPv4 / 1408 IPv6) to avoid
+                            // black-holing restricted paths from unverified inbound probes.
+                            let mut w = BitWriter::with_capacity_bytes(4);
+                            w.write_i32(probe_len as i32);
                             peer.outgoing_frames.push(LidgrenFrame {
                                 msg_type: NetMessageType::ExpandMtuSuccess,
                                 is_fragment: false,
                                 seq: 0,
-                                payload_bit_len: 16,
+                                payload_bit_len: 32,
                                 payload: w.into_bytes(),
                             });
                         }
@@ -1063,11 +1389,29 @@ impl LidgrenServer {
                 }
                 mt if mt.is_user_data() => {
                     if let Some(&peer_id) = self.addr_to_peer.get(&addr) {
+                        let server_frag_budget = self
+                            .config
+                            .max_server_pending_fragment_bytes
+                            .saturating_sub(self.pending_fragment_bytes);
+                        let mut frag_delta: Option<(usize, usize)> = None;
+                        let mut fatal_reason: Option<String> = None;
                         if let Some(peer) = self.peers.get_mut(&peer_id) {
                             peer.last_heard = now;
                             if peer.state == PeerState::Connected {
-                                peer.handle_user_frame(frame, now, events);
+                                let before = peer.reassembler.buffered_bytes();
+                                peer.handle_user_frame(frame, now, server_frag_budget, events);
+                                let after = peer.reassembler.buffered_bytes();
+                                frag_delta = Some((before, after));
+                                fatal_reason = peer.fatal_disconnect.take();
                             }
+                        }
+                        if let Some((before, after)) = frag_delta {
+                            self.adjust_pending_fragment_bytes(before, after);
+                        }
+                        if let Some(reason) = fatal_reason {
+                            let _ = self.disconnect(peer_id, &reason);
+                            events.push(LidgrenEvent::Disconnected { peer_id, reason });
+                            break;
                         }
                     }
                 }
@@ -1110,22 +1454,27 @@ impl LidgrenServer {
         );
 
         if let Some(&existing_id) = self.addr_to_peer.get(&addr) {
-            let same_uid = self
-                .peers
-                .get(&existing_id)
-                .is_some_and(|p| p.remote_uid == client_uid);
-            if same_uid {
-                if let Some(peer) = self.peers.get_mut(&existing_id) {
-                    peer.last_heard = now;
-                    if let Ok(rf) = resp_frame {
-                        peer.outgoing_frames.push(rf);
+            if let Some(existing) = self.peers.get(&existing_id) {
+                if existing.remote_uid == client_uid {
+                    if let Some(peer) = self.peers.get_mut(&existing_id) {
+                        peer.last_heard = now;
+                        if let Ok(rf) = resp_frame {
+                            peer.outgoing_frames.push(rf);
+                        }
                     }
+                    return;
                 }
-                return;
+                // Ignore spoofed Connect with a different UID for an active Connected peer
+                // that received traffic within the last 5 seconds.
+                if existing.state == PeerState::Connected
+                    && now.saturating_duration_since(existing.last_heard)
+                        < ACTIVE_PEER_CONNECT_PROTECT
+                {
+                    return;
+                }
             }
-            // Different client UID on same SocketAddr -> replace stale session.
-            if let Some(old) = self.peers.remove(&existing_id) {
-                self.addr_to_peer.remove(&addr);
+            // Different client UID on stale/half-open SocketAddr -> replace session.
+            if let Some(old) = self.remove_peer_internal(existing_id) {
                 if old.state == PeerState::Connected {
                     events.push(LidgrenEvent::Disconnected {
                         peer_id: existing_id,
@@ -1135,8 +1484,27 @@ impl LidgrenServer {
             }
         }
 
-        if self.peers.len() >= self.config.max_peers {
+        let pending_handshakes = self
+            .peers
+            .values()
+            .filter(|p| p.state == PeerState::RespondedConnect)
+            .count();
+        if pending_handshakes >= self.config.max_pending_handshakes {
             return;
+        }
+        let connected_peers = self.peers.len() - pending_handshakes;
+        if connected_peers >= self.config.max_peers {
+            return;
+        }
+        if !addr.ip().is_loopback() {
+            let ip_count = self
+                .peers
+                .values()
+                .filter(|p| p.addr.ip() == addr.ip())
+                .count();
+            if ip_count >= self.config.max_peers_per_ip {
+                return;
+            }
         }
 
         let peer_id = PeerId(self.next_peer_id);
@@ -1150,16 +1518,22 @@ impl LidgrenServer {
         self.peers.insert(peer_id, peer);
     }
 
-    fn flush_peer(socket: &UdpSocket, peer: &mut LidgrenPeer) {
+    fn flush_peer(socket: &UdpSocket, peer: &mut LidgrenPeer) -> (u64, u64) {
         if peer.outgoing_frames.is_empty() {
-            return;
+            return (0, 0);
         }
         let frames = std::mem::take(&mut peer.outgoing_frames);
+        let mut dgrams_sent = 0u64;
+        let mut bytes_sent = 0u64;
         if let Ok(datagrams) = encode_datagrams(&frames, peer.mtu) {
             for dgram in datagrams {
-                let _ = socket.send_to(&dgram, peer.addr);
+                if let Ok(n) = socket.send_to(&dgram, peer.addr) {
+                    dgrams_sent += 1;
+                    bytes_sent += n as u64;
+                }
             }
         }
+        (dgrams_sent, bytes_sent)
     }
 }
 
@@ -1780,5 +2154,341 @@ mod tests {
             u16::from_le_bytes([ack_frames[0].payload[1], ack_frames[0].payload[2]]),
             9
         );
+    }
+
+    #[test]
+    fn batched_queue_and_flush_packs_multiple_frames_into_single_datagram_and_tracks_counters() {
+        let mut server =
+            LidgrenServer::bind("127.0.0.1:0".parse().unwrap(), LidgrenConfig::default()).unwrap();
+        let srv_addr = server.local_addr().unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let now = Instant::now();
+        client
+            .send_to(
+                &encode_connect_frame("RobustToolbox", 7777, 0.0, &[])
+                    .unwrap()
+                    .encode()
+                    .unwrap(),
+                srv_addr,
+            )
+            .unwrap();
+        server.poll(now);
+        let _ = recv_frames(&client);
+
+        client
+            .send_to(
+                &encode_connection_established_frame(0.01).encode().unwrap(),
+                srv_addr,
+            )
+            .unwrap();
+        let events = server.poll(now);
+        let peer_id = match events.as_slice() {
+            [LidgrenEvent::Connected { peer_id, .. }] => *peer_id,
+            other => panic!("expected Connected, got {other:?}"),
+        };
+
+        let dgrams_before = server.datagrams_sent();
+        let bytes_before = server.bytes_sent();
+
+        // Queue 4 small reliable frames without flushing yet
+        for i in 0..4u8 {
+            let payload = vec![0xA0 + i; 32];
+            server
+                .queue_bytes(peer_id, NetDeliveryMethod::ReliableOrdered, 0, &payload)
+                .unwrap();
+        }
+        assert_eq!(
+            server.datagrams_sent(),
+            dgrams_before,
+            "queue_bytes must not emit datagrams until flushed"
+        );
+
+        let (sent_dgrams, sent_bytes) = server.flush_peer_now(peer_id);
+        assert_eq!(
+            sent_dgrams, 1,
+            "4 small queued frames should pack into a single UDP datagram"
+        );
+        assert!(sent_bytes > 4 * 32);
+        assert_eq!(server.datagrams_sent(), dgrams_before + 1);
+        assert_eq!(server.bytes_sent(), bytes_before + sent_bytes);
+
+        let frames = recv_frames(&client);
+        assert_eq!(frames.len(), 4);
+        for (i, frame) in frames.iter().enumerate() {
+            assert_eq!(frame.msg_type, NetMessageType::UserReliableOrdered(0));
+            assert_eq!(frame.seq, i as u16);
+            assert_eq!(frame.payload, vec![0xA0 + i as u8; 32]);
+        }
+    }
+
+    #[test]
+    fn expand_mtu_success_uses_4_byte_i32_and_preserves_conservative_server_mtu() {
+        let cfg = LidgrenConfig {
+            ping_interval: Duration::from_secs(60),
+            ..Default::default()
+        };
+        let mut server = LidgrenServer::bind("127.0.0.1:0".parse().unwrap(), cfg).unwrap();
+        let srv_addr = server.local_addr().unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let now = Instant::now();
+        client
+            .send_to(
+                &encode_connect_frame("RobustToolbox", 5555, 0.0, &[])
+                    .unwrap()
+                    .encode()
+                    .unwrap(),
+                srv_addr,
+            )
+            .unwrap();
+        server.poll(now);
+        let _ = recv_frames(&client);
+        client
+            .send_to(
+                &encode_connection_established_frame(0.01).encode().unwrap(),
+                srv_addr,
+            )
+            .unwrap();
+        let events = server.poll(now);
+        let peer_id = match events.as_slice() {
+            [LidgrenEvent::Connected { peer_id, .. }] => *peer_id,
+            other => panic!("expected Connected, got {other:?}"),
+        };
+        let initial_mtu = server.peer(peer_id).unwrap().mtu();
+        assert_eq!(initial_mtu, DEFAULT_IPV4_MTU);
+
+        // 1. Valid ExpandMtuRequest (1200-byte probe) -> ExpandMtuSuccess with 4-byte i32(1200), 32 bits
+        let probe = LidgrenFrame::from_bytes(
+            NetMessageType::ExpandMtuRequest,
+            0,
+            vec![0x5Au8; 1200],
+        )
+        .unwrap();
+        client.send_to(&probe.encode().unwrap(), srv_addr).unwrap();
+        assert!(server.poll(now).is_empty());
+
+        let resp_frames = recv_frames(&client);
+        assert_eq!(resp_frames.len(), 1);
+        assert_eq!(resp_frames[0].msg_type, NetMessageType::ExpandMtuSuccess);
+        assert_eq!(resp_frames[0].payload_bit_len, 32);
+        assert_eq!(resp_frames[0].payload.len(), 4);
+        assert_eq!(
+            i32::from_le_bytes(resp_frames[0].payload[..4].try_into().unwrap()),
+            1200
+        );
+        // Conservative send MTU must NOT be inflated by an unverified inbound probe!
+        assert_eq!(server.peer(peer_id).unwrap().mtu(), initial_mtu);
+
+        // 2. Zero-length probe (0 bytes) must be silently rejected (no ExpandMtuSuccess)
+        let empty_probe =
+            LidgrenFrame::from_bytes(NetMessageType::ExpandMtuRequest, 0, Vec::new()).unwrap();
+        client
+            .send_to(&empty_probe.encode().unwrap(), srv_addr)
+            .unwrap();
+        assert!(server.poll(now).is_empty());
+        client
+            .set_read_timeout(Some(Duration::from_millis(30)))
+            .unwrap();
+        let mut tmp = [0u8; 64];
+        assert!(client.recv_from(&mut tmp).is_err());
+    }
+
+    #[test]
+    fn aead_auth_failure_disconnects_peer_and_spoofed_connect_is_ignored_within_5s() {
+        let cfg = LidgrenConfig {
+            ping_interval: Duration::from_secs(60),
+            ..Default::default()
+        };
+        let mut server = LidgrenServer::bind("127.0.0.1:0".parse().unwrap(), cfg).unwrap();
+        let srv_addr = server.local_addr().unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let now = Instant::now();
+        client
+            .send_to(
+                &encode_connect_frame("RobustToolbox", 8888, 0.0, &[])
+                    .unwrap()
+                    .encode()
+                    .unwrap(),
+                srv_addr,
+            )
+            .unwrap();
+        server.poll(now);
+        let _ = recv_frames(&client);
+        client
+            .send_to(
+                &encode_connection_established_frame(0.01).encode().unwrap(),
+                srv_addr,
+            )
+            .unwrap();
+        let events = server.poll(now);
+        let peer_id = match events.as_slice() {
+            [LidgrenEvent::Connected { peer_id, .. }] => *peer_id,
+            other => panic!("expected Connected, got {other:?}"),
+        };
+
+        // 1. Spoofed Connect with different UID within 5s must be ignored (active peer stays connected!)
+        client
+            .send_to(
+                &encode_connect_frame("RobustToolbox", 9999, 0.5, &[])
+                    .unwrap()
+                    .encode()
+                    .unwrap(),
+                srv_addr,
+            )
+            .unwrap();
+        assert!(server.poll(now + Duration::from_secs(2)).is_empty());
+        assert_eq!(server.peer_count(), 1);
+        assert!(server.peer(peer_id).unwrap().is_connected());
+
+        // 2. Enable AEAD encryption, then send a tampered Poly1305 frame -> peer MUST be disconnected!
+        let secret = [0x44u8; 32];
+        let mut cli_enc = NetEncryption::new_client(&secret);
+        server
+            .enable_encryption(peer_id, NetEncryption::new_server(&secret))
+            .unwrap();
+
+        let mut ct = cli_enc.encrypt(b"corrupt me").unwrap();
+        let last = ct.len() - 1;
+        ct[last] ^= 0xFF;
+        let bad_frame =
+            LidgrenFrame::from_bytes(NetMessageType::UserReliableOrdered(0), 0, ct).unwrap();
+        client
+            .send_to(&bad_frame.encode().unwrap(), srv_addr)
+            .unwrap();
+
+        let events = server.poll(now + Duration::from_secs(2));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, LidgrenEvent::Disconnected { peer_id: p, .. } if *p == peer_id)),
+            "AEAD auth failure must disconnect peer, got {events:?}"
+        );
+        assert_eq!(server.peer_count(), 0);
+    }
+
+    #[test]
+    fn fast_retransmit_on_ack_holes_and_exponential_backoff() {
+        let cfg = LidgrenConfig {
+            ping_interval: Duration::from_secs(60),
+            ..Default::default()
+        };
+        let mut server = LidgrenServer::bind("127.0.0.1:0".parse().unwrap(), cfg).unwrap();
+        let srv_addr = server.local_addr().unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let mut now = Instant::now();
+        client
+            .send_to(
+                &encode_connect_frame("RobustToolbox", 6161, 0.0, &[])
+                    .unwrap()
+                    .encode()
+                    .unwrap(),
+                srv_addr,
+            )
+            .unwrap();
+        server.poll(now);
+        let _ = recv_frames(&client);
+        client
+            .send_to(
+                &encode_connection_established_frame(0.01).encode().unwrap(),
+                srv_addr,
+            )
+            .unwrap();
+        let events = server.poll(now);
+        let peer_id = match events.as_slice() {
+            [LidgrenEvent::Connected { peer_id, .. }] => *peer_id,
+            other => panic!("expected Connected, got {other:?}"),
+        };
+
+        // Send 4 reliable frames (seqs 0, 1, 2, 3)
+        for i in 0..4u8 {
+            server
+                .queue_at(
+                    peer_id,
+                    NetDeliveryMethod::ReliableOrdered,
+                    0,
+                    &[i; 16],
+                    16 * 8,
+                    now,
+                )
+                .unwrap();
+        }
+        server.flush_peer_now(peer_id);
+        let initial = recv_frames(&client);
+        assert_eq!(initial.len(), 4);
+
+        // ACK seqs 1, 2, 3 after 50ms RTT (leaving hole at seq 0) -> immediate fast-retransmit of seq 0!
+        now += Duration::from_millis(50);
+        let mut ack_payload = Vec::new();
+        for seq in 1u16..=3 {
+            ack_payload.push(NetMessageType::UserReliableOrdered(0).to_u8());
+            ack_payload.extend_from_slice(&seq.to_le_bytes());
+        }
+        let ack_frame = LidgrenFrame {
+            msg_type: NetMessageType::Acknowledge,
+            is_fragment: false,
+            seq: 0,
+            payload_bit_len: (ack_payload.len() * 8) as u16,
+            payload: ack_payload,
+        };
+        client
+            .send_to(&ack_frame.encode().unwrap(), srv_addr)
+            .unwrap();
+        // Fast-retransmit fires immediately on the 3rd out-of-order ACK (< 125ms base delay)!
+        assert!(server.poll(now).is_empty());
+        let fast_retx = recv_frames(&client);
+        assert_eq!(fast_retx.len(), 1);
+        assert_eq!(fast_retx[0].seq, 0);
+
+        // Exponential backoff: with rtt=50ms, base_delay=125ms; after send_count=2, delay is
+        // 125ms * 1.5 = 187.5ms. At +140ms must NOT retransmit; at +200ms MUST retransmit!
+        now += Duration::from_millis(140);
+        assert!(server.poll(now).is_empty());
+        client
+            .set_read_timeout(Some(Duration::from_millis(30)))
+            .unwrap();
+        let mut tmp = [0u8; 64];
+        assert!(client.recv_from(&mut tmp).is_err());
+
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        now += Duration::from_millis(60); // total +200ms
+        assert!(server.poll(now).is_empty());
+        let backoff_retx = recv_frames(&client);
+        assert_eq!(backoff_retx.len(), 1);
+        assert_eq!(backoff_retx[0].seq, 0);
+
+        // After send_count=3, delay grows to 125ms * 1.5^2 = 281.25ms:
+        // at +220ms must NOT retransmit; at +300ms MUST retransmit!
+        now += Duration::from_millis(220);
+        assert!(server.poll(now).is_empty());
+        client
+            .set_read_timeout(Some(Duration::from_millis(30)))
+            .unwrap();
+        assert!(client.recv_from(&mut tmp).is_err());
+
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        now += Duration::from_millis(80); // total +300ms
+        assert!(server.poll(now).is_empty());
+        let backoff_retx2 = recv_frames(&client);
+        assert_eq!(backoff_retx2.len(), 1);
+        assert_eq!(backoff_retx2[0].seq, 0);
     }
 }

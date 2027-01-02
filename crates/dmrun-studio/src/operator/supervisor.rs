@@ -908,6 +908,7 @@ impl Supervisor {
         // Continue with the effective settings of this generation. Edits
         // intended for a later deployment must not become live on reboot.
         let launch = resume.unwrap_or(rec.config);
+        super::store::validate_ss14_ports(&launch)?;
         let mut cmd = build_run_command(dmrun_bin, &worktree, &launch);
         cmd.env_remove(REBOOT_CHANNEL);
         if cfg!(windows) { cmd.env(REBOOT_CHANNEL, REBOOT_PROTOCOL); }
@@ -989,8 +990,16 @@ impl Supervisor {
         hub.push(
             "studio",
             format!(
-                "starting {} (dme={}, http={}:{})",
-                launch.id, launch.dme_path, launch.bind_addr, launch.http_port
+                "starting {} (dme={}, http={}:{}{})",
+                launch.id,
+                launch.dme_path,
+                launch.bind_addr,
+                launch.http_port,
+                launch
+                    .ss14_port
+                    .filter(|&p| p > 0)
+                    .map(|p| format!(", ss14={p}"))
+                    .unwrap_or_default()
             ),
         );
 
@@ -2002,6 +2011,15 @@ fn build_prewarm_command_inner(
                 cmd.arg(arg).arg(value);
             }
             "--lenient" | "--no-lenient" | "--allow-parse-errors" => { cmd.arg(arg); }
+            "--ss14"
+            | "--ss14-client-pack"
+            | "--ss14-auth"
+            | "--ss14-public-address"
+            | "--ss14-hub"
+            | "--ss14-tag"
+            | "--ss14-desc" => {
+                let _ = args.next();
+            }
             _ if flag.starts_with("-D") || flag.starts_with("--config=") => { cmd.arg(arg); }
             _ => {}
         }
@@ -2094,6 +2112,15 @@ fn build_shadow_boot_command_inner(
             }
             "--lenient" | "--no-lenient" | "--allow-parse-errors" => {
                 cmd.arg(arg);
+            }
+            "--ss14"
+            | "--ss14-client-pack"
+            | "--ss14-auth"
+            | "--ss14-public-address"
+            | "--ss14-hub"
+            | "--ss14-tag"
+            | "--ss14-desc" => {
+                let _ = args.next();
             }
             _ if flag.starts_with("-D") || flag.starts_with("--config=") => {
                 cmd.arg(arg);
@@ -2316,6 +2343,53 @@ pub fn build_run_command(
         .filter(|s| !s.is_empty())
     {
         cmd.arg("--byond-hub-address").arg(addr);
+    }
+    if let Some(ss14_port) = config.ss14_port.filter(|&p| p > 0) {
+        cmd.arg("--ss14").arg(ss14_port.to_string());
+        if let Some(pack) = config
+            .ss14_client_pack
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cmd.arg("--ss14-client-pack").arg(pack);
+        }
+        if let Some(auth) = config
+            .ss14_auth
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cmd.arg("--ss14-auth").arg(auth);
+        }
+        if let Some(addr) = config
+            .ss14_public_address
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cmd.arg("--ss14-public-address").arg(addr);
+        }
+        for hub in &config.ss14_hub_urls {
+            let trimmed = hub.trim();
+            if !trimmed.is_empty() {
+                cmd.arg("--ss14-hub").arg(trimmed);
+            }
+        }
+        for tag in &config.ss14_tags {
+            let trimmed = tag.trim();
+            if !trimmed.is_empty() {
+                cmd.arg("--ss14-tag").arg(trimmed);
+            }
+        }
+        if let Some(desc) = config
+            .ss14_desc
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cmd.arg("--ss14-desc").arg(desc);
+        }
     }
     if config.lenient {
         cmd.arg("--lenient");
@@ -2880,6 +2954,16 @@ mod tests {
             byond_hub_visibility: Some("visible".into()),
             byond_hub_password: Some("SuperSecretHubPw!".into()),
             byond_hub_address: Some("nova.example:8392".into()),
+            ss14_port: Some(12121),
+            ss14_client_pack: Some("data/ss14/Content.Client.zip".into()),
+            ss14_auth: Some("required".into()),
+            ss14_public_address: Some("ss14://nova.example:12121".into()),
+            ss14_hub_urls: vec![
+                "https://hub.spacestation14.com/".into(),
+                "https://hub2.example/".into(),
+            ],
+            ss14_tags: vec!["lang:zh".into(), "region:asia_e".into(), "rp:med".into()],
+            ss14_desc: Some("Nova Sector on SS14".into()),
             lenient: true,
             fast_init: true,
             no_cache: true,
@@ -2940,6 +3024,26 @@ mod tests {
         assert!(args.contains(&"visible".into()));
         assert!(args.contains(&"--byond-hub-address".into()));
         assert!(args.contains(&"nova.example:8392".into()));
+        assert!(args.windows(2).any(|w| w == ["--ss14", "12121"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--ss14-client-pack", "data/ss14/Content.Client.zip"]));
+        assert!(args.windows(2).any(|w| w == ["--ss14-auth", "required"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--ss14-public-address", "ss14://nova.example:12121"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--ss14-hub", "https://hub.spacestation14.com/"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--ss14-hub", "https://hub2.example/"]));
+        assert!(args.windows(2).any(|w| w == ["--ss14-tag", "lang:zh"]));
+        assert!(args.windows(2).any(|w| w == ["--ss14-tag", "region:asia_e"]));
+        assert!(args.windows(2).any(|w| w == ["--ss14-tag", "rp:med"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--ss14-desc", "Nova Sector on SS14"]));
         assert!(
             !args.iter().any(|a| a.contains("SuperSecretHubPw!") || a.contains("password")),
             "BYOND Hub password must NEVER be passed in argv: {args:?}"
@@ -3019,5 +3123,44 @@ mod tests {
         .unwrap();
         assert_eq!(tele.byond_hub.as_ref().unwrap()["registered"], true);
         assert_eq!(tele.byond_hub.as_ref().unwrap()["hub"], "Exadv1.SpaceStation13");
+    }
+
+    #[test]
+    fn build_run_command_omits_ss14_flags_when_port_unset_and_prewarm_skips_ss14_values() {
+        let mut cfg: InstanceConfig = serde_json::from_value(serde_json::json!({
+            "id": "ss14-off",
+            "name": "SS14 Off",
+            "http_port": 8390,
+            "ss14_port": null,
+            "ss14_client_pack": "Content.Client.zip",
+            "ss14_auth": "optional",
+            "ss14_public_address": "ss14://example.org:12121",
+            "ss14_hub_urls": ["https://hub.spacestation14.com/"],
+            "ss14_tags": ["rp:med"],
+            "ss14_desc": "--no-lenient"
+        }))
+        .unwrap();
+        let cmd = build_run_command(Path::new("/usr/bin/dmrun"), Path::new("/srv/game"), &cfg);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !args.iter().any(|a| a.starts_with("--ss14")),
+            "no --ss14* flags should be emitted when ss14_port is None: {args:?}"
+        );
+
+        // When ss14_port is set and ss14_desc looks like a parser flag, prewarm must ignore it.
+        cfg.ss14_port = Some(12121);
+        let prewarm = build_prewarm_command(Path::new("/usr/bin/dmrun"), Path::new("/srv/game"), &cfg)
+            .unwrap();
+        let prewarm_args: Vec<String> = prewarm
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !prewarm_args.contains(&"--no-lenient".to_string()),
+            "prewarm must not treat --ss14-desc value as a parser flag: {prewarm_args:?}"
+        );
     }
 }

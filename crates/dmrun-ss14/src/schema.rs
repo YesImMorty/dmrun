@@ -150,6 +150,17 @@ pub struct CoreTypeIds {
     pub dmi_sprite_state: u32,
     pub dream_mob_sight_state: u32,
     pub dream_particles_state: u32,
+    pub particle_data: u32,
+    pub immutable_appearance: u32,
+    pub generator_vector3: u32,
+    pub generator_vector2: u32,
+    pub generator_square: u32,
+    pub generator_sphere: u32,
+    pub generator_num: u32,
+    pub generator_cube: u32,
+    pub generator_circle: u32,
+    pub generator_box3: u32,
+    pub generator_box2: u32,
     pub screen_location: u32,
     pub client_object_reference: u32,
 
@@ -360,6 +371,19 @@ impl ProtocolSchema {
             dream_particles_state: req_type(
                 "OpenDreamShared.Rendering.DreamParticlesComponent+DreamParticlesComponent_AutoState",
             )?,
+            particle_data: req_type(
+                "OpenDreamShared.Rendering.DreamParticlesComponent+ParticleData",
+            )?,
+            immutable_appearance: req_type("OpenDreamShared.Dream.ImmutableAppearance")?,
+            generator_vector3: req_type("OpenDreamShared.Dream.GeneratorVector3")?,
+            generator_vector2: req_type("OpenDreamShared.Dream.GeneratorVector2")?,
+            generator_square: req_type("OpenDreamShared.Dream.GeneratorSquare")?,
+            generator_sphere: req_type("OpenDreamShared.Dream.GeneratorSphere")?,
+            generator_num: req_type("OpenDreamShared.Dream.GeneratorNum")?,
+            generator_cube: req_type("OpenDreamShared.Dream.GeneratorCube")?,
+            generator_circle: req_type("OpenDreamShared.Dream.GeneratorCircle")?,
+            generator_box3: req_type("OpenDreamShared.Dream.GeneratorBox3")?,
+            generator_box2: req_type("OpenDreamShared.Dream.GeneratorBox2")?,
             screen_location: req_type("OpenDreamShared.Dream.ScreenLocation")?,
             client_object_reference: req_type("OpenDreamShared.Dream.ClientObjectReference")?,
 
@@ -769,6 +793,17 @@ mod tests {
             c.dmi_sprite_state,
             c.dream_mob_sight_state,
             c.dream_particles_state,
+            c.particle_data,
+            c.immutable_appearance,
+            c.generator_vector3,
+            c.generator_vector2,
+            c.generator_square,
+            c.generator_sphere,
+            c.generator_num,
+            c.generator_cube,
+            c.generator_circle,
+            c.generator_box3,
+            c.generator_box2,
             c.screen_location,
             c.client_object_reference,
             c.new_appearances_event,
@@ -821,11 +856,16 @@ mod tests {
         assert_eq!(c.add_screen_object_event, 263);
         assert_eq!(c.dmi_sprite_state, 264);
         assert_eq!(c.screen_location, 265);
+        assert_eq!(c.remove_client_image_event, 269);
+        assert_eq!(c.add_client_image_event, 270);
         assert_eq!(c.remove_appearances_event, 271);
         assert_eq!(c.new_appearances_event, 273);
         assert_eq!(c.flick_event, 274);
         assert_eq!(c.client_object_reference, 275);
         assert_eq!(c.animation_event, 277);
+        assert_eq!(c.particle_data, 280);
+        assert_eq!(c.immutable_appearance, 283);
+        assert_eq!(c.dream_particles_state, 297);
         assert_eq!(c.dream_mob_sight_state, 298);
         assert_eq!(c.stat_clicked_event, 300);
         assert_eq!(c.mouse_move_event, 302);
@@ -839,5 +879,14 @@ mod tests {
         assert_eq!(c.register_repeat_verb_event, 317);
         assert_eq!(c.execute_verb_event, 318);
         assert_eq!(c.all_verbs_event, 319);
+        assert_eq!(c.generator_vector3, 321);
+        assert_eq!(c.generator_vector2, 323);
+        assert_eq!(c.generator_square, 324);
+        assert_eq!(c.generator_sphere, 325);
+        assert_eq!(c.generator_num, 326);
+        assert_eq!(c.generator_cube, 327);
+        assert_eq!(c.generator_circle, 328);
+        assert_eq!(c.generator_box3, 329);
+        assert_eq!(c.generator_box2, 330);
     }
 }

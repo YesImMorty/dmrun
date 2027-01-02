@@ -37,7 +37,7 @@ interface Section {
   draw: () => void;
 }
 
-const FOLDED: readonly SectionId[] = ["hot", "recordings", "network", "byond_hub", "runtime", "community"];
+const FOLDED: readonly SectionId[] = ["hot", "recordings", "network", "byond_hub", "ss14", "runtime", "community"];
 const lastSync = new Map<string, Sync>();
 export const clearLastSync = () => lastSync.clear();
 const clock = (ms?: number) => clockIn(document.documentElement.lang, ms);
@@ -234,6 +234,7 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
       }
     }
     drawByondHub();
+    drawSs14();
     drawSync();
     drawMerges();
     filter();
@@ -272,6 +273,18 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
       pill(),
       ...(details.length ? [el("span", "dk-srv-hint" + (info.error ? " bad" : ""), details.join(" · "))] : []),
     );
+  }
+
+  function drawSs14() {
+    const ss14Port = shown.ss14_port;
+    if (typeof ss14Port === "number" && ss14Port > 0) {
+      const hubs = shown.ss14_hub_urls?.filter((u) => u.trim()).length ?? 0;
+      sections.ss14.note.textContent = hubs > 0 ? `:${ss14Port} · Hub` : `:${ss14Port}`;
+      sections.ss14.note.className = "dk-count" + (shown.runtime.state === "running" ? " ok" : "");
+    } else {
+      sections.ss14.note.textContent = "";
+      sections.ss14.note.className = "dk-count";
+    }
   }
 
   function drawFoot() {
@@ -390,7 +403,10 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
     if (kind === "choice") {
       const list = options!.filter((option) => key !== "auto_deploy_mode" || !instance.external_managed || option === "hot_reload" || option === "manual");
       const label = (option: string) =>
-        key === "auth_mode" ? option : key === "byond_hub_visibility" ? t("srv_byondVis_" + option) : t(option);
+        key === "auth_mode" ? option
+        : key === "byond_hub_visibility" ? t("srv_byondVis_" + option)
+        : key === "ss14_auth" ? t("srv_ss14Auth_" + option)
+        : t(option);
       const pick = select(list.map((option) => [option, label(option)] as const));
       pick.onchange = () => put(pick.value);
       return control(line("srv_f_" + key, pick), (value) => pick.value = String(value), () => pick.value, () => []);
@@ -398,11 +414,19 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
     if (kind === "tags") {
       const holder = el("div", "dk-srv-tags");
       let value: string[] = [];
-      const show = (next: unknown) => holder.replaceChildren(tags(value = next as string[], (list) => put(value = list)));
+      const show = (next: unknown) => {
+        const node = tags(value = next as string[], (list) => put(value = list));
+        if (key === "ss14_tags") {
+          const entry = node.querySelector("input");
+          if (entry) entry.placeholder = "lang:zh, region:asia_e, rp:med";
+        }
+        holder.replaceChildren(node);
+      };
       return control(long(name, holder), show, () => value, () => []);
     }
     if (kind === "lines") {
       const text = area("");
+      if (key === "ss14_hub_urls") text.placeholder = "https://hub.spacestation14.com/";
       text.oninput = () => put(text.value);
       text.setAttribute("aria-label", name);
       return control(long(name, text), (value) => {
@@ -426,6 +450,9 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
     if (step) field.step = String(step);
     if (key === "byond_hub") field.placeholder = "Exadv1.SpaceStation13";
     else if (key === "byond_hub_address") field.placeholder = "host:port";
+    else if (key === "ss14_port") field.placeholder = "12121";
+    else if (key === "ss14_client_pack") field.placeholder = "Content.Client.zip";
+    else if (key === "ss14_public_address") field.placeholder = "ss14://play.example.org:1212";
     field.oninput = () => {
       if (key === "byond_hub_password" && field.value) {
         edits.put("clear_byond_hub_password", false, base);
@@ -438,7 +465,8 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
       : kind === "file" ? withBrowse(ctx, field, "file", ["dme"])
       : kind === "folder" ? withBrowse(ctx, field, "folder") : field;
     const wide = kind === "file" || kind === "folder" || key === "public_url" || key === "hub_url" || key === "hub_public_key"
-      || key === "server_desc" || key === "byond_hub" || key === "byond_hub_address" || key === "byond_hub_password";
+      || key === "server_desc" || key === "byond_hub" || key === "byond_hub_address" || key === "byond_hub_password"
+      || key === "ss14_client_pack" || key === "ss14_public_address" || key === "ss14_desc";
     return control(wide ? long(name, box) : line("srv_f_" + key, box, kind !== "secret"), (value) => {
       field.value = String(value);
       if (kind !== "secret") field.title = field.value;

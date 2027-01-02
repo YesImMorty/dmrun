@@ -310,7 +310,7 @@ impl MsgStringTableEntries {
         if count > 1024 {
             bail!("MsgStringTableEntries count {count} exceeds limit");
         }
-        let mut entries = Vec::with_capacity(count);
+        let mut entries = Vec::with_capacity(count.min(r.remaining_bits() / 16).min(1024));
         for _ in 0..count {
             let id = r.read_varint32()?;
             let name = r.read_string()?;
@@ -571,7 +571,7 @@ impl MsgConVars {
         if count < 0 {
             bail!("MsgConVars negative count {count}");
         }
-        let mut vars = Vec::with_capacity(count as usize);
+        let mut vars = Vec::with_capacity((count as usize).min(r.remaining_bits() / 16).min(1024));
         for _ in 0..count {
             let name = r.read_string()?;
             let tag = r.read_u8()?;
@@ -642,7 +642,8 @@ impl MsgPlayerList {
         if !(0..=10_000).contains(&count) {
             bail!("MsgPlayerList count {count} out of range");
         }
-        let mut players = Vec::with_capacity(count as usize);
+        let mut players =
+            Vec::with_capacity((count as usize).min(r.remaining_bits() / 144).min(1024));
         for _ in 0..count {
             let user_id = r.read_guid_dotnet()?;
             let name = r.read_string()?;
@@ -759,6 +760,17 @@ impl ScreenLocation {
     }
 
     pub fn read_body(r: &mut NetSerReader<'_>, schema: &ProtocolSchema) -> Result<Self> {
+        Self::read_body_depth(r, schema, 0)
+    }
+
+    fn read_body_depth(
+        r: &mut NetSerReader<'_>,
+        schema: &ProtocolSchema,
+        depth: u8,
+    ) -> Result<Self> {
+        if depth >= 2 {
+            bail!("ScreenLocation nesting depth {depth} exceeds maximum allowed depth");
+        }
         let horizontal_anchor = HorizontalAnchor::from_i32(r.read_i32()?)?;
         let map_control = r.read_mapped_string_field(schema.core.string)?;
         let pixel_offset_x = r.read_i32()?;
@@ -766,7 +778,7 @@ impl ScreenLocation {
         let range = match r.read_polymorphic_type_id()? {
             None => None,
             Some(tid) if tid == schema.core.screen_location => {
-                Some(Box::new(Self::read_body(r, schema)?))
+                Some(Box::new(Self::read_body_depth(r, schema, depth + 1)?))
             }
             Some(other) => bail!(
                 "ScreenLocation.Range expected TypeID {}, got {other}",
@@ -938,10 +950,9 @@ impl ChunkDatum {
         }
     }
 
-    /// Builds a valid `ChunkDatum` from a `chunk_size × chunk_size` column-major
-    /// tile buffer (`idx = x * chunk_size + y`), automatically computing
-    /// `cached_bounds` over non-empty tiles (or returning [`Self::deleted`] if empty).
-    pub fn from_tiles(chunk_size: u16, tiles: Vec<Tile>) -> Result<Self> {
+    /// Computes the non-empty tile bounding box for a `chunk_size × chunk_size`
+    /// column-major tile slice (`idx = x * chunk_size + y`), returning `None` if empty.
+    fn compute_tile_bounds(chunk_size: u16, tiles: &[Tile]) -> Result<Option<Box2i>> {
         let expected = usize::from(chunk_size) * usize::from(chunk_size);
         if tiles.len() != expected {
             bail!(
@@ -968,12 +979,36 @@ impl ChunkDatum {
             }
         }
         if !any_filled {
-            return Ok(Self::deleted());
+            Ok(None)
+        } else {
+            Ok(Some(Box2i::new(min_x, min_y, max_x, max_y)))
         }
+    }
+
+    /// Builds a valid `ChunkDatum` from a `chunk_size × chunk_size` column-major
+    /// tile buffer (`idx = x * chunk_size + y`), automatically computing
+    /// `cached_bounds` over non-empty tiles (or returning [`Self::deleted`] if empty).
+    pub fn from_tiles(chunk_size: u16, tiles: Vec<Tile>) -> Result<Self> {
+        let Some(bounds) = Self::compute_tile_bounds(chunk_size, &tiles)? else {
+            return Ok(Self::deleted());
+        };
         Ok(Self {
-            cached_bounds: Some(Box2i::new(min_x, min_y, max_x, max_y)),
+            cached_bounds: Some(bounds),
             fixtures: Some(Vec::new()),
             tile_data: Some(tiles),
+        })
+    }
+
+    /// Builds a valid `ChunkDatum` from a borrowed slice, avoiding allocating a
+    /// `Vec<Tile>` when the chunk contains no non-empty tiles.
+    pub fn from_tiles_ref(chunk_size: u16, tiles: &[Tile]) -> Result<Self> {
+        let Some(bounds) = Self::compute_tile_bounds(chunk_size, tiles)? else {
+            return Ok(Self::deleted());
+        };
+        Ok(Self {
+            cached_bounds: Some(bounds),
+            fixtures: Some(Vec::new()),
+            tile_data: Some(tiles.to_vec()),
         })
     }
 
@@ -1435,6 +1470,851 @@ impl DreamMobSightComponentState {
     }
 }
 
+/// `OpenDreamShared.Dream.GeneratorDistribution` (enum underlying `System.Int32`, TypeID `322`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(i32)]
+pub enum GeneratorDistribution {
+    #[default]
+    Constant = 0,
+    Uniform = 1,
+    Normal = 2,
+    Linear = 3,
+    Square = 4,
+}
+
+impl GeneratorDistribution {
+    pub fn from_i32(v: i32) -> Result<Self> {
+        match v {
+            0 => Ok(Self::Constant),
+            1 => Ok(Self::Uniform),
+            2 => Ok(Self::Normal),
+            3 => Ok(Self::Linear),
+            4 => Ok(Self::Square),
+            _ => bail!("invalid GeneratorDistribution {v}"),
+        }
+    }
+}
+
+/// `OpenDreamShared.Dream.GeneratorNum` (TypeID `326`, implements `IGeneratorNum` and `IGeneratorVector`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GeneratorNum {
+    pub low: f32,
+    pub high: f32,
+    pub distribution: GeneratorDistribution,
+    pub prefers_vector3: bool,
+}
+
+impl GeneratorNum {
+    #[inline]
+    pub const fn constant(value: f32) -> Self {
+        Self {
+            low: value,
+            high: value,
+            distribution: GeneratorDistribution::Constant,
+            prefers_vector3: false,
+        }
+    }
+
+    #[inline]
+    pub const fn new(low: f32, high: f32, distribution: GeneratorDistribution) -> Self {
+        Self {
+            low,
+            high,
+            distribution,
+            prefers_vector3: false,
+        }
+    }
+
+    pub fn write_body(&self, w: &mut NetSerWriter<'_>) {
+        // Exact Ordinal order: 0: <PrefersVector3>k__BackingField, 1: <distribution>P, 2: <high>P, 3: <low>P
+        w.write_bool(self.prefers_vector3);
+        w.write_i32(self.distribution as i32);
+        w.write_f32(self.high);
+        w.write_f32(self.low);
+    }
+
+    pub fn read_body(r: &mut NetSerReader<'_>) -> Result<Self> {
+        let prefers_vector3 = r.read_bool()?;
+        let distribution = GeneratorDistribution::from_i32(r.read_i32()?)?;
+        let high = r.read_f32()?;
+        let low = r.read_f32()?;
+        Ok(Self {
+            low,
+            high,
+            distribution,
+            prefers_vector3,
+        })
+    }
+
+    /// Writes a polymorphic `IGeneratorNum?` field (`0` = null, else `TypeID 326` + body).
+    pub fn write_field(gen: Option<&Self>, w: &mut NetSerWriter<'_>, schema: &ProtocolSchema) {
+        match gen {
+            None => w.write_varuint32(0),
+            Some(g) => {
+                w.write_varuint32(schema.core.generator_num);
+                g.write_body(w);
+            }
+        }
+    }
+
+    /// Reads a polymorphic `IGeneratorNum?` field.
+    pub fn read_field(r: &mut NetSerReader<'_>, schema: &ProtocolSchema) -> Result<Option<Self>> {
+        match r.read_polymorphic_type_id()? {
+            None => Ok(None),
+            Some(tid) if tid == schema.core.generator_num => Ok(Some(Self::read_body(r)?)),
+            Some(other) => bail!(
+                "expected IGeneratorNum TypeID {}, got {other} ({})",
+                schema.core.generator_num,
+                schema.type_name(other).unwrap_or("unknown")
+            ),
+        }
+    }
+}
+
+/// Polymorphic `OpenDreamShared.Dream.IGeneratorVector` concrete implementations (TypeIDs `321`, `323..=330`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ParticleVectorGenerator {
+    /// `GeneratorNum` (TypeID `326`).
+    Num(GeneratorNum),
+    /// `GeneratorVector2` (TypeID `323`).
+    Vector2 {
+        low: [f32; 2],
+        high: [f32; 2],
+        distribution: GeneratorDistribution,
+        prefers_vector3: bool,
+    },
+    /// `GeneratorVector3` (TypeID `321`).
+    Vector3 {
+        low: [f32; 3],
+        high: [f32; 3],
+        distribution: GeneratorDistribution,
+        prefers_vector3: bool,
+    },
+    /// `GeneratorBox2` (TypeID `330`).
+    Box2 {
+        low: [f32; 2],
+        high: [f32; 2],
+        distribution: GeneratorDistribution,
+        prefers_vector3: bool,
+    },
+    /// `GeneratorBox3` (TypeID `329`).
+    Box3 {
+        low: [f32; 3],
+        high: [f32; 3],
+        distribution: GeneratorDistribution,
+        prefers_vector3: bool,
+    },
+    /// `GeneratorSquare` (TypeID `324`).
+    Square {
+        low: [f32; 2],
+        high: [f32; 2],
+        distribution: GeneratorDistribution,
+        prefers_vector3: bool,
+    },
+    /// `GeneratorCube` (TypeID `327`).
+    Cube {
+        low: [f32; 3],
+        high: [f32; 3],
+        distribution: GeneratorDistribution,
+        prefers_vector3: bool,
+    },
+    /// `GeneratorCircle` (TypeID `328`).
+    Circle {
+        low: f32,
+        high: f32,
+        distribution: GeneratorDistribution,
+        prefers_vector3: bool,
+    },
+    /// `GeneratorSphere` (TypeID `325`).
+    Sphere {
+        low: f32,
+        high: f32,
+        distribution: GeneratorDistribution,
+        prefers_vector3: bool,
+    },
+}
+
+impl ParticleVectorGenerator {
+    #[inline]
+    pub const fn constant_num(v: f32) -> Self {
+        Self::Num(GeneratorNum::constant(v))
+    }
+
+    #[inline]
+    pub const fn constant_vec2(v: [f32; 2]) -> Self {
+        Self::Vector2 {
+            low: v,
+            high: v,
+            distribution: GeneratorDistribution::Constant,
+            prefers_vector3: false,
+        }
+    }
+
+    #[inline]
+    pub const fn constant_vec3(v: [f32; 3]) -> Self {
+        Self::Vector3 {
+            low: v,
+            high: v,
+            distribution: GeneratorDistribution::Constant,
+            prefers_vector3: true,
+        }
+    }
+
+    #[inline]
+    pub const fn vector2(low: [f32; 2], high: [f32; 2], distribution: GeneratorDistribution) -> Self {
+        Self::Vector2 {
+            low,
+            high,
+            distribution,
+            prefers_vector3: false,
+        }
+    }
+
+    #[inline]
+    pub const fn vector3(low: [f32; 3], high: [f32; 3], distribution: GeneratorDistribution) -> Self {
+        Self::Vector3 {
+            low,
+            high,
+            distribution,
+            prefers_vector3: true,
+        }
+    }
+
+    #[inline]
+    pub const fn box2(low: [f32; 2], high: [f32; 2], distribution: GeneratorDistribution) -> Self {
+        Self::Box2 {
+            low,
+            high,
+            distribution,
+            prefers_vector3: false,
+        }
+    }
+
+    #[inline]
+    pub const fn box3(low: [f32; 3], high: [f32; 3], distribution: GeneratorDistribution) -> Self {
+        Self::Box3 {
+            low,
+            high,
+            distribution,
+            prefers_vector3: true,
+        }
+    }
+
+    #[inline]
+    pub const fn square(low: [f32; 2], high: [f32; 2], distribution: GeneratorDistribution) -> Self {
+        Self::Square {
+            low,
+            high,
+            distribution,
+            prefers_vector3: false,
+        }
+    }
+
+    #[inline]
+    pub const fn cube(low: [f32; 3], high: [f32; 3], distribution: GeneratorDistribution) -> Self {
+        Self::Cube {
+            low,
+            high,
+            distribution,
+            prefers_vector3: true,
+        }
+    }
+
+    #[inline]
+    pub const fn circle(low: f32, high: f32, distribution: GeneratorDistribution) -> Self {
+        Self::Circle {
+            low,
+            high,
+            distribution,
+            prefers_vector3: false,
+        }
+    }
+
+    #[inline]
+    pub const fn sphere(low: f32, high: f32, distribution: GeneratorDistribution) -> Self {
+        Self::Sphere {
+            low,
+            high,
+            distribution,
+            prefers_vector3: true,
+        }
+    }
+
+    /// Writes a polymorphic `IGeneratorVector?` field (`0` = null, else concrete TypeID + body).
+    pub fn write_field(gen: Option<&Self>, w: &mut NetSerWriter<'_>, schema: &ProtocolSchema) {
+        let Some(g) = gen else {
+            w.write_varuint32(0);
+            return;
+        };
+        let c = &schema.core;
+        match *g {
+            Self::Num(n) => {
+                w.write_varuint32(c.generator_num);
+                n.write_body(w);
+            }
+            Self::Vector2 {
+                low,
+                high,
+                distribution,
+                prefers_vector3,
+            } => {
+                w.write_varuint32(c.generator_vector2);
+                w.write_bool(prefers_vector3);
+                w.write_i32(distribution as i32);
+                w.write_vec2(high[0], high[1]);
+                w.write_vec2(low[0], low[1]);
+            }
+            Self::Vector3 {
+                low,
+                high,
+                distribution,
+                prefers_vector3,
+            } => {
+                w.write_varuint32(c.generator_vector3);
+                w.write_bool(prefers_vector3);
+                w.write_i32(distribution as i32);
+                w.write_vec3(high[0], high[1], high[2]);
+                w.write_vec3(low[0], low[1], low[2]);
+            }
+            Self::Box2 {
+                low,
+                high,
+                distribution,
+                prefers_vector3,
+            } => {
+                w.write_varuint32(c.generator_box2);
+                w.write_bool(prefers_vector3);
+                w.write_i32(distribution as i32);
+                w.write_vec2(high[0], high[1]);
+                w.write_vec2(low[0], low[1]);
+            }
+            Self::Box3 {
+                low,
+                high,
+                distribution,
+                prefers_vector3,
+            } => {
+                w.write_varuint32(c.generator_box3);
+                w.write_bool(prefers_vector3);
+                w.write_i32(distribution as i32);
+                w.write_vec3(high[0], high[1], high[2]);
+                w.write_vec3(low[0], low[1], low[2]);
+            }
+            Self::Square {
+                low,
+                high,
+                distribution,
+                prefers_vector3,
+            } => {
+                w.write_varuint32(c.generator_square);
+                w.write_bool(prefers_vector3);
+                w.write_i32(distribution as i32);
+                w.write_vec2(high[0], high[1]);
+                w.write_vec2(low[0], low[1]);
+            }
+            Self::Cube {
+                low,
+                high,
+                distribution,
+                prefers_vector3,
+            } => {
+                w.write_varuint32(c.generator_cube);
+                w.write_bool(prefers_vector3);
+                w.write_i32(distribution as i32);
+                w.write_vec3(high[0], high[1], high[2]);
+                w.write_vec3(low[0], low[1], low[2]);
+            }
+            Self::Circle {
+                low,
+                high,
+                distribution,
+                prefers_vector3,
+            } => {
+                w.write_varuint32(c.generator_circle);
+                w.write_bool(prefers_vector3);
+                w.write_i32(distribution as i32);
+                w.write_f32(high);
+                w.write_f32(low);
+            }
+            Self::Sphere {
+                low,
+                high,
+                distribution,
+                prefers_vector3,
+            } => {
+                w.write_varuint32(c.generator_sphere);
+                w.write_bool(prefers_vector3);
+                w.write_i32(distribution as i32);
+                w.write_f32(high);
+                w.write_f32(low);
+            }
+        }
+    }
+
+    /// Reads a polymorphic `IGeneratorVector?` field.
+    pub fn read_field(r: &mut NetSerReader<'_>, schema: &ProtocolSchema) -> Result<Option<Self>> {
+        let Some(tid) = r.read_polymorphic_type_id()? else {
+            return Ok(None);
+        };
+        let c = &schema.core;
+        let g = if tid == c.generator_num {
+            Self::Num(GeneratorNum::read_body(r)?)
+        } else if tid == c.generator_vector2 {
+            let prefers_vector3 = r.read_bool()?;
+            let distribution = GeneratorDistribution::from_i32(r.read_i32()?)?;
+            let high = r.read_vec2()?;
+            let low = r.read_vec2()?;
+            Self::Vector2 {
+                low,
+                high,
+                distribution,
+                prefers_vector3,
+            }
+        } else if tid == c.generator_vector3 {
+            let prefers_vector3 = r.read_bool()?;
+            let distribution = GeneratorDistribution::from_i32(r.read_i32()?)?;
+            let high = r.read_vec3()?;
+            let low = r.read_vec3()?;
+            Self::Vector3 {
+                low,
+                high,
+                distribution,
+                prefers_vector3,
+            }
+        } else if tid == c.generator_box2 {
+            let prefers_vector3 = r.read_bool()?;
+            let distribution = GeneratorDistribution::from_i32(r.read_i32()?)?;
+            let high = r.read_vec2()?;
+            let low = r.read_vec2()?;
+            Self::Box2 {
+                low,
+                high,
+                distribution,
+                prefers_vector3,
+            }
+        } else if tid == c.generator_box3 {
+            let prefers_vector3 = r.read_bool()?;
+            let distribution = GeneratorDistribution::from_i32(r.read_i32()?)?;
+            let high = r.read_vec3()?;
+            let low = r.read_vec3()?;
+            Self::Box3 {
+                low,
+                high,
+                distribution,
+                prefers_vector3,
+            }
+        } else if tid == c.generator_square {
+            let prefers_vector3 = r.read_bool()?;
+            let distribution = GeneratorDistribution::from_i32(r.read_i32()?)?;
+            let high = r.read_vec2()?;
+            let low = r.read_vec2()?;
+            Self::Square {
+                low,
+                high,
+                distribution,
+                prefers_vector3,
+            }
+        } else if tid == c.generator_cube {
+            let prefers_vector3 = r.read_bool()?;
+            let distribution = GeneratorDistribution::from_i32(r.read_i32()?)?;
+            let high = r.read_vec3()?;
+            let low = r.read_vec3()?;
+            Self::Cube {
+                low,
+                high,
+                distribution,
+                prefers_vector3,
+            }
+        } else if tid == c.generator_circle {
+            let prefers_vector3 = r.read_bool()?;
+            let distribution = GeneratorDistribution::from_i32(r.read_i32()?)?;
+            let high = r.read_f32()?;
+            let low = r.read_f32()?;
+            Self::Circle {
+                low,
+                high,
+                distribution,
+                prefers_vector3,
+            }
+        } else if tid == c.generator_sphere {
+            let prefers_vector3 = r.read_bool()?;
+            let distribution = GeneratorDistribution::from_i32(r.read_i32()?)?;
+            let high = r.read_f32()?;
+            let low = r.read_f32()?;
+            Self::Sphere {
+                low,
+                high,
+                distribution,
+                prefers_vector3,
+            }
+        } else {
+            bail!(
+                "unsupported IGeneratorVector TypeID {tid} ({})",
+                schema.type_name(tid).unwrap_or("unknown")
+            );
+        };
+        Ok(Some(g))
+    }
+}
+
+/// Writes an `OpenDreamShared.Dream.ImmutableAppearance` (TypeID `283`) via `NetSerializer`
+/// `GenericSerializer` carrying `registered_id` for `ParticleData.TextureList`.
+///
+/// `OpenDreamClient`'s `ClientDreamParticlesSystem` resolves each particle texture solely
+/// via `appearance.MustGetId()` against `ClientAppearanceSystem`, so setting `_registeredId`
+/// alongside default field values satisfies both `NetSerializer` deserialization and rendering.
+fn write_particle_texture_appearance(
+    appearance_id: u32,
+    w: &mut NetSerWriter<'_>,
+    schema: &ProtocolSchema,
+) {
+    const IDENTITY_COLOR_MATRIX_20: [f32; 20] = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0,
+    ];
+    const IDENTITY_TRANSFORM_6: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+    let s_tid = schema.core.string;
+    w.write_varuint32(schema.core.immutable_appearance);
+    // Exact 38-field Ordinal order from schema/opendream_299.2.2.json (TypeID 283):
+    // 0: Alpha (u8)
+    w.write_u8(255);
+    // 1: AppearanceFlags (enum i32)
+    w.write_i32(0);
+    // 2: BlendMode (enum i32)
+    w.write_i32(0);
+    // 3: Color (A, B, G, R f32_le)
+    w.write_color_rgba_f32(1.0, 1.0, 1.0, 1.0);
+    // 4: ColorMatrix (20 x f32_le)
+    for v in IDENTITY_COLOR_MATRIX_20 {
+        w.write_f32(v);
+    }
+    // 5: Desc (string)
+    w.write_mapped_string_field(Some(""), s_tid);
+    // 6: Direction (AtomDirection : u8, South = 2)
+    w.write_u8(2);
+    // 7: EnabledMouseEvents (enum i32)
+    w.write_i32(0);
+    // 8: Filters (DreamFilter[] -> empty non-null array)
+    w.write_varuint32(1);
+    // 9: GlideSize (f32)
+    w.write_f32(0.0);
+    // 10: Icon (Nullable<i32>)
+    w.write_nullable(None::<i32>, |w, v| w.write_i32(v));
+    // 11: IconState (string)
+    w.write_mapped_string_field(None, s_tid);
+    // 12: InheritsDirection (bool)
+    w.write_bool(true);
+    // 13: Invisibility (i8)
+    w.write_i8(0);
+    // 14: Layer (f32)
+    w.write_f32(-1.0);
+    // 15: Maptext (string)
+    w.write_mapped_string_field(None, s_tid);
+    // 16: MaptextOffset (Vector2i)
+    w.write_vec2i(0, 0);
+    // 17: MaptextSize (Vector2i)
+    w.write_vec2i(32, 32);
+    // 18: MouseDragPointer (i32)
+    w.write_i32(0);
+    // 19: MouseDropPointer (i32)
+    w.write_i32(0);
+    // 20: MouseDropZone (bool)
+    w.write_bool(false);
+    // 21: MouseOpacity (enum i32, PixelOpaque = 1)
+    w.write_i32(1);
+    // 22: MouseOverPointer (i32)
+    w.write_i32(0);
+    // 23: Name (string)
+    w.write_mapped_string_field(Some(""), s_tid);
+    // 24: Opacity (bool)
+    w.write_bool(false);
+    // 25: Overlays (ImmutableAppearance[] -> empty non-null array)
+    w.write_varuint32(1);
+    // 26: Override (bool)
+    w.write_bool(false);
+    // 27: PixelOffset (Vector2i)
+    w.write_vec2i(0, 0);
+    // 28: PixelOffset2 (Vector2i)
+    w.write_vec2i(0, 0);
+    // 29: Plane (i32)
+    w.write_i32(-32767);
+    // 30: RenderSource (string)
+    w.write_mapped_string_field(None, s_tid);
+    // 31: RenderTarget (string)
+    w.write_mapped_string_field(None, s_tid);
+    // 32: Transform (float[])
+    w.write_array(Some(&IDENTITY_TRANSFORM_6), |w, &f| w.write_f32(f));
+    // 33: Underlays (ImmutableAppearance[] -> empty non-null array)
+    w.write_varuint32(1);
+    // 34: Verbs (int[] -> empty non-null array)
+    w.write_varuint32(1);
+    // 35: VisContents (NetEntity[] -> empty non-null array)
+    w.write_varuint32(1);
+    // 36: VisFlags (enum i32)
+    w.write_i32(0);
+    // 37: _registeredId (Nullable<u32>)
+    w.write_nullable(Some(appearance_id), |w, id| w.write_u32(id));
+}
+
+/// Reads an `ImmutableAppearance` (TypeID `283`) encoded by `NetSerializer` and returns
+/// its `_registeredId`, enforcing a strict nesting depth cap against stack-overflow DoS.
+fn read_particle_texture_appearance(
+    r: &mut NetSerReader<'_>,
+    schema: &ProtocolSchema,
+    depth: u8,
+) -> Result<u32> {
+    if depth > 8 {
+        bail!("ImmutableAppearance nesting depth {depth} in ParticleData.TextureList exceeds cap 8");
+    }
+    let Some(tid) = r.read_polymorphic_type_id()? else {
+        bail!("null ImmutableAppearance element in ParticleData.TextureList");
+    };
+    if tid != schema.core.immutable_appearance {
+        bail!(
+            "ParticleData.TextureList expected ImmutableAppearance TypeID {}, got {tid}",
+            schema.core.immutable_appearance
+        );
+    }
+    let s_tid = schema.core.string;
+    let _alpha = r.read_u8()?;
+    let _appearance_flags = r.read_i32()?;
+    let _blend_mode = r.read_i32()?;
+    let _color = r.read_color_rgba_f32()?;
+    for _ in 0..20 {
+        let _ = r.read_f32()?;
+    }
+    let _desc = r.read_mapped_string_field(s_tid)?;
+    let _dir = r.read_u8()?;
+    let _mouse_events = r.read_i32()?;
+    let filters_raw_len = r.read_varuint32()?;
+    if filters_raw_len > 1 {
+        bail!("non-empty DreamFilter[] inside ParticleData.TextureList is unsupported");
+    }
+    let _glide_size = r.read_f32()?;
+    let _icon = r.read_nullable(|r| r.read_i32())?;
+    let _icon_state = r.read_mapped_string_field(s_tid)?;
+    let _inherits_dir = r.read_bool()?;
+    let _invisibility = r.read_i8()?;
+    let _layer = r.read_f32()?;
+    let _maptext = r.read_mapped_string_field(s_tid)?;
+    let _maptext_offset = r.read_vec2i()?;
+    let _maptext_size = r.read_vec2i()?;
+    let _mouse_drag_pointer = r.read_i32()?;
+    let _mouse_drop_pointer = r.read_i32()?;
+    let _mouse_drop_zone = r.read_bool()?;
+    let _mouse_opacity = r.read_i32()?;
+    let _mouse_over_pointer = r.read_i32()?;
+    let _name = r.read_mapped_string_field(s_tid)?;
+    let _opacity = r.read_bool()?;
+    let _overlays = r.read_array(|r| read_particle_texture_appearance(r, schema, depth + 1))?;
+    let _override_flag = r.read_bool()?;
+    let _pixel_offset = r.read_vec2i()?;
+    let _pixel_offset2 = r.read_vec2i()?;
+    let _plane = r.read_i32()?;
+    let _render_source = r.read_mapped_string_field(s_tid)?;
+    let _render_target = r.read_mapped_string_field(s_tid)?;
+    let _transform = r.read_array(|r| r.read_f32())?;
+    let _underlays = r.read_array(|r| read_particle_texture_appearance(r, schema, depth + 1))?;
+    let _verbs = r.read_array(|r| r.read_i32())?;
+    let _vis_contents = r.read_array(|r| r.read_i32())?;
+    let _vis_flags = r.read_i32()?;
+    let registered_id = r.read_nullable(|r| r.read_u32())?;
+    registered_id.ok_or_else(|| {
+        anyhow::anyhow!("ImmutableAppearance in ParticleData.TextureList missing _registeredId")
+    })
+}
+
+/// `OpenDreamShared.Rendering.DreamParticlesComponent+ParticleData` (TypeID `280`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParticleData {
+    pub width: i32,
+    pub height: i32,
+    pub count: i32,
+    pub spawning: f32,
+    pub bound1: [f32; 3],
+    pub bound2: [f32; 3],
+    pub gravity: [f32; 3],
+    /// RGBA float colors `[r, g, b, a]` in `0.0..=1.0`.
+    pub gradient: Vec<[f32; 4]>,
+    /// `System.Numerics.Matrix3x2` (`[m11, m12, m21, m22, m31, m32]`).
+    pub transform: [f32; 6],
+    /// Registered appearance IDs (`ImmutableAppearance._registeredId`) referenced as particle textures.
+    pub texture_list: Vec<u32>,
+    pub lifespan: Option<GeneratorNum>,
+    pub fade_in: Option<GeneratorNum>,
+    pub fade_out: Option<GeneratorNum>,
+    pub spawn_position: Option<ParticleVectorGenerator>,
+    pub spawn_velocity: Option<ParticleVectorGenerator>,
+    pub friction: Option<ParticleVectorGenerator>,
+    /// Scaling generator (defaults to `Some(ParticleVectorGenerator::constant_num(1.0))` matching
+    /// `ParticleData.Scale` because `ClientDreamParticlesSystem` dereferences `data.Scale` directly).
+    pub scale: Option<ParticleVectorGenerator>,
+    pub rotation: Option<GeneratorNum>,
+    pub growth: Option<ParticleVectorGenerator>,
+    pub spin: Option<GeneratorNum>,
+    pub drift: Option<ParticleVectorGenerator>,
+}
+
+impl Default for ParticleData {
+    fn default() -> Self {
+        Self {
+            width: 32,
+            height: 32,
+            count: 0,
+            spawning: 0.0,
+            bound1: [-1000.0, -1000.0, -1000.0],
+            bound2: [1000.0, 1000.0, 1000.0],
+            gravity: [0.0, 0.0, 0.0],
+            gradient: Vec::new(),
+            transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            texture_list: Vec::new(),
+            lifespan: None,
+            fade_in: None,
+            fade_out: None,
+            spawn_position: None,
+            spawn_velocity: None,
+            friction: None,
+            scale: Some(ParticleVectorGenerator::constant_num(1.0)),
+            rotation: None,
+            growth: None,
+            spin: None,
+            drift: None,
+        }
+    }
+}
+
+impl ParticleData {
+    pub fn write_body(&self, w: &mut NetSerWriter<'_>, schema: &ProtocolSchema) {
+        // Exact 21-field Ordinal order from schema/opendream_299.2.2.json (TypeID 280):
+        // 0: Bound1, 1: Bound2, 2: Count, 3: Drift, 4: FadeIn, 5: FadeOut, 6: Friction,
+        // 7: Gradient, 8: Gravity, 9: Growth, 10: Height, 11: Lifespan, 12: Rotation,
+        // 13: Scale, 14: SpawnPosition, 15: SpawnVelocity, 16: Spawning, 17: Spin,
+        // 18: TextureList, 19: Transform, 20: Width
+        w.write_vec3(self.bound1[0], self.bound1[1], self.bound1[2]);
+        w.write_vec3(self.bound2[0], self.bound2[1], self.bound2[2]);
+        w.write_i32(self.count);
+        ParticleVectorGenerator::write_field(self.drift.as_ref(), w, schema);
+        GeneratorNum::write_field(self.fade_in.as_ref(), w, schema);
+        GeneratorNum::write_field(self.fade_out.as_ref(), w, schema);
+        ParticleVectorGenerator::write_field(self.friction.as_ref(), w, schema);
+        w.write_array(Some(&self.gradient), |w, &[r, g, b, a]| {
+            w.write_color_rgba_f32(r, g, b, a);
+        });
+        w.write_vec3(self.gravity[0], self.gravity[1], self.gravity[2]);
+        ParticleVectorGenerator::write_field(self.growth.as_ref(), w, schema);
+        w.write_i32(self.height);
+        GeneratorNum::write_field(self.lifespan.as_ref(), w, schema);
+        GeneratorNum::write_field(self.rotation.as_ref(), w, schema);
+        ParticleVectorGenerator::write_field(self.scale.as_ref(), w, schema);
+        ParticleVectorGenerator::write_field(self.spawn_position.as_ref(), w, schema);
+        ParticleVectorGenerator::write_field(self.spawn_velocity.as_ref(), w, schema);
+        w.write_f32(self.spawning);
+        GeneratorNum::write_field(self.spin.as_ref(), w, schema);
+        w.write_array(Some(&self.texture_list), |w, &app_id| {
+            write_particle_texture_appearance(app_id, w, schema);
+        });
+        w.write_matrix3x2(self.transform);
+        w.write_i32(self.width);
+    }
+
+    pub fn read_body(r: &mut NetSerReader<'_>, schema: &ProtocolSchema) -> Result<Self> {
+        let bound1 = r.read_vec3()?;
+        let bound2 = r.read_vec3()?;
+        let count = r.read_i32()?;
+        let drift = ParticleVectorGenerator::read_field(r, schema)?;
+        let fade_in = GeneratorNum::read_field(r, schema)?;
+        let fade_out = GeneratorNum::read_field(r, schema)?;
+        let friction = ParticleVectorGenerator::read_field(r, schema)?;
+        let gradient = r
+            .read_array(|r| r.read_color_rgba_f32())?
+            .unwrap_or_default();
+        let gravity = r.read_vec3()?;
+        let growth = ParticleVectorGenerator::read_field(r, schema)?;
+        let height = r.read_i32()?;
+        let lifespan = GeneratorNum::read_field(r, schema)?;
+        let rotation = GeneratorNum::read_field(r, schema)?;
+        let scale = ParticleVectorGenerator::read_field(r, schema)?;
+        let spawn_position = ParticleVectorGenerator::read_field(r, schema)?;
+        let spawn_velocity = ParticleVectorGenerator::read_field(r, schema)?;
+        let spawning = r.read_f32()?;
+        let spin = GeneratorNum::read_field(r, schema)?;
+        let texture_list = r
+            .read_array(|r| read_particle_texture_appearance(r, schema, 0))?
+            .unwrap_or_default();
+        let transform = r.read_matrix3x2()?;
+        let width = r.read_i32()?;
+        Ok(Self {
+            width,
+            height,
+            count,
+            spawning,
+            bound1,
+            bound2,
+            gravity,
+            gradient,
+            transform,
+            texture_list,
+            lifespan,
+            fade_in,
+            fade_out,
+            spawn_position,
+            spawn_velocity,
+            friction,
+            scale,
+            rotation,
+            growth,
+            spin,
+            drift,
+        })
+    }
+}
+
+/// `OpenDreamShared.Rendering.DreamParticlesComponent+DreamParticlesComponent_AutoState` (TypeID `297`, ComponentNetID `11`).
+///
+/// Boxes [`ParticleData`] so [`ComponentState`] stays compact for transform/sprite-heavy ticks.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DreamParticlesComponentState {
+    pub data: Option<Box<ParticleData>>,
+}
+
+impl DreamParticlesComponentState {
+    pub fn new(data: ParticleData) -> Self {
+        Self {
+            data: Some(Box::new(data)),
+        }
+    }
+
+    pub const fn none() -> Self {
+        Self { data: None }
+    }
+
+    pub fn write_body(&self, w: &mut NetSerWriter<'_>, schema: &ProtocolSchema) {
+        // Exact order: 0: Data (ParticleData, sealed reference class -> ObjectSerializer TypeID 280 or 0)
+        match &self.data {
+            None => w.write_varuint32(0),
+            Some(data) => {
+                w.write_varuint32(schema.core.particle_data);
+                data.write_body(w, schema);
+            }
+        }
+    }
+
+    pub fn read_body(r: &mut NetSerReader<'_>, schema: &ProtocolSchema) -> Result<Self> {
+        let data = match r.read_polymorphic_type_id()? {
+            None => None,
+            Some(tid) if tid == schema.core.particle_data => {
+                Some(Box::new(ParticleData::read_body(r, schema)?))
+            }
+            Some(other) => bail!(
+                "DreamParticlesComponent_AutoState.Data expected TypeID {}, got {other}",
+                schema.core.particle_data
+            ),
+        };
+        Ok(Self { data })
+    }
+}
+
 /// Polymorphic `IComponentState` payload carried by [`ComponentChange`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum ComponentState {
@@ -1447,6 +2327,7 @@ pub enum ComponentState {
     MapGridDelta(MapGridComponentDeltaState),
     DmiSprite(DmiSpriteComponentState),
     DreamMobSight(DreamMobSightComponentState),
+    DreamParticles(DreamParticlesComponentState),
     /// Pre-encoded NetSerializer body for any other component state TypeID.
     Raw { type_id: u32, body: Vec<u8> },
 }
@@ -1491,6 +2372,10 @@ impl ComponentState {
                 w.write_varuint32(c.dream_mob_sight_state);
                 s.write_body(w);
             }
+            Self::DreamParticles(s) => {
+                w.write_varuint32(c.dream_particles_state);
+                s.write_body(w, schema);
+            }
             Self::Raw { type_id, body } => {
                 w.write_varuint32(*type_id);
                 w.write_raw_bytes(body);
@@ -1524,6 +2409,8 @@ impl ComponentState {
             Self::DmiSprite(DmiSpriteComponentState::read_body(r, schema)?)
         } else if tid == c.dream_mob_sight_state {
             Self::DreamMobSight(DreamMobSightComponentState::read_body(r)?)
+        } else if tid == c.dream_particles_state {
+            Self::DreamParticles(DreamParticlesComponentState::read_body(r, schema)?)
         } else {
             bail!(
                 "unsupported IComponentState TypeID {tid} ({})",
@@ -1760,9 +2647,95 @@ impl MsgState {
         Self { state }
     }
 
+    /// Zero-allocation fast-path encoder for an empty delta heartbeat `MsgState`
+    /// (`entity_deletions = None`, `entity_states = None`, `player_states = None`,
+    /// `force_send_reliably = false`). Writes exact wire bytes into `out` and
+    /// returns the encoded byte length (`<= 24` bytes).
+    pub fn encode_empty_delta_into(
+        from_sequence: u32,
+        to_sequence: u32,
+        last_processed_input: u32,
+        schema: &ProtocolSchema,
+        out: &mut [u8; 32],
+    ) -> Result<usize> {
+        #[inline]
+        fn push_varuint32(buf: &mut [u8], pos: &mut usize, mut value: u32) {
+            while value >= 0x80 {
+                buf[*pos] = (value as u8) | 0x80;
+                *pos += 1;
+                value >>= 7;
+            }
+            buf[*pos] = value as u8;
+            *pos += 1;
+        }
+
+        let id = schema.require_msg_id("MsgState")?;
+        let mut raw = [0u8; 24];
+        let mut raw_len = 0usize;
+        // 0: EntityDeletions = null, 1: EntityStates = null, 2: ForceSendReliably = false
+        raw[0] = 0;
+        raw[1] = 0;
+        raw[2] = 0;
+        raw_len += 3;
+        // 3: FromSequence, 4: LastProcessedInput
+        push_varuint32(&mut raw, &mut raw_len, from_sequence);
+        push_varuint32(&mut raw, &mut raw_len, last_processed_input);
+        // 5: PlayerStates = null
+        raw[raw_len] = 0;
+        raw_len += 1;
+        // 6: ToSequence
+        push_varuint32(&mut raw, &mut raw_len, to_sequence);
+
+        // Header: [msg_id][varint32(raw_len)][varint32(0)][raw..]
+        // raw_len is always 7..=19, so zigzag32(raw_len) = raw_len * 2 fits in 1 byte (< 128).
+        out[0] = id;
+        out[1] = (raw_len as u8) << 1;
+        out[2] = 0;
+        out[3..3 + raw_len].copy_from_slice(&raw[..raw_len]);
+        Ok(3 + raw_len)
+    }
+
     /// Encodes `[msg_id][varint32 uncomp_len][varint32 comp_len][payload]`,
-    /// compressing with Zstd whenever `uncomp_len > 256` (otherwise `comp_len = 0`).
+    /// compressing with Zstd whenever `uncomp_len > 256` and compression actually
+    /// shrinks the payload (otherwise falls back to `comp_len = 0`).
     pub fn encode(&self, schema: &ProtocolSchema, dict: &MappedStrings) -> Result<Vec<u8>> {
+        self.encode_inner(schema, dict, None)
+    }
+
+    /// Encodes `MsgState` reusing a caller-provided [`zstd::bulk::Compressor`]
+    /// context (eliminating per-tick Zstd context allocation on hot server ticks),
+    /// falling back to uncompressed (`comp_len = 0`) if `compressed.len() >= raw.len()`.
+    pub fn encode_with_compressor(
+        &self,
+        schema: &ProtocolSchema,
+        dict: &MappedStrings,
+        compressor: &mut zstd::bulk::Compressor<'_>,
+    ) -> Result<Vec<u8>> {
+        self.encode_inner(schema, dict, Some(compressor))
+    }
+
+    fn encode_inner(
+        &self,
+        schema: &ProtocolSchema,
+        dict: &MappedStrings,
+        compressor: Option<&mut zstd::bulk::Compressor<'_>>,
+    ) -> Result<Vec<u8>> {
+        if self.state.entity_deletions.is_none()
+            && self.state.entity_states.is_none()
+            && self.state.player_states.is_none()
+            && !self.state.force_send_reliably
+        {
+            let mut buf = [0u8; 32];
+            let len = Self::encode_empty_delta_into(
+                self.state.from_sequence,
+                self.state.to_sequence,
+                self.state.last_processed_input,
+                schema,
+                &mut buf,
+            )?;
+            return Ok(buf[..len].to_vec());
+        }
+
         let id = schema.require_msg_id("MsgState")?;
         let raw = self.state.encode_direct(schema, dict);
         let uncomp_len = raw.len();
@@ -1772,10 +2745,20 @@ impl MsgState {
         w.write_varint32(uncomp_len as i32);
 
         if uncomp_len > MSG_STATE_COMPRESSION_THRESHOLD {
-            let compressed = zstd::bulk::compress(&raw, 3)
-                .context("MsgState Zstd compression failed")?;
-            w.write_varint32(compressed.len() as i32);
-            w.write_bytes(&compressed);
+            let compressed = match compressor {
+                Some(comp) => comp
+                    .compress(&raw)
+                    .context("MsgState Zstd compression failed")?,
+                None => zstd::bulk::compress(&raw, 3)
+                    .context("MsgState Zstd compression failed")?,
+            };
+            if compressed.len() < raw.len() {
+                w.write_varint32(compressed.len() as i32);
+                w.write_bytes(&compressed);
+            } else {
+                w.write_varint32(0);
+                w.write_bytes(&raw);
+            }
         } else {
             w.write_varint32(0);
             w.write_bytes(&raw);
@@ -1901,7 +2884,8 @@ impl MsgStateLeavePvs {
         if !(0..=1_000_000).contains(&len) {
             bail!("MsgStateLeavePvs entities len {len} out of range");
         }
-        let mut entities = Vec::with_capacity(len as usize);
+        let mut entities =
+            Vec::with_capacity((len as usize).min(r.remaining_bits() / 32).min(1024));
         for _ in 0..len {
             entities.push(r.read_i32()?);
         }
@@ -1909,7 +2893,8 @@ impl MsgStateLeavePvs {
         if !(0..=1_000_000).contains(&chunk_len) {
             bail!("MsgStateLeavePvs chunk_entities len {chunk_len} out of range");
         }
-        let mut chunk_entities = Vec::with_capacity(chunk_len as usize);
+        let mut chunk_entities =
+            Vec::with_capacity((chunk_len as usize).min(r.remaining_bits() / 32).min(1024));
         for _ in 0..chunk_len {
             chunk_entities.push(r.read_i32()?);
         }
@@ -2425,5 +3410,324 @@ mod tests {
         let mut cr = NetSerReader::new(cw.as_bytes(), &dict);
         assert_eq!(ComponentChange::read(&mut cr, schema).unwrap(), change);
         assert_eq!(cr.remaining(), 0);
+    }
+
+    #[test]
+    fn roundtrips_dream_particles_component_state_with_all_9_generators_and_textures() {
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let dict = MappedStrings::new_empty();
+        assert_eq!(schema.components.dream_particles, 11);
+        assert_eq!(schema.core.dream_particles_state, 297);
+        assert_eq!(schema.core.particle_data, 280);
+        assert_eq!(schema.core.immutable_appearance, 283);
+
+        // 1. Verify exact wire layout of GeneratorNum:
+        //    TypeID 326 ([0xC6, 0x02]), PrefersVector3=false (0), distribution=Uniform(1, zigzag=2),
+        //    high=5.0f32 BEFORE low=2.0f32!
+        let mut gw = NetSerWriter::new(&dict);
+        GeneratorNum::write_field(
+            Some(&GeneratorNum::new(2.0, 5.0, GeneratorDistribution::Uniform)),
+            &mut gw,
+            schema,
+        );
+        let mut expected_gen_wire = vec![0xC6, 0x02, 0x00, 0x02];
+        expected_gen_wire.extend_from_slice(&5.0f32.to_le_bytes());
+        expected_gen_wire.extend_from_slice(&2.0f32.to_le_bytes());
+        assert_eq!(
+            gw.as_bytes(),
+            expected_gen_wire.as_slice(),
+            "GeneratorNum wire layout must encode <high>P before <low>P"
+        );
+
+        // 2. Roundtrip all 9 concrete IGeneratorVector variants & all 5 GeneratorDistribution values.
+        let all_vector_gens = [
+            ParticleVectorGenerator::Num(GeneratorNum::new(
+                1.0,
+                3.0,
+                GeneratorDistribution::Constant,
+            )),
+            ParticleVectorGenerator::Vector2 {
+                low: [-1.0, -2.0],
+                high: [3.0, 4.0],
+                distribution: GeneratorDistribution::Uniform,
+                prefers_vector3: false,
+            },
+            ParticleVectorGenerator::Vector3 {
+                low: [-1.0, -2.0, -3.0],
+                high: [4.0, 5.0, 6.0],
+                distribution: GeneratorDistribution::Normal,
+                prefers_vector3: true,
+            },
+            ParticleVectorGenerator::Box2 {
+                low: [-8.0, -4.0],
+                high: [8.0, 4.0],
+                distribution: GeneratorDistribution::Linear,
+                prefers_vector3: false,
+            },
+            ParticleVectorGenerator::Box3 {
+                low: [-8.0, -4.0, -2.0],
+                high: [8.0, 4.0, 2.0],
+                distribution: GeneratorDistribution::Square,
+                prefers_vector3: true,
+            },
+            ParticleVectorGenerator::Square {
+                low: [-5.0, -5.0],
+                high: [5.0, 5.0],
+                distribution: GeneratorDistribution::Uniform,
+                prefers_vector3: false,
+            },
+            ParticleVectorGenerator::Cube {
+                low: [-3.0, -3.0, -3.0],
+                high: [3.0, 3.0, 3.0],
+                distribution: GeneratorDistribution::Normal,
+                prefers_vector3: true,
+            },
+            ParticleVectorGenerator::Circle {
+                low: 2.0,
+                high: 16.0,
+                distribution: GeneratorDistribution::Linear,
+                prefers_vector3: false,
+            },
+            ParticleVectorGenerator::Sphere {
+                low: 1.0,
+                high: 12.0,
+                distribution: GeneratorDistribution::Square,
+                prefers_vector3: true,
+            },
+        ];
+
+        for gen in all_vector_gens {
+            let mut w = NetSerWriter::new(&dict);
+            ParticleVectorGenerator::write_field(Some(&gen), &mut w, schema);
+            let mut r = NetSerReader::new(w.as_bytes(), &dict);
+            let decoded = ParticleVectorGenerator::read_field(&mut r, schema).unwrap();
+            assert_eq!(decoded, Some(gen));
+            assert_eq!(r.remaining(), 0);
+        }
+
+        // 3. Full ParticleData with textures, gradient, non-identity Matrix3x2, and mixed generators
+        let rich = ParticleData {
+            width: 128,
+            height: 96,
+            count: 250,
+            spawning: 6.5,
+            bound1: [-500.0, -500.0, -100.0],
+            bound2: [500.0, 500.0, 100.0],
+            gravity: [0.0, -9.8, 0.0],
+            gradient: vec![[1.0, 0.5, 0.0, 1.0], [0.2, 0.2, 0.2, 0.0]],
+            transform: [1.5, 0.25, -0.25, 1.5, 4.0, -2.0],
+            texture_list: vec![11, 42, 99],
+            lifespan: Some(GeneratorNum::new(10.0, 30.0, GeneratorDistribution::Normal)),
+            fade_in: Some(GeneratorNum::constant(2.0)),
+            fade_out: Some(GeneratorNum::new(3.0, 6.0, GeneratorDistribution::Linear)),
+            spawn_position: Some(ParticleVectorGenerator::Circle {
+                low: 0.0,
+                high: 16.0,
+                distribution: GeneratorDistribution::Uniform,
+                prefers_vector3: false,
+            }),
+            spawn_velocity: Some(ParticleVectorGenerator::Vector3 {
+                low: [-2.0, 1.0, 0.0],
+                high: [2.0, 5.0, 1.0],
+                distribution: GeneratorDistribution::Square,
+                prefers_vector3: true,
+            }),
+            friction: Some(ParticleVectorGenerator::constant_num(0.15)),
+            scale: Some(ParticleVectorGenerator::Vector2 {
+                low: [0.5, 0.5],
+                high: [1.5, 2.0],
+                distribution: GeneratorDistribution::Uniform,
+                prefers_vector3: false,
+            }),
+            rotation: Some(GeneratorNum::new(0.0, 360.0, GeneratorDistribution::Uniform)),
+            growth: Some(ParticleVectorGenerator::Box2 {
+                low: [-0.1, -0.1],
+                high: [0.2, 0.2],
+                distribution: GeneratorDistribution::Constant,
+                prefers_vector3: false,
+            }),
+            spin: Some(GeneratorNum::new(-5.0, 5.0, GeneratorDistribution::Normal)),
+            drift: Some(ParticleVectorGenerator::Sphere {
+                low: 0.0,
+                high: 1.5,
+                distribution: GeneratorDistribution::Linear,
+                prefers_vector3: true,
+            }),
+        };
+
+        let state = DreamParticlesComponentState::new(rich.clone());
+        let mut w = NetSerWriter::new(&dict);
+        ComponentState::DreamParticles(state.clone()).write_polymorphic(&mut w, schema);
+        let mut r = NetSerReader::new(w.as_bytes(), &dict);
+        assert_eq!(
+            ComponentState::read_polymorphic(&mut r, schema).unwrap(),
+            Some(ComponentState::DreamParticles(state.clone()))
+        );
+        assert_eq!(r.remaining(), 0);
+
+        // 4. Null ParticleData inside DreamParticlesComponent_AutoState
+        let null_state = DreamParticlesComponentState { data: None };
+        let mut nw = NetSerWriter::new(&dict);
+        ComponentState::DreamParticles(null_state.clone()).write_polymorphic(&mut nw, schema);
+        assert_eq!(nw.as_bytes(), &[0xA9, 0x02, 0x00]); // TypeID 297 + null(0)
+        let mut nr = NetSerReader::new(nw.as_bytes(), &dict);
+        assert_eq!(
+            ComponentState::read_polymorphic(&mut nr, schema).unwrap(),
+            Some(ComponentState::DreamParticles(null_state))
+        );
+
+        // 5. Full Zstd-compressed MsgState roundtrip carrying DreamParticlesComponent
+        let msg = MsgState::new(GameState {
+            from_sequence: 4,
+            to_sequence: 5,
+            last_processed_input: 1,
+            force_send_reliably: false,
+            entity_states: Some(vec![EntityState {
+                net_entity: 10_005,
+                entity_last_modified: 5,
+                component_changes: Some(vec![ComponentChange::new(
+                    5,
+                    schema.components.dream_particles,
+                    ComponentState::DreamParticles(state),
+                )]),
+                net_components: Some(vec![
+                    schema.components.metadata,
+                    schema.components.transform,
+                    schema.components.dmi_sprite,
+                    schema.components.dream_particles,
+                ]),
+            }]),
+            player_states: None,
+            entity_deletions: None,
+        });
+        let wire = msg.encode(schema, &dict).unwrap();
+        let decoded = MsgState::decode(&wire, schema, &dict).unwrap();
+        assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn empty_delta_fast_path_matches_full_game_state_encoder_bit_for_bit() {
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let dict = MappedStrings::new_empty();
+        let msg_id = schema.msg_id("MsgState").unwrap();
+
+        for (from_seq, to_seq, last_input) in [
+            (0u32, 1u32, 0u32),
+            (1, 2, 0),
+            (127, 128, 63),
+            (16_384, 16_385, 1_000),
+            (u32::MAX - 1, u32::MAX, u32::MAX),
+        ] {
+            let mut stack_buf = [0u8; 32];
+            let fast_len = MsgState::encode_empty_delta_into(
+                from_seq,
+                to_seq,
+                last_input,
+                schema,
+                &mut stack_buf,
+            )
+            .unwrap();
+            let fast_bytes = &stack_buf[..fast_len];
+
+            // Build reference bytes via full NetSerWriter + BitWriter path
+            let gs = GameState {
+                from_sequence: from_seq,
+                to_sequence: to_seq,
+                last_processed_input: last_input,
+                force_send_reliably: false,
+                entity_states: None,
+                player_states: None,
+                entity_deletions: None,
+            };
+            let mut nw = NetSerWriter::new(&dict);
+            gs.write_direct(&mut nw, schema);
+            let raw = nw.into_bytes();
+            let mut bw = BitWriter::with_capacity_bytes(raw.len() + 12);
+            bw.write_u8(msg_id);
+            bw.write_varint32(raw.len() as i32);
+            bw.write_varint32(0); // uncompressed
+            bw.write_bytes(&raw);
+            let reference_bytes = bw.into_bytes();
+
+            assert_eq!(
+                fast_bytes,
+                reference_bytes.as_slice(),
+                "mismatch for ({from_seq}, {to_seq}, {last_input})"
+            );
+
+            // Also verify MsgState::encode takes the same fast path and decodes identically
+            let msg = MsgState::new(gs);
+            assert_eq!(msg.encode(schema, &dict).unwrap(), fast_bytes);
+            assert_eq!(MsgState::decode(fast_bytes, schema, &dict).unwrap(), msg);
+        }
+    }
+
+    #[test]
+    fn screen_location_read_body_rejects_deep_recursion_dos() {
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let dict = MappedStrings::new_empty();
+
+        // Depth 1 (root -> range) is valid (e.g. "WEST,SOUTH to EAST,NORTH")
+        let valid = ScreenLocation {
+            range: Some(Box::new(ScreenLocation::new(15, 15, 0, 0))),
+            ..ScreenLocation::new(1, 1, 0, 0)
+        };
+        let mut w_ok = NetSerWriter::new(&dict);
+        valid.write_body(&mut w_ok, schema);
+        let mut r_ok = NetSerReader::new(w_ok.as_bytes(), &dict);
+        assert_eq!(ScreenLocation::read_body(&mut r_ok, schema).unwrap(), valid);
+
+        // Depth 2 (root -> range -> range) MUST be rejected to prevent remote stack-overflow DoS!
+        let deep = ScreenLocation {
+            range: Some(Box::new(ScreenLocation {
+                range: Some(Box::new(ScreenLocation::new(3, 3, 0, 0))),
+                ..ScreenLocation::new(2, 2, 0, 0)
+            })),
+            ..ScreenLocation::new(1, 1, 0, 0)
+        };
+        let mut w_bad = NetSerWriter::new(&dict);
+        deep.write_body(&mut w_bad, schema);
+        let mut r_bad = NetSerReader::new(w_bad.as_bytes(), &dict);
+        let err = ScreenLocation::read_body(&mut r_bad, schema)
+            .expect_err("ScreenLocation nesting depth >= 2 must fail");
+        assert!(err.to_string().contains("depth"));
+    }
+
+    #[test]
+    fn msg_state_encode_with_compressor_reuses_context_and_falls_back_when_incompressible() {
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let dict = MappedStrings::new_empty();
+        let mut compressor = zstd::bulk::Compressor::new(3).unwrap();
+
+        // Pseudo-random incompressible entity deletion IDs (> 256 bytes raw)
+        let mut deletions = Vec::with_capacity(120);
+        let mut x: u32 = 0x9E37_79B9;
+        for _ in 0..120 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            deletions.push(x as i32);
+        }
+        let state = GameState {
+            entity_deletions: Some(deletions),
+            from_sequence: 1,
+            to_sequence: 2,
+            ..Default::default()
+        };
+        let raw = state.encode_direct(schema, &dict);
+        assert!(raw.len() > MSG_STATE_COMPRESSION_THRESHOLD);
+
+        let msg = MsgState::new(state.clone());
+        let wire = msg
+            .encode_with_compressor(schema, &dict, &mut compressor)
+            .unwrap();
+        let mut r = BitReader::new(&wire);
+        assert_eq!(r.read_u8().unwrap(), schema.msg_id("MsgState").unwrap());
+        let uncomp = r.read_varint32().unwrap();
+        let comp = r.read_varint32().unwrap();
+        assert_eq!(uncomp as usize, raw.len());
+        // Incompressible data should fall back to uncompressed (comp_len == 0)
+        assert_eq!(comp, 0);
+        assert_eq!(MsgState::decode(&wire, schema, &dict).unwrap(), msg);
     }
 }

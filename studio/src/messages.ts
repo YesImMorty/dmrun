@@ -110,6 +110,14 @@ network|网络与端口|Network & ports|網絡与端口|||Сеть и порты
 bind_addr|绑定地址|Bind address||||Адрес привязки
 byond_native_port|BYOND 原生端口|BYOND native port||||Порт BYOND
 byond_topic_port|BYOND Topic 端口|BYOND Topic port||||Порт BYOND Topic
+ss14|SS14 / OpenDream|SS14 / OpenDream|SS14 / OpenDream|SS14 / OpenDream|SS14 / OpenDream|SS14 / OpenDream|SS14 / OpenDream
+ss14_port|SS14 端口|SS14 port|SS14 連接埠|SS14 ポート|SS14 포트|Порт SS14|Puerto SS14
+ss14_auth|SS14 认证模式|SS14 auth mode|SS14 認證模式|SS14 認証モード|SS14 인증 모드|Авторизация SS14|Autenticación SS14
+ss14_client_pack|SS14 客户端包|SS14 client pack|SS14 用戶端封包|SS14 クライアントパック|SS14 클라이언트 팩|Пакет клиента SS14|Paquete de cliente SS14
+ss14_public_address|SS14 公开地址|SS14 public address|SS14 公開位址|SS14 公開アドレス|SS14 공개 주소|Публичный адрес SS14|Dirección pública SS14
+ss14_hub_urls|SS14 Hub 地址|SS14 Hub URLs|SS14 Hub 位址|SS14 Hub URL|SS14 Hub URL|URL SS14 Hub|URLs de SS14 Hub
+ss14_tags|SS14 Hub 标签|SS14 Hub tags|SS14 Hub 標籤|SS14 Hub タグ|SS14 Hub 태그|Теги SS14 Hub|Etiquetas SS14 Hub
+ss14_desc|SS14 Hub 简介|SS14 Hub description|SS14 Hub 簡介|SS14 Hub 説明|SS14 Hub 설명|Описание SS14 Hub|Descripción SS14 Hub
 public_url|公开 URL|Public URL|公開 URL|||Публичный URL
 runtime|运行参数|Runtime options|运行參數|||Параметры запуска
 defines|宏定义 (-D)|Defines (-D)||||Дефайны (-D)

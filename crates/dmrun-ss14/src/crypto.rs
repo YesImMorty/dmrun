@@ -38,8 +38,24 @@ pub const SEALED_RESPONSE_LEN: usize = 32 + SEALED_RESPONSE_PLAINTEXT_LEN + 16;
 /// Per-packet AEAD wire overhead: 8-byte `u64_le` nonce counter + 16-byte Poly1305 tag.
 pub const AEAD_OVERHEAD_BYTES: usize = 8 + 16;
 
+/// Number of 64-bit words in the UDP replay-protection sliding window (`64 * 64 = 4096` nonces, 512 B/peer).
+const REPLAY_WINDOW_WORDS: usize = 64;
+
 /// Sliding-window width (in distinct parity-aligned nonces) for UDP replay protection.
-const REPLAY_WINDOW_SIZE: u64 = 128;
+pub const REPLAY_WINDOW_SIZE: u64 = (REPLAY_WINDOW_WORDS as u64) * 64;
+
+/// Structured failure reason returned by [`NetEncryption::decrypt_typed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecryptErrorKind {
+    /// Wire packet is shorter than [`AEAD_OVERHEAD_BYTES`].
+    TooShort,
+    /// Nonce parity does not match peer role (e.g. reflection attack).
+    InvalidParity,
+    /// Nonce was already seen or fell behind the 4096-nonce sliding window.
+    Replay,
+    /// XChaCha20-Poly1305 authentication tag verification failed (tampered/corrupted/wrong key).
+    AuthenticationFailed,
+}
 
 /// Ephemeral X25519 keypair advertised in `GET /info` and used to unseal
 /// client `MsgEncryptionResponse` packets.
@@ -177,7 +193,7 @@ pub struct NetEncryption {
     is_server: bool,
     send_nonce: u64,
     highest_recv_idx: Option<u64>,
-    replay_window: u128,
+    replay_window: [u64; REPLAY_WINDOW_WORDS],
 }
 
 impl fmt::Debug for NetEncryption {
@@ -211,7 +227,7 @@ impl NetEncryption {
             is_server,
             send_nonce: if is_server { 0 } else { 1 },
             highest_recv_idx: None,
-            replay_window: 0,
+            replay_window: [0u64; REPLAY_WINDOW_WORDS],
         }
     }
 
@@ -254,18 +270,36 @@ impl NetEncryption {
         Ok(out)
     }
 
-    /// Decrypt `[u64_le nonce_counter][ciphertext || 16B tag]`, enforcing
-    /// nonce parity, Poly1305 authentication, and sliding-window replay protection.
+    #[inline]
+    fn has_seen_bit(&self, idx: u64) -> bool {
+        let slot = (idx & (REPLAY_WINDOW_SIZE - 1)) as usize;
+        (self.replay_window[slot >> 6] & (1u64 << (slot & 63))) != 0
+    }
+
+    #[inline]
+    fn set_seen_bit(&mut self, idx: u64) {
+        let slot = (idx & (REPLAY_WINDOW_SIZE - 1)) as usize;
+        self.replay_window[slot >> 6] |= 1u64 << (slot & 63);
+    }
+
+    #[inline]
+    fn clear_seen_bit(&mut self, idx: u64) {
+        let slot = (idx & (REPLAY_WINDOW_SIZE - 1)) as usize;
+        self.replay_window[slot >> 6] &= !(1u64 << (slot & 63));
+    }
+
+    /// Decrypt `[u64_le nonce_counter][ciphertext || 16B tag]`, returning a
+    /// structured [`DecryptErrorKind`] so callers can distinguish benign replays
+    /// from genuine Poly1305 authentication failures.
     ///
     /// Replay state is only updated after authentication succeeds so forged packets
     /// cannot advance the window.
-    pub fn decrypt(&mut self, packet: &[u8]) -> Result<Vec<u8>> {
+    pub fn decrypt_typed(
+        &mut self,
+        packet: &[u8],
+    ) -> std::result::Result<Vec<u8>, DecryptErrorKind> {
         if packet.len() < AEAD_OVERHEAD_BYTES {
-            bail!(
-                "encrypted packet too short: got {} bytes, minimum {}",
-                packet.len(),
-                AEAD_OVERHEAD_BYTES
-            );
+            return Err(DecryptErrorKind::TooShort);
         }
 
         let mut counter_bytes = [0u8; 8];
@@ -274,12 +308,12 @@ impl NetEncryption {
 
         let nonce_idx = if self.is_server {
             if (counter & 1) != 1 {
-                bail!("invalid client nonce parity: expected odd >= 1, got {counter}");
+                return Err(DecryptErrorKind::InvalidParity);
             }
             (counter - 1) >> 1
         } else {
             if (counter & 1) != 0 || counter < 2 {
-                bail!("invalid server nonce parity: expected even >= 2, got {counter}");
+                return Err(DecryptErrorKind::InvalidParity);
             }
             (counter >> 1) - 1
         };
@@ -287,11 +321,8 @@ impl NetEncryption {
         if let Some(max_idx) = self.highest_recv_idx {
             if nonce_idx <= max_idx {
                 let diff = max_idx - nonce_idx;
-                if diff >= REPLAY_WINDOW_SIZE {
-                    bail!("replayed or stale nonce {counter} outside replay window");
-                }
-                if (self.replay_window & (1u128 << diff)) != 0 {
-                    bail!("replayed nonce {counter}");
+                if diff >= REPLAY_WINDOW_SIZE || self.has_seen_bit(nonce_idx) {
+                    return Err(DecryptErrorKind::Replay);
                 }
             }
         }
@@ -300,29 +331,61 @@ impl NetEncryption {
         let plaintext = self
             .cipher
             .decrypt(&xnonce, &packet[8..])
-            .map_err(|_| anyhow!("XChaCha20-Poly1305 authentication failed"))?;
+            .map_err(|_| DecryptErrorKind::AuthenticationFailed)?;
 
         match self.highest_recv_idx {
             None => {
                 self.highest_recv_idx = Some(nonce_idx);
-                self.replay_window = 1;
+                self.set_seen_bit(nonce_idx);
             }
             Some(max_idx) if nonce_idx > max_idx => {
-                let shift = nonce_idx - max_idx;
-                self.replay_window = if shift >= REPLAY_WINDOW_SIZE {
-                    1
+                let advance = nonce_idx - max_idx;
+                if advance >= REPLAY_WINDOW_SIZE {
+                    self.replay_window.fill(0);
                 } else {
-                    (self.replay_window << shift) | 1
-                };
+                    for k in (max_idx + 1)..nonce_idx {
+                        self.clear_seen_bit(k);
+                    }
+                }
+                self.set_seen_bit(nonce_idx);
                 self.highest_recv_idx = Some(nonce_idx);
             }
-            Some(max_idx) => {
-                let diff = max_idx - nonce_idx;
-                self.replay_window |= 1u128 << diff;
+            Some(_) => {
+                self.set_seen_bit(nonce_idx);
             }
         }
 
         Ok(plaintext)
+    }
+
+    /// Decrypt `[u64_le nonce_counter][ciphertext || 16B tag]`, enforcing
+    /// nonce parity, Poly1305 authentication, and sliding-window replay protection.
+    ///
+    /// Replay state is only updated after authentication succeeds so forged packets
+    /// cannot advance the window.
+    pub fn decrypt(&mut self, packet: &[u8]) -> Result<Vec<u8>> {
+        self.decrypt_typed(packet).map_err(|kind| match kind {
+            DecryptErrorKind::TooShort => anyhow!(
+                "encrypted packet too short: got {} bytes, minimum {}",
+                packet.len(),
+                AEAD_OVERHEAD_BYTES
+            ),
+            DecryptErrorKind::InvalidParity => {
+                let counter = u64::from_le_bytes(packet[..8].try_into().unwrap_or([0; 8]));
+                if self.is_server {
+                    anyhow!("invalid client nonce parity: expected odd >= 1, got {counter}")
+                } else {
+                    anyhow!("invalid server nonce parity: expected even >= 2, got {counter}")
+                }
+            }
+            DecryptErrorKind::Replay => {
+                let counter = u64::from_le_bytes(packet[..8].try_into().unwrap_or([0; 8]));
+                anyhow!("replayed or stale nonce {counter}")
+            }
+            DecryptErrorKind::AuthenticationFailed => {
+                anyhow!("XChaCha20-Poly1305 authentication failed")
+            }
+        })
     }
 }
 
@@ -446,6 +509,67 @@ mod tests {
         let mut tampered_tag = client.encrypt(b"tamper me").unwrap();
         let last = tampered_tag.len() - 1;
         tampered_tag[last] ^= 0x80;
-        assert!(server.decrypt(&tampered_tag).is_err());
+        assert_eq!(
+            server.decrypt_typed(&tampered_tag),
+            Err(DecryptErrorKind::AuthenticationFailed)
+        );
+    }
+
+    #[test]
+    fn net_encryption_4096_replay_window_handles_500_plus_and_boundary_reordering() {
+        let secret = [0x3Cu8; 32];
+        let mut sender = NetEncryption::new_client(&secret);
+        let mut receiver = NetEncryption::new_server(&secret);
+
+        // Encrypt 600 packets, hold packet #0 and packet #50, deliver the rest first.
+        let mut packets = Vec::with_capacity(600);
+        for i in 0..600u32 {
+            packets.push(sender.encrypt(&i.to_le_bytes()).unwrap());
+        }
+
+        for (i, pkt) in packets.iter().enumerate() {
+            if i == 0 || i == 50 {
+                continue;
+            }
+            assert_eq!(receiver.decrypt(pkt).unwrap(), (i as u32).to_le_bytes());
+        }
+
+        // Delayed packets arriving after 599 intervening packets must still decrypt cleanly!
+        assert_eq!(receiver.decrypt(&packets[50]).unwrap(), 50u32.to_le_bytes());
+        assert_eq!(receiver.decrypt(&packets[0]).unwrap(), 0u32.to_le_bytes());
+
+        // Replaying either must now return Replay.
+        assert_eq!(
+            receiver.decrypt_typed(&packets[50]),
+            Err(DecryptErrorKind::Replay)
+        );
+        assert_eq!(
+            receiver.decrypt_typed(&packets[0]),
+            Err(DecryptErrorKind::Replay)
+        );
+
+        // Test exact 4096-nonce window boundary:
+        // Hold packet at index 600 (`held_stale`) and index 601 (`held_edge`),
+        // then advance highest_recv_idx to 600 + 4096 = 4696.
+        let held_stale = sender.encrypt(b"stale-at-4096").unwrap(); // idx 600
+        let held_edge = sender.encrypt(b"edge-at-4095").unwrap(); // idx 601
+        for _ in 602..4696 {
+            let _ = sender.encrypt(b"skip").unwrap();
+        }
+        let latest = sender.encrypt(b"latest-4696").unwrap(); // idx 4696
+        assert_eq!(receiver.decrypt(&latest).unwrap(), b"latest-4696");
+
+        // diff = 4696 - 601 = 4095 (< 4096) -> MUST succeed!
+        assert_eq!(receiver.decrypt(&held_edge).unwrap(), b"edge-at-4095");
+        assert_eq!(
+            receiver.decrypt_typed(&held_edge),
+            Err(DecryptErrorKind::Replay)
+        );
+
+        // diff = 4696 - 600 = 4096 (>= 4096) -> MUST be rejected as stale Replay!
+        assert_eq!(
+            receiver.decrypt_typed(&held_stale),
+            Err(DecryptErrorKind::Replay)
+        );
     }
 }

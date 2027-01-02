@@ -177,6 +177,7 @@ export type Standby = boolean | string | {
   swaps_total?: number;
 };
 export type ByondHubVisibility = "auto" | "visible" | "hidden";
+export type Ss14AuthMode = "optional" | "required" | "disabled";
 export interface ByondHubStatus {
   enabled: boolean;
   hub: string;
@@ -280,6 +281,13 @@ export interface Instance {
   byond_hub_visibility?: ByondHubVisibility | null;
   byond_hub_password_configured?: boolean;
   byond_hub_address?: string | null;
+  ss14_port?: number | null;
+  ss14_client_pack?: string | null;
+  ss14_auth?: Ss14AuthMode | null;
+  ss14_public_address?: string | null;
+  ss14_hub_urls?: string[];
+  ss14_tags?: string[];
+  ss14_desc?: string | null;
   lenient: boolean;
   fast_init: boolean;
   no_cache: boolean;

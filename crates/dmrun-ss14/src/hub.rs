@@ -1,6 +1,7 @@
 //! Space Station 14 Hub server advertiser and `auth.spacestation14.com`
 //! session verification client.
 
+use std::io::Read as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -49,8 +50,12 @@ struct AdvertisePayload<'a> {
     address: &'a str,
 }
 
+/// Maximum bytes read from `auth.spacestation14.com/api/session/hasJoined` (64 KiB).
+const MAX_AUTH_RESPONSE_BYTES: u64 = 64 * 1024;
+
 fn build_agent(timeout: Duration) -> ureq::Agent {
     ureq::AgentBuilder::new()
+        .timeout(timeout)
         .timeout_connect(timeout)
         .timeout_read(timeout)
         .timeout_write(timeout)
@@ -112,18 +117,47 @@ impl HubAdvertiser {
             .name("ss14-hub-advertiser".to_string())
             .spawn(move || {
                 let agent = build_agent(config.request_timeout);
+                let mut consecutive_failures: u32 = 0;
                 loop {
+                    let mut round_errors = 0usize;
+                    let mut stopped_mid_round = false;
                     for hub_url in &config.hub_urls {
+                        {
+                            let guard = match worker_stop.0.lock() {
+                                Ok(g) => g,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                            if *guard {
+                                stopped_mid_round = true;
+                                break;
+                            }
+                        }
                         match advertise_with_agent(&agent, hub_url, &config.advertise_address) {
                             Ok(()) => {
                                 worker_ok.fetch_add(1, Ordering::Relaxed);
                             }
                             Err(err) => {
+                                round_errors += 1;
                                 worker_err.fetch_add(1, Ordering::Relaxed);
                                 eprintln!("[dmrun-ss14::hub] advertise error: {err}");
                             }
                         }
                     }
+                    if stopped_mid_round {
+                        break;
+                    }
+
+                    let wait_duration = if round_errors == 0 {
+                        consecutive_failures = 0;
+                        config.interval
+                    } else {
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        let base = Duration::from_secs(5)
+                            .min(config.interval.max(Duration::from_millis(50)));
+                        let factor = 1u32 << consecutive_failures.saturating_sub(1).min(6);
+                        let max_backoff = config.interval.max(Duration::from_secs(300));
+                        base.saturating_mul(factor).min(max_backoff)
+                    };
 
                     let (lock, cvar) = &*worker_stop;
                     let guard = match lock.lock() {
@@ -133,7 +167,7 @@ impl HubAdvertiser {
                     if *guard {
                         break;
                     }
-                    let (guard, _) = match cvar.wait_timeout(guard, config.interval) {
+                    let (guard, _) = match cvar.wait_timeout(guard, wait_duration) {
                         Ok(res) => res,
                         Err(poisoned) => poisoned.into_inner(),
                     };
@@ -321,7 +355,17 @@ impl AuthClient {
             .call()
             .map_err(|e| anyhow!("auth hasJoined request failed: {e}"))?;
 
-        let parsed: HasJoinedResponse = serde_json::from_reader(resp.into_reader())
+        let mut body = Vec::new();
+        resp.into_reader()
+            .take(MAX_AUTH_RESPONSE_BYTES + 1)
+            .read_to_end(&mut body)
+            .context("failed to read hasJoined response body")?;
+        if body.len() as u64 > MAX_AUTH_RESPONSE_BYTES {
+            bail!(
+                "auth server hasJoined response exceeded {MAX_AUTH_RESPONSE_BYTES} byte limit"
+            );
+        }
+        let parsed: HasJoinedResponse = serde_json::from_slice(&body)
             .context("failed to parse hasJoined JSON response")?;
 
         if !parsed.is_valid {
@@ -498,6 +542,28 @@ mod tests {
             .is_err());
         let _ = url_rx.recv().unwrap();
 
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn auth_client_rejects_oversized_response_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = Arc::new(Server::from_listener(listener, None).unwrap());
+        let srv_clone = Arc::clone(&server);
+        let handle = thread::spawn(move || {
+            if let Ok(req) = srv_clone.recv() {
+                let huge = " ".repeat(MAX_AUTH_RESPONSE_BYTES as usize + 512);
+                let _ = req.respond(Response::from_string(huge).with_status_code(StatusCode(200)));
+            }
+        });
+
+        let uid = Uuid::parse_str("12345678-9abc-4def-8123-456789abcdef").unwrap();
+        let client = AuthClient::new(format!("http://{addr}/"));
+        let err = client
+            .verify_has_joined(uid, "hash", None)
+            .expect_err("oversized auth response must fail");
+        assert!(err.to_string().contains("exceeded"));
         handle.join().unwrap();
     }
 }

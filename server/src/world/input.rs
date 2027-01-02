@@ -1501,9 +1501,47 @@ impl Vm {
                 if kind == "context_menu" {
                     return self.send_context_menu(client, mob, id, msg);
                 } else if let Some(name) = msg["proc"].as_str() {
-                    return self.invoke_context_verb(client, mob, id, name, msg["holder"].as_u64());
+                    let supplied_args: Option<Vec<String>> = msg["args"]
+                        .as_array()
+                        .filter(|a| !a.is_empty())
+                        .map(|a| {
+                            a.iter()
+                                .take(16)
+                                .map(|v| match v {
+                                    serde_json::Value::String(s) => s.chars().take(512).collect(),
+                                    serde_json::Value::Null => String::new(),
+                                    serde_json::Value::Bool(b) => if *b { "1".into() } else { "0".into() },
+                                    other => other.to_string().chars().take(512).collect(),
+                                })
+                                .collect()
+                        });
+                    if let Some(raw_args) = supplied_args {
+                        if !self.popup_menus_enabled(client) {
+                            return false;
+                        }
+                        let holder_id = msg["holder"]
+                            .as_u64()
+                            .and_then(|h| u32::try_from(h).ok())
+                            .map(ObjId)
+                            .unwrap_or(id);
+                        let Some((proc_name, declared)) = self.find_object_verb(holder_id, name) else {
+                            return false;
+                        };
+                        let Some(exec_owner) = self.resolve_verb_owner(holder_id, &proc_name, declared) else {
+                            return false;
+                        };
+                        let mut access = super::context_menu::VerbAccess::new(self, client, mob);
+                        if !access.has_verb(holder_id, &proc_name, exec_owner) {
+                            return false;
+                        }
+                        resolve_cmd = Some((raw_args, true));
+                        (Value::Ref(holder_id), Some(exec_owner), proc_name, Vec::new())
+                    } else {
+                        return self.invoke_context_verb(client, mob, id, name, msg["holder"].as_u64());
+                    }
+                } else {
+                    return false;
                 }
-                return false;
             }
             Some("inspect") => {
                 let id = ObjId(msg["id"].as_u64().unwrap_or(0) as u32);
@@ -1526,9 +1564,9 @@ impl Vm {
             if let (Some((raw_args, needs_prompt)), Some(holder), Some(owner)) =
                 (resolve_cmd, target.as_ref(), owner)
             {
-                let Some(filled) =
-                    vm.resolve_command_arguments(client, mob, holder, owner, &proc_name, raw_args, needs_prompt)?
-                else {
+                let Some(filled) = vm.resolve_command_arguments_with_refs(
+                    client, mob, holder, owner, &proc_name, raw_args, needs_prompt,
+                )? else {
                     return Ok(Value::Null);
                 };
                 args = filled.into_iter().map(|v| (None, v)).collect();
@@ -1547,6 +1585,108 @@ impl Vm {
             self.maybe_flush_early_client_view(client, early_pre_pose);
         }
         counts_as_action
+    }
+
+    /// Like `resolve_command_arguments`, but also matches explicit `[0x...]` DM object
+    /// references (e.g. from SS14 `ExecuteVerb` `ObjectRef` arguments) directly against
+    /// each parameter's allowed option list so identically-named atoms disambiguate cleanly.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_command_arguments_with_refs(
+        &mut self,
+        client: ObjId,
+        mob: ObjId,
+        holder: ObjId,
+        owner: dm::objtree::NodeIndex,
+        name: &str,
+        raw_args: Vec<String>,
+        ask: bool,
+    ) -> RtResult<Option<Vec<Value>>> {
+        if !raw_args.iter().any(|s| crate::interp::parse_ref(s).is_some()) {
+            return self.resolve_command_arguments(client, mob, holder, owner, name, raw_args, ask);
+        }
+        let Some(params) = self.verb_parameters(owner, name) else {
+            return Ok(None);
+        };
+        if ask && raw_args.len() < params.len() {
+            let mut translated = raw_args;
+            let mut probe_frame = Frame::new(Value::Ref(holder), Value::Ref(mob));
+            for (param, raw) in params.iter().zip(translated.iter_mut()) {
+                if let Some(ref_id) = crate::interp::parse_ref(raw) {
+                    if let Some(options) =
+                        self.collect_param_options(&mut probe_frame, param, client, mob)?
+                    {
+                        if let Some(matched) = options.iter().find(|v| v.as_ref() == Some(ref_id)) {
+                            *raw = self.flat(matched).as_ref().to_owned();
+                        }
+                    }
+                }
+            }
+            return self.resolve_command_arguments(
+                client, mob, holder, owner, name, translated, ask,
+            );
+        }
+        let mut frame = Frame::new(Value::Ref(holder), Value::Ref(mob));
+        let mut args = Vec::with_capacity(params.len());
+        let parse_finite = |s: &str| s.trim().parse::<f32>().ok().filter(|n| n.is_finite());
+        for (param, raw) in params.iter().zip(raw_args.iter()) {
+            let val = if let Some(options) =
+                self.collect_param_options(&mut frame, param, client, mob)?
+            {
+                let matched = crate::interp::parse_ref(raw)
+                    .and_then(|ref_id| options.iter().find(|v| v.as_ref() == Some(ref_id)))
+                    .or_else(|| options.iter().find(|v| self.flat(v).as_ref() == raw))
+                    .or_else(|| options.iter().find(|v| self.flat(v).eq_ignore_ascii_case(raw)));
+                if let Some(m) = matched {
+                    m.clone()
+                } else if param.in_list.is_none() {
+                    let t = param.input_type.unwrap_or(dm::ast::InputType::empty());
+                    if let Some(n) =
+                        t.contains(dm::ast::InputType::NUM).then(|| parse_finite(raw)).flatten()
+                    {
+                        Value::Num(n)
+                    } else if t.intersects(
+                        dm::ast::InputType::TEXT
+                            | dm::ast::InputType::MESSAGE
+                            | dm::ast::InputType::ANYTHING,
+                    ) {
+                        Value::str(raw)
+                    } else if accepts_null(param) {
+                        Value::Null
+                    } else {
+                        return Ok(None);
+                    }
+                } else if accepts_null(param) {
+                    Value::Null
+                } else {
+                    return Ok(None);
+                }
+            } else if is_pure_num(param) {
+                match parse_finite(raw) {
+                    Some(n) => Value::Num(n),
+                    None if accepts_null(param) => Value::Null,
+                    None => return Ok(None),
+                }
+            } else if param.input_type.is_some_and(|t| {
+                t.contains(dm::ast::InputType::NUM)
+                    && t.intersects(dm::ast::InputType::TEXT | dm::ast::InputType::MESSAGE)
+            }) {
+                match parse_finite(raw) {
+                    Some(n) => Value::Num(n),
+                    None => Value::str(raw),
+                }
+            } else {
+                Value::str(raw)
+            };
+            self.gc_push_root(val.clone());
+            frame.insert_local(self.intern(&param.name), val.clone());
+            args.push(val);
+        }
+        for param in &params[args.len()..] {
+            args.push(if accepts_null(param) { Value::Null } else { Value::str("") });
+        }
+        let still_valid = self.client_mob(client) == Some(mob)
+            && self.object_verbs(holder).iter().any(|(n, o)| n == name && *o == owner);
+        Ok(still_valid.then_some(args))
     }
 
     /// A direction key or skin command: the game's client.North() and the like

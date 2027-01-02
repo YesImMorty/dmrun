@@ -115,6 +115,7 @@ pub(super) fn start(
                 verb_catalog,
                 declared_resources: declared_resources.to_vec(),
                 rsc_cache: vm.ext.rsc_cache.clone(),
+                web_icons: Arc::new(web_icons.clone()),
             },
             tx.clone(),
             next_conn.clone(),

@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use flate2::read::DeflateDecoder;
@@ -25,8 +26,9 @@ use crate::robust::{
     TransformComponentDeltaState, TransformComponentState, DEFAULT_CHUNK_SIZE,
 };
 pub use crate::robust::{
-    sight_flags, DmiSpriteComponentState, DreamMobSightComponentState, HorizontalAnchor,
-    ScreenLocation, VerticalAnchor,
+    sight_flags, DmiSpriteComponentState, DreamMobSightComponentState,
+    DreamParticlesComponentState, GeneratorDistribution, GeneratorNum, HorizontalAnchor,
+    ParticleData, ParticleVectorGenerator, ScreenLocation, VerticalAnchor,
 };
 use crate::schema::ProtocolSchema;
 
@@ -484,11 +486,18 @@ impl DreamAppearance {
         w.write_u8(IconAppearanceProperty::End as u8);
     }
 
+    /// Encodes only the property fields (excluding leading `Id` and trailing `End`)
+    /// into a fresh `BitWriter`, returning `(bytes, exact_bit_len)`.
+    pub fn encode_tlv_fields(&self) -> (Vec<u8>, usize) {
+        let mut w = BitWriter::with_capacity_bytes(32);
+        self.write_tlv_fields_without_id(&mut w);
+        let bit_len = w.bit_len();
+        (w.into_bytes(), bit_len)
+    }
+
     /// Canonical TLV byte signature (excluding `Id`) used for content-addressed deduplication.
     pub fn canonical_key(&self) -> Vec<u8> {
-        let mut w = BitWriter::new();
-        self.write_tlv_fields_without_id(&mut w);
-        w.into_bytes()
+        self.encode_tlv_fields().0
     }
 
     fn write_tlv_fields_without_id(&self, w: &mut BitWriter) {
@@ -723,7 +732,8 @@ impl DreamAppearance {
                     if !(0..=65_536).contains(&count) {
                         bail!("Overlays count {count} out of range");
                     }
-                    let mut v = Vec::with_capacity(count as usize);
+                    let mut v =
+                        Vec::with_capacity((count as usize).min(r.remaining_bits() / 8).min(1024));
                     for _ in 0..count {
                         v.push(r.read_varuint32()?);
                     }
@@ -734,7 +744,8 @@ impl DreamAppearance {
                     if !(0..=65_536).contains(&count) {
                         bail!("Underlays count {count} out of range");
                     }
-                    let mut v = Vec::with_capacity(count as usize);
+                    let mut v =
+                        Vec::with_capacity((count as usize).min(r.remaining_bits() / 8).min(1024));
                     for _ in 0..count {
                         v.push(r.read_varuint32()?);
                     }
@@ -745,7 +756,8 @@ impl DreamAppearance {
                     if !(0..=65_536).contains(&count) {
                         bail!("VisContents count {count} out of range");
                     }
-                    let mut v = Vec::with_capacity(count as usize);
+                    let mut v =
+                        Vec::with_capacity((count as usize).min(r.remaining_bits() / 32).min(1024));
                     for _ in 0..count {
                         v.push(r.read_i32()?);
                     }
@@ -756,7 +768,8 @@ impl DreamAppearance {
                     if !(0..=4096).contains(&count) {
                         bail!("Filters count {count} out of range");
                     }
-                    let mut v = Vec::with_capacity(count as usize);
+                    let mut v =
+                        Vec::with_capacity((count as usize).min(r.remaining_bits() / 8).min(1024));
                     for _ in 0..count {
                         let len = r.read_varint32()?;
                         if !(0..=1_048_576).contains(&len) {
@@ -771,7 +784,8 @@ impl DreamAppearance {
                     if !(0..=65_536).contains(&count) {
                         bail!("Verbs count {count} out of range");
                     }
-                    let mut v = Vec::with_capacity(count as usize);
+                    let mut v =
+                        Vec::with_capacity((count as usize).min(r.remaining_bits() / 8).min(1024));
                     for _ in 0..count {
                         v.push(r.read_varint32()?);
                     }
@@ -815,6 +829,38 @@ fn f32_slice_bits_eq(a: &[f32], b: &[f32]) -> bool {
     a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.to_bits() == y.to_bits())
 }
 
+/// Encodes a batch of pre-encoded TLV `(bytes, bit_len)` records with raw Deflate
+/// matching `MsgAllAppearances.CompressAppearances` without re-encoding each
+/// [`DreamAppearance`].
+pub fn compress_preencoded_appearances<'a, I>(entries: I) -> Result<Vec<u8>>
+where
+    I: IntoIterator<Item = (&'a [u8], usize)>,
+    I::IntoIter: ExactSizeIterator,
+{
+    let iter = entries.into_iter();
+    let mut w = BitWriter::with_capacity_bytes(4 + iter.len() * 24);
+    w.write_i32(iter.len() as i32);
+    for (tlv_bytes, tlv_bit_len) in iter {
+        w.write_bits_from(tlv_bytes, tlv_bit_len);
+    }
+
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(w.as_bytes())
+        .context("failed to Deflate-compress appearances")?;
+    enc.finish().context("failed to finish Deflate appearances stream")
+}
+
+#[inline]
+fn build_cached_tlv(id: u32, fields_bytes: &[u8], fields_bit_len: usize) -> (Vec<u8>, usize) {
+    let mut w = BitWriter::with_capacity_bytes(7 + fields_bytes.len());
+    w.write_u8(IconAppearanceProperty::Id as u8);
+    w.write_varuint32(id);
+    w.write_bits_from(fields_bytes, fields_bit_len);
+    w.write_u8(IconAppearanceProperty::End as u8);
+    let bit_len = w.bit_len();
+    (w.into_bytes(), bit_len)
+}
+
 /// Encodes a batch of `(id, appearance)` entries with raw Deflate matching
 /// `MsgAllAppearances.CompressAppearances` (used by both `MsgAllAppearances`
 /// and `NewAppearancesEvent`).
@@ -836,19 +882,28 @@ where
     enc.finish().context("failed to finish Deflate appearances stream")
 }
 
+/// Maximum decompressed byte size allowed in [`decompress_appearances`] (64 MiB).
+const MAX_DECOMPRESSED_APPEARANCES_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Decodes a raw-Deflate appearance batch (`MsgAllAppearances.DecompressAppearances`).
 pub fn decompress_appearances(compressed: &[u8]) -> Result<Vec<(u32, DreamAppearance)>> {
-    let mut dec = DeflateDecoder::new(compressed);
+    let dec = DeflateDecoder::new(compressed);
     let mut raw = Vec::new();
-    dec.read_to_end(&mut raw)
+    dec.take(MAX_DECOMPRESSED_APPEARANCES_BYTES + 1)
+        .read_to_end(&mut raw)
         .context("failed to Deflate-decompress appearances")?;
+    if raw.len() as u64 > MAX_DECOMPRESSED_APPEARANCES_BYTES {
+        bail!(
+            "appearances Deflate stream exceeds {MAX_DECOMPRESSED_APPEARANCES_BYTES} byte limit"
+        );
+    }
 
     let mut r = BitReader::new(&raw);
     let count = r.read_i32()?;
     if !(0..=2_000_000).contains(&count) {
         bail!("appearance batch count {count} out of range");
     }
-    let mut out = Vec::with_capacity(count as usize);
+    let mut out = Vec::with_capacity((count as usize).min(r.remaining_bits() / 16).min(1024));
     for _ in 0..count {
         out.push(DreamAppearance::read_tlv(&mut r)?);
     }
@@ -903,19 +958,35 @@ impl MsgAllAppearances {
 
 #[derive(Clone, Debug)]
 struct InternedAppearance {
-    key: Vec<u8>,
+    key: Arc<[u8]>,
+    tlv_bytes: Vec<u8>,
+    tlv_bit_len: usize,
     appearance: DreamAppearance,
     refcount: usize,
 }
 
+/// Collect unique non-zero, non-self child appearance IDs referenced by `overlays` and `underlays`.
+fn unique_child_appearance_ids(app: &DreamAppearance, self_id: u32) -> Vec<u32> {
+    let mut out = Vec::with_capacity(app.overlays.len() + app.underlays.len());
+    for &cid in app.overlays.iter().chain(app.underlays.iter()) {
+        if cid != 0 && cid != self_id && !out.contains(&cid) {
+            out.push(cid);
+        }
+    }
+    out
+}
+
 /// Content-addressed appearance interner with monotonic `u32` IDs (`0` = pinned
-/// blank appearance), refcount-based GC sweep, and per-client delta tracking.
+/// blank appearance), pre-encoded bit-exact TLV caching, refcount-based GC sweep,
+/// and per-client delta tracking.
 #[derive(Debug)]
 pub struct AppearanceInterner {
     next_id: u32,
-    by_key: HashMap<Vec<u8>, u32>,
+    by_key: HashMap<Arc<[u8]>, u32>,
     by_id: BTreeMap<u32, InternedAppearance>,
     client_sent: HashMap<u64, HashSet<u32>>,
+    interned_count: u64,
+    cache_hits: u64,
 }
 
 impl Default for AppearanceInterner {
@@ -927,14 +998,18 @@ impl Default for AppearanceInterner {
 impl AppearanceInterner {
     pub fn new() -> Self {
         let blank = DreamAppearance::default();
-        let key = blank.canonical_key();
+        let (fields_bytes, fields_bit_len) = blank.encode_tlv_fields();
+        let (tlv_bytes, tlv_bit_len) = build_cached_tlv(0, &fields_bytes, fields_bit_len);
+        let key: Arc<[u8]> = Arc::from(fields_bytes);
         let mut by_key = HashMap::new();
         let mut by_id = BTreeMap::new();
-        by_key.insert(key.clone(), 0);
+        by_key.insert(Arc::clone(&key), 0);
         by_id.insert(
             0,
             InternedAppearance {
                 key,
+                tlv_bytes,
+                tlv_bit_len,
                 appearance: blank,
                 refcount: 1, // pinned forever
             },
@@ -944,31 +1019,71 @@ impl AppearanceInterner {
             by_key,
             by_id,
             client_sent: HashMap::new(),
+            interned_count: 0,
+            cache_hits: 0,
         }
     }
 
     /// Interns an appearance and increments its refcount (deduplicating identical
     /// appearances to the same `u32` ID). `id = 0` is always the blank appearance.
+    ///
+    /// Encodes the canonical TLV fields once and caches the complete `(Id + fields + End)`
+    /// bit-packed TLV bytes so `MsgAllAppearances` and `NewAppearancesEvent` reuse them
+    /// without re-serializing.
     pub fn intern(&mut self, appearance: DreamAppearance) -> u32 {
-        let key = appearance.canonical_key();
-        if let Some(&existing_id) = self.by_key.get(&key) {
+        let (fields_bytes, fields_bit_len) = appearance.encode_tlv_fields();
+        if let Some(&existing_id) = self.by_key.get(fields_bytes.as_slice()) {
             if let Some(entry) = self.by_id.get_mut(&existing_id) {
                 entry.refcount = entry.refcount.saturating_add(1);
             }
+            self.cache_hits = self.cache_hits.saturating_add(1);
             return existing_id;
         }
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).expect("appearance ID space exhausted");
-        self.by_key.insert(key.clone(), id);
+        let (tlv_bytes, tlv_bit_len) = build_cached_tlv(id, &fields_bytes, fields_bit_len);
+        let child_ids = unique_child_appearance_ids(&appearance, id);
+        let key: Arc<[u8]> = Arc::from(fields_bytes);
+        self.by_key.insert(Arc::clone(&key), id);
         self.by_id.insert(
             id,
             InternedAppearance {
                 key,
+                tlv_bytes,
+                tlv_bit_len,
                 appearance,
                 refcount: 1,
             },
         );
+        // Hold one ownership ref on each unique referenced overlay/underlay child while
+        // this parent lives so live parents never have their children prematurely swept.
+        for cid in child_ids {
+            if let Some(child) = self.by_id.get_mut(&cid) {
+                child.refcount = child.refcount.saturating_add(1);
+            }
+        }
+        self.interned_count = self.interned_count.saturating_add(1);
         id
+    }
+
+    /// Number of newly interned unique appearances (intern cache misses, excluding initial `id = 0`).
+    #[inline]
+    pub fn interned_count(&self) -> u64 {
+        self.interned_count
+    }
+
+    /// Number of [`Self::intern`] calls satisfied by an existing interned appearance.
+    #[inline]
+    pub fn cache_hits(&self) -> u64 {
+        self.cache_hits
+    }
+
+    /// Returns the cached bit-packed TLV `(bytes, bit_len)` for an interned appearance ID.
+    #[inline]
+    pub fn cached_tlv(&self, id: u32) -> Option<(&[u8], usize)> {
+        self.by_id
+            .get(&id)
+            .map(|e| (e.tlv_bytes.as_slice(), e.tlv_bit_len))
     }
 
     /// Increments the refcount of an existing appearance ID.
@@ -991,23 +1106,41 @@ impl AppearanceInterner {
         }
     }
 
-    /// Sweeps all appearances whose refcount dropped to `0` (never sweeps `id = 0`),
-    /// removes them from all client sent sets, and returns the swept IDs for
-    /// [`RemoveAppearancesEvent`].
+    /// Sweeps all appearances whose refcount dropped to `0` (never sweeps `id = 0`)
+    /// using a fixed-point loop that releases child overlay/underlay refcounts held
+    /// by swept parents, removes them from all client sent sets, and returns the
+    /// swept IDs for [`RemoveAppearancesEvent`].
     pub fn sweep_unused(&mut self) -> Vec<u32> {
-        let mut removed: Vec<u32> = self
-            .by_id
-            .iter()
-            .filter(|(&id, entry)| id != 0 && entry.refcount == 0)
-            .map(|(&id, _)| id)
-            .collect();
-        removed.sort_unstable();
-        for &id in &removed {
-            if let Some(entry) = self.by_id.remove(&id) {
-                self.by_key.remove(&entry.key);
+        let mut removed: Vec<u32> = Vec::new();
+        loop {
+            let pass: Vec<u32> = self
+                .by_id
+                .iter()
+                .filter(|(&id, entry)| id != 0 && entry.refcount == 0)
+                .map(|(&id, _)| id)
+                .collect();
+            if pass.is_empty() {
+                break;
             }
+            for id in pass {
+                if let Some(entry) = self.by_id.remove(&id) {
+                    self.by_key.remove(&entry.key);
+                    let child_ids = unique_child_appearance_ids(&entry.appearance, id);
+                    for cid in child_ids {
+                        if let Some(child) = self.by_id.get_mut(&cid) {
+                            child.refcount = child.refcount.saturating_sub(1);
+                        }
+                    }
+                    removed.push(id);
+                }
+            }
+        }
+        removed.sort_unstable();
+        if !removed.is_empty() {
             for sent in self.client_sent.values_mut() {
-                sent.remove(&id);
+                for &id in &removed {
+                    sent.remove(&id);
+                }
             }
         }
         removed
@@ -1046,47 +1179,139 @@ impl AppearanceInterner {
         MsgAllAppearances::new(map)
     }
 
+    /// Computes iterative topological post-order (children strictly before parents,
+    /// defensively breaking cycles) for `roots`, skipping any IDs present in `skip`.
+    fn topological_post_order(&self, roots: Vec<u32>, skip: Option<&HashSet<u32>>) -> Vec<u32> {
+        let mut visited: HashSet<u32> = HashSet::with_capacity(roots.len());
+        let mut order: Vec<u32> = Vec::with_capacity(roots.len());
+        let mut stack: Vec<(u32, bool)> = Vec::with_capacity(roots.len() * 2);
+
+        for root in roots {
+            if skip.is_some_and(|s| s.contains(&root))
+                || visited.contains(&root)
+                || !self.by_id.contains_key(&root)
+            {
+                continue;
+            }
+            stack.push((root, false));
+            while let Some((id, expanded)) = stack.pop() {
+                if expanded {
+                    order.push(id);
+                    continue;
+                }
+                if skip.is_some_and(|s| s.contains(&id)) || !visited.insert(id) {
+                    continue;
+                }
+                let Some(entry) = self.by_id.get(&id) else {
+                    continue;
+                };
+                stack.push((id, true));
+                for &child in entry
+                    .appearance
+                    .underlays
+                    .iter()
+                    .rev()
+                    .chain(entry.appearance.overlays.iter().rev())
+                {
+                    if !skip.is_some_and(|s| s.contains(&child))
+                        && !visited.contains(&child)
+                        && self.by_id.contains_key(&child)
+                    {
+                        stack.push((child, false));
+                    }
+                }
+            }
+        }
+
+        order
+    }
+
+    /// Directly encodes a wire `MsgAllAppearances` packet for `client_id` from the
+    /// interner's pre-encoded TLV cache without cloning any [`DreamAppearance`] or
+    /// re-serializing TLV fields, skipping `refcount == 0` entries and ordering
+    /// children strictly before parents.
+    pub fn encode_all_for_client(
+        &mut self,
+        client_id: u64,
+        schema: &ProtocolSchema,
+    ) -> Result<Vec<u8>> {
+        let msg_id = schema.require_msg_id("MsgAllAppearances")?;
+        let live_roots: Vec<u32> = self
+            .by_id
+            .iter()
+            .filter(|(&id, e)| id == 0 || e.refcount > 0)
+            .map(|(&id, _)| id)
+            .collect();
+        let ordered = self.topological_post_order(live_roots, None);
+        let sent = self.client_sent.entry(client_id).or_default();
+        sent.clear();
+        sent.reserve(ordered.len());
+        for &id in &ordered {
+            sent.insert(id);
+        }
+        let entries: Vec<(&[u8], usize)> = ordered
+            .iter()
+            .filter_map(|&id| {
+                self.by_id
+                    .get(&id)
+                    .map(|e| (e.tlv_bytes.as_slice(), e.tlv_bit_len))
+            })
+            .collect();
+        let compressed = compress_preencoded_appearances(entries)?;
+        let mut out = Vec::with_capacity(1 + compressed.len());
+        out.push(msg_id);
+        out.extend_from_slice(&compressed);
+        Ok(out)
+    }
+
     /// Builds a delta [`NewAppearancesEvent`] containing any referenced appearances
     /// (plus recursively referenced overlay/underlay IDs) not yet sent to `client_id`,
-    /// returning `None` if the client already has all of them.
+    /// ordered in topological post-order (children strictly before parents, breaking
+    /// cycles defensively). Returns `None` if the client already has all of them.
+    ///
+    /// Reuses pre-encoded cached TLV bytes directly instead of re-encoding each appearance.
     pub fn drain_new_for_client(
         &mut self,
         client_id: u64,
         required_ids: impl IntoIterator<Item = u32>,
     ) -> Result<Option<NewAppearancesEvent>> {
-        let sent = self.client_sent.entry(client_id).or_default();
-        let mut pending_order: Vec<u32> = Vec::new();
-        let mut queued: HashSet<u32> = HashSet::new();
-        let mut stack: Vec<u32> = required_ids.into_iter().collect();
-
-        while let Some(id) = stack.pop() {
-            if sent.contains(&id) || !queued.insert(id) {
-                continue;
-            }
-            if let Some(entry) = self.by_id.get(&id) {
-                pending_order.push(id);
-                for &ov in &entry.appearance.overlays {
-                    stack.push(ov);
-                }
-                for &ul in &entry.appearance.underlays {
-                    stack.push(ul);
+        let mut roots: Vec<u32> = Vec::new();
+        {
+            let sent = self.client_sent.entry(client_id).or_default();
+            for id in required_ids {
+                if !sent.contains(&id) && self.by_id.contains_key(&id) {
+                    roots.push(id);
                 }
             }
         }
+        if roots.is_empty() {
+            return Ok(None);
+        }
+        roots.sort_unstable();
+        roots.dedup();
 
+        let pending_order = {
+            let sent = self.client_sent.get(&client_id);
+            self.topological_post_order(roots, sent)
+        };
         if pending_order.is_empty() {
             return Ok(None);
         }
-        pending_order.sort_unstable();
+
+        let sent = self.client_sent.entry(client_id).or_default();
         for &id in &pending_order {
             sent.insert(id);
         }
 
-        let entries: Vec<(u32, &DreamAppearance)> = pending_order
+        let entries: Vec<(&[u8], usize)> = pending_order
             .iter()
-            .filter_map(|&id| self.by_id.get(&id).map(|e| (id, &e.appearance)))
+            .filter_map(|&id| {
+                self.by_id
+                    .get(&id)
+                    .map(|e| (e.tlv_bytes.as_slice(), e.tlv_bit_len))
+            })
             .collect();
-        let data = compress_appearances(entries)?;
+        let data = compress_preencoded_appearances(entries)?;
         Ok(Some(NewAppearancesEvent { data }))
     }
 
@@ -1311,14 +1536,16 @@ impl MsgUpdateStatPanels {
         if !(0..=1024).contains(&tab_count) {
             bail!("MsgUpdateStatPanels tab_count {tab_count} out of range");
         }
-        let mut panels = Vec::with_capacity(tab_count as usize);
+        let mut panels =
+            Vec::with_capacity((tab_count as usize).min(r.remaining_bits() / 16).min(1024));
         for _ in 0..tab_count {
             let title = r.read_string()?;
             let line_count = r.read_varint32()?;
             if !(0..=65_536).contains(&line_count) {
                 bail!("MsgUpdateStatPanels line_count {line_count} out of range");
             }
-            let mut lines = Vec::with_capacity(line_count as usize);
+            let mut lines =
+                Vec::with_capacity((line_count as usize).min(r.remaining_bits() / 17).min(1024));
             for _ in 0..line_count {
                 let name = r.read_string()?;
                 let value = r.read_string()?;
@@ -1750,7 +1977,8 @@ impl MsgPromptList {
         if !(0..=65_536).contains(&count) {
             bail!("MsgPromptList values count {count} out of range");
         }
-        let mut values = Vec::with_capacity(count as usize);
+        let mut values =
+            Vec::with_capacity((count as usize).min(r.remaining_bits() / 8).min(1024));
         for _ in 0..count {
             values.push(r.read_string()?);
         }
@@ -2045,6 +2273,17 @@ impl MsgSound {
         }
     }
 
+    /// Constructs a stop-all-sounds packet (`channel = 0, resource = None`).
+    ///
+    /// Note: In `OpenDreamClient` commit `15761a85`, `DreamSoundEngine.RxSound`
+    /// forwards `msg.SoundData.Channel` directly to `StopChannel(int channel)` which
+    /// indexes `_channels[channel - 1]` without special-casing `0 -> StopAllChannels()`.
+    /// Callers targeting unpatched `15761a85` clients should track active channels
+    /// (`1..=1024`) and issue [`Self::stop_channel`] per active channel instead.
+    pub fn stop_all() -> Self {
+        Self::stop_channel(0)
+    }
+
     pub fn encode(&self, schema: &ProtocolSchema) -> Result<Vec<u8>> {
         let id = schema.require_msg_id("MsgSound")?;
         let mut w = BitWriter::new();
@@ -2128,7 +2367,7 @@ impl MsgSoundQueryResponse {
         let mut r = expect_msg_id(buf, id, "MsgSoundQueryResponse")?;
         let prompt_id = r.read_varint32()?;
         let count = usize::from(r.read_u16()?);
-        let mut sounds = Vec::with_capacity(count);
+        let mut sounds = Vec::with_capacity(count.min(r.remaining_bits() / 112).min(1024));
         for _ in 0..count {
             sounds.push(SoundData::read(&mut r)?);
         }
@@ -2608,6 +2847,137 @@ impl RemoveScreenObjectEvent {
     }
 }
 
+/// `AddClientImageEvent` (TypeID `270`, S->C): attaches a nullspace `ImageEntity`
+/// to an existing `AttachedEntity` (`!= 0`) or to a turf at `TurfCoords = [x, y, z]`
+/// (when `AttachedEntity == 0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AddClientImageEvent {
+    pub attached_entity: i32,
+    pub image_entity: i32,
+    pub turf_coords: [f32; 3],
+}
+
+impl AddClientImageEvent {
+    #[inline]
+    pub const fn for_entity(attached_entity: i32, image_entity: i32) -> Self {
+        Self {
+            attached_entity,
+            image_entity,
+            turf_coords: [0.0, 0.0, 0.0],
+        }
+    }
+
+    #[inline]
+    pub const fn for_turf(turf_x: i32, turf_y: i32, turf_z: i32, image_entity: i32) -> Self {
+        Self {
+            attached_entity: 0,
+            image_entity,
+            turf_coords: [turf_x as f32, turf_y as f32, turf_z as f32],
+        }
+    }
+
+    pub fn encode_payload(&self, schema: &ProtocolSchema, dict: &MappedStrings) -> Vec<u8> {
+        // Exact Ordinal order from schema/opendream_299.2.2.json:
+        // 0: AttachedEntity (NetEntity), 1: ImageEntity (NetEntity), 2: TurfCoords (Vector3)
+        let mut w = NetSerWriter::with_capacity(dict, 24);
+        w.write_varuint32(schema.core.add_client_image_event);
+        w.write_i32(self.attached_entity);
+        w.write_i32(self.image_entity);
+        w.write_vec3(
+            self.turf_coords[0],
+            self.turf_coords[1],
+            self.turf_coords[2],
+        );
+        w.into_bytes()
+    }
+
+    pub fn into_msg_entity(
+        &self,
+        tick: u32,
+        seq: u32,
+        schema: &ProtocolSchema,
+        dict: &MappedStrings,
+    ) -> MsgEntity {
+        MsgEntity::system_message(tick, seq, self.encode_payload(schema, dict))
+    }
+
+    pub fn decode_body(r: &mut NetSerReader<'_>) -> Result<Self> {
+        let attached_entity = r.read_i32()?;
+        let image_entity = r.read_i32()?;
+        let turf_coords = r.read_vec3()?;
+        Ok(Self {
+            attached_entity,
+            image_entity,
+            turf_coords,
+        })
+    }
+}
+
+/// `RemoveClientImageEvent` (TypeID `269`, S->C): detaches a nullspace `ImageEntity`
+/// from `AttachedEntity` (`!= 0`) or turf `TurfCoords` (`AttachedEntity == 0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RemoveClientImageEvent {
+    pub attached_entity: i32,
+    pub image_entity: i32,
+    pub turf_coords: [f32; 3],
+}
+
+impl RemoveClientImageEvent {
+    #[inline]
+    pub const fn for_entity(attached_entity: i32, image_entity: i32) -> Self {
+        Self {
+            attached_entity,
+            image_entity,
+            turf_coords: [0.0, 0.0, 0.0],
+        }
+    }
+
+    #[inline]
+    pub const fn for_turf(turf_x: i32, turf_y: i32, turf_z: i32, image_entity: i32) -> Self {
+        Self {
+            attached_entity: 0,
+            image_entity,
+            turf_coords: [turf_x as f32, turf_y as f32, turf_z as f32],
+        }
+    }
+
+    pub fn encode_payload(&self, schema: &ProtocolSchema, dict: &MappedStrings) -> Vec<u8> {
+        // Exact Ordinal order from schema/opendream_299.2.2.json:
+        // 0: AttachedEntity (NetEntity), 1: ImageEntity (NetEntity), 2: TurfCoords (Vector3)
+        let mut w = NetSerWriter::with_capacity(dict, 24);
+        w.write_varuint32(schema.core.remove_client_image_event);
+        w.write_i32(self.attached_entity);
+        w.write_i32(self.image_entity);
+        w.write_vec3(
+            self.turf_coords[0],
+            self.turf_coords[1],
+            self.turf_coords[2],
+        );
+        w.into_bytes()
+    }
+
+    pub fn into_msg_entity(
+        &self,
+        tick: u32,
+        seq: u32,
+        schema: &ProtocolSchema,
+        dict: &MappedStrings,
+    ) -> MsgEntity {
+        MsgEntity::system_message(tick, seq, self.encode_payload(schema, dict))
+    }
+
+    pub fn decode_body(r: &mut NetSerReader<'_>) -> Result<Self> {
+        let attached_entity = r.read_i32()?;
+        let image_entity = r.read_i32()?;
+        let turf_coords = r.read_vec3()?;
+        Ok(Self {
+            attached_entity,
+            image_entity,
+            turf_coords,
+        })
+    }
+}
+
 /// `AllVerbsEvent` (TypeID `319`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AllVerbsEvent {
@@ -3047,6 +3417,41 @@ pub struct SceneScreenObject {
     pub screen_location: ScreenLocation,
 }
 
+/// Attachment target for a BYOND `client.images` overlay ([`SceneClientImage`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ClientImageTarget {
+    /// Attached to an existing world entity (`NetEntity != 0`, e.g. a movable atom or Eye).
+    Entity(i32),
+    /// Attached to a turf at world coordinates `(x, y, z)` (`AttachedEntity = 0`).
+    Turf { x: i32, y: i32, z: i32 },
+}
+
+impl ClientImageTarget {
+    #[inline]
+    pub const fn to_add_event(self, image_entity: i32) -> AddClientImageEvent {
+        match self {
+            Self::Entity(attached) => AddClientImageEvent::for_entity(attached, image_entity),
+            Self::Turf { x, y, z } => AddClientImageEvent::for_turf(x, y, z, image_entity),
+        }
+    }
+
+    #[inline]
+    pub const fn to_remove_event(self, image_entity: i32) -> RemoveClientImageEvent {
+        match self {
+            Self::Entity(attached) => RemoveClientImageEvent::for_entity(attached, image_entity),
+            Self::Turf { x, y, z } => RemoveClientImageEvent::for_turf(x, y, z, image_entity),
+        }
+    }
+}
+
+/// Nullspace BYOND `client.images` overlay tracked in [`Ss14PlayerScene`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SceneClientImage {
+    pub name: String,
+    pub appearance_id: u32,
+    pub target: ClientImageTarget,
+}
+
 #[derive(Clone, Debug)]
 struct SentAtom {
     state: SceneAtom,
@@ -3059,12 +3464,28 @@ struct SentScreenObject {
     last_modified_tick: u32,
 }
 
+#[derive(Clone, Debug)]
+struct SentClientImage {
+    state: SceneClientImage,
+    last_modified_tick: u32,
+}
+
 /// Output of [`Ss14PlayerScene::build_tick_diff`] for a single simulation tick.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SceneTickDiff {
     pub game_state: GameState,
     pub screen_adds: Vec<AddScreenObjectEvent>,
     pub screen_removes: Vec<RemoveScreenObjectEvent>,
+    pub client_image_adds: Vec<AddClientImageEvent>,
+    pub client_image_removes: Vec<RemoveClientImageEvent>,
+}
+
+#[inline]
+fn scene_atom_eq(a: &SceneAtom, b: &SceneAtom) -> bool {
+    a.name == b.name
+        && a.appearance_id == b.appearance_id
+        && a.position[0].to_bits() == b.position[0].to_bits()
+        && a.position[1].to_bits() == b.position[1].to_bits()
 }
 
 /// First dynamic `NetEntity` ID reserved for movable atoms and HUD screen objects.
@@ -3074,6 +3495,12 @@ pub struct SceneTickDiff {
 /// allocated on Z-level transitions) so infra and gameplay entities never collide.
 pub const FIRST_DYNAMIC_NET_ENTITY: i32 = 10_000;
 const FIRST_INFRA_NET_ENTITY: i32 = 4;
+
+#[derive(Clone, Debug)]
+struct SceneChunk {
+    tiles: Vec<Tile>,
+    non_empty_count: usize,
+}
 
 /// Manages the minimal ECS graph for a single connected SS14 / OpenDream client:
 /// - Map entity (`MetaData`, `Transform`, `Map`)
@@ -3093,6 +3520,8 @@ pub struct Ss14PlayerScene {
     pub map_entity: i32,
     pub grid_entity: i32,
     pub eye_entity: i32,
+    ping_ms: i16,
+    sent_ping_ms: i16,
 
     // Z-level infrastructure entity lifecycle (avoids mutating MapComponent.MapId in place)
     next_infra_entity: i32,
@@ -3106,7 +3535,7 @@ pub struct Ss14PlayerScene {
     sent_grid_entity: Option<i32>,
 
     // Grid 16x16 chunk storage + dirty tracker
-    chunks: BTreeMap<(i32, i32), Vec<Tile>>,
+    chunks: BTreeMap<(i32, i32), SceneChunk>,
     dirty_chunks: HashSet<(i32, i32)>,
     last_tile_modified_tick: u32,
 
@@ -3119,14 +3548,29 @@ pub struct Ss14PlayerScene {
     eye_dirty_transform: bool,
     eye_dirty_sprite: bool,
     eye_dirty_sight: bool,
+    eye_dirty_particles: bool,
 
-    // Desired vs sent movable atoms
+    // Desired vs sent movable atoms + incremental dirty set
     desired_atoms: BTreeMap<i32, SceneAtom>,
     sent_atoms: BTreeMap<i32, SentAtom>,
+    dirty_atoms: HashSet<i32>,
 
-    // Desired vs sent nullspace HUD screen objects
+    // Optional DreamParticlesComponent state keyed by NetEntity (atoms or Eye)
+    desired_particles: BTreeMap<i32, ParticleData>,
+    sent_particles: BTreeMap<i32, ParticleData>,
+
+    // Desired vs sent nullspace HUD screen objects + incremental dirty set
     desired_screen: BTreeMap<i32, SceneScreenObject>,
     sent_screen: BTreeMap<i32, SentScreenObject>,
+    dirty_screen: HashSet<i32>,
+
+    // Desired vs sent nullspace BYOND client.images + incremental dirty set
+    desired_client_images: BTreeMap<i32, SceneClientImage>,
+    sent_client_images: BTreeMap<i32, SentClientImage>,
+    dirty_client_images: HashSet<i32>,
+
+    // Incremental appearance IDs introduced/changed since last delta drain
+    dirty_appearance_ids: HashSet<u32>,
 
     has_sent_initial: bool,
     last_sent_tick: u32,
@@ -3142,6 +3586,8 @@ impl Ss14PlayerScene {
             map_entity: 1,
             grid_entity: 2,
             eye_entity: 3,
+            ping_ms: 0,
+            sent_ping_ms: 0,
             next_infra_entity: FIRST_INFRA_NET_ENTITY,
             infra_dirty: false,
             grid_dirty: false,
@@ -3162,10 +3608,19 @@ impl Ss14PlayerScene {
             eye_dirty_transform: true,
             eye_dirty_sprite: true,
             eye_dirty_sight: true,
+            eye_dirty_particles: false,
             desired_atoms: BTreeMap::new(),
             sent_atoms: BTreeMap::new(),
+            dirty_atoms: HashSet::new(),
+            desired_particles: BTreeMap::new(),
+            sent_particles: BTreeMap::new(),
             desired_screen: BTreeMap::new(),
             sent_screen: BTreeMap::new(),
+            dirty_screen: HashSet::new(),
+            desired_client_images: BTreeMap::new(),
+            sent_client_images: BTreeMap::new(),
+            dirty_client_images: HashSet::new(),
+            dirty_appearance_ids: HashSet::new(),
             has_sent_initial: false,
             last_sent_tick: 0,
         }
@@ -3175,6 +3630,12 @@ impl Ss14PlayerScene {
     #[inline]
     pub fn has_sent_initial(&self) -> bool {
         self.has_sent_initial
+    }
+
+    /// Updates the player's reported ping in milliseconds echoed in [`SessionState::ping`].
+    #[inline]
+    pub fn set_ping_ms(&mut self, ping_ms: i16) {
+        self.ping_ms = ping_ms;
     }
 
     /// Updates the display name of the player's Eye entity.
@@ -3279,19 +3740,92 @@ impl Ss14PlayerScene {
         self.chunks.clear();
     }
 
-    /// Removes any movable atom whose `net_entity` does not satisfy `predicate`.
+    /// Removes any movable atom whose `net_entity` does not satisfy `predicate`,
+    /// also cleaning up any particles or client images attached to removed atoms.
     pub fn retain_atoms(&mut self, mut predicate: impl FnMut(i32) -> bool) {
-        self.desired_atoms.retain(|&id, _| predicate(id));
+        let mut removed_ids = Vec::new();
+        self.desired_atoms.retain(|&id, _| {
+            let keep = predicate(id);
+            if !keep {
+                removed_ids.push(id);
+            }
+            keep
+        });
+        for id in removed_ids {
+            self.desired_particles.remove(&id);
+            if self.sent_atoms.contains_key(&id) {
+                self.dirty_atoms.insert(id);
+            } else {
+                self.dirty_atoms.remove(&id);
+            }
+            self.detach_client_images_for_entity(id);
+        }
     }
 
     /// Removes any nullspace screen object whose `net_entity` does not satisfy `predicate`.
     pub fn retain_screen_objects(&mut self, mut predicate: impl FnMut(i32) -> bool) {
-        self.desired_screen.retain(|&id, _| predicate(id));
+        let mut removed_ids = Vec::new();
+        self.desired_screen.retain(|&id, _| {
+            let keep = predicate(id);
+            if !keep {
+                removed_ids.push(id);
+            }
+            keep
+        });
+        for id in removed_ids {
+            if self.sent_screen.contains_key(&id) {
+                self.dirty_screen.insert(id);
+            } else {
+                self.dirty_screen.remove(&id);
+            }
+        }
     }
 
-    /// Returns `true` if the scene has any unsent tile, eye, movable, screen, or Z-level changes.
+    /// Removes any BYOND `client.images` overlay whose `net_entity` does not satisfy `predicate`.
+    pub fn retain_client_images(&mut self, mut predicate: impl FnMut(i32) -> bool) {
+        let mut removed_ids = Vec::new();
+        self.desired_client_images.retain(|&id, _| {
+            let keep = predicate(id);
+            if !keep {
+                removed_ids.push(id);
+            }
+            keep
+        });
+        for id in removed_ids {
+            if self.sent_client_images.contains_key(&id) {
+                self.dirty_client_images.insert(id);
+            } else {
+                self.dirty_client_images.remove(&id);
+            }
+        }
+    }
+
+    fn detach_client_images_for_entity(&mut self, attached_entity: i32) {
+        if self.desired_client_images.is_empty() {
+            return;
+        }
+        let mut detached = Vec::new();
+        self.desired_client_images.retain(|&img_id, img| {
+            let drop_it = img.target == ClientImageTarget::Entity(attached_entity);
+            if drop_it {
+                detached.push(img_id);
+            }
+            !drop_it
+        });
+        for img_id in detached {
+            if self.sent_client_images.contains_key(&img_id) {
+                self.dirty_client_images.insert(img_id);
+            } else {
+                self.dirty_client_images.remove(&img_id);
+            }
+        }
+    }
+
+    /// Returns `true` if the scene has any unsent tile, eye, movable, particles,
+    /// screen, client image, or Z-level changes (O(1) via incremental dirty sets).
+    #[inline]
     pub fn has_pending_changes(&self) -> bool {
-        if !self.has_sent_initial
+        !self.has_sent_initial
             || self.infra_dirty
             || self.grid_dirty
             || self.eye_parent_dirty
@@ -3302,38 +3836,44 @@ impl Ss14PlayerScene {
             || self.eye_dirty_transform
             || self.eye_dirty_sprite
             || self.eye_dirty_sight
-        {
-            return true;
+            || self.eye_dirty_particles
+            || !self.dirty_atoms.is_empty()
+            || !self.dirty_screen.is_empty()
+            || !self.dirty_client_images.is_empty()
+    }
+
+    /// Read-only view of appearance IDs newly added or changed since the last delta drain.
+    #[inline]
+    pub fn dirty_appearance_ids(&self) -> &HashSet<u32> {
+        &self.dirty_appearance_ids
+    }
+
+    /// Drains and returns all non-zero appearance IDs added or changed since the last drain.
+    ///
+    /// Used on incremental delta ticks (`!force_full`) to avoid scanning every tile
+    /// and entity in the scene.
+    pub fn take_dirty_appearance_ids(&mut self) -> Vec<u32> {
+        if self.dirty_appearance_ids.is_empty() {
+            return Vec::new();
         }
-        if self.desired_atoms.len() != self.sent_atoms.len()
-            || self.desired_screen.len() != self.sent_screen.len()
-        {
-            return true;
-        }
-        for (id, desired) in &self.desired_atoms {
-            match self.sent_atoms.get(id) {
-                Some(prev)
-                    if prev.state.name == desired.name
-                        && prev.state.appearance_id == desired.appearance_id
-                        && prev.state.position[0].to_bits() == desired.position[0].to_bits()
-                        && prev.state.position[1].to_bits() == desired.position[1].to_bits() => {}
-                _ => return true,
-            }
-        }
-        for (id, desired) in &self.desired_screen {
-            match self.sent_screen.get(id) {
-                Some(prev) if prev.state == *desired => {}
-                _ => return true,
-            }
-        }
-        false
+        self.dirty_appearance_ids.drain().collect()
+    }
+
+    /// Clears the incremental dirty appearance set (called when performing a full resync).
+    #[inline]
+    pub fn clear_dirty_appearance_ids(&mut self) {
+        self.dirty_appearance_ids.clear();
     }
 
     /// Collects all non-zero appearance IDs referenced by the scene's eye, atoms,
-    /// screen objects, and tiles (dirty chunks for delta ticks, or all chunks for full syncs).
+    /// particle texture lists, screen objects, client images, and tiles
+    /// (dirty chunks for delta ticks, or all chunks for full syncs).
     pub fn referenced_appearance_ids(&self, include_all_chunks: bool) -> Vec<u32> {
         let mut ids = Vec::with_capacity(
-            1 + self.desired_atoms.len() + self.desired_screen.len() + self.dirty_chunks.len() * 16,
+            1 + self.desired_atoms.len()
+                + self.desired_screen.len()
+                + self.desired_client_images.len()
+                + self.dirty_chunks.len() * 16,
         );
         if self.eye_appearance_id != 0 {
             ids.push(self.eye_appearance_id);
@@ -3343,14 +3883,26 @@ impl Ss14PlayerScene {
                 ids.push(atom.appearance_id);
             }
         }
+        for particles in self.desired_particles.values() {
+            for &tex_id in &particles.texture_list {
+                if tex_id != 0 {
+                    ids.push(tex_id);
+                }
+            }
+        }
         for scr in self.desired_screen.values() {
             if scr.appearance_id != 0 {
                 ids.push(scr.appearance_id);
             }
         }
+        for img in self.desired_client_images.values() {
+            if img.appearance_id != 0 {
+                ids.push(img.appearance_id);
+            }
+        }
         if include_all_chunks || !self.has_sent_initial || self.infra_dirty || self.grid_dirty {
-            for tiles in self.chunks.values() {
-                for tile in tiles {
+            for chunk in self.chunks.values() {
+                for tile in &chunk.tiles {
                     if tile.type_id > 0 {
                         ids.push(tile.type_id as u32);
                     }
@@ -3358,8 +3910,8 @@ impl Ss14PlayerScene {
             }
         } else {
             for coords in &self.dirty_chunks {
-                if let Some(tiles) = self.chunks.get(coords) {
-                    for tile in tiles {
+                if let Some(chunk) = self.chunks.get(coords) {
+                    for tile in &chunk.tiles {
                         if tile.type_id > 0 {
                             ids.push(tile.type_id as u32);
                         }
@@ -3375,19 +3927,31 @@ impl Ss14PlayerScene {
         let cs = i32::from(DEFAULT_CHUNK_SIZE);
         let cx = x.div_euclid(cs);
         let cy = y.div_euclid(cs);
+        if tile.is_empty() && !self.chunks.contains_key(&(cx, cy)) {
+            return;
+        }
         let lx = x.rem_euclid(cs) as usize;
         let ly = y.rem_euclid(cs) as usize;
         let idx = lx * usize::from(DEFAULT_CHUNK_SIZE) + ly;
 
-        let chunk = self
-            .chunks
-            .entry((cx, cy))
-            .or_insert_with(|| vec![Tile::EMPTY; 256]);
-        if chunk[idx] != tile {
-            chunk[idx] = tile;
+        let chunk = self.chunks.entry((cx, cy)).or_insert_with(|| SceneChunk {
+            tiles: vec![Tile::EMPTY; 256],
+            non_empty_count: 0,
+        });
+        let prev = chunk.tiles[idx];
+        if prev != tile {
+            if prev.is_empty() && !tile.is_empty() {
+                chunk.non_empty_count += 1;
+            } else if !prev.is_empty() && tile.is_empty() {
+                chunk.non_empty_count = chunk.non_empty_count.saturating_sub(1);
+            }
+            chunk.tiles[idx] = tile;
             self.dirty_chunks.insert((cx, cy));
-            // Drop completely empty chunks while keeping them in dirty_chunks so a deletion datum is emitted.
-            if chunk.iter().all(Tile::is_empty) {
+            if tile.type_id > 0 {
+                self.dirty_appearance_ids.insert(tile.type_id as u32);
+            }
+            // Drop completely empty chunks in O(1) while keeping them in dirty_chunks so a deletion datum is emitted.
+            if chunk.non_empty_count == 0 {
                 self.chunks.remove(&(cx, cy));
             }
         }
@@ -3409,6 +3973,9 @@ impl Ss14PlayerScene {
         if self.eye_appearance_id != appearance_id {
             self.eye_appearance_id = appearance_id;
             self.eye_dirty_sprite = true;
+            if appearance_id != 0 {
+                self.dirty_appearance_ids.insert(appearance_id);
+            }
         }
         if self.eye_sight != sight {
             self.eye_sight = sight;
@@ -3418,25 +3985,158 @@ impl Ss14PlayerScene {
 
     /// Inserts or updates a visible movable atom entity.
     pub fn upsert_atom(&mut self, net_entity: i32, atom: SceneAtom) {
+        let appearance_changed = match self.desired_atoms.get(&net_entity) {
+            Some(cur) if scene_atom_eq(cur, &atom) => return,
+            Some(cur) => cur.appearance_id != atom.appearance_id,
+            None => true,
+        };
+        if appearance_changed && atom.appearance_id != 0 {
+            self.dirty_appearance_ids.insert(atom.appearance_id);
+        }
+        let matches_sent = self
+            .sent_atoms
+            .get(&net_entity)
+            .is_some_and(|prev| scene_atom_eq(&prev.state, &atom))
+            && self.desired_particles.get(&net_entity) == self.sent_particles.get(&net_entity);
         self.desired_atoms.insert(net_entity, atom);
+        if matches_sent {
+            self.dirty_atoms.remove(&net_entity);
+        } else {
+            self.dirty_atoms.insert(net_entity);
+        }
     }
 
-    /// Removes a visible movable atom entity (will be emitted in `entity_deletions`).
+    /// Attaches, updates, or detaches a BYOND `particles` emitter (`DreamParticlesComponent`)
+    /// on a movable atom or the Eye entity without changing [`SceneAtom`]'s struct layout.
+    pub fn set_atom_particles(&mut self, net_entity: i32, particles: Option<ParticleData>) {
+        if self.desired_particles.get(&net_entity) == particles.as_ref() {
+            return;
+        }
+        match particles {
+            Some(data) => {
+                for &tex_id in &data.texture_list {
+                    if tex_id != 0 {
+                        self.dirty_appearance_ids.insert(tex_id);
+                    }
+                }
+                self.desired_particles.insert(net_entity, data);
+            }
+            None => {
+                self.desired_particles.remove(&net_entity);
+            }
+        }
+        if net_entity == self.eye_entity {
+            self.eye_dirty_particles =
+                self.desired_particles.get(&net_entity) != self.sent_particles.get(&net_entity);
+        } else if self.desired_atoms.contains_key(&net_entity)
+            || self.sent_atoms.contains_key(&net_entity)
+        {
+            let matches_sent = match (
+                self.desired_atoms.get(&net_entity),
+                self.sent_atoms.get(&net_entity),
+            ) {
+                (Some(d), Some(s)) => {
+                    scene_atom_eq(d, &s.state)
+                        && self.desired_particles.get(&net_entity)
+                            == self.sent_particles.get(&net_entity)
+                }
+                _ => false,
+            };
+            if matches_sent {
+                self.dirty_atoms.remove(&net_entity);
+            } else {
+                self.dirty_atoms.insert(net_entity);
+            }
+        }
+    }
+
+    /// Removes a visible movable atom entity (will be emitted in `entity_deletions`)
+    /// and cleans up any attached particles or client images.
     pub fn remove_atom(&mut self, net_entity: i32) {
-        self.desired_atoms.remove(&net_entity);
+        let removed_atom = self.desired_atoms.remove(&net_entity).is_some();
+        let removed_particles = self.desired_particles.remove(&net_entity).is_some();
+        if removed_atom || removed_particles {
+            if self.sent_atoms.contains_key(&net_entity) {
+                self.dirty_atoms.insert(net_entity);
+            } else {
+                self.dirty_atoms.remove(&net_entity);
+            }
+            self.detach_client_images_for_entity(net_entity);
+        }
     }
 
     /// Inserts or updates a nullspace HUD screen entity.
     pub fn upsert_screen_object(&mut self, net_entity: i32, obj: SceneScreenObject) {
+        let appearance_changed = match self.desired_screen.get(&net_entity) {
+            Some(cur) if *cur == obj => return,
+            Some(cur) => cur.appearance_id != obj.appearance_id,
+            None => true,
+        };
+        if appearance_changed && obj.appearance_id != 0 {
+            self.dirty_appearance_ids.insert(obj.appearance_id);
+        }
+        let matches_sent = self
+            .sent_screen
+            .get(&net_entity)
+            .is_some_and(|prev| prev.state == obj);
         self.desired_screen.insert(net_entity, obj);
+        if matches_sent {
+            self.dirty_screen.remove(&net_entity);
+        } else {
+            self.dirty_screen.insert(net_entity);
+        }
     }
 
     /// Removes a nullspace HUD screen entity (emits `RemoveScreenObjectEvent` + `entity_deletions`).
     pub fn remove_screen_object(&mut self, net_entity: i32) {
-        self.desired_screen.remove(&net_entity);
+        if self.desired_screen.remove(&net_entity).is_some() {
+            if self.sent_screen.contains_key(&net_entity) {
+                self.dirty_screen.insert(net_entity);
+            } else {
+                self.dirty_screen.remove(&net_entity);
+            }
+        }
     }
 
-    /// Computes the full or incremental `GameState` + screen overlay events for `tick`.
+    /// Inserts or updates a nullspace BYOND `client.images` overlay entity.
+    ///
+    /// Spawns a nullspace entity (`parent_id = 0`) with `MetaData`, `Transform`, and
+    /// `DMISprite` in `MsgState` and emits [`AddClientImageEvent`] / [`RemoveClientImageEvent`]
+    /// in [`SceneTickDiff`].
+    pub fn upsert_client_image(&mut self, net_entity: i32, image: SceneClientImage) {
+        let appearance_changed = match self.desired_client_images.get(&net_entity) {
+            Some(cur) if *cur == image => return,
+            Some(cur) => cur.appearance_id != image.appearance_id,
+            None => true,
+        };
+        if appearance_changed && image.appearance_id != 0 {
+            self.dirty_appearance_ids.insert(image.appearance_id);
+        }
+        let matches_sent = self
+            .sent_client_images
+            .get(&net_entity)
+            .is_some_and(|prev| prev.state == image);
+        self.desired_client_images.insert(net_entity, image);
+        if matches_sent {
+            self.dirty_client_images.remove(&net_entity);
+        } else {
+            self.dirty_client_images.insert(net_entity);
+        }
+    }
+
+    /// Removes a nullspace BYOND `client.images` overlay entity (emits
+    /// [`RemoveClientImageEvent`] before `entity_deletions`).
+    pub fn remove_client_image(&mut self, net_entity: i32) {
+        if self.desired_client_images.remove(&net_entity).is_some() {
+            if self.sent_client_images.contains_key(&net_entity) {
+                self.dirty_client_images.insert(net_entity);
+            } else {
+                self.dirty_client_images.remove(&net_entity);
+            }
+        }
+    }
+
+    /// Computes the full or incremental `GameState` + screen & client image overlay events for `tick`.
     pub fn build_tick_diff(
         &mut self,
         tick: u32,
@@ -3448,21 +4148,47 @@ impl Ss14PlayerScene {
         let full = !self.has_sent_initial || force_full;
         let from_sequence = if full { 0 } else { self.last_sent_tick };
 
+        let mut entity_states: Vec<EntityState> = Vec::new();
+        let mut entity_deletions: Vec<i32> = Vec::new();
+        let mut screen_adds: Vec<AddScreenObjectEvent> = Vec::new();
+        let mut screen_removes: Vec<RemoveScreenObjectEvent> = Vec::new();
+        let mut client_image_adds: Vec<AddClientImageEvent> = Vec::new();
+        let mut client_image_removes: Vec<RemoveClientImageEvent> = Vec::new();
+
         if full {
+            // On a full resync of an already-initialized client, detach previously sent
+            // client images so OpenDreamClient's List<NetEntity> never accumulates duplicates.
+            if self.has_sent_initial && !self.sent_client_images.is_empty() {
+                for (id, prev) in std::mem::take(&mut self.sent_client_images) {
+                    client_image_removes.push(prev.state.target.to_remove_event(id));
+                }
+            } else {
+                self.sent_client_images.clear();
+            }
+            // Also emit RemoveScreenObjectEvent for previously sent screen objects no longer in desired_screen.
+            if self.has_sent_initial && !self.sent_screen.is_empty() {
+                for (id, _) in std::mem::take(&mut self.sent_screen) {
+                    if !self.desired_screen.contains_key(&id) {
+                        screen_removes.push(RemoveScreenObjectEvent { screen_object: id });
+                    }
+                }
+            } else {
+                self.sent_screen.clear();
+            }
             self.sent_atoms.clear();
-            self.sent_screen.clear();
+            self.sent_particles.clear();
+            self.dirty_atoms.clear();
+            self.dirty_screen.clear();
+            self.dirty_client_images.clear();
+            self.dirty_appearance_ids.clear();
             self.pending_infra_deletions.clear();
             self.infra_dirty = false;
             self.grid_dirty = false;
             self.eye_parent_dirty = false;
             self.atoms_need_reparent = false;
             self.eye_dirty_metadata = false;
+            self.eye_dirty_particles = false;
         }
-
-        let mut entity_states: Vec<EntityState> = Vec::new();
-        let mut entity_deletions: Vec<i32> = Vec::new();
-        let mut screen_adds: Vec<AddScreenObjectEvent> = Vec::new();
-        let mut screen_removes: Vec<RemoveScreenObjectEvent> = Vec::new();
 
         // 1. Map + MapGrid entities
         let emit_full_map = full || self.infra_dirty;
@@ -3504,8 +4230,11 @@ impl Ss14PlayerScene {
 
         if emit_full_grid {
             let mut full_grid_data = Vec::with_capacity(self.chunks.len());
-            for (&coords, tiles) in &self.chunks {
-                if let Ok(datum) = ChunkDatum::from_tiles(DEFAULT_CHUNK_SIZE, tiles.clone()) {
+            for (&coords, chunk) in &self.chunks {
+                if chunk.non_empty_count == 0 {
+                    continue;
+                }
+                if let Ok(datum) = ChunkDatum::from_tiles_ref(DEFAULT_CHUNK_SIZE, &chunk.tiles) {
                     if !datum.is_deleted() {
                         full_grid_data.push((coords, datum));
                     }
@@ -3555,9 +4284,11 @@ impl Ss14PlayerScene {
             let mut chunk_data = Vec::with_capacity(dirty_sorted.len());
             for coords in dirty_sorted {
                 let datum = match self.chunks.get(&coords) {
-                    Some(tiles) => ChunkDatum::from_tiles(DEFAULT_CHUNK_SIZE, tiles.clone())
-                        .unwrap_or_else(|_| ChunkDatum::deleted()),
-                    None => ChunkDatum::deleted(),
+                    Some(chunk) if chunk.non_empty_count > 0 => {
+                        ChunkDatum::from_tiles_ref(DEFAULT_CHUNK_SIZE, &chunk.tiles)
+                            .unwrap_or_else(|_| ChunkDatum::deleted())
+                    }
+                    _ => ChunkDatum::deleted(),
                 };
                 chunk_data.push((coords, datum));
             }
@@ -3582,61 +4313,72 @@ impl Ss14PlayerScene {
 
         // 2. Eye entity
         if full {
+            let mut eye_comps = vec![
+                comp.metadata,
+                comp.transform,
+                comp.eye,
+                comp.dmi_sprite,
+                comp.dream_mob_sight,
+            ];
+            let mut eye_changes = vec![
+                ComponentChange::new(
+                    tick,
+                    comp.metadata,
+                    ComponentState::MetaData(MetaDataComponentState::named(self.eye_name.clone())),
+                ),
+                ComponentChange::new(
+                    tick,
+                    comp.transform,
+                    ComponentState::Transform(TransformComponentState {
+                        anchored: false,
+                        local_position: self.eye_position,
+                        no_local_rotation: true,
+                        parent_id: self.grid_entity,
+                        rotation: 0.0,
+                    }),
+                ),
+                ComponentChange::new(
+                    tick,
+                    comp.eye,
+                    ComponentState::Eye(EyeComponentState::opendream_default()),
+                ),
+                ComponentChange::new(
+                    tick,
+                    comp.dmi_sprite,
+                    ComponentState::DmiSprite(DmiSpriteComponentState::world_sprite(
+                        self.eye_appearance_id,
+                    )),
+                ),
+                ComponentChange::new(
+                    tick,
+                    comp.dream_mob_sight,
+                    ComponentState::DreamMobSight(self.eye_sight),
+                ),
+            ];
+            if let Some(p) = self.desired_particles.get(&self.eye_entity).cloned() {
+                eye_comps.push(comp.dream_particles);
+                eye_changes.push(ComponentChange::new(
+                    tick,
+                    comp.dream_particles,
+                    ComponentState::DreamParticles(DreamParticlesComponentState::new(p.clone())),
+                ));
+                self.sent_particles.insert(self.eye_entity, p);
+            }
             entity_states.push(EntityState {
                 net_entity: self.eye_entity,
                 entity_last_modified: tick,
-                net_components: Some(vec![
-                    comp.metadata,
-                    comp.transform,
-                    comp.eye,
-                    comp.dmi_sprite,
-                    comp.dream_mob_sight,
-                ]),
-                component_changes: Some(vec![
-                    ComponentChange::new(
-                        tick,
-                        comp.metadata,
-                        ComponentState::MetaData(MetaDataComponentState::named(
-                            self.eye_name.clone(),
-                        )),
-                    ),
-                    ComponentChange::new(
-                        tick,
-                        comp.transform,
-                        ComponentState::Transform(TransformComponentState {
-                            anchored: false,
-                            local_position: self.eye_position,
-                            no_local_rotation: true,
-                            parent_id: self.grid_entity,
-                            rotation: 0.0,
-                        }),
-                    ),
-                    ComponentChange::new(
-                        tick,
-                        comp.eye,
-                        ComponentState::Eye(EyeComponentState::opendream_default()),
-                    ),
-                    ComponentChange::new(
-                        tick,
-                        comp.dmi_sprite,
-                        ComponentState::DmiSprite(DmiSpriteComponentState::world_sprite(
-                            self.eye_appearance_id,
-                        )),
-                    ),
-                    ComponentChange::new(
-                        tick,
-                        comp.dream_mob_sight,
-                        ComponentState::DreamMobSight(self.eye_sight),
-                    ),
-                ]),
+                net_components: Some(eye_comps),
+                component_changes: Some(eye_changes),
             });
             self.eye_dirty_metadata = false;
             self.eye_dirty_transform = false;
             self.eye_dirty_sprite = false;
             self.eye_dirty_sight = false;
+            self.eye_dirty_particles = false;
             self.eye_parent_dirty = false;
         } else {
             let mut changes = Vec::new();
+            let mut eye_net_components = None;
             if self.eye_dirty_metadata {
                 changes.push(ComponentChange::new(
                     tick,
@@ -3690,39 +4432,81 @@ impl Ss14PlayerScene {
                 ));
                 self.eye_dirty_sight = false;
             }
-            if !changes.is_empty() {
+            if self.eye_dirty_particles {
+                let had_particles = self.sent_particles.contains_key(&self.eye_entity);
+                match self.desired_particles.get(&self.eye_entity).cloned() {
+                    Some(p) => {
+                        if !had_particles {
+                            eye_net_components = Some(vec![
+                                comp.metadata,
+                                comp.transform,
+                                comp.eye,
+                                comp.dmi_sprite,
+                                comp.dream_mob_sight,
+                                comp.dream_particles,
+                            ]);
+                        }
+                        changes.push(ComponentChange::new(
+                            tick,
+                            comp.dream_particles,
+                            ComponentState::DreamParticles(DreamParticlesComponentState::new(
+                                p.clone(),
+                            )),
+                        ));
+                        self.sent_particles.insert(self.eye_entity, p);
+                    }
+                    None if had_particles => {
+                        eye_net_components = Some(vec![
+                            comp.metadata,
+                            comp.transform,
+                            comp.eye,
+                            comp.dmi_sprite,
+                            comp.dream_mob_sight,
+                        ]);
+                        self.sent_particles.remove(&self.eye_entity);
+                    }
+                    None => {}
+                }
+                self.eye_dirty_particles = false;
+            }
+            if !changes.is_empty() || eye_net_components.is_some() {
                 entity_states.push(EntityState {
                     net_entity: self.eye_entity,
                     entity_last_modified: tick,
-                    net_components: None,
-                    component_changes: Some(changes),
+                    net_components: eye_net_components,
+                    component_changes: if changes.is_empty() {
+                        None
+                    } else {
+                        Some(changes)
+                    },
                 });
             }
         }
 
-        // 3. Movable atoms: deletions first, then spawns & deltas
-        let removed_atoms: Vec<i32> = self
-            .sent_atoms
-            .keys()
-            .copied()
-            .filter(|id| !self.desired_atoms.contains_key(id))
-            .collect();
-        for id in removed_atoms {
-            self.sent_atoms.remove(&id);
-            entity_deletions.push(id);
-        }
-
+        // 3. Movable atoms: full/reparent pass or O(dirty) incremental pass
         let reparent_atoms = !full && self.atoms_need_reparent;
         self.atoms_need_reparent = false;
 
-        for (&id, desired) in &self.desired_atoms {
-            match self.sent_atoms.get_mut(&id) {
-                None => {
-                    entity_states.push(EntityState {
-                        net_entity: id,
-                        entity_last_modified: tick,
-                        net_components: Some(vec![comp.metadata, comp.transform, comp.dmi_sprite]),
-                        component_changes: Some(vec![
+        if full || reparent_atoms {
+            self.dirty_atoms.clear();
+            let removed_atoms: Vec<i32> = self
+                .sent_atoms
+                .keys()
+                .copied()
+                .filter(|id| !self.desired_atoms.contains_key(id))
+                .collect();
+            for id in removed_atoms {
+                self.sent_atoms.remove(&id);
+                self.sent_particles.remove(&id);
+                entity_deletions.push(id);
+            }
+
+            for (&id, desired) in &self.desired_atoms {
+                let desired_p = self.desired_particles.get(&id);
+                match self.sent_atoms.get_mut(&id) {
+                    None => {
+                        let mut comps = vec![comp.metadata, comp.transform, comp.dmi_sprite];
+                        let mut changes = vec![
                             ComponentChange::new(
                                 tick,
                                 comp.metadata,
@@ -3748,28 +4532,45 @@ impl Ss14PlayerScene {
                                     desired.appearance_id,
                                 )),
                             ),
-                        ]),
-                    });
-                    self.sent_atoms.insert(
-                        id,
-                        SentAtom {
-                            state: desired.clone(),
-                            last_modified_tick: tick,
-                        },
-                    );
-                }
-                Some(prev) => {
-                    let mut changes = Vec::new();
-                    if prev.state.name != desired.name {
-                        changes.push(ComponentChange::new(
-                            tick,
-                            comp.metadata,
-                            ComponentState::MetaData(MetaDataComponentState::named(
-                                desired.name.clone(),
-                            )),
-                        ));
+                        ];
+                        if let Some(p) = desired_p {
+                            comps.push(comp.dream_particles);
+                            changes.push(ComponentChange::new(
+                                tick,
+                                comp.dream_particles,
+                                ComponentState::DreamParticles(DreamParticlesComponentState::new(
+                                    p.clone(),
+                                )),
+                            ));
+                            self.sent_particles.insert(id, p.clone());
+                        }
+                        entity_states.push(EntityState {
+                            net_entity: id,
+                            entity_last_modified: tick,
+                            net_components: Some(comps),
+                            component_changes: Some(changes),
+                        });
+                        self.sent_atoms.insert(
+                            id,
+                            SentAtom {
+                                state: desired.clone(),
+                                last_modified_tick: tick,
+                            },
+                        );
                     }
-                    if reparent_atoms {
+                    Some(prev) => {
+                        let mut changes = Vec::new();
+                        let mut net_components = None;
+                        if prev.state.name != desired.name {
+                            changes.push(ComponentChange::new(
+                                tick,
+                                comp.metadata,
+                                ComponentState::MetaData(MetaDataComponentState::named(
+                                    desired.name.clone(),
+                                )),
+                            ));
+                        }
+                        // reparent_atoms is true here
                         changes.push(ComponentChange::new(
                             tick,
                             comp.transform,
@@ -3781,137 +4582,514 @@ impl Ss14PlayerScene {
                                 rotation: 0.0,
                             }),
                         ));
-                    } else if prev.state.position[0].to_bits() != desired.position[0].to_bits()
-                        || prev.state.position[1].to_bits() != desired.position[1].to_bits()
-                    {
-                        changes.push(ComponentChange::new(
-                            tick,
-                            comp.transform,
-                            ComponentState::TransformDelta(TransformComponentDeltaState {
-                                local_position: Some(desired.position),
-                                ..Default::default()
-                            }),
-                        ));
-                    }
-                    if prev.state.appearance_id != desired.appearance_id {
-                        changes.push(ComponentChange::new(
-                            tick,
-                            comp.dmi_sprite,
-                            ComponentState::DmiSprite(DmiSpriteComponentState::world_sprite(
-                                desired.appearance_id,
-                            )),
-                        ));
-                    }
-                    if !changes.is_empty() {
+                        if prev.state.appearance_id != desired.appearance_id {
+                            changes.push(ComponentChange::new(
+                                tick,
+                                comp.dmi_sprite,
+                                ComponentState::DmiSprite(DmiSpriteComponentState::world_sprite(
+                                    desired.appearance_id,
+                                )),
+                            ));
+                        }
+                        if self.sent_particles.get(&id) != desired_p {
+                            let had_p = self.sent_particles.contains_key(&id);
+                            match desired_p {
+                                Some(p) => {
+                                    if !had_p {
+                                        net_components = Some(vec![
+                                            comp.metadata,
+                                            comp.transform,
+                                            comp.dmi_sprite,
+                                            comp.dream_particles,
+                                        ]);
+                                    }
+                                    changes.push(ComponentChange::new(
+                                        tick,
+                                        comp.dream_particles,
+                                        ComponentState::DreamParticles(
+                                            DreamParticlesComponentState::new(p.clone()),
+                                        ),
+                                    ));
+                                    self.sent_particles.insert(id, p.clone());
+                                }
+                                None if had_p => {
+                                    net_components =
+                                        Some(vec![comp.metadata, comp.transform, comp.dmi_sprite]);
+                                    self.sent_particles.remove(&id);
+                                }
+                                None => {}
+                            }
+                        }
                         prev.state = desired.clone();
                         prev.last_modified_tick = tick;
                         entity_states.push(EntityState {
                             net_entity: id,
                             entity_last_modified: tick,
-                            net_components: None,
+                            net_components,
                             component_changes: Some(changes),
                         });
+                    }
+                }
+            }
+        } else if !self.dirty_atoms.is_empty() {
+            let mut dirty_ids: Vec<i32> = self.dirty_atoms.drain().collect();
+            dirty_ids.sort_unstable();
+            for id in dirty_ids {
+                match self.desired_atoms.get(&id) {
+                    None => {
+                        if self.sent_atoms.remove(&id).is_some() {
+                            self.sent_particles.remove(&id);
+                            entity_deletions.push(id);
+                        }
+                    }
+                    Some(desired) => {
+                        let desired_p = self.desired_particles.get(&id);
+                        match self.sent_atoms.get_mut(&id) {
+                            None => {
+                                let mut comps =
+                                    vec![comp.metadata, comp.transform, comp.dmi_sprite];
+                                let mut changes = vec![
+                                    ComponentChange::new(
+                                        tick,
+                                        comp.metadata,
+                                        ComponentState::MetaData(MetaDataComponentState::named(
+                                            desired.name.clone(),
+                                        )),
+                                    ),
+                                    ComponentChange::new(
+                                        tick,
+                                        comp.transform,
+                                        ComponentState::Transform(TransformComponentState {
+                                            anchored: false,
+                                            local_position: desired.position,
+                                            no_local_rotation: true,
+                                            parent_id: self.grid_entity,
+                                            rotation: 0.0,
+                                        }),
+                                    ),
+                                    ComponentChange::new(
+                                        tick,
+                                        comp.dmi_sprite,
+                                        ComponentState::DmiSprite(
+                                            DmiSpriteComponentState::world_sprite(
+                                                desired.appearance_id,
+                                            ),
+                                        ),
+                                    ),
+                                ];
+                                if let Some(p) = desired_p {
+                                    comps.push(comp.dream_particles);
+                                    changes.push(ComponentChange::new(
+                                        tick,
+                                        comp.dream_particles,
+                                        ComponentState::DreamParticles(
+                                            DreamParticlesComponentState::new(p.clone()),
+                                        ),
+                                    ));
+                                    self.sent_particles.insert(id, p.clone());
+                                }
+                                entity_states.push(EntityState {
+                                    net_entity: id,
+                                    entity_last_modified: tick,
+                                    net_components: Some(comps),
+                                    component_changes: Some(changes),
+                                });
+                                self.sent_atoms.insert(
+                                    id,
+                                    SentAtom {
+                                        state: desired.clone(),
+                                        last_modified_tick: tick,
+                                    },
+                                );
+                            }
+                            Some(prev) => {
+                                let mut changes = Vec::new();
+                                let mut net_components = None;
+                                if prev.state.name != desired.name {
+                                    changes.push(ComponentChange::new(
+                                        tick,
+                                        comp.metadata,
+                                        ComponentState::MetaData(MetaDataComponentState::named(
+                                            desired.name.clone(),
+                                        )),
+                                    ));
+                                }
+                                if prev.state.position[0].to_bits() != desired.position[0].to_bits()
+                                    || prev.state.position[1].to_bits()
+                                        != desired.position[1].to_bits()
+                                {
+                                    changes.push(ComponentChange::new(
+                                        tick,
+                                        comp.transform,
+                                        ComponentState::TransformDelta(
+                                            TransformComponentDeltaState {
+                                                local_position: Some(desired.position),
+                                                ..Default::default()
+                                            },
+                                        ),
+                                    ));
+                                }
+                                if prev.state.appearance_id != desired.appearance_id {
+                                    changes.push(ComponentChange::new(
+                                        tick,
+                                        comp.dmi_sprite,
+                                        ComponentState::DmiSprite(
+                                            DmiSpriteComponentState::world_sprite(
+                                                desired.appearance_id,
+                                            ),
+                                        ),
+                                    ));
+                                }
+                                if self.sent_particles.get(&id) != desired_p {
+                                    let had_p = self.sent_particles.contains_key(&id);
+                                    match desired_p {
+                                        Some(p) => {
+                                            if !had_p {
+                                                net_components = Some(vec![
+                                                    comp.metadata,
+                                                    comp.transform,
+                                                    comp.dmi_sprite,
+                                                    comp.dream_particles,
+                                                ]);
+                                            }
+                                            changes.push(ComponentChange::new(
+                                                tick,
+                                                comp.dream_particles,
+                                                ComponentState::DreamParticles(
+                                                    DreamParticlesComponentState::new(p.clone()),
+                                                ),
+                                            ));
+                                            self.sent_particles.insert(id, p.clone());
+                                        }
+                                        None if had_p => {
+                                            net_components = Some(vec![
+                                                comp.metadata,
+                                                comp.transform,
+                                                comp.dmi_sprite,
+                                            ]);
+                                            self.sent_particles.remove(&id);
+                                        }
+                                        None => {}
+                                    }
+                                }
+                                if !changes.is_empty() || net_components.is_some() {
+                                    prev.state = desired.clone();
+                                    prev.last_modified_tick = tick;
+                                    entity_states.push(EntityState {
+                                        net_entity: id,
+                                        entity_last_modified: tick,
+                                        net_components,
+                                        component_changes: if changes.is_empty() {
+                                            None
+                                        } else {
+                                            Some(changes)
+                                        },
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
 
         // 4. Nullspace HUD screen objects (parent_id = 0)
-        let removed_screen: Vec<i32> = self
-            .sent_screen
-            .keys()
-            .copied()
-            .filter(|id| !self.desired_screen.contains_key(id))
-            .collect();
-        for id in removed_screen {
-            self.sent_screen.remove(&id);
-            screen_removes.push(RemoveScreenObjectEvent { screen_object: id });
-            entity_deletions.push(id);
-        }
-
-        for (&id, desired) in &self.desired_screen {
-            match self.sent_screen.get_mut(&id) {
-                None => {
-                    entity_states.push(EntityState {
-                        net_entity: id,
-                        entity_last_modified: tick,
-                        net_components: Some(vec![comp.metadata, comp.transform, comp.dmi_sprite]),
-                        component_changes: Some(vec![
-                            ComponentChange::new(
-                                tick,
-                                comp.metadata,
-                                ComponentState::MetaData(MetaDataComponentState::named(
-                                    desired.name.clone(),
-                                )),
-                            ),
-                            ComponentChange::new(
-                                tick,
-                                comp.transform,
-                                ComponentState::Transform(TransformComponentState {
-                                    anchored: false,
-                                    local_position: [0.0, 0.0],
-                                    no_local_rotation: true,
-                                    parent_id: 0, // nullspace!
-                                    rotation: 0.0,
-                                }),
-                            ),
-                            ComponentChange::new(
-                                tick,
-                                comp.dmi_sprite,
-                                ComponentState::DmiSprite(DmiSpriteComponentState::screen_sprite(
-                                    desired.appearance_id,
-                                    desired.screen_location.clone(),
-                                )),
-                            ),
-                        ]),
-                    });
-                    screen_adds.push(AddScreenObjectEvent { screen_object: id });
-                    self.sent_screen.insert(
-                        id,
-                        SentScreenObject {
-                            state: desired.clone(),
-                            last_modified_tick: tick,
-                        },
-                    );
-                }
-                Some(prev) => {
-                    let mut changes = Vec::new();
-                    if prev.state.name != desired.name {
-                        changes.push(ComponentChange::new(
+        if full {
+            for (&id, desired) in &self.desired_screen {
+                entity_states.push(EntityState {
+                    net_entity: id,
+                    entity_last_modified: tick,
+                    net_components: Some(vec![comp.metadata, comp.transform, comp.dmi_sprite]),
+                    component_changes: Some(vec![
+                        ComponentChange::new(
                             tick,
                             comp.metadata,
                             ComponentState::MetaData(MetaDataComponentState::named(
                                 desired.name.clone(),
                             )),
-                        ));
-                    }
-                    if prev.state.appearance_id != desired.appearance_id
-                        || prev.state.screen_location != desired.screen_location
-                    {
-                        changes.push(ComponentChange::new(
+                        ),
+                        ComponentChange::new(
+                            tick,
+                            comp.transform,
+                            ComponentState::Transform(TransformComponentState {
+                                anchored: false,
+                                local_position: [0.0, 0.0],
+                                no_local_rotation: true,
+                                parent_id: 0, // nullspace!
+                                rotation: 0.0,
+                            }),
+                        ),
+                        ComponentChange::new(
                             tick,
                             comp.dmi_sprite,
                             ComponentState::DmiSprite(DmiSpriteComponentState::screen_sprite(
                                 desired.appearance_id,
                                 desired.screen_location.clone(),
                             )),
-                        ));
+                        ),
+                    ]),
+                });
+                screen_adds.push(AddScreenObjectEvent { screen_object: id });
+                self.sent_screen.insert(
+                    id,
+                    SentScreenObject {
+                        state: desired.clone(),
+                        last_modified_tick: tick,
+                    },
+                );
+            }
+        } else if !self.dirty_screen.is_empty() {
+            let mut dirty_ids: Vec<i32> = self.dirty_screen.drain().collect();
+            dirty_ids.sort_unstable();
+            for id in dirty_ids {
+                match self.desired_screen.get(&id) {
+                    None => {
+                        if self.sent_screen.remove(&id).is_some() {
+                            screen_removes.push(RemoveScreenObjectEvent { screen_object: id });
+                            entity_deletions.push(id);
+                        }
                     }
-                    if !changes.is_empty() {
-                        prev.state = desired.clone();
-                        prev.last_modified_tick = tick;
-                        entity_states.push(EntityState {
-                            net_entity: id,
-                            entity_last_modified: tick,
-                            net_components: None,
-                            component_changes: Some(changes),
-                        });
-                    }
+                    Some(desired) => match self.sent_screen.get_mut(&id) {
+                        None => {
+                            entity_states.push(EntityState {
+                                net_entity: id,
+                                entity_last_modified: tick,
+                                net_components: Some(vec![
+                                    comp.metadata,
+                                    comp.transform,
+                                    comp.dmi_sprite,
+                                ]),
+                                component_changes: Some(vec![
+                                    ComponentChange::new(
+                                        tick,
+                                        comp.metadata,
+                                        ComponentState::MetaData(MetaDataComponentState::named(
+                                            desired.name.clone(),
+                                        )),
+                                    ),
+                                    ComponentChange::new(
+                                        tick,
+                                        comp.transform,
+                                        ComponentState::Transform(TransformComponentState {
+                                            anchored: false,
+                                            local_position: [0.0, 0.0],
+                                            no_local_rotation: true,
+                                            parent_id: 0, // nullspace!
+                                            rotation: 0.0,
+                                        }),
+                                    ),
+                                    ComponentChange::new(
+                                        tick,
+                                        comp.dmi_sprite,
+                                        ComponentState::DmiSprite(
+                                            DmiSpriteComponentState::screen_sprite(
+                                                desired.appearance_id,
+                                                desired.screen_location.clone(),
+                                            ),
+                                        ),
+                                    ),
+                                ]),
+                            });
+                            screen_adds.push(AddScreenObjectEvent { screen_object: id });
+                            self.sent_screen.insert(
+                                id,
+                                SentScreenObject {
+                                    state: desired.clone(),
+                                    last_modified_tick: tick,
+                                },
+                            );
+                        }
+                        Some(prev) => {
+                            let mut changes = Vec::new();
+                            if prev.state.name != desired.name {
+                                changes.push(ComponentChange::new(
+                                    tick,
+                                    comp.metadata,
+                                    ComponentState::MetaData(MetaDataComponentState::named(
+                                        desired.name.clone(),
+                                    )),
+                                ));
+                            }
+                            if prev.state.appearance_id != desired.appearance_id
+                                || prev.state.screen_location != desired.screen_location
+                            {
+                                changes.push(ComponentChange::new(
+                                    tick,
+                                    comp.dmi_sprite,
+                                    ComponentState::DmiSprite(
+                                        DmiSpriteComponentState::screen_sprite(
+                                            desired.appearance_id,
+                                            desired.screen_location.clone(),
+                                        ),
+                                    ),
+                                ));
+                            }
+                            if !changes.is_empty() {
+                                prev.state = desired.clone();
+                                prev.last_modified_tick = tick;
+                                entity_states.push(EntityState {
+                                    net_entity: id,
+                                    entity_last_modified: tick,
+                                    net_components: None,
+                                    component_changes: Some(changes),
+                                });
+                            }
+                        }
+                    },
                 }
             }
         }
 
-        // 5. Queue retired Map/Grid infrastructure entities for deletion AFTER
+        // 5. Nullspace BYOND client.images (parent_id = 0 + Add/RemoveClientImageEvent)
+        if full {
+            for (&id, desired) in &self.desired_client_images {
+                entity_states.push(EntityState {
+                    net_entity: id,
+                    entity_last_modified: tick,
+                    net_components: Some(vec![comp.metadata, comp.transform, comp.dmi_sprite]),
+                    component_changes: Some(vec![
+                        ComponentChange::new(
+                            tick,
+                            comp.metadata,
+                            ComponentState::MetaData(MetaDataComponentState::named(
+                                desired.name.clone(),
+                            )),
+                        ),
+                        ComponentChange::new(
+                            tick,
+                            comp.transform,
+                            ComponentState::Transform(TransformComponentState {
+                                anchored: false,
+                                local_position: [0.0, 0.0],
+                                no_local_rotation: true,
+                                parent_id: 0, // nullspace!
+                                rotation: 0.0,
+                            }),
+                        ),
+                        ComponentChange::new(
+                            tick,
+                            comp.dmi_sprite,
+                            ComponentState::DmiSprite(DmiSpriteComponentState::world_sprite(
+                                desired.appearance_id,
+                            )),
+                        ),
+                    ]),
+                });
+                client_image_adds.push(desired.target.to_add_event(id));
+                self.sent_client_images.insert(
+                    id,
+                    SentClientImage {
+                        state: desired.clone(),
+                        last_modified_tick: tick,
+                    },
+                );
+            }
+        } else if !self.dirty_client_images.is_empty() {
+            let mut dirty_ids: Vec<i32> = self.dirty_client_images.drain().collect();
+            dirty_ids.sort_unstable();
+            for id in dirty_ids {
+                match self.desired_client_images.get(&id) {
+                    None => {
+                        if let Some(prev) = self.sent_client_images.remove(&id) {
+                            client_image_removes.push(prev.state.target.to_remove_event(id));
+                            entity_deletions.push(id);
+                        }
+                    }
+                    Some(desired) => match self.sent_client_images.get_mut(&id) {
+                        None => {
+                            entity_states.push(EntityState {
+                                net_entity: id,
+                                entity_last_modified: tick,
+                                net_components: Some(vec![
+                                    comp.metadata,
+                                    comp.transform,
+                                    comp.dmi_sprite,
+                                ]),
+                                component_changes: Some(vec![
+                                    ComponentChange::new(
+                                        tick,
+                                        comp.metadata,
+                                        ComponentState::MetaData(MetaDataComponentState::named(
+                                            desired.name.clone(),
+                                        )),
+                                    ),
+                                    ComponentChange::new(
+                                        tick,
+                                        comp.transform,
+                                        ComponentState::Transform(TransformComponentState {
+                                            anchored: false,
+                                            local_position: [0.0, 0.0],
+                                            no_local_rotation: true,
+                                            parent_id: 0, // nullspace!
+                                            rotation: 0.0,
+                                        }),
+                                    ),
+                                    ComponentChange::new(
+                                        tick,
+                                        comp.dmi_sprite,
+                                        ComponentState::DmiSprite(
+                                            DmiSpriteComponentState::world_sprite(
+                                                desired.appearance_id,
+                                            ),
+                                        ),
+                                    ),
+                                ]),
+                            });
+                            client_image_adds.push(desired.target.to_add_event(id));
+                            self.sent_client_images.insert(
+                                id,
+                                SentClientImage {
+                                    state: desired.clone(),
+                                    last_modified_tick: tick,
+                                },
+                            );
+                        }
+                        Some(prev) => {
+                            let mut changes = Vec::new();
+                            if prev.state.name != desired.name {
+                                changes.push(ComponentChange::new(
+                                    tick,
+                                    comp.metadata,
+                                    ComponentState::MetaData(MetaDataComponentState::named(
+                                        desired.name.clone(),
+                                    )),
+                                ));
+                            }
+                            if prev.state.appearance_id != desired.appearance_id {
+                                changes.push(ComponentChange::new(
+                                    tick,
+                                    comp.dmi_sprite,
+                                    ComponentState::DmiSprite(
+                                        DmiSpriteComponentState::world_sprite(
+                                            desired.appearance_id,
+                                        ),
+                                    ),
+                                ));
+                            }
+                            let target_changed = prev.state.target != desired.target;
+                            if target_changed {
+                                client_image_removes.push(prev.state.target.to_remove_event(id));
+                                client_image_adds.push(desired.target.to_add_event(id));
+                            }
+                            if !changes.is_empty() || target_changed {
+                                prev.state = desired.clone();
+                                prev.last_modified_tick = tick;
+                            }
+                            if !changes.is_empty() {
+                                entity_states.push(EntityState {
+                                    net_entity: id,
+                                    entity_last_modified: tick,
+                                    net_components: None,
+                                    component_changes: Some(changes),
+                                });
+                            }
+                        }
+                    },
+                }
+            }
+        }
+
+        // 6. Queue retired Map/Grid infrastructure entities for deletion AFTER
         //    entity_states spawns the new Map/Grid and reparents Eye & surviving atoms.
         for old_id in self.pending_infra_deletions.drain(..) {
             if !entity_deletions.contains(&old_id) {
@@ -3925,11 +5103,12 @@ impl Ss14PlayerScene {
             entity_deletions.retain(|id| !state_ids.contains(id));
         }
 
-        let player_states = if full {
+        let player_states = if full || self.ping_ms.abs_diff(self.sent_ping_ms) >= 5 {
+            self.sent_ping_ms = self.ping_ms;
             Some(vec![SessionState {
                 controlled_entity: Some(self.eye_entity),
                 name: Some(self.user_name.clone()),
-                ping: 0,
+                ping: self.ping_ms,
                 status: SessionStatus::InGame,
                 user_id: self.user_id,
             }])
@@ -3965,15 +5144,25 @@ impl Ss14PlayerScene {
             game_state,
             screen_adds,
             screen_removes,
+            client_image_adds,
+            client_image_removes,
         }
+    }
+
+    /// Advances `last_sent_tick -> tick` and returns `(from_sequence, to_sequence)` for
+    /// a zero-allocation empty heartbeat `MsgState`.
+    #[inline]
+    pub fn advance_empty_tick(&mut self, tick: u32) -> (u32, u32) {
+        let from_sequence = self.last_sent_tick;
+        self.last_sent_tick = tick;
+        (from_sequence, tick)
     }
 
     /// Builds a minimal empty delta `GameState` heartbeat advancing
     /// `last_sent_tick -> tick` so `Robust.Client`'s `ClientGameStateManager`
     /// keeps filling its jitter buffer and advancing `CurTick` on static maps.
     pub fn build_empty_tick(&mut self, tick: u32, last_processed_input: u32) -> GameState {
-        let from_sequence = self.last_sent_tick;
-        self.last_sent_tick = tick;
+        let (from_sequence, to_sequence) = self.advance_empty_tick(tick);
         GameState {
             entity_deletions: None,
             entity_states: None,
@@ -3981,7 +5170,7 @@ impl Ss14PlayerScene {
             from_sequence,
             last_processed_input,
             player_states: None,
-            to_sequence: tick,
+            to_sequence,
         }
     }
 }
@@ -5027,6 +6216,483 @@ mod tests {
         assert_eq!(
             RegisterVerbEvent::decode_body(&mut rvr, schema).unwrap(),
             reg
+        );
+    }
+
+    #[test]
+    fn appearance_interner_preencoded_tlv_cache_matches_write_tlv_including_bitpacked_bools() {
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let mut interner = AppearanceInterner::new();
+        assert_eq!(interner.interned_count(), 0);
+        assert_eq!(interner.cache_hits(), 0);
+
+        // Cover every combination of bit-packed 1-bit flags (opacity / override_flag) so
+        // non-byte-aligned BitWriter stitching is thoroughly validated.
+        let variants = [
+            DreamAppearance {
+                name: "floor".into(),
+                icon: Some(10),
+                icon_state: Some("plating".into()),
+                opacity: false,
+                override_flag: false,
+                ..Default::default()
+            },
+            DreamAppearance {
+                name: "wall".into(),
+                icon: Some(10),
+                icon_state: Some("rwall".into()),
+                opacity: true,
+                override_flag: false,
+                layer: 2.5,
+                plane: -1,
+                alpha: 240,
+                ..Default::default()
+            },
+            DreamAppearance {
+                name: "overlay_img".into(),
+                icon: Some(11),
+                icon_state: Some("spark".into()),
+                opacity: false,
+                override_flag: true,
+                pixel_offset: (3, -5),
+                ..Default::default()
+            },
+            DreamAppearance {
+                name: "opaque_override".into(),
+                icon: Some(12),
+                icon_state: Some("door".into()),
+                opacity: true,
+                override_flag: true,
+                color: [128, 64, 255, 200],
+                ..Default::default()
+            },
+        ];
+
+        let mut ids = Vec::new();
+        for app in &variants {
+            let id = interner.intern(app.clone());
+            ids.push(id);
+            // Re-interning identical appearance must hit cache & return identical ID
+            assert_eq!(interner.intern(app.clone()), id);
+
+            // Cached TLV bytes + bit_len must match DreamAppearance::write_tlv bit-for-bit
+            let (cached_bytes, cached_bits) = interner.cached_tlv(id).expect("cached TLV");
+            let mut ref_w = BitWriter::new();
+            app.write_tlv(id, &mut ref_w);
+            assert_eq!(cached_bits, ref_w.bit_len());
+            assert_eq!(cached_bytes, ref_w.as_bytes());
+        }
+        assert_eq!(interner.interned_count(), variants.len() as u64);
+        assert_eq!(interner.cache_hits(), variants.len() as u64);
+
+        // encode_all_for_client (pre-encoded TLV path) must decode identically to snapshot_for_client
+        let fast_all_wire = interner.encode_all_for_client(1, schema).unwrap();
+        let snap_all_wire = interner.snapshot_for_client(2).encode(schema).unwrap();
+        let fast_decoded = MsgAllAppearances::decode(&fast_all_wire, schema).unwrap();
+        let snap_decoded = MsgAllAppearances::decode(&snap_all_wire, schema).unwrap();
+        assert_eq!(fast_decoded.appearances, snap_decoded.appearances);
+        assert_eq!(fast_decoded.appearances.len(), variants.len() + 1); // includes pinned id=0
+
+        // Fast-path drain_new_for_client returns None with zero work when all IDs already sent
+        assert!(interner
+            .drain_new_for_client(1, ids.iter().copied())
+            .unwrap()
+            .is_none());
+
+        // Adding a new appearance sends ONLY the new one via pre-encoded TLV compression
+        let fresh = DreamAppearance {
+            name: "flame".into(),
+            icon: Some(99),
+            icon_state: Some("fire".into()),
+            opacity: true,
+            ..Default::default()
+        };
+        let fresh_id = interner.intern(fresh.clone());
+        let delta_ev = interner
+            .drain_new_for_client(1, [ids[0], fresh_id])
+            .unwrap()
+            .expect("new appearance event");
+        let unpacked = decompress_appearances(&delta_ev.data).unwrap();
+        assert_eq!(unpacked, vec![(fresh_id, fresh)]);
+
+        // Releasing all refcounts on ids[1..4] and sweeping removes entries & their cached TLV
+        for &id in &ids[1..] {
+            // interned twice -> release twice
+            interner.release(id);
+            interner.release(id);
+        }
+        let removed = interner.sweep_unused();
+        assert_eq!(removed.len(), 3);
+        assert!(interner.cached_tlv(ids[1]).is_none());
+        assert!(interner.cached_tlv(ids[0]).is_some());
+        assert!(interner.cached_tlv(fresh_id).is_some());
+    }
+
+    #[test]
+    fn roundtrips_client_image_events_and_sound_stop_all() {
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let dict = MappedStrings::new_empty();
+        assert_eq!(schema.core.remove_client_image_event, 269);
+        assert_eq!(schema.core.add_client_image_event, 270);
+
+        // 1. Entity-attached AddClientImageEvent (TypeID 270 = LEB128 [0x8E, 0x02])
+        let add_ent = AddClientImageEvent::for_entity(10_010, 20_001);
+        let add_ent_bytes = add_ent.encode_payload(schema, &dict);
+        assert_eq!(&add_ent_bytes[..2], &[0x8E, 0x02]);
+        let mut r = NetSerReader::new(&add_ent_bytes, &dict);
+        assert_eq!(
+            r.read_polymorphic_type_id().unwrap(),
+            Some(schema.core.add_client_image_event)
+        );
+        assert_eq!(AddClientImageEvent::decode_body(&mut r).unwrap(), add_ent);
+        assert_eq!(r.remaining(), 0);
+
+        // 2. Turf-attached AddClientImageEvent (AttachedEntity = 0, TurfCoords = [12, 34, 1])
+        let add_turf = AddClientImageEvent::for_turf(12, 34, 1, 20_002);
+        assert_eq!(add_turf.attached_entity, 0);
+        assert_eq!(add_turf.turf_coords, [12.0, 34.0, 1.0]);
+        let add_turf_bytes = add_turf.encode_payload(schema, &dict);
+        let mut r2 = NetSerReader::new(&add_turf_bytes, &dict);
+        assert_eq!(
+            r2.read_polymorphic_type_id().unwrap(),
+            Some(schema.core.add_client_image_event)
+        );
+        assert_eq!(AddClientImageEvent::decode_body(&mut r2).unwrap(), add_turf);
+        assert_eq!(r2.remaining(), 0);
+
+        // 3. RemoveClientImageEvent (TypeID 269 = LEB128 [0x8D, 0x02]) wrapped in MsgEntity
+        let rem_turf = RemoveClientImageEvent::for_turf(12, 34, 1, 20_002);
+        let rem_msg = rem_turf.into_msg_entity(7, 3, schema, &dict);
+        let rem_wire = rem_msg.encode(schema).unwrap();
+        let rem_decoded = MsgEntity::decode(&rem_wire, schema).unwrap();
+        assert_eq!(&rem_decoded.payload[..2], &[0x8D, 0x02]);
+        let mut r3 = NetSerReader::new(&rem_decoded.payload, &dict);
+        assert_eq!(
+            r3.read_polymorphic_type_id().unwrap(),
+            Some(schema.core.remove_client_image_event)
+        );
+        assert_eq!(
+            RemoveClientImageEvent::decode_body(&mut r3).unwrap(),
+            rem_turf
+        );
+        assert_eq!(r3.remaining(), 0);
+
+        // 4. MsgSound::stop_all() encodes channel = 0, resource = None
+        let stop_all = MsgSound::stop_all();
+        assert_eq!(stop_all.sound_data.channel, 0);
+        assert_eq!(stop_all.resource, None);
+        let stop_wire = stop_all.encode(schema).unwrap();
+        let stop_dec = MsgSound::decode(&stop_wire, schema).unwrap();
+        assert_eq!(stop_dec.sound_data.channel, 0);
+        assert_eq!(stop_dec.resource, None);
+    }
+
+    #[test]
+    fn player_scene_client_images_particles_and_incremental_dirty_tracking() {
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let mut scene = Ss14PlayerScene::new(Uuid::nil(), "Tester", 1);
+
+        // Populate initial tile, atom, particles, and two client images (entity + turf)
+        scene.set_tile(4, 5, Tile::from_appearance_id(100));
+        scene.upsert_atom(
+            10_001,
+            SceneAtom {
+                name: "PlasmaCanister".into(),
+                position: [4.5, 5.5],
+                appearance_id: 200,
+            },
+        );
+        let particles = ParticleData {
+            count: 64,
+            texture_list: vec![300, 301],
+            ..Default::default()
+        };
+        scene.set_atom_particles(10_001, Some(particles.clone()));
+        scene.upsert_client_image(
+            20_001,
+            SceneClientImage {
+                name: "EntityOverlay".into(),
+                appearance_id: 400,
+                target: ClientImageTarget::Entity(10_001),
+            },
+        );
+        scene.upsert_client_image(
+            20_002,
+            SceneClientImage {
+                name: "TurfMarker".into(),
+                appearance_id: 401,
+                target: ClientImageTarget::Turf { x: 4, y: 5, z: 1 },
+            },
+        );
+
+        // Initial full diff
+        let dirty_initial = scene.take_dirty_appearance_ids();
+        assert!(dirty_initial.contains(&100));
+        assert!(dirty_initial.contains(&200));
+        assert!(dirty_initial.contains(&300));
+        assert!(dirty_initial.contains(&301));
+        assert!(dirty_initial.contains(&400));
+        assert!(dirty_initial.contains(&401));
+        assert!(scene.take_dirty_appearance_ids().is_empty());
+
+        let diff1 = scene.build_tick_diff(1, 0, false, schema);
+        assert_eq!(diff1.game_state.from_sequence, 0);
+        assert_eq!(diff1.client_image_adds.len(), 2);
+        assert!(diff1.client_image_removes.is_empty());
+        assert!(!scene.has_pending_changes());
+
+        // Verify atom 10_001 carries DreamParticles component in net_components and component_changes
+        let atom_state = diff1
+            .game_state
+            .entity_states
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|e| e.net_entity == 10_001)
+            .expect("atom 10_001 state");
+        assert!(atom_state
+            .net_components
+            .as_ref()
+            .unwrap()
+            .contains(&schema.components.dream_particles));
+        assert!(atom_state
+            .component_changes
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(
+                &c.state,
+                Some(ComponentState::DreamParticles(DreamParticlesComponentState { data: Some(d) })) if d.as_ref() == &particles
+            )));
+
+        // Moving atom without changing appearance MUST NOT dirty dirty_appearance_ids!
+        scene.upsert_atom(
+            10_001,
+            SceneAtom {
+                name: "PlasmaCanister".into(),
+                position: [5.5, 5.5],
+                appearance_id: 200,
+            },
+        );
+        assert!(scene.has_pending_changes());
+        assert!(
+            scene.take_dirty_appearance_ids().is_empty(),
+            "position-only move must not emit dirty appearance IDs"
+        );
+        let diff2 = scene.build_tick_diff(2, 0, false, schema);
+        assert_eq!(diff2.game_state.from_sequence, 1);
+        assert_eq!(diff2.game_state.entity_states.as_ref().unwrap().len(), 1);
+        assert!(!scene.has_pending_changes());
+
+        // Empty tick fast path
+        assert_eq!(scene.advance_empty_tick(3), (2, 3));
+
+        // Removing particles reconciles net_components (omits DreamParticles)
+        scene.set_atom_particles(10_001, None);
+        let diff4 = scene.build_tick_diff(4, 0, false, schema);
+        let atom_no_particles = diff4
+            .game_state
+            .entity_states
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|e| e.net_entity == 10_001)
+            .expect("atom after particle removal");
+        assert!(!atom_no_particles
+            .net_components
+            .as_ref()
+            .unwrap()
+            .contains(&schema.components.dream_particles));
+
+        // Retargeting client image 20_002 to new turf emits RemoveClientImageEvent + AddClientImageEvent
+        scene.upsert_client_image(
+            20_002,
+            SceneClientImage {
+                name: "TurfMarker".into(),
+                appearance_id: 402,
+                target: ClientImageTarget::Turf { x: 7, y: 8, z: 1 },
+            },
+        );
+        assert_eq!(scene.take_dirty_appearance_ids(), vec![402]);
+        let diff5 = scene.build_tick_diff(5, 0, false, schema);
+        assert_eq!(
+            diff5.client_image_removes,
+            vec![RemoveClientImageEvent::for_turf(4, 5, 1, 20_002)]
+        );
+        assert_eq!(
+            diff5.client_image_adds,
+            vec![AddClientImageEvent::for_turf(7, 8, 1, 20_002)]
+        );
+
+        // Removing atom 10_001 automatically detaches & deletes attached client image 20_001!
+        scene.remove_atom(10_001);
+        let diff6 = scene.build_tick_diff(6, 0, false, schema);
+        assert_eq!(
+            diff6.client_image_removes,
+            vec![RemoveClientImageEvent::for_entity(10_001, 20_001)]
+        );
+        let deletions = diff6.game_state.entity_deletions.unwrap();
+        assert!(deletions.contains(&10_001));
+        assert!(deletions.contains(&20_001));
+
+        // force_full resync on initialized scene emits remove + re-add for surviving client image 20_002
+        let diff7 = scene.build_tick_diff(7, 0, true, schema);
+        assert_eq!(diff7.game_state.from_sequence, 0);
+        assert_eq!(
+            diff7.client_image_removes,
+            vec![RemoveClientImageEvent::for_turf(7, 8, 1, 20_002)]
+        );
+        assert_eq!(
+            diff7.client_image_adds,
+            vec![AddClientImageEvent::for_turf(7, 8, 1, 20_002)]
+        );
+    }
+
+    #[test]
+    fn appearance_interner_topological_order_and_fixed_point_child_refcount_sweep() {
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let mut interner = AppearanceInterner::new();
+
+        // Intern child (id=1), grandchild (id=2), then parent (id=3) -> test child-before-parent
+        // AND test reverse numeric order where a lower ID references a higher ID!
+        let grandchild = interner.intern(DreamAppearance {
+            name: "gc".into(),
+            icon: Some(1),
+            icon_state: Some("gc".into()),
+            ..Default::default()
+        });
+        let child_ov = interner.intern(DreamAppearance {
+            name: "child_ov".into(),
+            icon: Some(1),
+            icon_state: Some("ov".into()),
+            overlays: vec![grandchild, grandchild], // duplicate ref must only hold 1 child ref!
+            ..Default::default()
+        });
+        let child_ul = interner.intern(DreamAppearance {
+            name: "child_ul".into(),
+            icon: Some(1),
+            icon_state: Some("ul".into()),
+            ..Default::default()
+        });
+        let parent = interner.intern(DreamAppearance {
+            name: "parent".into(),
+            icon: Some(1),
+            icon_state: Some("parent".into()),
+            overlays: vec![child_ov],
+            underlays: vec![child_ul],
+            ..Default::default()
+        });
+
+        // Also test reverse numeric ID case (lower_id references higher_id):
+        // Simulate an appearance with lower ID referencing a higher ID by interning
+        // parent_early referencing future ID, then interning that higher ID!
+        let future_child_id = parent + 2;
+        let early_parent = interner.intern(DreamAppearance {
+            name: "early_parent".into(),
+            icon: Some(2),
+            icon_state: Some("ep".into()),
+            overlays: vec![future_child_id],
+            ..Default::default()
+        });
+        let late_child = interner.intern(DreamAppearance {
+            name: "late_child".into(),
+            icon: Some(2),
+            icon_state: Some("lc".into()),
+            ..Default::default()
+        });
+        assert_eq!(late_child, future_child_id);
+        assert!(early_parent < late_child);
+
+        // 1. drain_new_for_client MUST emit children strictly before parents even when parent ID < child ID!
+        let delta = interner
+            .drain_new_for_client(42, [parent, early_parent])
+            .unwrap()
+            .expect("delta event");
+        let order: Vec<u32> = decompress_appearances(&delta.data)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let pos = |id: u32| order.iter().position(|&x| x == id).unwrap();
+        assert!(pos(grandchild) < pos(child_ov));
+        assert!(pos(child_ov) < pos(parent));
+        assert!(pos(child_ul) < pos(parent));
+        assert!(
+            pos(late_child) < pos(early_parent),
+            "topological post-order must emit late_child ({late_child}) before early_parent ({early_parent}), got {order:?}"
+        );
+
+        // 2. Releasing children while parent is still live MUST NOT sweep children!
+        interner.release(grandchild);
+        interner.release(child_ov);
+        interner.release(child_ul);
+        assert_eq!(interner.refcount(grandchild), 1); // held by child_ov
+        assert_eq!(interner.refcount(child_ov), 1); // held by parent
+        assert_eq!(interner.refcount(child_ul), 1); // held by parent
+        assert!(interner.sweep_unused().is_empty());
+
+        // 3. Releasing an unreferenced leaf makes encode_all_for_client skip refcount == 0 entries!
+        interner.release(early_parent);
+        interner.release(late_child);
+        let all_wire = interner.encode_all_for_client(99, schema).unwrap();
+        let all_decoded = MsgAllAppearances::decode(&all_wire, schema).unwrap();
+        assert!(!all_decoded.appearances.contains_key(&early_parent));
+        assert!(!all_decoded.appearances.contains_key(&late_child));
+        assert!(all_decoded.appearances.contains_key(&parent));
+        assert!(all_decoded.appearances.contains_key(&grandchild));
+
+        // 4. Now release parent -> fixed-point sweep must collect parent + child_ov + child_ul + grandchild + early/late in ONE sweep!
+        interner.release(parent);
+        let swept = interner.sweep_unused();
+        for id in [grandchild, child_ov, child_ul, parent, early_parent, late_child] {
+            assert!(swept.contains(&id), "expected {id} to be swept, got {swept:?}");
+        }
+        assert_eq!(interner.len(), 1, "only pinned blank appearance id=0 should remain");
+    }
+
+    #[test]
+    fn player_scene_force_full_emits_remove_screen_objects_for_removed_ids_and_guards_empty_tiles() {
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let mut scene = Ss14PlayerScene::new(Uuid::nil(), "ScreenTester", 1);
+
+        // Setting Tile::EMPTY on an untouched chunk must NOT allocate a chunk or dirty anything.
+        scene.set_tile(100, 100, Tile::EMPTY);
+        assert!(scene.chunks.is_empty());
+        assert!(scene.dirty_chunks.is_empty());
+
+        scene.upsert_screen_object(
+            20_001,
+            SceneScreenObject {
+                name: "KeepHud".into(),
+                appearance_id: 1,
+                screen_location: ScreenLocation::new(1, 1, 0, 0),
+            },
+        );
+        scene.upsert_screen_object(
+            20_002,
+            SceneScreenObject {
+                name: "DropHud".into(),
+                appearance_id: 2,
+                screen_location: ScreenLocation::new(2, 1, 0, 0),
+            },
+        );
+        let d1 = scene.build_tick_diff(1, 0, false, schema);
+        assert_eq!(d1.screen_adds.len(), 2);
+
+        // Remove 20_002 and immediately perform a force_full resync -> must emit RemoveScreenObjectEvent(20_002)!
+        scene.remove_screen_object(20_002);
+        let d2 = scene.build_tick_diff(2, 0, true, schema);
+        assert_eq!(
+            d2.screen_removes,
+            vec![RemoveScreenObjectEvent {
+                screen_object: 20_002
+            }]
+        );
+        assert_eq!(
+            d2.screen_adds,
+            vec![AddScreenObjectEvent {
+                screen_object: 20_001
+            }]
         );
     }
 }

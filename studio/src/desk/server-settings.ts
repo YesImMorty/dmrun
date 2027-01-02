@@ -4,7 +4,7 @@ import { hotInterval, joinDiskMib, splitDiskMib, whole } from "../setting-values
 import type { Hot, Instance, ReplayConfig } from "../types.ts";
 
 export const SECTIONS = [
-  "repository", "deployment", "merges", "webhook", "start", "hot", "recordings", "network", "byond_hub", "runtime", "community",
+  "repository", "deployment", "merges", "webhook", "start", "hot", "recordings", "network", "byond_hub", "ss14", "runtime", "community",
 ] as const;
 export type SectionId = typeof SECTIONS[number];
 export interface Setting {
@@ -53,6 +53,13 @@ export const SETTINGS: readonly Setting[] = [
   one("byond_hub", "byond_hub_address", "text", { right: "owner" }),
   one("byond_hub", "byond_hub_password", "secret", { right: "owner" }),
   one("byond_hub", "clear_byond_hub_password", "check", { right: "owner", initial: false }),
+  one("ss14", "ss14_port", "number", { ...port, right: "owner" }),
+  one("ss14", "ss14_auth", "choice", { right: "owner", options: ["optional", "required", "disabled"], initial: "optional" }),
+  one("ss14", "ss14_client_pack", "text", { right: "owner" }),
+  one("ss14", "ss14_public_address", "text", { right: "owner" }),
+  one("ss14", "ss14_hub_urls", "lines", { right: "owner" }),
+  one("ss14", "ss14_tags", "tags", { right: "owner" }),
+  one("ss14", "ss14_desc", "text", { right: "owner" }),
   one("runtime", "name", "text", { required: true }),
   one("runtime", "dme_path", "file", { required: true }),
   one("runtime", "worktree_dir", "folder", { right: "owner" }),
@@ -165,10 +172,21 @@ function toForm({ key, kind, initial }: Setting, instance: Instance): unknown {
 
 export function toBody({ key, kind, min, max, initial }: Setting, form: unknown): unknown {
   if (kind === "disk") return joinDiskMib(...form as [string, string]);
+  if (key === "ss14_hub_urls") {
+    return String(form ?? "").split(/[\n,]+/).map((line) => line.trim()).filter(Boolean);
+  }
+  if (key === "ss14_tags") {
+    return (form as string[] ?? []).flatMap((item) => String(item).split(",")).map((tag) => tag.trim()).filter(Boolean);
+  }
   if (kind === "lines") return (form as string).split("\n").filter((line) => line.trim());
   if (kind === "env") return Object.fromEntries((form as [string, string][]).filter(([name]) => name));
   if (kind === "file" || kind === "folder") return studioPath(form as string);
-  if (key === "byond_hub" || key === "byond_hub_address") return String(form ?? "").trim();
+  if (
+    key === "byond_hub" || key === "byond_hub_address"
+    || key === "ss14_client_pack" || key === "ss14_public_address" || key === "ss14_desc"
+  ) {
+    return String(form ?? "").trim();
+  }
   if (kind !== "number") return form;
   if (key.endsWith("_port")) return form ? Number(form) : null;
   return key === "hot_reload_interval_ms" ? hotInterval(form) : whole(form, min ? Number(initial) : 0, min, max);

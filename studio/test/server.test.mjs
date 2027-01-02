@@ -289,3 +289,54 @@ test("BYOND Hub settings preserve or clear write-only passwords, gate RBAC, and 
 
   assert.equal(byondHubInfo(server({ state: "stopped", telemetry: undefined })), undefined);
 });
+
+test("SS14 hosting & Hub settings enforce owner RBAC, parse lists, and clear port cleanly", () => {
+  const inst = server({}, {
+    ss14_port: 12121,
+    ss14_client_pack: "data/ss14/Content.Client.zip",
+    ss14_auth: "required",
+    ss14_public_address: "ss14://play.example.org:12121",
+    ss14_hub_urls: ["https://hub.spacestation14.com/"],
+    ss14_tags: ["lang:zh", "region:asia_e"],
+    ss14_desc: "Classic SS13 on DMRun",
+  });
+  const base = formOf(inst);
+  assert.equal(base.ss14_port, "12121");
+  assert.equal(base.ss14_auth, "required");
+  assert.equal(base.ss14_client_pack, "data/ss14/Content.Client.zip");
+  assert.equal(base.ss14_public_address, "ss14://play.example.org:12121");
+  assert.equal(base.ss14_hub_urls, "https://hub.spacestation14.com/");
+  assert.deepEqual(base.ss14_tags, ["lang:zh", "region:asia_e"]);
+  assert.equal(base.ss14_desc, "Classic SS13 on DMRun");
+
+  const ss14Keys = [
+    "ss14_port", "ss14_auth", "ss14_client_pack", "ss14_public_address",
+    "ss14_hub_urls", "ss14_tags", "ss14_desc",
+  ];
+  for (const key of ss14Keys) {
+    const setting = SETTINGS.find((s) => s.key === key);
+    assert.ok(setting, key);
+    assert.equal(setting.section, "ss14", key);
+    assert.equal(access(setting, inst, can("operator")), "hide", key);
+    assert.equal(access(setting, inst, can("owner")), "edit", key);
+  }
+
+  const edits = new ServerEdits();
+  edits.put("ss14_port", "", base);
+  edits.put("ss14_auth", "disabled", base);
+  edits.put("ss14_client_pack", "  /srv/ss14/Content.Client.zip  ", base);
+  edits.put("ss14_public_address", "  ss14s://play.example.org:12121  ", base);
+  edits.put("ss14_hub_urls", "https://hub.spacestation14.com/\nhttps://hub2.example/, ", base);
+  edits.put("ss14_tags", ["lang:zh, rp:med", "region:asia_e"], base);
+  edits.put("ss14_desc", "  Updated desc  ", base);
+  const plan = savePlan(inst, edits, base, can("owner"));
+  assert.deepEqual(plan.settings, {
+    ss14_port: null,
+    ss14_auth: "disabled",
+    ss14_client_pack: "/srv/ss14/Content.Client.zip",
+    ss14_public_address: "ss14s://play.example.org:12121",
+    ss14_hub_urls: ["https://hub.spacestation14.com/", "https://hub2.example/"],
+    ss14_tags: ["lang:zh", "rp:med", "region:asia_e"],
+    ss14_desc: "Updated desc",
+  });
+});

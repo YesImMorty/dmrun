@@ -13,8 +13,9 @@ use std::io::{Cursor, Read};
 use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use blake2::digest::consts::U32;
@@ -40,6 +41,32 @@ pub const DOWNLOAD_FLAG_PRECOMPRESSED: u32 = 1;
 
 /// Default maximum number of manifest indices accepted in a single `POST /download` request.
 pub const DEFAULT_MAX_DOWNLOAD_ENTRIES: usize = 65_536;
+
+/// Number of HTTP worker threads serving concurrent launcher discovery and ACZ downloads.
+const HTTP_WORKER_COUNT: usize = 8;
+
+/// Maximum time [`Ss14HttpServer::shutdown`] / `Drop` waits for in-flight HTTP workers before detaching.
+const HTTP_SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+
+/// Returns `true` if `path` or `raw` bytes indicate an already-compressed format
+/// (`.png`, `.dmi`, `.ogg`, `.jpg`, `.jpeg`, `.webp`, `.zip`) where zstd pre-compression
+/// wastes CPU for negligible gain.
+fn is_already_compressed_asset(path: &str, raw: &[u8]) -> bool {
+    if let Some((_, ext)) = path.rsplit_once('.') {
+        if matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "png" | "dmi" | "ogg" | "jpg" | "jpeg" | "webp" | "zip"
+        ) {
+            return true;
+        }
+    }
+    // Also detect already-compressed DM resources injected under extensionless `Rsc/<id>` paths.
+    raw.starts_with(b"\x89PNG\r\n\x1a\n")
+        || raw.starts_with(b"OggS")
+        || raw.starts_with(&[0xFF, 0xD8, 0xFF])
+        || (raw.len() >= 12 && &raw[0..4] == b"RIFF" && &raw[8..12] == b"WEBP")
+        || raw.starts_with(b"PK\x03\x04")
+}
 
 type Blake2b256 = Blake2b<U32>;
 
@@ -215,6 +242,9 @@ impl ManifestBuilder {
         manifest_txt.push_str(MANIFEST_HEADER_LINE);
         manifest_txt.push('\n');
 
+        let mut compressor = zstd::bulk::Compressor::new(self.zstd_level)
+            .context("failed to initialize zstd compressor for ManifestBuilder")?;
+
         for (idx, (path, raw)) in self.files.into_iter().enumerate() {
             let hash_hex = blake2b_256_upper_hex(&raw);
             manifest_txt.push_str(&hash_hex);
@@ -222,17 +252,20 @@ impl ManifestBuilder {
             manifest_txt.push_str(&path);
             manifest_txt.push('\n');
 
-            let compressed = if self.precompress && !raw.is_empty() {
-                let comp = zstd::bulk::compress(&raw, self.zstd_level)
-                    .with_context(|| format!("zstd compression failed for {path}"))?;
-                if comp.len() < raw.len() {
-                    Some(comp)
+            let compressed =
+                if self.precompress && !raw.is_empty() && !is_already_compressed_asset(&path, &raw)
+                {
+                    let comp = compressor
+                        .compress(&raw)
+                        .with_context(|| format!("zstd compression failed for {path}"))?;
+                    if comp.len() < raw.len() {
+                        Some(comp)
+                    } else {
+                        None
+                    }
                 } else {
                     None
-                }
-            } else {
-                None
-            };
+                };
 
             path_index.insert(path.clone(), idx);
             entries.push(ManifestEntry {
@@ -245,7 +278,8 @@ impl ManifestBuilder {
 
         let manifest_bytes = manifest_txt.into_bytes();
         let manifest_hash = blake2b_256_upper_hex(&manifest_bytes);
-        let manifest_zstd = zstd::bulk::compress(&manifest_bytes, self.zstd_level)
+        let manifest_zstd = compressor
+            .compress(&manifest_bytes)
             .context("zstd compression failed for manifest.txt")?;
 
         Ok(ManifestStore {
@@ -485,11 +519,30 @@ pub struct Ss14HttpServer {
     status: Arc<RwLock<Ss14StatusSnapshot>>,
     server: Arc<Server>,
     shutdown: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+    active_workers: Arc<(Mutex<usize>, Condvar)>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+struct WorkerExitGuard {
+    active_workers: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.active_workers;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = guard.saturating_sub(1);
+        if *guard == 0 {
+            cvar.notify_all();
+        }
+    }
 }
 
 impl Ss14HttpServer {
-    /// Bind and start serving SS14 HTTP endpoints on a background thread.
+    /// Bind and start serving SS14 HTTP endpoints on a bounded background worker pool.
     pub fn start(config: Ss14HttpConfig) -> Result<Self> {
         let listener = TcpListener::bind(config.bind_addr)
             .with_context(|| format!("failed to bind SS14 HTTP listener on {}", config.bind_addr))?;
@@ -500,33 +553,73 @@ impl Ss14HttpServer {
         );
         let shutdown = Arc::new(AtomicBool::new(false));
         let status = Arc::clone(&config.status);
+        let shared_config = Arc::new(config);
+        let active_workers = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let mut handles = Vec::with_capacity(HTTP_WORKER_COUNT);
 
-        let worker_server = Arc::clone(&server);
-        let worker_shutdown = Arc::clone(&shutdown);
-        let handle = thread::Builder::new()
-            .name(format!("ss14-http-{}", local_addr.port()))
-            .spawn(move || {
-                while !worker_shutdown.load(Ordering::Acquire) {
-                    let req = match worker_server.recv() {
-                        Ok(r) => r,
-                        Err(_) => {
-                            if worker_shutdown.load(Ordering::Acquire) {
-                                break;
-                            }
-                            continue;
-                        }
+        for worker_idx in 0..HTTP_WORKER_COUNT {
+            let worker_server = Arc::clone(&server);
+            let worker_shutdown = Arc::clone(&shutdown);
+            let worker_config = Arc::clone(&shared_config);
+            let worker_active = Arc::clone(&active_workers);
+            {
+                let mut guard = match worker_active.0.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                *guard += 1;
+            }
+            let spawn_res = thread::Builder::new()
+                .name(format!("ss14-http-{}-{worker_idx}", local_addr.port()))
+                .spawn(move || {
+                    let _exit_guard = WorkerExitGuard {
+                        active_workers: worker_active,
                     };
-                    handle_request(req, &config);
+                    while !worker_shutdown.load(Ordering::Acquire) {
+                        match worker_server.recv_timeout(Duration::from_millis(200)) {
+                            Ok(Some(req)) => handle_request(req, &worker_config),
+                            Ok(None) => continue,
+                            Err(_) => {
+                                if worker_shutdown.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                });
+            match spawn_res {
+                Ok(handle) => handles.push(handle),
+                Err(e) => {
+                    // Roll back active count for the failed worker and stop already-spawned ones.
+                    {
+                        let mut guard = match active_workers.0.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        *guard = guard.saturating_sub(1);
+                    }
+                    let mut srv = Self {
+                        local_addr,
+                        status,
+                        server,
+                        shutdown,
+                        active_workers,
+                        handles,
+                    };
+                    srv.stop_inner();
+                    return Err(e).context("failed to spawn SS14 HTTP server worker thread");
                 }
-            })
-            .context("failed to spawn SS14 HTTP server thread")?;
+            }
+        }
 
         Ok(Self {
             local_addr,
             status,
             server,
             shutdown,
-            handle: Some(handle),
+            active_workers,
+            handles,
         })
     }
 
@@ -542,16 +635,52 @@ impl Ss14HttpServer {
         &self.status
     }
 
-    /// Gracefully stop the HTTP server and join its worker thread.
+    /// Gracefully stop the HTTP server and wait (bounded) for worker threads to finish.
     pub fn shutdown(mut self) {
         self.stop_inner();
     }
 
     fn stop_inner(&mut self) {
+        if self.handles.is_empty() && self.shutdown.load(Ordering::Acquire) {
+            return;
+        }
         self.shutdown.store(true, Ordering::Release);
-        self.server.unblock();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+        for _ in 0..self.handles.len().max(1) {
+            self.server.unblock();
+        }
+
+        let deadline = Instant::now() + HTTP_SHUTDOWN_WAIT;
+        let (lock, cvar) = &*self.active_workers;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        while *guard > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (next_guard, _) = match cvar.wait_timeout(guard, deadline - now) {
+                Ok(res) => res,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard = next_guard;
+        }
+        let all_exited = *guard == 0;
+        drop(guard);
+
+        let handles = std::mem::take(&mut self.handles);
+        if all_exited {
+            for handle in handles {
+                let _ = handle.join();
+            }
+        } else {
+            // Join finished workers and detach any worker still blocked on a slow client.
+            for handle in handles {
+                if handle.is_finished() {
+                    let _ = handle.join();
+                }
+            }
         }
     }
 }
@@ -746,38 +875,178 @@ fn handle_download_options(req: Request) {
     let _ = req.respond(resp);
 }
 
+enum DownloadReadStage {
+    StreamHeader {
+        buf: [u8; 4],
+        pos: usize,
+    },
+    EntryHeader {
+        entry_pos: usize,
+        buf: [u8; 8],
+        len: usize,
+        pos: usize,
+    },
+    EntryBody {
+        entry_pos: usize,
+        offset: usize,
+    },
+    Done,
+}
+
+/// Zero-copy streaming reader for Robust Content Download Protocol v1 (`POST /download`),
+/// holding only `Arc<ManifestStore>` and the validated index list so concurrent downloads
+/// use O(1) extra memory instead of materializing full bundle buffers.
+struct ManifestDownloadReader {
+    manifest: Arc<ManifestStore>,
+    indices: Arc<[usize]>,
+    precompressed: bool,
+    stage: DownloadReadStage,
+}
+
+impl ManifestDownloadReader {
+    fn new(manifest: Arc<ManifestStore>, indices: Arc<[usize]>, precompressed: bool) -> Self {
+        let flags = if precompressed {
+            DOWNLOAD_FLAG_PRECOMPRESSED
+        } else {
+            DOWNLOAD_FLAG_NONE
+        };
+        Self {
+            manifest,
+            indices,
+            precompressed,
+            stage: DownloadReadStage::StreamHeader {
+                buf: flags.to_le_bytes(),
+                pos: 0,
+            },
+        }
+    }
+
+    fn entry_header_stage(&self, entry_pos: usize) -> DownloadReadStage {
+        let Some(&idx) = self.indices.get(entry_pos) else {
+            return DownloadReadStage::Done;
+        };
+        let e = &self.manifest.entries()[idx];
+        let mut buf = [0u8; 8];
+        buf[0..4].copy_from_slice(&(e.raw.len() as u32).to_le_bytes());
+        if self.precompressed {
+            let comp_len = e.compressed.as_ref().map_or(0u32, |c| c.len() as u32);
+            buf[4..8].copy_from_slice(&comp_len.to_le_bytes());
+            DownloadReadStage::EntryHeader {
+                entry_pos,
+                buf,
+                len: 8,
+                pos: 0,
+            }
+        } else {
+            DownloadReadStage::EntryHeader {
+                entry_pos,
+                buf,
+                len: 4,
+                pos: 0,
+            }
+        }
+    }
+}
+
+impl Read for ManifestDownloadReader {
+    fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+        let mut written = 0usize;
+        while written < dst.len() {
+            match &mut self.stage {
+                DownloadReadStage::StreamHeader { buf, pos } => {
+                    let avail = 4 - *pos;
+                    let n = avail.min(dst.len() - written);
+                    dst[written..written + n].copy_from_slice(&buf[*pos..*pos + n]);
+                    written += n;
+                    *pos += n;
+                    if *pos == 4 {
+                        self.stage = self.entry_header_stage(0);
+                    }
+                }
+                DownloadReadStage::EntryHeader {
+                    entry_pos,
+                    buf,
+                    len,
+                    pos,
+                } => {
+                    let avail = *len - *pos;
+                    let n = avail.min(dst.len() - written);
+                    dst[written..written + n].copy_from_slice(&buf[*pos..*pos + n]);
+                    written += n;
+                    *pos += n;
+                    if *pos == *len {
+                        let next_entry = *entry_pos;
+                        self.stage = DownloadReadStage::EntryBody {
+                            entry_pos: next_entry,
+                            offset: 0,
+                        };
+                    }
+                }
+                DownloadReadStage::EntryBody { entry_pos, offset } => {
+                    let entry = &self.manifest.entries()[self.indices[*entry_pos]];
+                    let slice: &[u8] = if self.precompressed {
+                        entry.compressed.as_deref().unwrap_or(&entry.raw)
+                    } else {
+                        &entry.raw
+                    };
+                    let avail = slice.len().saturating_sub(*offset);
+                    if avail == 0 {
+                        let next_entry = *entry_pos + 1;
+                        self.stage = self.entry_header_stage(next_entry);
+                        continue;
+                    }
+                    let n = avail.min(dst.len() - written);
+                    dst[written..written + n].copy_from_slice(&slice[*offset..*offset + n]);
+                    written += n;
+                    *offset += n;
+                    if *offset >= slice.len() {
+                        let next_entry = *entry_pos + 1;
+                        self.stage = self.entry_header_stage(next_entry);
+                    }
+                }
+                DownloadReadStage::Done => break,
+            }
+        }
+        Ok(written)
+    }
+}
+
 fn handle_download_post(mut req: Request, config: &Ss14HttpConfig) {
     let Some(manifest) = config.manifest.as_ref() else {
         send_text(req, 404, "ACZ manifest not configured");
         return;
     };
 
-    // Validate X-Robust-Download-Protocol: 1
-    let proto_ok = find_header(&req, "X-Robust-Download-Protocol")
-        .map(|v| v.trim() == "1")
-        .unwrap_or(false);
-    if !proto_ok {
-        send_text(req, 400, "Missing or unsupported X-Robust-Download-Protocol");
-        return;
+    // Validate X-Robust-Download-Protocol: 1 (400 if missing, 501 if unsupported version)
+    match find_header(&req, "X-Robust-Download-Protocol").map(str::trim) {
+        Some("1") => {}
+        Some(_) => {
+            send_text(req, 501, "Unsupported X-Robust-Download-Protocol");
+            return;
+        }
+        None => {
+            send_text(req, 400, "Missing X-Robust-Download-Protocol");
+            return;
+        }
     }
 
-    // Validate Content-Type: application/octet-stream
-    let ct_ok = find_header(&req, "Content-Type")
-        .map(|v| {
-            v.split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .eq_ignore_ascii_case("application/octet-stream")
-        })
-        .unwrap_or(false);
-    if !ct_ok {
-        send_text(req, 400, "Content-Type must be application/octet-stream");
-        return;
+    // Treat Content-Type as optional; reject only if present and not application/octet-stream
+    if let Some(ct) = find_header(&req, "Content-Type") {
+        let media = ct.split(';').next().unwrap_or("").trim();
+        if !media.eq_ignore_ascii_case("application/octet-stream") {
+            send_text(req, 400, "Content-Type must be application/octet-stream");
+            return;
+        }
     }
 
     let max_entries = config.max_download_entries.min(manifest.len());
     let max_body_bytes = max_entries.saturating_mul(4);
+
+    // Fast-reject declared oversized Content-Length before reading body bytes.
+    if req.body_length().is_some_and(|len| len > max_body_bytes) {
+        send_text(req, 413, "Payload Too Large");
+        return;
+    }
 
     let mut body = Vec::new();
     let read_limit = (max_body_bytes as u64).saturating_add(4);
@@ -791,7 +1060,7 @@ fn handle_download_post(mut req: Request, config: &Ss14HttpConfig) {
         return;
     }
     if body.len() > max_body_bytes {
-        send_text(req, 400, "Too many manifest entries requested");
+        send_text(req, 413, "Payload Too Large");
         return;
     }
     if body.len() % 4 != 0 {
@@ -820,70 +1089,57 @@ fn handle_download_post(mut req: Request, config: &Ss14HttpConfig) {
     }
 
     let client_accepts_zstd = accepts_zstd(&req);
+    let indices: Arc<[usize]> = Arc::from(indices);
 
     if manifest.is_precompressed() {
-        // Stream pre-compressed individual blobs directly from memory with
+        // Stream pre-compressed individual blobs directly from Arc<ManifestStore> with
         // DownloadStreamHeaderFlags::PreCompressed = 1 (no outer HTTP zstd wrapper).
         let mut total_size = 4usize;
-        for &idx in &indices {
+        for &idx in indices.iter() {
             let e = &entries[idx];
             let blob_len = e.compressed.as_ref().map_or(e.raw.len(), Vec::len);
             total_size = total_size.saturating_add(8 + blob_len);
         }
-        let mut out = Vec::with_capacity(total_size);
-        out.extend_from_slice(&DOWNLOAD_FLAG_PRECOMPRESSED.to_le_bytes());
-        for &idx in &indices {
-            let e = &entries[idx];
-            out.extend_from_slice(&(e.raw.len() as u32).to_le_bytes());
-            match &e.compressed {
-                Some(comp) => {
-                    out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
-                    out.extend_from_slice(comp);
-                }
-                None => {
-                    out.extend_from_slice(&0u32.to_le_bytes());
-                    out.extend_from_slice(&e.raw);
-                }
-            }
-        }
-        let total_str = out.len().to_string();
-        let resp = Response::from_data(out)
-            .with_status_code(StatusCode(200))
-            .with_header(header("Content-Type", "application/octet-stream"))
-            .with_header(header("X-Robust-Download-Total-Size", &total_str))
-            .with_header(header("Access-Control-Allow-Origin", "*"));
+        let total_str = total_size.to_string();
+        let reader = ManifestDownloadReader::new(Arc::clone(manifest), Arc::clone(&indices), true);
+        let headers = vec![
+            header("Content-Type", "application/octet-stream"),
+            header("X-Robust-Download-Total-Size", &total_str),
+            header("Access-Control-Allow-Origin", "*"),
+        ];
+        let resp = Response::new(StatusCode(200), headers, reader, Some(total_size), None);
         let _ = req.respond(resp);
     } else {
-        // Raw stream mode (flags = 0), optionally wrapped in HTTP Content-Encoding: zstd.
+        // Raw stream mode (flags = 0), optionally wrapped in streaming HTTP Content-Encoding: zstd.
         let mut total_raw = 4usize;
-        for &idx in &indices {
+        for &idx in indices.iter() {
             total_raw = total_raw.saturating_add(4 + entries[idx].raw.len());
         }
-        let mut stream = Vec::with_capacity(total_raw);
-        stream.extend_from_slice(&DOWNLOAD_FLAG_NONE.to_le_bytes());
-        for &idx in &indices {
-            let e = &entries[idx];
-            stream.extend_from_slice(&(e.raw.len() as u32).to_le_bytes());
-            stream.extend_from_slice(&e.raw);
-        }
-        let total_str = stream.len().to_string();
-        let (wire_body, encoded_zstd) = if client_accepts_zstd {
-            match zstd::bulk::compress(&stream, manifest.zstd_level) {
-                Ok(comp) => (comp, true),
-                Err(_) => (stream, false),
+        let total_str = total_raw.to_string();
+        if client_accepts_zstd {
+            let reader =
+                ManifestDownloadReader::new(Arc::clone(manifest), Arc::clone(&indices), false);
+            if let Ok(zstd_reader) = zstd::stream::read::Encoder::new(reader, manifest.zstd_level) {
+                let headers = vec![
+                    header("Content-Type", "application/octet-stream"),
+                    header("X-Robust-Download-Total-Size", &total_str),
+                    header("Vary", "Accept-Encoding"),
+                    header("Content-Encoding", "zstd"),
+                    header("Access-Control-Allow-Origin", "*"),
+                ];
+                let resp = Response::new(StatusCode(200), headers, zstd_reader, None, None);
+                let _ = req.respond(resp);
+                return;
             }
-        } else {
-            (stream, false)
-        };
-        let mut resp = Response::from_data(wire_body)
-            .with_status_code(StatusCode(200))
-            .with_header(header("Content-Type", "application/octet-stream"))
-            .with_header(header("X-Robust-Download-Total-Size", &total_str))
-            .with_header(header("Vary", "Accept-Encoding"))
-            .with_header(header("Access-Control-Allow-Origin", "*"));
-        if encoded_zstd {
-            resp = resp.with_header(header("Content-Encoding", "zstd"));
         }
+        let reader = ManifestDownloadReader::new(Arc::clone(manifest), indices, false);
+        let headers = vec![
+            header("Content-Type", "application/octet-stream"),
+            header("X-Robust-Download-Total-Size", &total_str),
+            header("Vary", "Accept-Encoding"),
+            header("Access-Control-Allow-Origin", "*"),
+        ];
+        let resp = Response::new(StatusCode(200), headers, reader, Some(total_raw), None);
         let _ = req.respond(resp);
     }
 }
@@ -1098,13 +1354,36 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, ureq::Error::Status(400, _)));
 
-        // Wrong protocol header
+        // Wrong protocol header -> 501 Not Implemented
         let err = ureq::post(&format!("{base}/download"))
             .set("X-Robust-Download-Protocol", "2")
             .set("Content-Type", "application/octet-stream")
             .send_bytes(&0i32.to_le_bytes())
             .unwrap_err();
+        assert!(matches!(err, ureq::Error::Status(501, _)));
+
+        // Missing protocol header -> 400 Bad Request
+        let err = ureq::post(&format!("{base}/download"))
+            .set("Content-Type", "application/octet-stream")
+            .send_bytes(&0i32.to_le_bytes())
+            .unwrap_err();
         assert!(matches!(err, ureq::Error::Status(400, _)));
+
+        // Omitted Content-Type is accepted cleanly
+        let resp = ureq::post(&format!("{base}/download"))
+            .set("X-Robust-Download-Protocol", "1")
+            .send_bytes(&0i32.to_le_bytes())
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        // Oversized body (> manifest.len() * 4) -> 413 Payload Too Large
+        let oversized = vec![0u8; (manifest.len() + 1) * 4];
+        let err = ureq::post(&format!("{base}/download"))
+            .set("X-Robust-Download-Protocol", "1")
+            .set("Content-Type", "application/octet-stream")
+            .send_bytes(&oversized)
+            .unwrap_err();
+        assert!(matches!(err, ureq::Error::Status(413, _)));
 
         // Wrong Content-Type
         let err = ureq::post(&format!("{base}/download"))
@@ -1155,6 +1434,102 @@ mod tests {
             1024
         );
         assert_eq!(&raw_stream[8..], vec![0x77; 1024].as_slice());
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn manifest_builder_skips_precompressing_already_compressed_formats_and_streams_concurrently() {
+        let mut builder = ManifestStore::builder();
+        builder
+            .add_file("Resources/text.txt", vec![b'X'; 4096])
+            .unwrap();
+        builder
+            .add_file("Resources/sprite.png", vec![b'P'; 4096])
+            .unwrap();
+        builder
+            .add_file("Resources/mob.dmi", vec![b'D'; 4096])
+            .unwrap();
+        builder
+            .add_file("Resources/sfx.ogg", vec![b'O'; 4096])
+            .unwrap();
+        let mut png_magic_rsc = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_magic_rsc.extend(std::iter::repeat_n(0u8, 4096));
+        builder.add_rsc(99, png_magic_rsc.clone()).unwrap();
+
+        let manifest = Arc::new(builder.build().unwrap());
+        assert!(
+            manifest.entries()[manifest.index_of("Resources/text.txt").unwrap()]
+                .compressed
+                .is_some(),
+            "compressible text asset must be pre-compressed"
+        );
+        for skipped in [
+            "Resources/sprite.png",
+            "Resources/mob.dmi",
+            "Resources/sfx.ogg",
+            "Rsc/99",
+        ] {
+            assert!(
+                manifest.entries()[manifest.index_of(skipped).unwrap()]
+                    .compressed
+                    .is_none(),
+                "{skipped} should skip redundant zstd pre-compression"
+            );
+        }
+
+        let status = Arc::new(RwLock::new(Ss14StatusSnapshot::new("StreamTest", "PUB")));
+        let mut cfg = Ss14HttpConfig::new("127.0.0.1:0".parse().unwrap(), status, Arc::clone(&manifest));
+        cfg.max_download_entries = 2;
+        let server = Ss14HttpServer::start(cfg).unwrap();
+        let base = format!("http://{}", server.local_addr());
+
+        // Exceeding configured max_download_entries returns 413 Payload Too Large
+        let mut three = Vec::new();
+        for i in 0..3i32 {
+            three.extend_from_slice(&i.to_le_bytes());
+        }
+        let err = ureq::post(&format!("{base}/download"))
+            .set("X-Robust-Download-Protocol", "1")
+            .send_bytes(&three)
+            .unwrap_err();
+        assert!(matches!(err, ureq::Error::Status(413, _)));
+
+        // Concurrent streaming downloads across worker pool threads
+        let mut req_idx = Vec::new();
+        let txt_idx = manifest.index_of("Resources/text.txt").unwrap() as i32;
+        let rsc_idx = manifest.index_of("Rsc/99").unwrap() as i32;
+        req_idx.extend_from_slice(&txt_idx.to_le_bytes());
+        req_idx.extend_from_slice(&rsc_idx.to_le_bytes());
+
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let url = format!("{base}/download");
+                let body = req_idx.clone();
+                let expected_rsc = png_magic_rsc.clone();
+                thread::spawn(move || {
+                    let resp = ureq::post(&url)
+                        .set("X-Robust-Download-Protocol", "1")
+                        .send_bytes(&body)
+                        .unwrap();
+                    assert_eq!(resp.status(), 200);
+                    let declared: usize = resp
+                        .header("X-Robust-Download-Total-Size")
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    let mut out = Vec::new();
+                    resp.into_reader().read_to_end(&mut out).unwrap();
+                    assert_eq!(out.len(), declared);
+                    let blobs = decode_precompressed_stream(&out, 2);
+                    assert_eq!(blobs[0], vec![b'X'; 4096]);
+                    assert_eq!(blobs[1], expected_rsc);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
 
         server.shutdown();
     }
