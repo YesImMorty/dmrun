@@ -169,23 +169,6 @@ pub fn hub_base_url_from_heartbeat(heartbeat_url: &str) -> String {
         .to_owned()
 }
 
-fn validate_public_http_url(raw: &str, label: &str) -> anyhow::Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 512
-        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
-        || !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
-    {
-        anyhow::bail!("invalid {label} '{trimmed}' (expected http:// or https:// URL)");
-    }
-    let parsed = url::Url::parse(trimmed)
-        .map_err(|e| anyhow::anyhow!("invalid {label} '{trimmed}': {e}"))?;
-    if !parsed.has_host() || !parsed.username().is_empty() || parsed.password().is_some() {
-        anyhow::bail!("invalid {label} '{trimmed}' (must have a host and no credentials)");
-    }
-    Ok(parsed.to_string())
-}
-
 fn is_valid_hub_server_id(id: &str) -> bool {
     let bytes = id.as_bytes();
     (2..=64).contains(&bytes.len())
@@ -673,6 +656,29 @@ impl HubHeartbeatConfig {
         self.active_banner_url_at(current_unix_secs())
     }
 
+    pub(crate) fn with_live_branding(&self, branding: &ServerBranding) -> Self {
+        let mut next = self.clone();
+        next.server_name = branding.name.clone();
+        next.tagline = branding.tagline.clone().unwrap_or_default();
+        next.banner_url = branding.banner_url.clone();
+        next.banner_urls = branding.banner_urls.clone();
+        next.banner_rotate_secs = branding.banner_rotate_secs.filter(|&n| n > 0);
+        next.codebase = branding
+            .codebase
+            .clone()
+            .unwrap_or_else(|| "unknown".into());
+        next.language = branding.language.clone().unwrap_or_else(|| "en".into());
+        next.tags = branding
+            .tags
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && s.chars().count() <= 32)
+            .take(12)
+            .map(str::to_owned)
+            .collect();
+        next
+    }
+
     pub(crate) fn build_claim_payload(&self, live_name: Option<&str>, players: u64) -> serde_json::Value {
         let resolved_name = self
             .server_name
@@ -806,7 +812,13 @@ pub(crate) fn save_cached_hub_token(
     Ok(())
 }
 
-pub(super) type HubStop = (std::sync::Mutex<bool>, std::sync::Condvar);
+#[derive(Default)]
+pub(super) struct HubControlState {
+    pub(super) stop: bool,
+    pub(super) wake_seq: u64,
+}
+
+pub(super) type HubStop = (std::sync::Mutex<HubControlState>, std::sync::Condvar);
 
 /// Handle to one or more background Hub heartbeat threads; sends best-effort `online: false`
 /// heartbeats to every configured Hub in parallel on clean shutdown without blocking the VM tick loop.
@@ -817,7 +829,13 @@ pub struct HubHeartbeatHandle {
 
 impl HubHeartbeatHandle {
     pub(super) fn request_stop((lock, cv): &HubStop) {
-        *lock.lock().unwrap() = true;
+        lock.lock().unwrap().stop = true;
+        cv.notify_all();
+    }
+
+    pub(super) fn request_refresh((lock, cv): &HubStop) {
+        let mut st = lock.lock().unwrap();
+        st.wake_seq = st.wake_seq.wrapping_add(1);
         cv.notify_all();
     }
 
@@ -976,13 +994,23 @@ pub fn spawn_hub_heartbeats(
     cfgs: Vec<HubHeartbeatConfig>,
     status: ServerStatus,
 ) -> HubHeartbeatHandle {
-    start_hub_workers(cfgs, status, Arc::new(HubStop::default()))
+    start_hub_workers(cfgs, status, Arc::new(HubStop::default()), None)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn spawn_hub_heartbeats_with_branding(
+    cfgs: Vec<HubHeartbeatConfig>,
+    status: ServerStatus,
+    live_branding: Option<LiveServerBranding>,
+) -> HubHeartbeatHandle {
+    start_hub_workers(cfgs, status, Arc::new(HubStop::default()), live_branding)
 }
 
 fn start_hub_workers(
     cfgs: Vec<HubHeartbeatConfig>,
     status: ServerStatus,
     stop: Arc<HubStop>,
+    live_branding: Option<LiveServerBranding>,
 ) -> HubHeartbeatHandle {
     if let Some(first) = cfgs.first() {
         if first.public_url_is_fallback {
@@ -998,6 +1026,7 @@ fn start_hub_workers(
     for (idx, cfg) in cfgs.into_iter().enumerate() {
         let stop_worker = Arc::clone(&stop);
         let status_worker = status.clone();
+        let branding_worker = live_branding.clone();
         let thread_name = if idx == 0 {
             "dmrun-hub-heartbeat".to_owned()
         } else {
@@ -1006,7 +1035,7 @@ fn start_hub_workers(
         let worker = thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
-                run_hub_heartbeat_loop(cfg, status_worker, stop_worker);
+                run_hub_heartbeat_loop(cfg, status_worker, stop_worker, branding_worker);
             })
             .expect("spawn dmrun-hub-heartbeat thread");
         workers.push(worker);
@@ -1020,6 +1049,7 @@ fn start_hub_workers(
 pub(crate) fn spawn_world_heartbeats(
     cfgs: Vec<HubHeartbeatConfig>,
     status: ServerStatus,
+    live_branding: Option<LiveServerBranding>,
 ) -> HubHeartbeatHandle {
     // Register before spawning. A new thread may run after the old world
     // has already sealed admission, even if the caller saw Ready.
@@ -1028,7 +1058,7 @@ pub(crate) fn spawn_world_heartbeats(
     if probe().phase() == ProbePhase::ShuttingDown {
         HubHeartbeatHandle::request_stop(&stop);
     }
-    start_hub_workers(cfgs, status, stop)
+    start_hub_workers(cfgs, status, stop, live_branding)
 }
 
 /// Spawn a single background Hub heartbeat thread (convenience wrapper around [`spawn_hub_heartbeats`]).
@@ -1041,6 +1071,7 @@ fn run_hub_heartbeat_loop(
     cfg: HubHeartbeatConfig,
     status: ServerStatus,
     stop_worker: Arc<HubStop>,
+    live_branding: Option<LiveServerBranding>,
 ) {
     let agent = build_hub_agent(&cfg.heartbeat_url, HUB_HEARTBEAT_TIMEOUT);
     let claim_agent = build_hub_agent(&cfg.claim_url, HUB_CLAIM_TIMEOUT);
@@ -1060,65 +1091,78 @@ fn run_hub_heartbeat_loop(
     let mut consecutive_failures: u32 = 0;
 
     loop {
-        let (live_name, players) = read_live_status_snapshot(&status);
         // A stop can predate the first iteration or arrive while reading
         // the snapshot. Never hold this lock across a network request.
-        if *stop_worker.0.lock().unwrap() {
-            break;
-        }
+        // Snapshot wake_seq before reading live_branding so a branding refresh
+        // arriving mid-request triggers an immediate follow-up heartbeat.
+        let seen_wake_seq = {
+            let st = stop_worker.0.lock().unwrap();
+            if st.stop {
+                break;
+            }
+            st.wake_seq
+        };
+        let (live_name, players) = read_live_status_snapshot(&status);
+        let effective_cfg = match live_branding.as_ref() {
+            Some(live) => {
+                let snap = live.read().unwrap().clone();
+                cfg.with_live_branding(&snap)
+            }
+            None => cfg.clone(),
+        };
         let wait_dur = if active_token.is_none() {
-            let claim_payload = cfg.build_claim_payload(live_name.as_deref(), players);
-            match post_hub_claim(&claim_agent, &cfg.claim_url, &claim_payload) {
+            let claim_payload = effective_cfg.build_claim_payload(live_name.as_deref(), players);
+            match post_hub_claim(&claim_agent, &effective_cfg.claim_url, &claim_payload) {
                 Ok(server_token) => {
                     if let Err(err) = save_cached_hub_token(
-                        &cfg.token_file,
-                        &cfg.hub_base_url,
-                        &cfg.server_id,
+                        &effective_cfg.token_file,
+                        &effective_cfg.hub_base_url,
+                        &effective_cfg.server_id,
                         &server_token,
                     ) {
                         eprintln!(
                             "[hub] Registered with DMRun Hub ({}) (warning: failed to save token to {}: {err})",
-                            cfg.hub_base_url, cfg.token_file_display
+                            effective_cfg.hub_base_url, effective_cfg.token_file_display
                         );
                     } else {
                         eprintln!(
                             "[hub] Registered with DMRun Hub ({}) and saved token to {}",
-                            cfg.hub_base_url, cfg.token_file_display
+                            effective_cfg.hub_base_url, effective_cfg.token_file_display
                         );
                     }
                     active_token = Some(server_token);
                     registered_once = true;
                     consecutive_failures = 0;
-                    cfg.interval
+                    effective_cfg.interval
                 }
                 Err(ClaimError::AlreadyClaimed(err)) => {
                     consecutive_failures = consecutive_failures.saturating_add(1);
                     if consecutive_failures == 1 || consecutive_failures.is_power_of_two() {
                         eprintln!(
                             "[hub] server id '{}' is already claimed on {} ({err}); supply --hub-token / [hub].token or choose a different server id",
-                            cfg.server_id, cfg.hub_base_url
+                            effective_cfg.server_id, effective_cfg.hub_base_url
                         );
                     }
-                    cfg.interval
+                    effective_cfg.interval
                 }
                 Err(ClaimError::Transient(err)) => {
                     consecutive_failures = consecutive_failures.saturating_add(1);
                     if consecutive_failures == 1 || consecutive_failures.is_power_of_two() {
                         eprintln!(
                             "[hub] self-claim failed for '{}' at {} (attempt #{consecutive_failures}): {err}",
-                            cfg.server_id, cfg.claim_url
+                            effective_cfg.server_id, effective_cfg.claim_url
                         );
                     }
                     let backoff_secs = (15u64)
                         .saturating_mul(1u64 << (consecutive_failures.saturating_sub(1).min(2)));
-                    Duration::from_secs(backoff_secs).min(cfg.interval)
+                    Duration::from_secs(backoff_secs).min(effective_cfg.interval)
                 }
             }
         } else {
-            let payload = cfg.build_payload(live_name.as_deref(), players, true);
+            let payload = effective_cfg.build_payload(live_name.as_deref(), players, true);
             match post_hub_heartbeat(
                 &agent,
-                &cfg.heartbeat_url,
+                &effective_cfg.heartbeat_url,
                 active_token.as_deref(),
                 &payload,
             ) {
@@ -1126,17 +1170,21 @@ fn run_hub_heartbeat_loop(
                     if !registered_once {
                         eprintln!(
                             "[hub] registered server '{}' ({}) -> {}",
-                            cfg.server_id, cfg.public_url, cfg.heartbeat_url
+                            effective_cfg.server_id,
+                            effective_cfg.public_url,
+                            effective_cfg.heartbeat_url
                         );
                         registered_once = true;
                     } else if consecutive_failures > 0 {
                         eprintln!(
                             "[hub] heartbeat recovered for '{}' on {} after {} failure(s)",
-                            cfg.server_id, cfg.hub_base_url, consecutive_failures
+                            effective_cfg.server_id,
+                            effective_cfg.hub_base_url,
+                            consecutive_failures
                         );
                     }
                     consecutive_failures = 0;
-                    cfg.interval
+                    effective_cfg.interval
                 }
                 Err(err) => {
                     consecutive_failures = consecutive_failures.saturating_add(1);
@@ -1144,46 +1192,57 @@ fn run_hub_heartbeat_loop(
                     if consecutive_failures == 1 || consecutive_failures.is_power_of_two() {
                         eprintln!(
                             "[hub] heartbeat failed for '{}' on {} (attempt #{consecutive_failures}): {err}",
-                            cfg.server_id, cfg.hub_base_url
+                            effective_cfg.server_id, effective_cfg.hub_base_url
                         );
                     }
                     let backoff_secs = (15u64)
                         .saturating_mul(1u64 << (consecutive_failures.saturating_sub(1).min(2)));
-                    Duration::from_secs(backoff_secs).min(cfg.interval)
+                    Duration::from_secs(backoff_secs).min(effective_cfg.interval)
                 }
             }
         };
 
         let (lock, cv) = &*stop_worker;
         let guard = lock.lock().unwrap();
-        if *guard {
+        if guard.stop {
             break;
         }
-        let (guard, _) = cv.wait_timeout(guard, wait_dur).unwrap();
-        if *guard {
+        let (guard, _) = cv
+            .wait_timeout_while(guard, wait_dur, |st| {
+                !st.stop && st.wake_seq == seen_wake_seq
+            })
+            .unwrap();
+        if guard.stop {
             break;
         }
     }
 
     // Best-effort offline announcement on clean shutdown (only when we hold a token).
     if let Some(tok) = active_token.as_deref() {
+        let effective_cfg = match live_branding.as_ref() {
+            Some(live) => {
+                let snap = live.read().unwrap().clone();
+                cfg.with_live_branding(&snap)
+            }
+            None => cfg.clone(),
+        };
         let (live_name, _) = read_live_status_snapshot(&status);
-        let offline_payload = cfg.build_payload(live_name.as_deref(), 0, false);
+        let offline_payload = effective_cfg.build_payload(live_name.as_deref(), 0, false);
         let shutdown_agent =
-            build_hub_agent(&cfg.heartbeat_url, HUB_HEARTBEAT_SHUTDOWN_TIMEOUT);
+            build_hub_agent(&effective_cfg.heartbeat_url, HUB_HEARTBEAT_SHUTDOWN_TIMEOUT);
         match post_hub_heartbeat(
             &shutdown_agent,
-            &cfg.heartbeat_url,
+            &effective_cfg.heartbeat_url,
             Some(tok),
             &offline_payload,
         ) {
             Ok(_) => eprintln!(
                 "[hub] sent offline heartbeat for '{}' to {}",
-                cfg.server_id, cfg.hub_base_url
+                effective_cfg.server_id, effective_cfg.hub_base_url
             ),
             Err(err) => eprintln!(
                 "[hub] best-effort offline heartbeat skipped for '{}' on {}: {err}",
-                cfg.server_id, cfg.hub_base_url
+                effective_cfg.server_id, effective_cfg.hub_base_url
             ),
         }
     }

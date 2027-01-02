@@ -40,7 +40,7 @@ fn stopped_hub_worker_never_advertises_a_retiring_world() {
     let stop = Arc::new(HubStop::default());
     HubHeartbeatHandle::request_stop(&stop);
     let status: ServerStatus = Arc::new(std::sync::Mutex::new("{}".to_string()));
-    let worker = thread::spawn(move || run_hub_heartbeat_loop(cfg, status, stop));
+    let worker = thread::spawn(move || run_hub_heartbeat_loop(cfg, status, stop, None));
     let mut online = Vec::new();
     loop {
         let mut req = listener.recv_timeout(Duration::from_secs(5)).unwrap().expect("offline notice");
@@ -994,4 +994,168 @@ url = "https://dmrun.org"
         &toml_cfg,
     );
     assert!(bad.is_err());
+}
+
+#[test]
+fn hub_live_branding_applies_defaults_and_wakes_heartbeat_immediately() {
+    let listener = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = listener.server_addr().to_ip().unwrap();
+    let captured = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let cap_clone = Arc::clone(&captured);
+
+    // Expect 3 heartbeats: initial online, immediate refreshed online, and shutdown offline.
+    let mock_hub = thread::spawn(move || {
+        for _ in 0..3 {
+            let mut req = listener
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .expect("expected hub heartbeat");
+            let mut body = String::new();
+            req.as_reader().read_to_string(&mut body).unwrap();
+            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            cap_clone.lock().unwrap().push(json);
+            let _ = req.respond(
+                tiny_http::Response::from_string(r#"{"ok":true}"#).with_status_code(200),
+            );
+        }
+    });
+
+    let args = vec![
+        "dmrun".into(),
+        "run".into(),
+        "station.dme".into(),
+        "--hub".into(),
+        format!("http://{addr}"),
+        "--hub-token".into(),
+        "live-branding-tok".into(),
+        "--server-id".into(),
+        "live-brand-srv".into(),
+        "--server-name".into(),
+        "Boot Name".into(),
+        "--public-url".into(),
+        "https://play.example.org/".into(),
+    ];
+    let mut cfg = HubHeartbeatConfig::from_sources(
+        &args,
+        |k| match k {
+            "DMRUN_SERVER_TAGLINE" => Some("Boot tagline".into()),
+            "DMRUN_SERVER_CODEBASE" => Some("tg".into()),
+            "DMRUN_SERVER_LANGUAGE" => Some("en".into()),
+            "DMRUN_SERVER_TAGS" => Some("LRP".into()),
+            _ => None,
+        },
+        8380,
+        "station",
+        &serde_json::json!({ "mode": "legacy", "pubkey_auth": false }),
+    )
+    .unwrap()
+    .unwrap();
+    // Long interval proves refresh wakes immediately instead of waiting for cfg.interval.
+    cfg.interval = Duration::from_secs(60);
+
+    // Unit check: with_live_branding defaults None codebase/language/tagline to Hub schema values.
+    let cleared_cfg = cfg.with_live_branding(&ServerBranding::default());
+    assert_eq!(cleared_cfg.server_name, None);
+    assert_eq!(cleared_cfg.tagline, "");
+    assert_eq!(cleared_cfg.codebase, "unknown");
+    assert_eq!(cleared_cfg.language, "en");
+    assert!(cleared_cfg.tags.is_empty());
+    assert_eq!(
+        cleared_cfg.build_payload(Some("World Fallback"), 4, true)["name"],
+        "World Fallback"
+    );
+
+    let live_branding: LiveServerBranding = Arc::new(std::sync::RwLock::new(ServerBranding {
+        name: Some("Boot Name".into()),
+        tagline: Some("Boot tagline".into()),
+        banner_url: None,
+        banner_urls: Vec::new(),
+        banner_rotate_secs: None,
+        codebase: Some("tg".into()),
+        language: Some("en".into()),
+        tags: vec!["LRP".into()],
+    }));
+    let status: ServerStatus = Arc::new(std::sync::Mutex::new(
+        serde_json::json!({"name": "World Live Name", "players": 6}).to_string(),
+    ));
+
+    let mut handle =
+        spawn_hub_heartbeats_with_branding(vec![cfg], status, Some(live_branding.clone()));
+
+    // Wait for initial heartbeat.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while captured.lock().unwrap().is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(captured.lock().unwrap().len(), 1);
+
+    // Mutate live branding and immediately wake worker via request_refresh.
+    live_branding
+        .write()
+        .unwrap()
+        .apply_patch(ServerBrandingPatch {
+            name: Some("Hot Renamed Station".into()),
+            tagline: Some("Hot Updated Tagline".into()),
+            banner_urls: Some(vec![
+                "https://cdn.example.org/h1.webp".into(),
+                "https://cdn.example.org/h2.webp".into(),
+            ]),
+            banner_rotate_secs: Some(60),
+            codebase: Some("nova".into()),
+            language: Some("zh-Hans".into()),
+            tags: Some(vec!["HRP".into(), "CN".into()]),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let refresh_started = Instant::now();
+    HubHeartbeatHandle::request_refresh(&handle.stop);
+
+    let deadline2 = Instant::now() + Duration::from_secs(3);
+    while captured.lock().unwrap().len() < 2 && Instant::now() < deadline2 {
+        thread::sleep(Duration::from_millis(15));
+    }
+    let elapsed = refresh_started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "expected immediate refresh heartbeat, took {elapsed:?}"
+    );
+
+    handle.shutdown();
+    mock_hub.join().unwrap();
+
+    let events = captured.lock().unwrap();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["name"], "Boot Name");
+    assert_eq!(events[0]["tagline"], "Boot tagline");
+    assert_eq!(events[0]["codebase"], "tg");
+    assert_eq!(events[0]["tags"], serde_json::json!(["LRP"]));
+    assert_eq!(events[0]["online"], true);
+
+    assert_eq!(events[1]["name"], "Hot Renamed Station");
+    assert_eq!(events[1]["tagline"], "Hot Updated Tagline");
+    assert_eq!(events[1]["codebase"], "nova");
+    assert_eq!(events[1]["language"], "zh-Hans");
+    assert_eq!(events[1]["tags"], serde_json::json!(["HRP", "CN"]));
+    assert_eq!(
+        events[1]["banner_urls"],
+        serde_json::json!([
+            "https://cdn.example.org/h1.webp",
+            "https://cdn.example.org/h2.webp"
+        ])
+    );
+    assert_eq!(events[1]["online"], true);
+
+    assert_eq!(events[2]["name"], "Hot Renamed Station");
+    assert_eq!(events[2]["online"], false);
+
+    // ProbeState::notify_hub_refresh returns false when unregistered, true when registered.
+    let isolated_probe = ProbeState::new();
+    assert!(!isolated_probe.notify_hub_refresh());
+    let ctrl = Arc::new(HubStop::default());
+    *isolated_probe.hub_stop.lock().unwrap() = Some(Arc::downgrade(&ctrl));
+    assert!(isolated_probe.notify_hub_refresh());
+    assert_eq!(ctrl.0.lock().unwrap().wake_seq, 1);
+    drop(ctrl);
+    assert!(!isolated_probe.notify_hub_refresh());
 }

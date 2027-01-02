@@ -23,7 +23,7 @@ pub(crate) fn admin_serve_for_test(
     req: tiny_http::Request,
     admin: Option<Arc<crate::hot_reload::Admin>>,
 ) {
-    admin::serve(req, admin, None);
+    admin::serve(req, admin, None, LiveServerBranding::default());
 }
 mod deflate;
 mod http_asset;
@@ -1766,8 +1766,60 @@ fn current_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Validate an externally-reachable `http://` or `https://` URL without embedded credentials.
+pub(crate) fn validate_public_http_url(raw: &str, label: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+    {
+        anyhow::bail!("invalid {label} '{trimmed}' (expected http:// or https:// URL)");
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| anyhow::anyhow!("invalid {label} '{trimmed}': {e}"))?;
+    if !parsed.has_host() || !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!("invalid {label} '{trimmed}' (must have a host and no credentials)");
+    }
+    Ok(parsed.to_string())
+}
+
+fn clean_branding_text(raw: &str, field: &str, max_chars: usize) -> Result<Option<String>, String> {
+    if raw.chars().any(char::is_control) {
+        return Err(format!("{field} must not contain control characters"));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > max_chars {
+        return Err(format!(
+            "{field} exceeds maximum length of {max_chars} characters"
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+/// Shared live branding state read by `/`, `/status`, `/admin/branding`, and Hub heartbeats.
+pub(crate) type LiveServerBranding = Arc<std::sync::RwLock<ServerBranding>>;
+
+/// Partial hot-update payload accepted by `POST /admin/branding`.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct ServerBrandingPatch {
+    pub name: Option<String>,
+    pub tagline: Option<String>,
+    pub banner_url: Option<String>,
+    pub banner_urls: Option<Vec<String>>,
+    pub banner_rotate_secs: Option<u64>,
+    pub codebase: Option<String>,
+    pub language: Option<String>,
+    pub tags: Option<Vec<String>>,
+}
+
 /// Optional self-describing community branding fields merged into `GET /status`
-/// when configured via `DMRUN_SERVER_*` environment variables.
+/// when configured via CLI, `DMRUN_SERVER_*` environment variables, `dmrun.toml`,
+/// or live `POST /admin/branding` updates.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ServerBranding {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1790,7 +1842,12 @@ pub(crate) struct ServerBranding {
 
 impl ServerBranding {
     pub(crate) fn from_env() -> Self {
-        let mut branding = Self::from_lookup(|name| crate::settings::env_var(name).ok());
+        Self::from_env_and_cli(None)
+    }
+
+    pub(crate) fn from_env_and_cli(cli_server_name: Option<&str>) -> Self {
+        let mut branding =
+            Self::from_lookup_with_cli(cli_server_name, |name| crate::settings::env_var(name).ok());
         if let Some(fallback) = TOML_SERVER_BRANDING.get() {
             branding.merge_fallback(fallback);
         }
@@ -1822,10 +1879,22 @@ impl ServerBranding {
         }
     }
 
-    pub(crate) fn from_lookup(mut lookup: impl FnMut(&str) -> Option<String>) -> Self {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn from_lookup(lookup: impl FnMut(&str) -> Option<String>) -> Self {
+        Self::from_lookup_with_cli(None, lookup)
+    }
+
+    pub(crate) fn from_lookup_with_cli(
+        cli_server_name: Option<&str>,
+        mut lookup: impl FnMut(&str) -> Option<String>,
+    ) -> Self {
         let non_empty = |val: Option<String>| {
             val.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
         };
+        let cli_name = cli_server_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let tags = lookup("DMRUN_SERVER_TAGS")
             .map(|raw| {
                 raw.split(',')
@@ -1844,7 +1913,7 @@ impl ServerBranding {
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|&n| n > 0);
         Self {
-            name: non_empty(lookup("DMRUN_SERVER_NAME")),
+            name: cli_name.or_else(|| non_empty(lookup("DMRUN_SERVER_NAME"))),
             tagline: non_empty(lookup("DMRUN_SERVER_TAGLINE")),
             banner_url,
             banner_urls,
@@ -1853,6 +1922,94 @@ impl ServerBranding {
             language: non_empty(lookup("DMRUN_SERVER_LANGUAGE")),
             tags,
         }
+    }
+
+    pub(crate) fn apply_patch(&mut self, patch: ServerBrandingPatch) -> Result<(), String> {
+        let mut next = self.clone();
+        if let Some(raw) = patch.name {
+            next.name = clean_branding_text(&raw, "name", 128)?;
+        }
+        if let Some(raw) = patch.tagline {
+            next.tagline = clean_branding_text(&raw, "tagline", 240)?;
+        }
+        if let Some(raw) = patch.codebase {
+            next.codebase = clean_branding_text(&raw, "codebase", 64)?;
+        }
+        if let Some(raw) = patch.language {
+            next.language = clean_branding_text(&raw, "language", 32)?;
+        }
+        if let Some(raw_tags) = patch.tags {
+            let mut cleaned: Vec<String> = Vec::new();
+            for raw in raw_tags {
+                if raw.chars().any(char::is_control) {
+                    return Err("tags must not contain control characters".into());
+                }
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed.chars().count() > 32 {
+                    return Err("each tag exceeds maximum length of 32 characters".into());
+                }
+                if !cleaned.iter().any(|existing| existing == trimmed) {
+                    if cleaned.len() >= 12 {
+                        return Err("tags may contain at most 12 items".into());
+                    }
+                    cleaned.push(trimmed.to_owned());
+                }
+            }
+            next.tags = cleaned;
+        }
+        match (patch.banner_url, patch.banner_urls) {
+            (primary_opt, Some(list)) => {
+                let primary = match primary_opt {
+                    Some(raw) => {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(
+                                validate_public_http_url(trimmed, "banner_url")
+                                    .map_err(|e| e.to_string())?,
+                            )
+                        }
+                    }
+                    None => None,
+                };
+                let mut validated = Vec::with_capacity(list.len());
+                for raw in list {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    validated.push(
+                        validate_public_http_url(trimmed, "banner_urls")
+                            .map_err(|e| e.to_string())?,
+                    );
+                }
+                let (banner_url, banner_urls) = normalize_banner_urls(primary, validated);
+                next.banner_url = banner_url;
+                next.banner_urls = banner_urls;
+            }
+            (Some(raw), None) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    next.banner_url = None;
+                    next.banner_urls.clear();
+                } else {
+                    let validated = validate_public_http_url(trimmed, "banner_url")
+                        .map_err(|e| e.to_string())?;
+                    next.banner_url = Some(validated);
+                    next.banner_urls.clear();
+                }
+            }
+            (None, None) => {}
+        }
+        if let Some(secs) = patch.banner_rotate_secs {
+            next.banner_rotate_secs = (secs > 0).then_some(secs);
+        }
+        *self = next;
+        Ok(())
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -2007,6 +2164,21 @@ impl ProbeState {
         }
     }
 
+    pub fn notify_hub_refresh(&self) -> bool {
+        let stop = self
+            .hub_stop
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade);
+        if let Some(stop) = stop {
+            HubHeartbeatHandle::request_refresh(&stop);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn phase(&self) -> ProbePhase {
         match self.phase.load(Ordering::Acquire) {
             1 => ProbePhase::Ready,
@@ -2109,6 +2281,7 @@ pub(crate) fn auth_request(req: tiny_http::Request, auth: Option<&crate::auth::A
 mod http_routes;
 mod replays;
 pub use http_routes::spawn_http;
+pub(crate) use http_routes::spawn_http_with_branding;
 
 #[cfg(all(test, unix))]
 mod tests {

@@ -37,6 +37,9 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
     let env_hub_url_snapshot = crate::settings::env_var("DMRUN_HUB_URL").ok();
     apply_sso_env_defaults(&settings.toml.config.sso);
     net::set_toml_server_branding(toml_server_branding(&settings.toml.config.server));
+    let live_branding: net::LiveServerBranding = Arc::new(std::sync::RwLock::new(
+        net::ServerBranding::from_env_and_cli(settings.server_name.as_deref()),
+    ));
 
     let mut admission_args = args.clone();
     if settings.behind_proxy
@@ -459,6 +462,7 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
             &status,
             &tx,
             reload.as_ref().map(|r| r.admin.clone()),
+            live_branding.clone(),
         )?;
         SERVING.store(true, std::sync::atomic::Ordering::Relaxed);
         metrics::global().set_up(true);
@@ -474,7 +478,11 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
         }
         if !awaiting_startup && !hub_heartbeat_cfgs.is_empty() && !net::admission::verifying() {
             let cfgs = std::mem::take(&mut hub_heartbeat_cfgs);
-            hub_heartbeat = Some(net::spawn_world_heartbeats(cfgs, status.clone()));
+            hub_heartbeat = Some(net::spawn_world_heartbeats(
+                cfgs,
+                status.clone(),
+                Some(live_branding.clone()),
+            ));
         }
         let host = if bind_ip.is_unspecified() {
             "localhost".to_owned()
@@ -972,7 +980,11 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                         && !shutdown::requested()
                     {
                         let cfgs = std::mem::take(&mut hub_heartbeat_cfgs);
-                        hub_heartbeat = Some(net::spawn_world_heartbeats(cfgs, status.clone()));
+                        hub_heartbeat = Some(net::spawn_world_heartbeats(
+                            cfgs,
+                            status.clone(),
+                            Some(live_branding.clone()),
+                        ));
                     }
                     idle_reboot.poll(
                         &mut vm,

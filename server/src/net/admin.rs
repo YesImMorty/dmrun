@@ -3,7 +3,10 @@ use super::diagnostics::{
     DEFAULT_MEMPROFILE_TOP, DEFAULT_REFSCAN_MAX_DEPTH, DEFAULT_REFSCAN_MAX_PATHS,
     MAX_MEMPROFILE_TOP, MAX_REFSCAN_MAX_DEPTH, MAX_REFSCAN_MAX_PATHS,
 };
-use super::{admission, auth_response, http_asset, query_param, replays, NetEvent};
+use super::{
+    admission, auth_response, http_asset, query_param, replays, LiveServerBranding, NetEvent,
+    ServerBrandingPatch,
+};
 use crate::hot_reload::{Action, Admin, HotReloadConfigPatch};
 use crate::profiler::{self, ExportFormat, ProfileConfig};
 use crate::world::mapping_mode::{LiveTilePatch, LiveVar, MappingCmd};
@@ -228,6 +231,7 @@ pub(super) fn serve(
     mut req: Request,
     admin: Option<Arc<Admin>>,
     mapping_tx: Option<Sender<NetEvent>>,
+    branding: LiveServerBranding,
 ) {
     if !authorized(&req) {
         auth_response(req, 403, json!({"ok":false,"error":"forbidden"}));
@@ -412,6 +416,50 @@ pub(super) fn serve(
                     "byond_hub": crate::byond::hub::status().to_json(),
                 }),
             );
+        }
+        "/admin/branding" => {
+            if req.method() == &Method::Get {
+                let current_branding = branding.read().unwrap().clone();
+                auth_response(req, 200, json!({ "ok": true, "branding": current_branding }));
+                return;
+            }
+            if req.method() != &Method::Post {
+                auth_response(req, 405, json!({"error": "GET or POST required"}));
+                return;
+            }
+            let Ok(body) = read_limited_body(&mut req, 16 * 1024) else {
+                auth_response(req, 413, json!({"error": "invalid request size"}));
+                return;
+            };
+            let patch: ServerBrandingPatch = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    auth_response(req, 400, json!({"error": e.to_string()}));
+                    return;
+                }
+            };
+            let updated = {
+                let mut guard = branding.write().unwrap();
+                let mut candidate = guard.clone();
+                if let Err(err) = candidate.apply_patch(patch) {
+                    drop(guard);
+                    auth_response(req, 400, json!({"error": err}));
+                    return;
+                }
+                *guard = candidate.clone();
+                candidate
+            };
+            let hub_notified = crate::net::probe().notify_hub_refresh();
+            auth_response(
+                req,
+                200,
+                json!({
+                    "ok": true,
+                    "branding": updated,
+                    "hub_notified": hub_notified,
+                }),
+            );
+            return;
         }
         "/admin/standby/cancel" => {
             if req.method()!=&Method::Post {auth_response(req,405,json!({"error":"POST required"}));return;}
@@ -1293,7 +1341,7 @@ mod tests {
         let addr = listener.server_addr().to_ip().unwrap();
         let worker = thread::spawn(move || {
             for req in listener.incoming_requests().take(10) {
-                serve(req, None, None);
+                serve(req, None, None, LiveServerBranding::default());
             }
         });
         let bearer = crate::settings::env_var("DMRUN_ADMIN_TOKEN")
@@ -1513,7 +1561,7 @@ mod tests {
         let worker = thread::spawn(move || {
             for (idx, req) in listener.incoming_requests().take(24).enumerate() {
                 let m = if idx < 23 { Some(tx_clone.clone()) } else { None };
-                serve(req, None, m);
+                serve(req, None, m, LiveServerBranding::default());
             }
         });
 
@@ -1741,7 +1789,7 @@ var/global/list/extra_probes = list()
         let addr = listener.server_addr().to_ip().unwrap();
         let http_worker = thread::spawn(move || {
             for req in listener.incoming_requests().take(14) {
-                serve(req, None, Some(tx_clone.clone()));
+                serve(req, None, Some(tx_clone.clone()), LiveServerBranding::default());
             }
         });
 

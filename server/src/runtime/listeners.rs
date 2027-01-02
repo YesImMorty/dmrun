@@ -17,6 +17,7 @@ pub(super) fn start(
     status: &net::ServerStatus,
     tx: &std::sync::mpsc::Sender<net::NetEvent>,
     admin: Option<Arc<hot_reload::Admin>>,
+    branding: net::LiveServerBranding,
 ) -> anyhow::Result<Option<net::ss14::Ss14Handle>> {
     let boot::Resources { icons, web_icons } = resources;
     let http_port = settings.http_port;
@@ -125,7 +126,7 @@ pub(super) fn start(
     } else {
         None
     };
-    net::spawn_http(
+    net::spawn_http_with_branding(
         (bind_ip, http_port).into(),
         client_dir,
         dme_dir.to_owned(),
@@ -137,6 +138,7 @@ pub(super) fn start(
         byond_topic_port.is_some(),
         asset_cdn,
         admin,
+        branding,
     )?;
     if ws_port != http_port {
         net::spawn_ws((bind_ip, ws_port).into(), tx.clone(), next_conn)?;

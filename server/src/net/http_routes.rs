@@ -1,7 +1,51 @@
 //! HTTP routing and client bundle responses.
 use super::*;
 
-pub fn spawn_http(bind: std::net::SocketAddr, client_dir: PathBuf, rsc_root: PathBuf, cache: CacheFiles, skin: String, status: ServerStatus, events: Sender<NetEvent>, next_conn: Arc<AtomicU64>, topic_enabled: bool, cdn: Option<AssetCdn>, admin: Option<Arc<crate::hot_reload::Admin>>) -> anyhow::Result<()> {
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_http(
+    bind: std::net::SocketAddr,
+    client_dir: PathBuf,
+    rsc_root: PathBuf,
+    cache: CacheFiles,
+    skin: String,
+    status: ServerStatus,
+    events: Sender<NetEvent>,
+    next_conn: Arc<AtomicU64>,
+    topic_enabled: bool,
+    cdn: Option<AssetCdn>,
+    admin: Option<Arc<crate::hot_reload::Admin>>,
+) -> anyhow::Result<()> {
+    spawn_http_with_branding(
+        bind,
+        client_dir,
+        rsc_root,
+        cache,
+        skin,
+        status,
+        events,
+        next_conn,
+        topic_enabled,
+        cdn,
+        admin,
+        Arc::new(std::sync::RwLock::new(ServerBranding::from_env())),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_http_with_branding(
+    bind: std::net::SocketAddr,
+    client_dir: PathBuf,
+    rsc_root: PathBuf,
+    cache: CacheFiles,
+    skin: String,
+    status: ServerStatus,
+    events: Sender<NetEvent>,
+    next_conn: Arc<AtomicU64>,
+    topic_enabled: bool,
+    cdn: Option<AssetCdn>,
+    admin: Option<Arc<crate::hot_reload::Admin>>,
+    branding: LiveServerBranding,
+) -> anyhow::Result<()> {
     let server = tiny_http::Server::from_listener(http_listener(bind)?, None).map_err(|e| anyhow::anyhow!("{e}"))?;
     #[cfg(feature = "view-quic")]
     if matches!(&cache, CacheFiles::World(..)) {
@@ -35,7 +79,7 @@ pub fn spawn_http(bind: std::net::SocketAddr, client_dir: PathBuf, rsc_root: Pat
     let active_http_topics = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let client = Arc::new(ClientAssets { client_dir, skin, status, cdn, admin: admin.clone(),
         tile_dir: std::env::var_os("DMRUN_TILE_ATLAS_DIR").filter(|v| !v.is_empty()).map(PathBuf::from),
-        branding: ServerBranding::from_env() });
+        branding: branding.clone() });
     thread::spawn(move || {
         let mut pending: Vec<PendingCacheRequest> = Vec::new();
         let mut next_poll = Instant::now();
@@ -93,7 +137,8 @@ pub fn spawn_http(bind: std::net::SocketAddr, client_dir: PathBuf, rsc_root: Pat
                 let workers = admin_workers.get_or_init(http_asset::Workers::new);
                 let admin = admin.clone();
                 let mapping_tx = matches!(&cache, CacheFiles::World(..)).then(|| events.clone());
-                workers.submit(req, move |req| admin::serve(req, admin, mapping_tx));
+                let branding = branding.clone();
+                workers.submit(req, move |req| admin::serve(req, admin, mapping_tx, branding));
                 continue;
             }
             if req.url().starts_with("/auth/") {
@@ -432,7 +477,7 @@ struct ClientAssets {
     status: ServerStatus,
     cdn: Option<AssetCdn>,
     admin: Option<Arc<crate::hot_reload::Admin>>,
-    branding: ServerBranding,
+    branding: LiveServerBranding,
 }
 
 impl ClientAssets {
@@ -531,7 +576,8 @@ impl ClientAssets {
             return;
         }
         if url == "/" {
-            match http_asset::load_rendered_index(client_dir, cdn.is_some(), branding.active_banner_url()) {
+            let branding_snap = branding.read().unwrap().clone();
+            match http_asset::load_rendered_index(client_dir, cdn.is_some(), branding_snap.active_banner_url()) {
                 Some(entry) => http_asset::respond_static(req, &entry, "text/html; charset=utf-8"),
                 None => { let _ = req.respond(tiny_http::Response::from_string("not found").with_status_code(404)); }
             }
@@ -585,12 +631,13 @@ impl ClientAssets {
             // The cached world snapshot can predate admission or a drain. Preserve
             // the legacy payload while open and sample the live gate on this request.
             let closed_phase = admission::closed_phase();
-            if closed_phase.is_some() || admin.is_some() || !branding.is_empty() {
+            let branding_snap = branding.read().unwrap().clone();
+            if closed_phase.is_some() || admin.is_some() || !branding_snap.is_empty() {
                 let mut data = serde_json::from_str(&body).unwrap_or_else(|_| serde_json::json!({}));
                 if let Some(admin) = admin {
                     admin.status(&mut data);
                 }
-                branding.apply(&mut data);
+                branding_snap.apply(&mut data);
                 if let Some(phase) = closed_phase {
                     data["admission_open"] = serde_json::Value::Bool(false);
                     data["admission_phase"] = serde_json::Value::from(phase);
@@ -737,7 +784,7 @@ mod tests {
                 cdn: None,
                 admin: None,
                 tile_dir: None,
-                branding: ServerBranding::default(),
+                branding: Arc::new(std::sync::RwLock::new(ServerBranding::default())),
             };
             let branded = ClientAssets {
                 client_dir: root_path.clone(),
@@ -746,7 +793,7 @@ mod tests {
                 cdn: None,
                 admin: None,
                 tile_dir: None,
-                branding: branding_for_server,
+                branding: Arc::new(std::sync::RwLock::new(branding_for_server)),
             };
             let mut reqs = listener.incoming_requests();
             plain.respond(reqs.next().unwrap(), "/status", &root_path);
@@ -1061,7 +1108,7 @@ mod tests {
                 cdn: None,
                 admin: None,
                 tile_dir: None,
-                branding: ServerBranding::default(),
+                branding: Arc::new(std::sync::RwLock::new(ServerBranding::default())),
             };
             for req in listener.incoming_requests().take(10) {
                 let req_path = req.url().split('?').next().unwrap_or("/").to_owned();
@@ -1197,7 +1244,7 @@ mod tests {
             status: ServerStatus::default(),
             cdn: None,
             admin: None,
-            branding: ServerBranding::default(),
+            branding: Arc::new(std::sync::RwLock::new(ServerBranding::default())),
         };
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let addr = server.server_addr().to_ip().unwrap();
@@ -1275,6 +1322,302 @@ mod tests {
         let Err(ureq::Error::Status(405, _)) = agent.post(&format!("{base}/rsc-manifest")).call() else {
             panic!("expected 405 for POST /rsc-manifest");
         };
+
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn server_branding_cli_server_name_priority_matches_hub_config() {
+        let toml_cfg: crate::DmrunTomlConfig = toml::from_str(
+            r#"
+[server]
+name = "TOML Station"
+tagline = "TOML tagline"
+codebase = "nova"
+language = "zh-Hans"
+tags = ["HRP"]
+
+[hub]
+enabled = true
+url = "https://dmrun.org"
+"#,
+        )
+        .unwrap();
+        let toml_branding = crate::toml_server_branding(&toml_cfg.server);
+        let auth_cfg = serde_json::json!({ "mode": "legacy", "pubkey_auth": false });
+
+        // 1. CLI --server-name overrides both DMRUN_SERVER_NAME and TOML, matching HubHeartbeatConfig.
+        let env_lookup = |k: &str| match k {
+            "DMRUN_SERVER_NAME" => Some("Env Station".into()),
+            "DMRUN_SERVER_TAGLINE" => Some("Env tagline".into()),
+            _ => None,
+        };
+        let mut from_cli =
+            ServerBranding::from_lookup_with_cli(Some("  CLI Station  "), env_lookup);
+        from_cli.merge_fallback(&toml_branding);
+
+        let hub_cli = HubHeartbeatConfig::from_sources_with_toml(
+            &[
+                "dmrun".into(),
+                "run".into(),
+                "--server-name".into(),
+                "  CLI Station  ".into(),
+            ],
+            env_lookup,
+            8380,
+            Path::new("."),
+            "world",
+            &auth_cfg,
+            &toml_cfg,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(from_cli.name.as_deref(), Some("CLI Station"));
+        assert_eq!(from_cli.name, hub_cli.server_name);
+        assert_eq!(from_cli.tagline.as_deref(), Some("Env tagline"));
+        assert_eq!(from_cli.codebase.as_deref(), Some("nova"));
+        assert_eq!(from_cli.language.as_deref(), Some("zh-Hans"));
+        assert_eq!(from_cli.tags, vec!["HRP"]);
+
+        // 2. Empty/whitespace CLI falls back to DMRUN_SERVER_NAME, then TOML.
+        let mut from_env = ServerBranding::from_lookup_with_cli(Some("   "), env_lookup);
+        from_env.merge_fallback(&toml_branding);
+        assert_eq!(from_env.name.as_deref(), Some("Env Station"));
+
+        let mut from_toml = ServerBranding::from_lookup_with_cli(None, |_| None);
+        from_toml.merge_fallback(&toml_branding);
+        assert_eq!(from_toml.name.as_deref(), Some("TOML Station"));
+    }
+
+    #[test]
+    fn admin_branding_hot_updates_status_preserves_omitted_fields_and_rejects_invalid_patches() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("index.html"),
+            "<!doctype html><html><head><title>DMRun</title></head><body>\
+             <div id=\"server-banner-wrap\" class=\"server-banner\" hidden>\
+             <img id=\"server-banner\" alt=\"\">\
+             </div></body></html>",
+        )
+        .unwrap();
+        let status_json: ServerStatus = Arc::new(std::sync::Mutex::new(
+            serde_json::json!({"name": "World Default Name", "players": 9, "boot": 101})
+                .to_string(),
+        ));
+        let initial_branding = ServerBranding {
+            name: Some("Initial Station".into()),
+            tagline: Some("Initial tagline".into()),
+            banner_url: Some("https://cdn.example/a.webp".into()),
+            banner_urls: vec![
+                "https://cdn.example/a.webp".into(),
+                "https://cdn.example/b.webp".into(),
+            ],
+            banner_rotate_secs: Some(120),
+            codebase: Some("tg".into()),
+            language: Some("zh-Hans".into()),
+            tags: vec!["HRP".into(), "CN".into()],
+        };
+        let live_branding: LiveServerBranding =
+            Arc::new(std::sync::RwLock::new(initial_branding.clone()));
+
+        let listener = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = listener.server_addr().to_ip().unwrap();
+        let root_path = root.path().to_path_buf();
+        let status_clone = status_json.clone();
+        let branding_for_srv = live_branding.clone();
+        let worker = thread::spawn(move || {
+            let client = ClientAssets {
+                client_dir: root_path.clone(),
+                skin: "{}".into(),
+                status: status_clone,
+                cdn: None,
+                admin: None,
+                tile_dir: None,
+                branding: branding_for_srv.clone(),
+            };
+            for req in listener.incoming_requests().take(16) {
+                let path = req.url().split('?').next().unwrap_or("/").to_owned();
+                if path.starts_with("/admin/") {
+                    admin::serve(req, None, None, branding_for_srv.clone());
+                } else {
+                    client.respond(req, &path, &root_path);
+                }
+            }
+        });
+
+        let agent = ureq::AgentBuilder::new().try_proxy_from_env(false).build();
+        let bearer = crate::settings::env_var("DMRUN_ADMIN_TOKEN")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|t| format!("Bearer {t}"));
+        let call = |method: &str, path: &str, body: Option<&str>| {
+            let mut req = agent.request(method, &format!("http://{addr}{path}"));
+            if path.starts_with("/admin/") {
+                if let Some(auth) = bearer.as_deref() {
+                    req = req.set("Authorization", auth);
+                }
+            }
+            let res = if let Some(b) = body {
+                req.set("Content-Type", "application/json").send_string(b)
+            } else {
+                req.call()
+            };
+            let resp = match res {
+                Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+                Err(e) => panic!("{e}"),
+            };
+            let status = resp.status();
+            let text = resp.into_string().unwrap();
+            (status, text)
+        };
+
+        // 1. GET /admin/branding returns current branding.
+        let (st, text) = call("GET", "/admin/branding", None);
+        assert_eq!(st, 200, "{text}");
+        let got: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(got["ok"], true);
+        assert_eq!(got["branding"]["name"], "Initial Station");
+        assert_eq!(got["branding"]["language"], "zh-Hans");
+        assert_eq!(
+            got["branding"]["banner_urls"],
+            serde_json::json!(["https://cdn.example/a.webp", "https://cdn.example/b.webp"])
+        );
+
+        // 2. Method guard rejects DELETE with 405.
+        let (st, _) = call("DELETE", "/admin/branding", None);
+        assert_eq!(st, 405);
+
+        // 3. Partial POST updates name + tagline + tags while preserving omitted banners/codebase/language.
+        let (st, text) = call(
+            "POST",
+            "/admin/branding",
+            Some(
+                r#"{"name":"  Live Updated Station  ","tagline":"New hot tagline","tags":[" MRP ","CN","MRP",""]}"#,
+            ),
+        );
+        assert_eq!(st, 200, "{text}");
+        let post_resp: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(post_resp["ok"], true);
+        assert!(post_resp["hub_notified"].is_boolean());
+        assert_eq!(post_resp["branding"]["name"], "Live Updated Station");
+        assert_eq!(post_resp["branding"]["tagline"], "New hot tagline");
+        assert_eq!(post_resp["branding"]["codebase"], "tg");
+        assert_eq!(post_resp["branding"]["language"], "zh-Hans");
+        assert_eq!(post_resp["branding"]["tags"], serde_json::json!(["MRP", "CN"]));
+        assert_eq!(
+            post_resp["branding"]["banner_urls"],
+            serde_json::json!(["https://cdn.example/a.webp", "https://cdn.example/b.webp"])
+        );
+
+        // 4. GET /status immediately reflects updated branding and preserved fields.
+        let (st, text) = call("GET", "/status", None);
+        assert_eq!(st, 200);
+        let st_json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(st_json["name"], "Live Updated Station");
+        assert_eq!(st_json["tagline"], "New hot tagline");
+        assert_eq!(st_json["codebase"], "tg");
+        assert_eq!(st_json["language"], "zh-Hans");
+        assert_eq!(st_json["tags"], serde_json::json!(["MRP", "CN"]));
+        assert_eq!(
+            st_json["banner_urls"],
+            serde_json::json!(["https://cdn.example/a.webp", "https://cdn.example/b.webp"])
+        );
+
+        // 5. Setting single banner_url clears banner_urls and updates SSR index.html banner immediately.
+        let (st, text) = call(
+            "POST",
+            "/admin/branding",
+            Some(r#"{"banner_url":"https://cdn.example/solo.webp","banner_rotate_secs":0}"#),
+        );
+        assert_eq!(st, 200, "{text}");
+        let solo_resp: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(solo_resp["branding"]["banner_url"], "https://cdn.example/solo.webp");
+        assert!(solo_resp["branding"].get("banner_urls").is_none());
+        assert_eq!(live_branding.read().unwrap().banner_rotate_secs, None);
+
+        let (st, html) = call("GET", "/", None);
+        assert_eq!(st, 200);
+        assert!(html.contains("https://cdn.example/solo.webp"), "{html}");
+
+        // 6. Invalid patches (bad URL, control chars, oversized field, >12 tags, bad JSON, >16KiB)
+        //    are rejected without mutating live branding.
+        let snapshot_before_errors = live_branding.read().unwrap().clone();
+
+        let (st, _) = call(
+            "POST",
+            "/admin/branding",
+            Some(r#"{"name":"Mutated","banner_url":"javascript:alert(1)"}"#),
+        );
+        assert_eq!(st, 400);
+
+        let (st, _) = call(
+            "POST",
+            "/admin/branding",
+            Some(r#"{"name":"Bad\nName"}"#),
+        );
+        assert_eq!(st, 400);
+
+        let too_long_name = format!(r#"{{"name":"{}"}}"#, "a".repeat(129));
+        let (st, _) = call("POST", "/admin/branding", Some(&too_long_name));
+        assert_eq!(st, 400);
+
+        let thirteen_tags: Vec<String> = (0..13).map(|i| format!("tag{i}")).collect();
+        let tags_body = serde_json::json!({ "tags": thirteen_tags }).to_string();
+        let (st, _) = call("POST", "/admin/branding", Some(&tags_body));
+        assert_eq!(st, 400);
+
+        let (st, _) = call("POST", "/admin/branding", Some("{not valid json"));
+        assert_eq!(st, 400);
+
+        let huge_body = format!(r#"{{"tagline":"{}"}}"#, "x".repeat(17 * 1024));
+        let (st, _) = call("POST", "/admin/branding", Some(&huge_body));
+        assert_eq!(st, 413);
+
+        assert_eq!(*live_branding.read().unwrap(), snapshot_before_errors);
+
+        // 7. Clearing fields via "" and [] removes branding overrides so /status falls back to world name.
+        let (st, text) = call(
+            "POST",
+            "/admin/branding",
+            Some(r#"{"name":"","tagline":"","banner_url":"","codebase":"","language":"","tags":[]}"#),
+        );
+        assert_eq!(st, 200, "{text}");
+        let cleared: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(cleared["branding"], serde_json::json!({}));
+
+        let (st, text) = call("GET", "/status", None);
+        assert_eq!(st, 200);
+        let st_after_clear: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(st_after_clear["name"], "World Default Name");
+        assert!(st_after_clear.get("tagline").is_none());
+        assert!(st_after_clear.get("banner_url").is_none());
+        assert!(st_after_clear.get("banner_urls").is_none());
+        assert!(st_after_clear.get("codebase").is_none());
+        assert!(st_after_clear.get("language").is_none());
+        assert!(st_after_clear.get("tags").is_none());
+
+        // 8. Setting banner_urls normalizes primary banner_url and deduplicates preserving order.
+        let (st, text) = call(
+            "POST",
+            "/admin/branding",
+            Some(
+                r#"{"banner_urls":["https://cdn.example/one.webp","https://cdn.example/two.webp","https://cdn.example/one.webp"],"banner_rotate_secs":45}"#,
+            ),
+        );
+        assert_eq!(st, 200, "{text}");
+        let multi_resp: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(multi_resp["branding"]["banner_url"], "https://cdn.example/one.webp");
+        assert_eq!(
+            multi_resp["branding"]["banner_urls"],
+            serde_json::json!([
+                "https://cdn.example/one.webp",
+                "https://cdn.example/two.webp"
+            ])
+        );
+        assert_eq!(live_branding.read().unwrap().banner_rotate_secs, Some(45));
+
+        let (st, _) = call("GET", "/status", None);
+        assert_eq!(st, 200);
 
         worker.join().unwrap();
     }
