@@ -8,11 +8,11 @@ use crate::config::{
 };
 use crate::native_webview::{
     NativeWebViewBackend, NativeWebViewConfig, NativeWebViewEvent, NativeWebViewHost,
-    PopoutWindowCommand, WebViewModifierKeys, WebViewMouseButton, WebViewMouseEventKind,
-    WindowResizeEdge, apply_frameless_chrome_themed, apply_fullscreen_chrome,
-    default_user_data_dir, hit_test_resize_edge, prepare_window_for_fullscreen,
-    scroll_delta_to_wheel_units, start_native_window_drag, start_native_window_resize,
-    system_cursor_id_to_winit,
+    OsPointerState, PopoutWindowCommand, WebViewModifierKeys, WebViewMouseButton,
+    WebViewMouseEventKind, WindowResizeEdge, apply_frameless_chrome_themed,
+    apply_fullscreen_chrome, default_user_data_dir, hit_test_resize_edge,
+    prepare_window_for_fullscreen, reconcile_pointer_mods_with_os, scroll_delta_to_wheel_units,
+    start_native_window_drag, start_native_window_resize, system_cursor_id_to_winit,
 };
 use crate::protocol::desktop_sso::DesktopSsoListener;
 use crate::protocol::http::{
@@ -1645,6 +1645,41 @@ pub fn resolve_effective_window_focus(
     os_top_level_foreground: Option<bool>,
 ) -> bool {
     os_top_level_foreground.unwrap_or(winit_focused)
+}
+
+/// Input cleanup policy on `WindowEvent::Focused`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusLossInputAction {
+    /// Main window still owns foreground focus (e.g. WebView2 child HWND took keyboard focus);
+    /// keep any in-flight pointer press and held keys intact.
+    None,
+    /// Focus moved from the main window to an owned standalone TGUI popout window: keep app
+    /// foreground FPS pacing and audio active, but clear cached pointer modifiers and cancel any
+    /// active stage pointer press so releases over the popout can never wedge main-window clicks.
+    ClearPointerState,
+    /// Focus left the entire application: release all held keys, cached pointer modifiers, and
+    /// any active stage pointer press.
+    ReleaseAllInputs,
+}
+
+/// Decide what input state to release when `WindowEvent::Focused(winit_focused)` arrives,
+/// distinguishing child WebView2 focus inside the main window from focus moving to an owned
+/// standalone popout window or an external application.
+pub fn resolve_focus_loss_input_action(
+    winit_focused: bool,
+    os_parent_foreground: Option<bool>,
+    os_app_foreground: Option<bool>,
+) -> FocusLossInputAction {
+    let effective_focused = resolve_effective_window_focus(winit_focused, os_app_foreground);
+    if !effective_focused {
+        return FocusLossInputAction::ReleaseAllInputs;
+    }
+    let parent_focused = resolve_effective_window_focus(winit_focused, os_parent_foreground);
+    if !parent_focused {
+        FocusLossInputAction::ClearPointerState
+    } else {
+        FocusLossInputAction::None
+    }
 }
 
 /// Phase-locked frame pacer for fixed FPS caps (`max_fps > 0`).
@@ -8947,7 +8982,11 @@ impl DmrunApp {
             }
             "cancel" => {
                 self.stage_pointer.popup_press = false;
+                let had_ghost = self.stage_pointer.drag_ghost.is_some();
                 self.stage_pointer.cancel_active_button(actions);
+                if had_ghost {
+                    self.swapchain_dirty = true;
+                }
             }
             "wheel" => {
                 let hit = cached_hit(
@@ -11946,6 +11985,14 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                         }
                     }
                 }
+                if let Some(os) = self
+                    .gpu_state
+                    .as_ref()
+                    .and_then(|s| s.native_webview.as_ref())
+                    .and_then(|h| h.query_os_pointer_state())
+                {
+                    self.reconcile_pointer_mods(WebViewMouseEventKind::Move, os);
+                }
                 self.pending_webview_move =
                     Some((position.x as f32, position.y as f32, self.pointer_mods));
             }
@@ -11983,44 +12030,70 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                     // Never forward MouseButton::Back / MouseButton::Forward to WebView2 (prevents accidental history navigation).
                     _ => None,
                 };
-                if let (Some(btn), Some(host)) = (
-                    mapped,
-                    self.gpu_state
-                        .as_mut()
-                        .and_then(|s| s.native_webview.as_mut()),
-                ) {
+                if let Some(btn) = mapped {
                     let kind = if btn_state == ElementState::Pressed {
                         WebViewMouseEventKind::Down(btn)
                     } else {
                         WebViewMouseEventKind::Up(btn)
                     };
-                    let _ = host.forward_mouse_input(
-                        kind,
-                        self.last_pointer_phys[0],
-                        self.last_pointer_phys[1],
-                        self.pointer_mods,
-                    );
+                    if let Some(os) = self
+                        .gpu_state
+                        .as_ref()
+                        .and_then(|s| s.native_webview.as_ref())
+                        .and_then(|h| h.query_os_pointer_state())
+                    {
+                        self.reconcile_pointer_mods(kind, os);
+                    }
+                    let mods = self.pointer_mods;
+                    let phys = self.last_pointer_phys;
+                    if let Some(host) = self
+                        .gpu_state
+                        .as_mut()
+                        .and_then(|s| s.native_webview.as_mut())
+                    {
+                        let _ = host.forward_mouse_input(kind, phys[0], phys[1], mods);
+                    }
                 }
             }
             WindowEvent::MouseWheel { delta, .. } if webview_visible => {
                 self.flush_pending_webview_move();
+                let (dx, dy) = scroll_delta_to_wheel_units(delta);
+                if let Some(os) = self
+                    .gpu_state
+                    .as_ref()
+                    .and_then(|s| s.native_webview.as_ref())
+                    .and_then(|h| h.query_os_pointer_state())
+                {
+                    self.reconcile_pointer_mods(
+                        WebViewMouseEventKind::Wheel {
+                            delta_x: dx,
+                            delta_y: dy,
+                        },
+                        os,
+                    );
+                }
+                let mods = self.pointer_mods;
+                let phys = self.last_pointer_phys;
                 if let Some(host) = self
                     .gpu_state
                     .as_mut()
                     .and_then(|s| s.native_webview.as_mut())
                 {
-                    let (dx, dy) = scroll_delta_to_wheel_units(delta);
-                    let _ = host.forward_wheel(
-                        dx,
-                        dy,
-                        self.last_pointer_phys[0],
-                        self.last_pointer_phys[1],
-                        self.pointer_mods,
-                    );
+                    let _ = host.forward_wheel(dx, dy, phys[0], phys[1], mods);
                 }
             }
             WindowEvent::CursorLeft { .. } if webview_visible => {
                 self.flush_pending_webview_move();
+                if let Some(os) = self
+                    .gpu_state
+                    .as_ref()
+                    .and_then(|s| s.native_webview.as_ref())
+                    .and_then(|h| h.query_os_pointer_state())
+                {
+                    self.reconcile_pointer_mods(WebViewMouseEventKind::Leave, os);
+                }
+                let mods = self.pointer_mods;
+                let phys = self.last_pointer_phys;
                 if let Some(host) = self
                     .gpu_state
                     .as_mut()
@@ -12028,9 +12101,9 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                 {
                     let _ = host.forward_mouse_input(
                         WebViewMouseEventKind::Leave,
-                        self.last_pointer_phys[0],
-                        self.last_pointer_phys[1],
-                        self.pointer_mods,
+                        phys[0],
+                        phys[1],
+                        mods,
                     );
                 }
             }
@@ -12044,12 +12117,16 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                 }
             }
             WindowEvent::Focused(focused) => {
-                let os_fg = self
+                let (parent_fg, app_fg) = self
                     .gpu_state
                     .as_ref()
                     .and_then(|s| s.native_webview.as_ref())
-                    .and_then(|h| h.is_app_window_foreground());
-                let effective_focused = resolve_effective_window_focus(focused, os_fg);
+                    .map_or((None, None), |h| {
+                        (h.is_parent_window_foreground(), h.is_app_window_foreground())
+                    });
+                let effective_focused = resolve_effective_window_focus(focused, app_fg);
+                let focus_loss_action =
+                    resolve_focus_loss_input_action(focused, parent_fg, app_fg);
                 let focus_changed = effective_focused != self.window_focused;
                 self.window_focused = effective_focused;
                 self.audio
@@ -12070,14 +12147,22 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                     if let Some(state) = self.gpu_state.as_ref() {
                         state.window.request_redraw();
                     }
-                } else if !effective_focused {
+                } else if focus_loss_action != FocusLossInputAction::None {
                     self.pending_webview_focus = false;
                     self.pending_window_drag = false;
                 }
                 self.push_window_state();
-                if !effective_focused {
+                if focus_loss_action != FocusLossInputAction::None {
                     let mut acts = Vec::new();
-                    self.release_input_on_focus_loss(&mut acts);
+                    match focus_loss_action {
+                        FocusLossInputAction::ReleaseAllInputs => {
+                            self.release_input_on_focus_loss(&mut acts);
+                        }
+                        FocusLossInputAction::ClearPointerState => {
+                            self.clear_pointer_state_on_focus_loss(&mut acts);
+                        }
+                        FocusLossInputAction::None => {}
+                    }
                     for act in acts {
                         if let WorkspaceAction::SendPacket(pkt) = act {
                             if let Some(ws) = self.ws.as_ref() {
@@ -15915,6 +16000,30 @@ mod tests {
         assert!(!resolve_effective_window_focus(true, Some(false)));
         assert!(!resolve_effective_window_focus(false, None));
         assert!(resolve_effective_window_focus(true, None));
+
+        // Focus moving to an owned standalone TGUI popout keeps effective_focused=true (app
+        // foreground FPS & audio) while clearing main-window pointer state so releases over the
+        // popout never wedge clicks. Child WebView2 focus inside the main window keeps presses.
+        assert_eq!(
+            resolve_focus_loss_input_action(false, Some(true), Some(true)),
+            FocusLossInputAction::None
+        );
+        assert_eq!(
+            resolve_focus_loss_input_action(false, Some(false), Some(true)),
+            FocusLossInputAction::ClearPointerState
+        );
+        assert_eq!(
+            resolve_focus_loss_input_action(false, Some(false), Some(false)),
+            FocusLossInputAction::ReleaseAllInputs
+        );
+        assert_eq!(
+            resolve_focus_loss_input_action(false, None, None),
+            FocusLossInputAction::ReleaseAllInputs
+        );
+        assert_eq!(
+            resolve_focus_loss_input_action(true, Some(true), Some(true)),
+            FocusLossInputAction::None
+        );
         let modes = [
             wgpu::PresentMode::Fifo,
             wgpu::PresentMode::Mailbox,

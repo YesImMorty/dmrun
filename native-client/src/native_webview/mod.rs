@@ -445,6 +445,98 @@ pub struct WebViewModifierKeys {
     pub ctrl: bool,
 }
 
+/// Authoritative OS-queried pointer button and keyboard modifier snapshot
+/// (queried on Windows via `GetAsyncKeyState` with `SM_SWAPBUTTON` for logical mouse buttons
+/// and `GetKeyState` for `VK_SHIFT` / `VK_CONTROL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OsPointerState {
+    pub left_button: bool,
+    pub right_button: bool,
+    pub middle_button: bool,
+    pub xbutton1: bool,
+    pub xbutton2: bool,
+    pub shift: bool,
+    pub ctrl: bool,
+}
+
+/// Build an [`OsPointerState`] from raw physical button states, respecting Windows
+/// `GetSystemMetrics(SM_SWAPBUTTON) != 0` so logical left/right buttons match user settings.
+#[inline]
+pub const fn os_pointer_state_from_raw(
+    raw_vk_lbutton_down: bool,
+    raw_vk_rbutton_down: bool,
+    raw_vk_mbutton_down: bool,
+    raw_vk_xbutton1_down: bool,
+    raw_vk_xbutton2_down: bool,
+    buttons_swapped: bool,
+    shift_down: bool,
+    ctrl_down: bool,
+) -> OsPointerState {
+    let (left_button, right_button) = if buttons_swapped {
+        (raw_vk_rbutton_down, raw_vk_lbutton_down)
+    } else {
+        (raw_vk_lbutton_down, raw_vk_rbutton_down)
+    };
+    OsPointerState {
+        left_button,
+        right_button,
+        middle_button: raw_vk_mbutton_down,
+        xbutton1: raw_vk_xbutton1_down,
+        xbutton2: raw_vk_xbutton2_down,
+        shift: shift_down,
+        ctrl: ctrl_down,
+    }
+}
+
+/// Reconcile cached `winit` pointer button & modifier flags against an authoritative OS snapshot
+/// before forwarding a mouse event to WebView2 `SendMouseInput`.
+///
+/// - Mouse buttons are AND-reconciled (`mods.<btn> && os.<btn>`), immediately clearing any button
+///   whose release occurred outside the host HWND (e.g. over a standalone TGUI popout, taskbar,
+///   or another monitor) without leaking a held button from an unrelated window or into a queued
+///   pre-click `Move`.
+/// - The event's own button transition is always preserved: `Down(btn)` / `DoubleClick(btn)` sets
+///   `btn = true` (protecting synthetic/RDP or rapid press-release sequences), while `Up(btn)`
+///   forces `btn = false` (matching Win32 `WM_*BUTTONUP` `wParam` semantics and synthetic
+///   `release_pointer_for_window_drag`).
+/// - Keyboard modifiers (`shift`, `ctrl`) trust the authoritative OS queue state directly
+///   (`os.shift`, `os.ctrl`) rather than OR'ing with stale cached `winit` flags.
+pub fn reconcile_pointer_mods_with_os(
+    mods: WebViewModifierKeys,
+    kind: WebViewMouseEventKind,
+    os: OsPointerState,
+) -> WebViewModifierKeys {
+    let mut reconciled = WebViewModifierKeys {
+        left_button: mods.left_button && os.left_button,
+        right_button: mods.right_button && os.right_button,
+        middle_button: mods.middle_button && os.middle_button,
+        xbutton1: mods.xbutton1 && os.xbutton1,
+        xbutton2: mods.xbutton2 && os.xbutton2,
+        shift: os.shift,
+        ctrl: os.ctrl,
+    };
+    match kind {
+        WebViewMouseEventKind::Down(btn) | WebViewMouseEventKind::DoubleClick(btn) => match btn {
+            WebViewMouseButton::Left => reconciled.left_button = true,
+            WebViewMouseButton::Right => reconciled.right_button = true,
+            WebViewMouseButton::Middle => reconciled.middle_button = true,
+            WebViewMouseButton::XButton1 => reconciled.xbutton1 = true,
+            WebViewMouseButton::XButton2 => reconciled.xbutton2 = true,
+        },
+        WebViewMouseEventKind::Up(btn) => match btn {
+            WebViewMouseButton::Left => reconciled.left_button = false,
+            WebViewMouseButton::Right => reconciled.right_button = false,
+            WebViewMouseButton::Middle => reconciled.middle_button = false,
+            WebViewMouseButton::XButton1 => reconciled.xbutton1 = false,
+            WebViewMouseButton::XButton2 => reconciled.xbutton2 = false,
+        },
+        WebViewMouseEventKind::Move
+        | WebViewMouseEventKind::Leave
+        | WebViewMouseEventKind::Wheel { .. } => {}
+    }
+    reconciled
+}
+
 /// Window edge/corner resize direction for frameless custom titlebars.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowResizeEdge {
@@ -1606,6 +1698,16 @@ impl NativeWebViewHost {
         }
     }
 
+    /// Query the OS's authoritative mouse button & modifier key state when supported
+    /// (Windows `GetAsyncKeyState` with `SM_SWAPBUTTON` + `GetKeyState`; `None` on stub).
+    pub fn query_os_pointer_state(&self) -> Option<OsPointerState> {
+        match &self.inner {
+            #[cfg(all(target_os = "windows", feature = "webview"))]
+            NativeWebViewInner::Windows(w) => Some(w.query_os_pointer_state()),
+            NativeWebViewInner::Stub(_) => None,
+        }
+    }
+
     /// Forward a mouse event (physical pixel coordinates relative to client area) to WebView2.
     pub fn forward_mouse_input(
         &mut self,
@@ -2183,5 +2285,128 @@ mod tests {
             Some("https://www.byond.com/rsc/gamesplash.html*")
         );
         assert!(build_byond_gamesplash_shim_js("http://insecure.example/ad.html").is_none());
+    }
+
+    #[test]
+    fn os_pointer_state_respects_windows_swapped_mouse_buttons() {
+        let normal = os_pointer_state_from_raw(true, false, true, false, true, false, true, false);
+        assert!(normal.left_button);
+        assert!(!normal.right_button);
+        assert!(normal.middle_button);
+        assert!(!normal.xbutton1);
+        assert!(normal.xbutton2);
+        assert!(normal.shift);
+        assert!(!normal.ctrl);
+
+        // When SM_SWAPBUTTON != 0 (left-handed mouse), physical VK_LBUTTON maps to logical right
+        // and physical VK_RBUTTON maps to logical left.
+        let swapped = os_pointer_state_from_raw(true, false, false, true, false, true, false, true);
+        assert!(!swapped.left_button);
+        assert!(swapped.right_button);
+        assert!(!swapped.middle_button);
+        assert!(swapped.xbutton1);
+        assert!(!swapped.xbutton2);
+        assert!(!swapped.shift);
+        assert!(swapped.ctrl);
+    }
+
+    #[test]
+    fn reconcile_pointer_mods_clears_stale_buttons_and_modifiers_while_preserving_transitions() {
+        // Stale right_button, left_button, ctrl, shift left behind after outside release.
+        let stale = WebViewModifierKeys {
+            left_button: true,
+            right_button: true,
+            middle_button: true,
+            xbutton1: true,
+            xbutton2: true,
+            shift: true,
+            ctrl: true,
+        };
+        let os_none = OsPointerState::default();
+
+        // 1. Move / Wheel / Leave immediately clear all stale buttons and modifiers.
+        assert_eq!(
+            reconcile_pointer_mods_with_os(stale, WebViewMouseEventKind::Move, os_none),
+            WebViewModifierKeys::default()
+        );
+        assert_eq!(
+            reconcile_pointer_mods_with_os(
+                stale,
+                WebViewMouseEventKind::Wheel {
+                    delta_x: 0.0,
+                    delta_y: 120.0,
+                },
+                os_none,
+            ),
+            WebViewModifierKeys::default()
+        );
+        assert_eq!(
+            reconcile_pointer_mods_with_os(stale, WebViewMouseEventKind::Leave, os_none),
+            WebViewModifierKeys::default()
+        );
+
+        // 2. Down(Left) preserves left_button even if OS async state lags, while clearing stale
+        //    right_button/middle_button/ctrl/shift so left-click is never swallowed or Ctrl-clicked.
+        let on_left_down = reconcile_pointer_mods_with_os(
+            stale,
+            WebViewMouseEventKind::Down(WebViewMouseButton::Left),
+            os_none,
+        );
+        assert_eq!(
+            on_left_down,
+            WebViewModifierKeys {
+                left_button: true,
+                ..Default::default()
+            }
+        );
+
+        // 3. Genuine chorded press (right_button is actually held in both mods and OS) stays held.
+        let chorded = reconcile_pointer_mods_with_os(
+            WebViewModifierKeys {
+                left_button: true,
+                right_button: true,
+                ..Default::default()
+            },
+            WebViewMouseEventKind::Down(WebViewMouseButton::Left),
+            OsPointerState {
+                left_button: true,
+                right_button: true,
+                ..Default::default()
+            },
+        );
+        assert!(chorded.left_button);
+        assert!(chorded.right_button);
+
+        // 4. Up(Left) always clears left_button even when physical LMB is still down
+        //    (e.g. synthetic release_pointer_for_window_drag or rapid re-press).
+        let on_left_up = reconcile_pointer_mods_with_os(
+            WebViewModifierKeys {
+                left_button: true,
+                ..Default::default()
+            },
+            WebViewMouseEventKind::Up(WebViewMouseButton::Left),
+            OsPointerState {
+                left_button: true,
+                ..Default::default()
+            },
+        );
+        assert!(!on_left_up.left_button);
+
+        // 5. Queued pre-click Move (mods.left_button = false) does not prematurely inject LMB
+        //    when flushed right before Down(Left), while live OS Shift/Ctrl still propagate when
+        //    WebView2 owns keyboard focus (cached mods.shift/ctrl = false).
+        let pre_click_move = reconcile_pointer_mods_with_os(
+            WebViewModifierKeys::default(),
+            WebViewMouseEventKind::Move,
+            OsPointerState {
+                left_button: true,
+                shift: true,
+                ctrl: true,
+                ..Default::default()
+            },
+        );
+        assert!(!pre_click_move.left_button);
+        assert!(pre_click_move.shift);
+        assert!(pre_click_move.ctrl);
     }
 }

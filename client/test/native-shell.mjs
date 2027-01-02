@@ -3550,3 +3550,66 @@ test('wildcard winget("*") returns geometry for /tg/station lobby and chat panes
   assert.equal(typeof chatInfo.size.x, 'number');
   assert.equal(typeof chatInfo.size.y, 'number');
 });
+
+test('#view lostpointercapture and window pointerup/pointercancel release active presses without double-emitting (FB-318)', (t) => {
+  const { window, document, sent } = createHarness(t);
+  const view = document.getElementById('view');
+  const side = document.getElementById('side');
+  const ptrs = () => sent.filter((m) => m.t === 'map_pointer');
+  const mkPtr = (type, init = {}, pointerId = 7) => {
+    const ev = new window.MouseEvent(type, { bubbles: true, ...init });
+    Object.defineProperty(ev, 'pointerId', { configurable: true, value: pointerId });
+    return ev;
+  };
+
+  // 1. Normal click on #view (pointerup bubbles to window, then lostpointercapture fires):
+  //    must emit exactly ['down', 'up'] with zero duplicate 'up' and zero spurious 'cancel'.
+  sent.length = 0;
+  view.dispatchEvent(mkPtr('pointerdown', { clientX: 100, clientY: 120, button: 0, buttons: 1 }, 1));
+  view.dispatchEvent(mkPtr('pointerup', { clientX: 100, clientY: 120, button: 0, buttons: 0 }, 1));
+  view.dispatchEvent(mkPtr('lostpointercapture', { clientX: 100, clientY: 120, button: 0, buttons: 0 }, 1));
+  assert.deepEqual(ptrs().map((p) => p.kind), ['down', 'up']);
+
+  // 2. Capture lost mid-press (e.g. TGUI overlay opens under cursor before pointerup):
+  //    lostpointercapture emits 'cancel' once; any later window pointerup/pointercancel does NOT double-emit.
+  sent.length = 0;
+  view.dispatchEvent(mkPtr('pointerdown', { clientX: 140, clientY: 180, button: 0, buttons: 1 }, 2));
+  view.dispatchEvent(mkPtr('lostpointercapture', { clientX: 140, clientY: 180, button: 0, buttons: 0 }, 2));
+  window.dispatchEvent(mkPtr('pointerup', { clientX: 140, clientY: 180, button: 0, buttons: 0 }, 2));
+  window.dispatchEvent(mkPtr('pointercancel', { clientX: 140, clientY: 180, button: 0, buttons: 0 }, 2));
+  assert.deepEqual(ptrs().map((p) => p.kind), ['down', 'cancel']);
+
+  // 3. Plain Event('lostpointercapture') (without clientX/Y) falls back to last known stage coords (never NaN).
+  sent.length = 0;
+  view.dispatchEvent(mkPtr('pointerdown', { clientX: 88, clientY: 99, button: 2, buttons: 2 }, 3));
+  view.dispatchEvent(new window.Event('lostpointercapture'));
+  assert.deepEqual(ptrs().map((p) => [p.kind, p.x, p.y, p.button]), [['down', 88, 99, 2], ['cancel', 88, 99, 2]]);
+
+  // 4. Press on #view, release outside #view (over #side -> bubbles to window only):
+  //    window pointerup fallback emits 'up' once; repeated window pointerup does not double-emit.
+  sent.length = 0;
+  view.dispatchEvent(mkPtr('pointerdown', { clientX: 50, clientY: 60, button: 0, buttons: 1 }, 4));
+  side.dispatchEvent(mkPtr('pointerup', { clientX: 900, clientY: 60, button: 0, buttons: 0 }, 4));
+  window.dispatchEvent(mkPtr('pointerup', { clientX: 900, clientY: 60, button: 0, buttons: 0 }, 4));
+  assert.deepEqual(ptrs().map((p) => p.kind), ['down', 'up']);
+
+  // 5. Press on #view, pointercancel delivered on window (not #view): emits 'cancel' once.
+  sent.length = 0;
+  view.dispatchEvent(mkPtr('pointerdown', { clientX: 60, clientY: 70, button: 1, buttons: 4 }, 5));
+  window.dispatchEvent(mkPtr('pointercancel', { clientX: 60, clientY: 70, button: 1, buttons: 0 }, 5));
+  window.dispatchEvent(mkPtr('pointercancel', { clientX: 60, clientY: 70, button: 1, buttons: 0 }, 5));
+  assert.deepEqual(ptrs().map((p) => p.kind), ['down', 'cancel']);
+
+  // 6. Unrelated window pointerup when no #view press is active emits zero map_pointer events.
+  sent.length = 0;
+  side.dispatchEvent(mkPtr('pointerdown', { clientX: 900, clientY: 60, button: 0, buttons: 1 }, 6));
+  side.dispatchEvent(mkPtr('pointerup', { clientX: 900, clientY: 60, button: 0, buttons: 0 }, 6));
+  assert.equal(ptrs().length, 0);
+
+  // 7. Window blur mid-press cancels active #view press once so stage_pointer never wedges.
+  sent.length = 0;
+  view.dispatchEvent(mkPtr('pointerdown', { clientX: 200, clientY: 210, button: 0, buttons: 1 }, 7));
+  window.dispatchEvent(new window.Event('blur'));
+  window.dispatchEvent(mkPtr('pointerup', { clientX: 200, clientY: 210, button: 0, buttons: 0 }, 7));
+  assert.deepEqual(ptrs().map((p) => p.kind), ['down', 'cancel']);
+});

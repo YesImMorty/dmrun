@@ -919,18 +919,38 @@ impl Default for StagePointerState {
 }
 
 impl DmrunApp {
-    /// Release all held keyboard keys, cached pointer button flags, and any active
-    /// stage pointer press when the native window loses focus so inputs never wedge.
-    pub(super) fn release_input_on_focus_loss(&mut self, actions: &mut Vec<WorkspaceAction>) {
-        self.pointer_mods.left_button = false;
-        self.pointer_mods.right_button = false;
-        self.pointer_mods.middle_button = false;
-        self.workspace.release_all_keys(actions);
+    /// Reconcile cached `winit` pointer button & modifier flags against an authoritative OS
+    /// snapshot so buttons or modifiers released outside the main HWND never stick.
+    pub(super) fn reconcile_pointer_mods(
+        &mut self,
+        kind: WebViewMouseEventKind,
+        os: OsPointerState,
+    ) {
+        self.pointer_mods = reconcile_pointer_mods_with_os(self.pointer_mods, kind, os);
+        if !self.pointer_mods.left_button {
+            self.pending_window_drag = false;
+        }
+    }
+
+    /// Clear all cached pointer button/modifier flags and cancel any active stage pointer press
+    /// (emitting `MouseUp` without synthesizing `Click`/`MouseDrop`), e.g. when focus moves from
+    /// the main window to an owned standalone TGUI popout window.
+    pub(super) fn clear_pointer_state_on_focus_loss(&mut self, actions: &mut Vec<WorkspaceAction>) {
+        self.pointer_mods = WebViewModifierKeys::default();
+        self.key_mods_alt = false;
+        self.pending_window_drag = false;
         let had_ghost = self.stage_pointer.drag_ghost.is_some();
         self.stage_pointer.cancel_active_button(actions);
         if had_ghost {
             self.swapchain_dirty = true;
         }
+    }
+
+    /// Release all held keyboard keys, cached pointer button/modifier flags, and any active
+    /// stage pointer press when the native window loses focus so inputs never wedge.
+    pub(super) fn release_input_on_focus_loss(&mut self, actions: &mut Vec<WorkspaceAction>) {
+        self.clear_pointer_state_on_focus_loss(actions);
+        self.workspace.release_all_keys(actions);
         self.flush_workspace_macro_side_effects();
     }
 
@@ -1124,5 +1144,160 @@ mod tests {
         assert_eq!(leave.status_name_update, Some(None));
         assert!(hover.cursor().is_none());
         assert!(!hover.should_repick_on_frame(3, true, 200.0));
+    }
+
+    #[test]
+    fn focus_loss_clears_all_pointer_modifiers_alt_and_active_button() {
+        let mut app = DmrunApp::new(LaunchOptions {
+            headless_gpu: true,
+            ..Default::default()
+        })
+        .expect("init app");
+        app.pointer_mods = WebViewModifierKeys {
+            left_button: true,
+            right_button: true,
+            middle_button: true,
+            xbutton1: true,
+            xbutton2: true,
+            shift: true,
+            ctrl: true,
+        };
+        app.key_mods_alt = true;
+        app.pending_window_drag = true;
+        app.stage_pointer.popup_press = true;
+        app.stage_pointer.active_button = Some(ActiveStageButton {
+            button_num: 2,
+            button_name: "right",
+            track_buttons: true,
+            start_x: 16.0,
+            start_y: 16.0,
+            start_logical: [16.0, 16.0],
+            press_started_ms: 100.0,
+            dragging: false,
+            last_drag_ms: f64::NEG_INFINITY,
+            last_target: (101, 16, 16, "1:16,1:16".into()),
+            down_hit_is_actor: false,
+            down_target: (101, 16, 16, "1:16,1:16".into()),
+        });
+
+        let mut actions = Vec::new();
+        app.release_input_on_focus_loss(&mut actions);
+
+        assert_eq!(app.pointer_mods, WebViewModifierKeys::default());
+        assert!(!app.key_mods_alt);
+        assert!(!app.pending_window_drag);
+        assert!(app.stage_pointer.active_button.is_none());
+        assert!(app.stage_pointer.drag_ghost.is_none());
+        assert!(!app.stage_pointer.popup_press);
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            WorkspaceAction::SendPacket(ClientPacket::MouseUp {
+                id: 0,
+                button: "right",
+                ..
+            })
+        )));
+    }
+
+    #[test]
+    fn clear_pointer_state_on_focus_loss_clears_popout_transition_state() {
+        let mut app = DmrunApp::new(LaunchOptions {
+            headless_gpu: true,
+            ..Default::default()
+        })
+        .expect("init app");
+        app.pointer_mods = WebViewModifierKeys {
+            left_button: true,
+            right_button: true,
+            middle_button: true,
+            xbutton1: false,
+            xbutton2: false,
+            shift: true,
+            ctrl: true,
+        };
+        app.key_mods_alt = true;
+        app.pending_window_drag = true;
+        app.stage_pointer.active_button = Some(ActiveStageButton {
+            button_num: 0,
+            button_name: "left",
+            track_buttons: true,
+            start_x: 32.0,
+            start_y: 32.0,
+            start_logical: [32.0, 32.0],
+            press_started_ms: 50.0,
+            dragging: false,
+            last_drag_ms: f64::NEG_INFINITY,
+            last_target: (42, 16, 16, "2:16,2:16".into()),
+            down_hit_is_actor: true,
+            down_target: (42, 16, 16, "2:16,2:16".into()),
+        });
+
+        let mut actions = Vec::new();
+        app.clear_pointer_state_on_focus_loss(&mut actions);
+
+        assert_eq!(app.pointer_mods, WebViewModifierKeys::default());
+        assert!(!app.key_mods_alt);
+        assert!(!app.pending_window_drag);
+        assert!(app.stage_pointer.active_button.is_none());
+        assert!(matches!(
+            actions.as_slice(),
+            [WorkspaceAction::SendPacket(ClientPacket::MouseUp {
+                id: 0,
+                button: "left",
+                ..
+            })]
+        ));
+    }
+
+    #[test]
+    fn reconcile_pointer_mods_unblocks_stuck_right_button_and_ctrl_before_left_click() {
+        let mut app = DmrunApp::new(LaunchOptions {
+            headless_gpu: true,
+            ..Default::default()
+        })
+        .expect("init app");
+        app.pointer_mods = WebViewModifierKeys {
+            left_button: true,
+            right_button: true,
+            middle_button: true,
+            xbutton1: false,
+            xbutton2: false,
+            shift: true,
+            ctrl: true,
+        };
+        app.pending_window_drag = true;
+
+        // Cursor returns to main HWND with all buttons and modifiers physically released.
+        app.reconcile_pointer_mods(WebViewMouseEventKind::Move, OsPointerState::default());
+        assert_eq!(app.pointer_mods, WebViewModifierKeys::default());
+        assert!(!app.pending_window_drag);
+
+        // Even if CursorMoved was skipped and MouseInput(Pressed, Left) arrived while stale
+        // right_button + ctrl were still set, reconciling Down(Left) keeps ONLY left_button.
+        app.pointer_mods = WebViewModifierKeys {
+            left_button: true,
+            right_button: true,
+            middle_button: false,
+            xbutton1: false,
+            xbutton2: false,
+            shift: true,
+            ctrl: true,
+        };
+        app.reconcile_pointer_mods(
+            WebViewMouseEventKind::Down(WebViewMouseButton::Left),
+            OsPointerState {
+                left_button: true,
+                right_button: false,
+                middle_button: false,
+                xbutton1: false,
+                xbutton2: false,
+                shift: false,
+                ctrl: false,
+            },
+        );
+        assert!(app.pointer_mods.left_button);
+        assert!(!app.pointer_mods.right_button);
+        assert!(!app.pointer_mods.ctrl);
+        assert!(!app.pointer_mods.shift);
     }
 }

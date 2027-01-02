@@ -61,8 +61,8 @@ use windows::Win32::UI::Input::Ime::{
     ImmGetDefaultIMEWnd,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetFocus, VK_CONTROL, VK_LBUTTON, VK_MENU,
-    VK_RBUTTON, VK_SHIFT,
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetFocus, VK_CONTROL, VK_LBUTTON, VK_MBUTTON,
+    VK_MENU, VK_RBUTTON, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
 };
 #[cfg(target_pointer_width = "64")]
 use windows::Win32::UI::WindowsAndMessaging::SetClassLongPtrW;
@@ -404,12 +404,12 @@ pub fn sync_fullscreen_dwm_chrome(window: &winit::window::Window, fullscreen: bo
 
 use super::{
     MIN_MANAGED_POPOUT_HEIGHT, MIN_MANAGED_POPOUT_WIDTH, ManagedPopoutSpec, NativeWebViewConfig,
-    NativeWebViewEvent, PopoutWindowCommand, ProcessCrashRateLimiter,
+    NativeWebViewEvent, OsPointerState, PopoutWindowCommand, ProcessCrashRateLimiter,
     WINDOWS_WEBVIEW2_DEFAULT_ARGS, WebViewModifierKeys, WebViewMouseButton, WebViewMouseEventKind,
     clamp_managed_popout_dimensions, compute_cascaded_popout_position, default_user_data_dir,
-    extract_loopback_bridge_token, fallback_isolated_user_data_dir, parse_managed_popout_slot,
-    should_accept_prewarm_completion, should_prewarm_owned_popout,
-    should_replenish_prewarm_after_bind,
+    extract_loopback_bridge_token, fallback_isolated_user_data_dir, os_pointer_state_from_raw,
+    parse_managed_popout_slot, reconcile_pointer_mods_with_os, should_accept_prewarm_completion,
+    should_prewarm_owned_popout, should_replenish_prewarm_after_bind,
 };
 
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_STATE)` (`0x8007139F`): returned when another running
@@ -1296,6 +1296,10 @@ impl WindowsDCompHost {
         }
     }
 
+    pub fn query_os_pointer_state(&self) -> OsPointerState {
+        query_win32_os_pointer_state()
+    }
+
     pub fn forward_mouse_input(
         &mut self,
         kind: WebViewMouseEventKind,
@@ -1337,7 +1341,9 @@ impl WindowsDCompHost {
             x: phys_x.round() as i32,
             y: phys_y.round() as i32,
         };
-        let vkeys = modifiers_to_virtual_keys(mods);
+        let effective_mods =
+            reconcile_pointer_mods_with_os(mods, kind, query_win32_os_pointer_state());
+        let vkeys = modifiers_to_virtual_keys(effective_mods);
 
         match kind {
             WebViewMouseEventKind::Wheel { delta_x, delta_y } => {
@@ -2123,6 +2129,21 @@ impl Drop for WindowsDCompHost {
     }
 }
 
+fn query_win32_os_pointer_state() -> OsPointerState {
+    unsafe {
+        os_pointer_state_from_raw(
+            GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0,
+            GetAsyncKeyState(i32::from(VK_RBUTTON.0)) < 0,
+            GetAsyncKeyState(i32::from(VK_MBUTTON.0)) < 0,
+            GetAsyncKeyState(i32::from(VK_XBUTTON1.0)) < 0,
+            GetAsyncKeyState(i32::from(VK_XBUTTON2.0)) < 0,
+            GetSystemMetrics(SM_SWAPBUTTON) != 0,
+            GetKeyState(i32::from(VK_SHIFT.0)) < 0,
+            GetKeyState(i32::from(VK_CONTROL.0)) < 0,
+        )
+    }
+}
+
 fn modifiers_to_virtual_keys(mods: WebViewModifierKeys) -> COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS {
     let mut keys = COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_NONE;
     if mods.left_button {
@@ -2140,10 +2161,10 @@ fn modifiers_to_virtual_keys(mods: WebViewModifierKeys) -> COREWEBVIEW2_MOUSE_EV
     if mods.xbutton2 {
         keys = keys | COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_X_BUTTON2;
     }
-    if mods.shift || unsafe { GetKeyState(i32::from(VK_SHIFT.0)) < 0 } {
+    if mods.shift {
         keys = keys | COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_SHIFT;
     }
-    if mods.ctrl || unsafe { GetKeyState(i32::from(VK_CONTROL.0)) < 0 } {
+    if mods.ctrl {
         keys = keys | COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_CONTROL;
     }
     keys

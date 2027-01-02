@@ -3186,9 +3186,53 @@ export class NativeShell extends InGameShellController {
         pendingMove = null;
       }
     };
+    const pointerButtonMask = (button: number) =>
+      button === 0 ? 1 : button === 2 ? 2 : button === 1 ? 4 : 0;
+    const getPointerId = (e: Event): number => {
+      const pid = (e as PointerEvent).pointerId;
+      return typeof pid === 'number' ? pid : 0;
+    };
+    const matchesPointerId = (press: { pointerId: number }, e: Event): boolean => {
+      const pid = (e as PointerEvent).pointerId;
+      return typeof pid !== 'number' || pid === press.pointerId;
+    };
+    let activeViewPress: { pointerId: number; button: number; trackButtons: boolean } | null = null;
+    let lastHandledViewEndEvent: Event | null = null;
+
+    const releaseViewCapture = (pointerId: number) => {
+      try {
+        if (typeof this.viewEl.hasPointerCapture === 'function' && !this.viewEl.hasPointerCapture(pointerId)) return;
+        this.viewEl.releasePointerCapture(pointerId);
+      } catch { /* ignore */ }
+    };
+
+    const cancelActiveViewPress = () => {
+      const press = activeViewPress;
+      if (!press) return;
+      activeViewPress = null;
+      releaseViewCapture(press.pointerId);
+      cancelMoveSchedulers();
+      pendingMove = null;
+      const [x, y] = this.mouse;
+      this.send({
+        t: 'map_pointer',
+        kind: 'cancel',
+        x,
+        y,
+        button: press.button,
+        buttons: 0,
+        deltaY: 0,
+        shift: false,
+        ctrl: false,
+        alt: false,
+      });
+    };
+
     signal.addEventListener('abort', () => {
       cancelMoveSchedulers();
       pendingMove = null;
+      activeViewPress = null;
+      lastHandledViewEndEvent = null;
     }, { once: true });
 
     const emitPointer = (kind: 'down' | 'up' | 'cancel' | 'move' | 'enter' | 'leave' | 'wheel', e: MouseEvent | PointerEvent | WheelEvent) => {
@@ -3226,22 +3270,85 @@ export class NativeShell extends InGameShellController {
       this.send(msg);
     };
 
+    const finishViewPress = (
+      kind: 'up' | 'cancel',
+      e: MouseEvent | PointerEvent,
+      fromView: boolean,
+    ) => {
+      if (e === lastHandledViewEndEvent) return;
+      const pointerId = getPointerId(e);
+      const press = activeViewPress;
+      if (fromView) {
+        lastHandledViewEndEvent = e;
+        if (press && matchesPointerId(press, e)) {
+          const btn = e.button ?? 0;
+          const btns = e.buttons ?? 0;
+          if (kind === 'cancel' || btn === press.button || btns === 0) {
+            activeViewPress = null;
+            releaseViewCapture(press.pointerId);
+          }
+        } else {
+          releaseViewCapture(pointerId);
+        }
+        emitPointer(kind, e);
+        return;
+      }
+      if (!press || !matchesPointerId(press, e)) return;
+      if (kind === 'up') {
+        const btn = e.button ?? 0;
+        const btns = e.buttons ?? 0;
+        if (btn !== press.button && btns !== 0) return;
+      }
+      lastHandledViewEndEvent = e;
+      activeViewPress = null;
+      releaseViewCapture(press.pointerId);
+      emitPointer(kind, e);
+    };
+
     this.viewEl.addEventListener('pointerdown', (e) => {
       this.focusMap();
-      if (e.button <= 2) {
-        try { this.viewEl.setPointerCapture(e.pointerId); } catch { /* jsdom */ }
+      if (e.button >= 0 && e.button <= 2) {
+        const pointerId = getPointerId(e);
+        const prev = activeViewPress;
+        const prevMask = prev ? pointerButtonMask(prev.button) : 0;
+        const prevStillHeld = !!prev && matchesPointerId(prev, e) && prev.button !== e.button
+          && typeof e.buttons === 'number' && (e.buttons & prevMask) !== 0;
+        if (!prevStillHeld) {
+          activeViewPress = {
+            pointerId,
+            button: e.button,
+            trackButtons: typeof e.buttons === 'number' && (e.buttons & pointerButtonMask(e.button)) !== 0,
+          };
+        }
+        try { this.viewEl.setPointerCapture(pointerId); } catch { /* jsdom */ }
       }
       emitPointer('down', e);
     }, { signal });
-    this.viewEl.addEventListener('pointerup', (e) => {
-      try { this.viewEl.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
-      emitPointer('up', e);
+    this.viewEl.addEventListener('pointerup', (e) => finishViewPress('up', e, true), { signal });
+    this.viewEl.addEventListener('pointercancel', (e) => finishViewPress('cancel', e, true), { signal });
+    this.viewEl.addEventListener('lostpointercapture', (e) => {
+      const press = activeViewPress;
+      if (!press || !matchesPointerId(press, e)) return;
+      const pe = e as PointerEvent;
+      if (typeof pe.clientX === 'number' && Number.isFinite(pe.clientX) &&
+          typeof pe.clientY === 'number' && Number.isFinite(pe.clientY)) {
+        activeViewPress = null;
+        emitPointer('cancel', pe);
+      } else {
+        cancelActiveViewPress();
+      }
     }, { signal });
-    this.viewEl.addEventListener('pointercancel', (e) => {
-      try { this.viewEl.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
-      emitPointer('cancel', e);
+    this.win.addEventListener('pointerup', (e) => finishViewPress('up', e, false), { signal });
+    this.win.addEventListener('pointercancel', (e) => finishViewPress('cancel', e, false), { signal });
+    this.viewEl.addEventListener('pointermove', (e) => {
+      const press = activeViewPress;
+      if (press && matchesPointerId(press, e) && press.trackButtons &&
+          typeof e.buttons === 'number' && (e.buttons & pointerButtonMask(press.button)) === 0) {
+        activeViewPress = null;
+        releaseViewCapture(press.pointerId);
+      }
+      emitPointer('move', e);
     }, { signal });
-    this.viewEl.addEventListener('pointermove', (e) => emitPointer('move', e), { signal });
     this.viewEl.addEventListener('pointerenter', (e) => emitPointer('enter', e), { signal });
     this.viewEl.addEventListener('pointerleave', (e) => emitPointer('leave', e), { signal });
     this.viewEl.addEventListener('wheel', (e) => {
@@ -3292,6 +3399,7 @@ export class NativeShell extends InGameShellController {
     this.win.addEventListener('focus', () => updateFocusState(this.doc.activeElement, true), { signal });
     this.win.addEventListener('blur', () => {
       this.composing = false;
+      cancelActiveViewPress();
       this.releaseHeldMapKeys();
       // Focus moving into an iframe blurs the parent briefly; check activeElement next tick.
       setTimeout(() => {
@@ -3305,6 +3413,7 @@ export class NativeShell extends InGameShellController {
     this.doc.addEventListener('visibilitychange', () => {
       if (this.doc.hidden) {
         this.composing = false;
+        cancelActiveViewPress();
         this.setStageFocus(false);
       } else {
         updateFocusState();
