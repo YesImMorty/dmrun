@@ -1535,7 +1535,7 @@ fn summarize_atom(vm: &Vm, id: ObjId) -> Option<LiveAtomSummary> {
     let name = obj
         .vars
         .get_sym(sym::NAME)
-        .map(|v| vm.flat(v).to_string())
+        .map(|v| crate::text::strip_markers(&vm.flat(v)))
         .unwrap_or_default();
     let icon = match obj.vars.get_sym(sym::ICON) {
         Some(Value::Resource(r)) => Some(r.as_ref().replace('\\', "/")),
@@ -1704,7 +1704,7 @@ fn handle_vv_obj(vm: &Vm, id: u32) -> MappingReply {
     let obj_name = obj
         .vars
         .get_sym(sym::NAME)
-        .map(|v| vm.flat(v).to_string())
+        .map(|v| crate::text::strip_markers(&vm.flat(v)))
         .unwrap_or_default();
 
     (
@@ -2773,7 +2773,7 @@ fn handle_map_clients(vm: &Vm, mapping: &MappingState) -> MappingReply {
                 let name = mob
                     .vars
                     .get_sym(sym::NAME)
-                    .map(|v| vm.flat(v).to_string())
+                    .map(|v| crate::text::strip_markers(&vm.flat(v)))
                     .unwrap_or_default();
                 let coords = vm.coords(mid);
                 (
@@ -4295,6 +4295,12 @@ mod tests {
         assert_eq!(clients[0]["z"], 1);
         assert_eq!(clients[0]["is_ghost"], false);
         let initial_mob_id = clients[0]["mob_id"].as_u64().unwrap() as u32;
+
+        let marked = Value::str(&format!("{}calm woman", crate::text::PROPER));
+        fx.vm.set_var(&Value::Ref(ObjId(initial_mob_id)), "name", marked).unwrap();
+        let (_, list) = fx.call(MappingCmd::MapClients);
+        assert_eq!(list["clients"][0]["mob_name"], "calm woman");
+        assert_eq!(summarize_atom(&fx.vm, ObjId(initial_mob_id)).unwrap().name, "calm woman");
 
         // 3. `human`: spawns playable mob at clamped (5, 4, 1) while paused, updates client + old mob, flushes views!
         let (st, human_resp) = fx.call(MappingCmd::MapControl {
