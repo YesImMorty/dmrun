@@ -1052,6 +1052,33 @@ fn reliable_unordered_resources_batched_tick_browse_dedup_dynamic_update_client_
     let lookup_resp = MsgLookupResourceResponse::decode(&lookup_raw, schema).unwrap();
     assert_eq!(lookup_resp.resource_id, 10);
 
+    // A DM reference is left to the host, any other unknown path is refused right away
+    for (path, answer) in [("[0xc000001]", Some(10)), ("secret/config.txt", None)] {
+        client.send_reliable(
+            &MsgLookupResource { resource_path_or_ref: path.into() }.encode(schema).unwrap(),
+        );
+        if answer.is_some() {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let asked = loop {
+                assert!(Instant::now() < deadline, "ResourceRefLookup event");
+                let found = server.poll().into_iter().find_map(|ev| match ev {
+                    Ss14ClientEvent::ResourceRefLookup { reference, .. } => Some(reference),
+                    _ => None,
+                });
+                if let Some(reference) = found {
+                    break reference;
+                }
+            };
+            server.answer_resource_lookup(peer_id, asked, answer);
+        }
+        let raw = client.recv_next(&mut server, &mut events);
+        let resp = MsgLookupResourceResponse::decode(&raw, schema).unwrap();
+        assert_eq!(
+            (resp.resource_path_or_ref.as_str(), resp.success, resp.resource_id),
+            (path, answer.is_some(), answer.unwrap_or(0))
+        );
+    }
+
     client.send_reliable(&MsgRequestResource { resource_id: 10 }.encode(schema).unwrap());
     let (res_method, res_raw) = client.recv_next_with_method(&mut server, &mut events);
     assert_eq!(res_method, NetDeliveryMethod::ReliableUnordered);

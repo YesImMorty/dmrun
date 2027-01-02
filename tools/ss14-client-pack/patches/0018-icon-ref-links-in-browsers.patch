@@ -1,0 +1,200 @@
+diff --git a/OpenDreamClient/Interface/Controls/ControlBrowser.cs b/OpenDreamClient/Interface/Controls/ControlBrowser.cs
+index 061a2b2..198e7dd 100644
+--- a/OpenDreamClient/Interface/Controls/ControlBrowser.cs
++++ b/OpenDreamClient/Interface/Controls/ControlBrowser.cs
+@@ -1048,6 +1048,15 @@ internal sealed partial class ControlBrowser : InterfaceControl {
+                 HttpStatusCode status;
+                 var path = HttpUtility.UrlDecode(resource.CanonPath); // files are saved in decoded form
+ 
++                // Links to a frame of an icon, "[0xc000001]?state=box&dir=2"
++                var leaf = HttpUtility.UrlDecode(resource.Filename);
++                if (leaf.StartsWith("[0x", StringComparison.Ordinal) && leaf.EndsWith(']')) {
++                    var png = _dreamResource.GetIconFramePng(leaf, newUri.Query.TrimStart('?'));
++                    context.DoRespondStream(png == null ? Stream.Null : new MemoryStream(png, writable: false), "image/png",
++                        png == null ? HttpStatusCode.NotFound : HttpStatusCode.OK);
++                    return;
++                }
++
+                 if (_dreamResource.TryReadCacheFile(path, out var cachedBytes)) {
+                     stream = new MemoryStream(cachedBytes, writable: false);
+                     status = HttpStatusCode.OK;
+diff --git a/OpenDreamClient/Resources/DreamResourceManager.cs b/OpenDreamClient/Resources/DreamResourceManager.cs
+index d05ec27..0103174 100644
+--- a/OpenDreamClient/Resources/DreamResourceManager.cs
++++ b/OpenDreamClient/Resources/DreamResourceManager.cs
+@@ -1,14 +1,18 @@
+-﻿using System.Diagnostics.CodeAnalysis;
++﻿using System.Collections.Concurrent;
++using System.Diagnostics.CodeAnalysis;
++using System.IO;
+ using System.Text;
+ using System.Threading.Tasks;
+ using OpenDreamShared;
+ using OpenDreamShared.Network.Messages;
+ using OpenDreamClient.Resources.ResourceTypes;
+ using Robust.Client.Graphics;
++using Robust.Shared.Asynchronous;
+ using Robust.Shared.Configuration;
+ using Robust.Shared.ContentPack;
+ using Robust.Shared.Network;
+ using Robust.Shared.Utility;
++using SixLabors.ImageSharp;
+ using SpaceWizards.Sodium;
+ 
+ namespace OpenDreamClient.Resources;
+@@ -35,6 +39,9 @@ public interface IDreamResourceManager {
+     bool TryReadCacheFile(string filename, [NotNullWhen(true)] out byte[]? data);
+     bool TryGetFromMemoryCache(string filename, [NotNullWhen(true)] out byte[]? data);
+     public bool EnsureCacheFile(string filename, int timeoutSeconds = 5);
++
++    /// <summary>Blocks until the icon is loaded, so it must not be called from the main thread.</summary>
++    byte[]? GetIconFramePng(string iconRef, string query, int timeoutSeconds = 5);
+ }
+ 
+ internal sealed partial class DreamResourceManager : IDreamResourceManager {
+@@ -45,11 +52,13 @@ internal sealed partial class DreamResourceManager : IDreamResourceManager {
+     private readonly Dictionary<string, PendingResourceLookup> _pendingResourceLookups = new();
+     private readonly Dictionary<string, int> _resourcePathToIdCache = new(); //note this can contain both \ref[]s and paths
+     private readonly HashSet<int> _invalidatedAczResources = new();
++    private readonly ConcurrentDictionary<string, TaskCompletionSource<DMIResource?>> _iconRefs = new();
+ 
+     [Dependency] private IResourceManager _resourceManager = default!;
+     [Dependency] private IClientNetManager _netManager = default!;
+     [Dependency] private IConfigurationManager _cfg = default!;
+     [Dependency] private IClyde _clyde = default!;
++    [Dependency] private ITaskManager _taskManager = default!;
+ 
+     private readonly object _cacheDirLock = new();
+     private ResPath _cacheDirectory;
+@@ -105,6 +114,7 @@ internal sealed partial class DreamResourceManager : IDreamResourceManager {
+         _loadingResources.Clear();
+         _pendingResourceLookups.Clear();
+         _resourcePathToIdCache.Clear();
++        _iconRefs.Clear();
+         _invalidatedAczResources.Clear();
+         ClearMemoryCache();
+ 
+@@ -1064,6 +1074,36 @@ internal sealed partial class DreamResourceManager : IDreamResourceManager {
+         return false;
+     }
+ 
++    public byte[]? GetIconFramePng(string iconRef, string query, int timeoutSeconds = 5) {
++        var request = new TaskCompletionSource<DMIResource?>();
++        var active = _iconRefs.GetOrAdd(iconRef, request);
++        if (ReferenceEquals(active, request))
++            _taskManager.RunOnMainThread(() => LoadIconRef(iconRef, request));
++
++        var loaded = active.Task.Wait(TimeSpan.FromSeconds(timeoutSeconds));
++#pragma warning disable RA0004 // Completed above
++        var dmi = loaded ? active.Task.Result : null;
++#pragma warning restore RA0004
++        if (dmi == null) {
++            _iconRefs.TryRemove(iconRef, out _);
++            return null;
++        }
++
++        using var frame = dmi.GetFrameAsImage(query);
++        if (frame == null)
++            return null;
++
++        using var png = new MemoryStream();
++        frame.SaveAsPng(png);
++        return png.ToArray();
++    }
++
++    private void LoadIconRef(string iconRef, TaskCompletionSource<DMIResource?> request) {
++        LookupResourceAsync(iconRef,
++            id => LoadResourceAsync<DMIResource>(id, dmi => request.TrySetResult(dmi)),
++            () => request.TrySetResult(null));
++    }
++
+     private DreamResource? GetCachedResource(int resourceId) {
+         _resourceCache.TryGetValue(resourceId, out var cached);
+ 
+diff --git a/OpenDreamClient/Resources/ResourceTypes/DMIResource.cs b/OpenDreamClient/Resources/ResourceTypes/DMIResource.cs
+index e46ae8f..c116164 100644
+--- a/OpenDreamClient/Resources/ResourceTypes/DMIResource.cs
++++ b/OpenDreamClient/Resources/ResourceTypes/DMIResource.cs
+@@ -1,4 +1,6 @@
+ ﻿using System.IO;
++using System.Linq;
++using System.Web;
+ using OpenDreamShared.Dream;
+ using OpenDreamShared.Resources;
+ using Robust.Client.Graphics;
+@@ -17,6 +19,9 @@ public sealed class DMIResource : DreamResource {
+     private OwnedTexture? _ownedTexture;
+     private Dictionary<string, State> _states = new();
+ 
++    private readonly object _sheetLock = new();
++    private Image<Rgba32>? _sheet; // Decoded for icon links in browsers only
++
+     public DMIResource(int id, byte[] data) : this(id, data, IoCManager.Resolve<IClyde>()) { }
+ 
+     public DMIResource(int id, byte[] data, IClyde clyde) : base(id, data) {
+@@ -27,14 +32,23 @@ public sealed class DMIResource : DreamResource {
+     public override void UpdateData(byte[] data) {
+         ProcessDMIData(data);
+         base.UpdateData(data);
++        DropSheet();
+     }
+ 
+     public override void Dispose() {
+         _ownedTexture?.Dispose();
+         _ownedTexture = null;
++        DropSheet();
+         base.Dispose();
+     }
+ 
++    private void DropSheet() {
++        lock (_sheetLock) {
++            _sheet?.Dispose();
++            _sheet = null;
++        }
++    }
++
+     private void ProcessDMIData(byte[] data) {
+         using Stream dmiStream = new MemoryStream(data, writable: false);
+         DMIParser.ParsedDMIDescription description = DMIParser.ParseDMI(dmiStream);
+@@ -90,7 +104,10 @@ public sealed class DMIResource : DreamResource {
+         if (!state.Directions.TryGetValue(AtomDirection.South, out var frames) || frames.Length == 0)
+             return null;
+ 
+-        var frame = frames[0];
++        return CropFrame(image, frames[0]);
++    }
++
++    private Image<Rgba32>? CropFrame(Image<Rgba32> image, DMIParser.ParsedDMIFrame frame) {
+         var x = Math.Clamp(frame.X, 0, image.Width);
+         var y = Math.Clamp(frame.Y, 0, image.Height);
+         var width = Math.Clamp(Description.Width, 0, image.Width - x);
+@@ -113,6 +130,29 @@ public sealed class DMIResource : DreamResource {
+         return TryCropStateImage(image, state);
+     }
+ 
++    /// <param name="query">state, dir and frame of a BYOND icon link, "state=box&amp;dir=4&amp;frame=1"</param>
++    public Image<Rgba32>? GetFrameAsImage(string query) {
++        // tgui appends its retry counter with a second question mark
++        var args = HttpUtility.ParseQueryString(query.Replace('?', '&'));
++        if (!int.TryParse(args.Get("frame") ?? "1", out var frameNumber) || !int.TryParse(args.Get("dir") ?? "2", out var dir))
++            return null;
++
++        var stateName = args.Get("state");
++        var state = stateName == null ? Description.States.Values.FirstOrDefault() : Description.States.GetValueOrDefault(stateName);
++        var frame = new DMIParser.ParsedDMIFrame(); // BYOND shows the first tile for an unknown state
++        if (state != null) {
++            var frames = state.GetFrames((AtomDirection)dir);
++            if (frameNumber < 1 || frameNumber > frames.Length)
++                return null;
++            frame = frames[frameNumber - 1];
++        }
++
++        lock (_sheetLock) {
++            _sheet ??= Image.Load<Rgba32>(new MemoryStream(Data, writable: false));
++            return CropFrame(_sheet, frame);
++        }
++    }
++
+     public Dictionary<string, Image<Rgba32>> GetStateImages(ReadOnlySpan<string> stateNames, bool allowDefaultFallback = false) {
+         var result = new Dictionary<string, Image<Rgba32>>();
+         if (stateNames.IsEmpty)
