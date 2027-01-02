@@ -105,12 +105,27 @@ const OVERSIZED_BROWSE_PNG_MAX_HEIGHT: usize = 1080;
 // Configuration & CLI Helpers
 // ============================================================================
 
+/// Policy controlling how authenticated SS14 usernames map onto DMRun/BYOND ckeys.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Ss14CkeyPolicy {
+    /// Default (`namespace`): suffix unlinked SS14 accounts with `@ss14` (e.g. `alice@ss14`),
+    /// matching DMRun Passport's `@dmrun` namespace so SS14 accounts can never collide with
+    /// or hijack existing BYOND/DMRun ckeys or `config/admins.txt` entries.
+    #[default]
+    Namespace,
+    /// Legacy (`raw`): keep plain `<ckey>` when unclaimed, but still protect any ckey
+    /// already present in `data/dmrun-accounts.json`, `data/accounts.json`, or
+    /// `config/admins.txt` by falling back to `<ckey>@ss14` on collision.
+    Raw,
+}
+
 /// Parsed CLI/env configuration for the opt-in `--ss14` listener.
 #[derive(Clone, Debug)]
 pub(crate) struct Ss14CliConfig {
     pub port: u16,
     pub client_pack: PathBuf,
     pub auth_mode: AuthMode,
+    pub ckey_policy: Ss14CkeyPolicy,
     pub auth_server_url: String,
     pub hub_urls: Vec<String>,
     pub public_address: Option<String>,
@@ -202,6 +217,17 @@ pub(crate) fn parse_auth_mode(raw: &str) -> Result<AuthMode> {
         "disabled" | "off" | "none" => Ok(AuthMode::Disabled),
         other => bail!(
             "invalid --ss14-auth value '{other}' (expected optional, required, or disabled)"
+        ),
+    }
+}
+
+/// Parse `--ss14-ckey-policy` / `DMRUN_SS14_CKEY_POLICY` (`namespace` | `raw`).
+pub(crate) fn parse_ckey_policy(raw: &str) -> Result<Ss14CkeyPolicy> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "namespace" | "ns" | "ss14" => Ok(Ss14CkeyPolicy::Namespace),
+        "raw" | "plain" | "legacy" => Ok(Ss14CkeyPolicy::Raw),
+        other => bail!(
+            "invalid --ss14-ckey-policy value '{other}' (expected namespace or raw)"
         ),
     }
 }
@@ -536,12 +562,20 @@ fn input_type_to_dream_flags(input: Option<dm::ast::InputType>) -> i32 {
 // Persistent SS14 UUID -> BYOND ckey / computer_id Identity Store
 // ============================================================================
 
+const SS14_CKEY_SUFFIX: &str = "@ss14";
+const MAX_SS14_CKEY_LEN: usize = 32;
+const MAX_SS14_NS_BASE_LEN: usize = MAX_SS14_CKEY_LEN - SS14_CKEY_SUFFIX.len();
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PersistedAccountEntry {
     ckey: String,
     key: String,
     computer_id: String,
     last_username: String,
+    /// Optional admin-configured explicit link to an existing BYOND/DMRun ckey
+    /// (e.g. `"linked_ckey": "confront"`), bypassing `@ss14` namespacing for this UUID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    linked_ckey: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -578,12 +612,56 @@ fn write_account_file_atomic(path: &Path, doc: &PersistedAccountFile, save_seq: 
     Ok(())
 }
 
+/// Load existing DMRun/BYOND ckeys from `<dme_dir>/data/dmrun-accounts.json`,
+/// `<dme_dir>/data/accounts.json`, and `<dme_dir>/config/admins.txt` so SS14
+/// accounts can never collide with or hijack established player/admin ckeys.
+fn load_reserved_ckeys(dme_dir: &Path) -> HashSet<String> {
+    let mut reserved = HashSet::new();
+
+    for rel in ["data/dmrun-accounts.json", "data/accounts.json"] {
+        let path = dme_dir.join(rel);
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(Json::Object(map)) = serde_json::from_str::<Json>(&raw) {
+                for key in map.keys() {
+                    let ck = crate::world::ckey(key);
+                    if !ck.is_empty() {
+                        reserved.insert(ck);
+                    }
+                }
+            }
+        }
+    }
+
+    let admins_path = dme_dir.join("config/admins.txt");
+    if let Ok(raw) = std::fs::read_to_string(&admins_path) {
+        for line in raw.lines() {
+            let trimmed = line.split('#').next().unwrap_or("").trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lhs = trimmed
+                .split_once('=')
+                .or_else(|| trimmed.split_once('-'))
+                .map(|(left, _)| left)
+                .unwrap_or(trimmed);
+            let ck = crate::world::ckey(lhs);
+            if !ck.is_empty() {
+                reserved.insert(ck);
+            }
+        }
+    }
+
+    reserved
+}
+
 /// Persistent mapping from SS14 account UUIDs to stable BYOND `ckey`s and
 /// 10-digit `computer_id`s, written atomically via a debounced background
 /// temp-file + rename writer thread (and flushed synchronously on drop).
 struct Ss14AccountStore {
     path: PathBuf,
     auth_mode: AuthMode,
+    ckey_policy: Ss14CkeyPolicy,
+    reserved_ckeys: HashSet<String>,
     entries: BTreeMap<String, PersistedAccountEntry>,
     ckey_owners: HashMap<String, String>,
     writer_state: Arc<(Mutex<AccountWriterState>, Condvar)>,
@@ -593,10 +671,20 @@ struct Ss14AccountStore {
 impl Ss14AccountStore {
     #[cfg(test)]
     fn open(data_dir: &Path) -> Result<Self> {
-        Self::open_with_mode(data_dir, AuthMode::Optional)
+        Self::open_with_options(
+            data_dir,
+            AuthMode::Optional,
+            Ss14CkeyPolicy::Namespace,
+            HashSet::new(),
+        )
     }
 
-    fn open_with_mode(data_dir: &Path, auth_mode: AuthMode) -> Result<Self> {
+    fn open_with_options(
+        data_dir: &Path,
+        auth_mode: AuthMode,
+        ckey_policy: Ss14CkeyPolicy,
+        reserved_ckeys: HashSet<String>,
+    ) -> Result<Self> {
         let path = data_dir.join("ss14_accounts.json");
         let mut entries = BTreeMap::new();
         let mut ckey_owners = HashMap::new();
@@ -607,7 +695,13 @@ impl Ss14AccountStore {
                 let parsed: PersistedAccountFile = serde_json::from_str(&raw)
                     .with_context(|| format!("parse SS14 account store {}", path.display()))?;
                 for (uid, entry) in parsed.accounts {
-                    ckey_owners.insert(entry.ckey.clone(), uid.clone());
+                    let effective_ckey = entry
+                        .linked_ckey
+                        .as_deref()
+                        .map(crate::world::ckey)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| entry.ckey.clone());
+                    ckey_owners.insert(effective_ckey, uid.clone());
                     entries.insert(uid, entry);
                 }
             }
@@ -676,11 +770,69 @@ impl Ss14AccountStore {
         Ok(Self {
             path,
             auth_mode,
+            ckey_policy,
+            reserved_ckeys,
             entries,
             ckey_owners,
             writer_state,
             writer_join,
         })
+    }
+
+    fn is_ckey_taken(&self, ckey: &str, ignore_uid: Option<&str>) -> bool {
+        if self.reserved_ckeys.contains(ckey) {
+            return true;
+        }
+        match self.ckey_owners.get(ckey) {
+            Some(owner) => ignore_uid.is_none_or(|uid| owner != uid),
+            None => false,
+        }
+    }
+
+    fn allocate_namespaced_identity(
+        &self,
+        user_id: Uuid,
+        username: &str,
+        base_root: &str,
+        ignore_uid: Option<&str>,
+    ) -> (String, String) {
+        let make = |suffix: Option<u32>| -> (String, String) {
+            let suffix_str = suffix.map(|n| n.to_string()).unwrap_or_default();
+            let base_limit = MAX_SS14_NS_BASE_LEN.saturating_sub(suffix_str.len());
+            let truncated: String = base_root.chars().take(base_limit).collect();
+            let ckey = format!("{truncated}{suffix_str}{SS14_CKEY_SUFFIX}");
+            let display_key = if suffix.is_none() {
+                let candidate = sanitize_namespaced_display_key(username, &ckey);
+                if crate::world::ckey(&candidate) == ckey {
+                    candidate
+                } else {
+                    ckey.clone()
+                }
+            } else {
+                ckey.clone()
+            };
+            (display_key, ckey)
+        };
+
+        let (mut display_key, mut ckey) = make(None);
+        let mut suffix = 2u32;
+        while self.is_ckey_taken(&ckey, ignore_uid) {
+            let (d, c) = make(Some(suffix));
+            display_key = d;
+            ckey = c;
+            suffix = suffix.saturating_add(1);
+            if suffix > 9999 {
+                let uid4 = &user_id.simple().to_string()[..4];
+                let truncated: String = base_root
+                    .chars()
+                    .take(MAX_SS14_NS_BASE_LEN.saturating_sub(4))
+                    .collect();
+                ckey = format!("{truncated}{uid4}{SS14_CKEY_SUFFIX}");
+                display_key = ckey.clone();
+                break;
+            }
+        }
+        (display_key, ckey)
     }
 
     /// Resolve `(display_key, ckey, computer_id)` for a joining SS14 session.
@@ -698,17 +850,17 @@ impl Ss14AccountStore {
         if !auth_verified {
             let raw_base = sanitize_ckey(username);
             // Under AuthMode::Disabled, allow clean raw usernames when no registered
-            // account owns that ckey (preserves dev/test ergonomics).
+            // account or DMRun/BYOND reserved ckey owns that name (preserves dev/test ergonomics).
             if self.auth_mode == AuthMode::Disabled
                 && !raw_base.is_empty()
-                && !self.ckey_owners.contains_key(&raw_base)
+                && !self.is_ckey_taken(&raw_base, None)
             {
                 let display_key = sanitize_display_key(username, &raw_base);
                 return (display_key, raw_base, cid);
             }
 
             // Quarantine unauthenticated guests so they can NEVER impersonate or collide
-            // with registered/admin ckeys in `ckey_owners`, `admins.txt`, or `accounts.json`.
+            // with registered/admin ckeys in `ckey_owners`, `admins.txt`, or `dmrun-accounts.json`.
             // Keep display_key <= 24 chars with spaces (no underscores) so `world::clean_key`
             // preserves it verbatim and `world::ckey(&display_key) == ckey`.
             let uid_hex = user_id.simple().to_string();
@@ -733,7 +885,7 @@ impl Ss14AccountStore {
 
             let (mut display_key, mut ckey) = make_guest(None);
             let mut suffix = 2u32;
-            while self.ckey_owners.contains_key(&ckey) {
+            while self.is_ckey_taken(&ckey, None) {
                 let (d, c) = make_guest(Some(suffix));
                 display_key = d;
                 ckey = c;
@@ -742,41 +894,120 @@ impl Ss14AccountStore {
             return (display_key, ckey, cid);
         }
 
-        if let Some(existing) = self.entries.get_mut(&uid_str) {
-            let mut dirty = false;
-            if existing.last_username != username {
-                existing.last_username = username.to_string();
-                dirty = true;
+        if let Some(existing_snapshot) = self.entries.get(&uid_str).cloned() {
+            // 1. Honor explicit admin-configured `linked_ckey` override verbatim.
+            if let Some(ref linked_raw) = existing_snapshot.linked_ckey {
+                let linked_ckey = crate::world::ckey(linked_raw);
+                if !linked_ckey.is_empty() {
+                    let linked_key = linked_raw.trim().to_string();
+                    let mut dirty = false;
+                    if let Some(existing) = self.entries.get_mut(&uid_str) {
+                        if existing.last_username != username {
+                            existing.last_username = username.to_string();
+                            dirty = true;
+                        }
+                        if existing.ckey != linked_ckey || existing.key != linked_key {
+                            self.ckey_owners.remove(&existing.ckey);
+                            existing.ckey = linked_ckey.clone();
+                            existing.key = linked_key.clone();
+                            self.ckey_owners.insert(linked_ckey.clone(), uid_str.clone());
+                            dirty = true;
+                        }
+                    }
+                    if dirty {
+                        self.schedule_save();
+                    }
+                    return (linked_key, linked_ckey, existing_snapshot.computer_id);
+                }
             }
-            let out = (
-                existing.key.clone(),
-                existing.ckey.clone(),
-                existing.computer_id.clone(),
-            );
+
+            // 2. Under `Ss14CkeyPolicy::Namespace`, smoothly migrate unlinked legacy
+            // entries without `@ss14` into the `@ss14` namespace so upgrading a server
+            // immediately isolates unlinked SS14 accounts from BYOND/DMRun ckeys.
+            if self.ckey_policy == Ss14CkeyPolicy::Namespace
+                && !existing_snapshot.ckey.ends_with(SS14_CKEY_SUFFIX)
+            {
+                let base_root = {
+                    let cleaned = sanitize_ckey(&existing_snapshot.ckey);
+                    if cleaned.is_empty() {
+                        format!("ss14{}", &user_id.simple().to_string()[..8])
+                    } else {
+                        cleaned
+                    }
+                };
+                let (new_key, new_ckey) = self.allocate_namespaced_identity(
+                    user_id,
+                    &existing_snapshot.key,
+                    &base_root,
+                    Some(&uid_str),
+                );
+                self.ckey_owners.remove(&existing_snapshot.ckey);
+                self.ckey_owners.insert(new_ckey.clone(), uid_str.clone());
+                if let Some(existing) = self.entries.get_mut(&uid_str) {
+                    existing.ckey = new_ckey.clone();
+                    existing.key = new_key.clone();
+                    existing.last_username = username.to_string();
+                }
+                self.schedule_save();
+                return (new_key, new_ckey, existing_snapshot.computer_id);
+            }
+
+            let mut dirty = false;
+            if let Some(existing) = self.entries.get_mut(&uid_str) {
+                if existing.last_username != username {
+                    existing.last_username = username.to_string();
+                    dirty = true;
+                }
+            }
             if dirty {
                 self.schedule_save();
             }
-            return out;
+            return (
+                existing_snapshot.key,
+                existing_snapshot.ckey,
+                existing_snapshot.computer_id,
+            );
         }
 
         let base = sanitize_ckey(username);
-        let base_ckey = if base.is_empty() {
+        let base_root = if base.is_empty() {
             format!("ss14{}", &user_id.simple().to_string()[..8])
         } else {
             base
         };
 
-        let mut ckey = base_ckey.clone();
-        let mut suffix = 2u32;
-        while self.ckey_owners.contains_key(&ckey) {
-            ckey = format!("{base_ckey}{suffix}");
-            suffix = suffix.saturating_add(1);
-        }
-
-        let display_key = if ckey == base_ckey {
-            sanitize_display_key(username, &ckey)
-        } else {
-            ckey.clone()
+        let (display_key, ckey) = match self.ckey_policy {
+            Ss14CkeyPolicy::Namespace => {
+                self.allocate_namespaced_identity(user_id, username, &base_root, None)
+            }
+            Ss14CkeyPolicy::Raw => {
+                if self.reserved_ckeys.contains(&base_root) {
+                    let (ns_key, ns_ckey) =
+                        self.allocate_namespaced_identity(user_id, username, &base_root, None);
+                    eprintln!(
+                        "[ss14] ckey '{base_root}' is reserved by DMRun/BYOND accounts or admins.txt; assigning '{ns_ckey}' to SS14 account {uid_str}"
+                    );
+                    (ns_key, ns_ckey)
+                } else {
+                    let mut ckey = base_root.clone();
+                    let mut suffix = 2u32;
+                    while self.is_ckey_taken(&ckey, None) {
+                        let suffix_str = suffix.to_string();
+                        let truncated: String = base_root
+                            .chars()
+                            .take(MAX_SS14_CKEY_LEN.saturating_sub(suffix_str.len()))
+                            .collect();
+                        ckey = format!("{truncated}{suffix_str}");
+                        suffix = suffix.saturating_add(1);
+                    }
+                    let display_key = if ckey == base_root {
+                        sanitize_display_key(username, &ckey)
+                    } else {
+                        ckey.clone()
+                    };
+                    (display_key, ckey)
+                }
+            }
         };
 
         let entry = PersistedAccountEntry {
@@ -784,6 +1015,7 @@ impl Ss14AccountStore {
             key: display_key.clone(),
             computer_id: cid.clone(),
             last_username: username.to_string(),
+            linked_ckey: None,
         };
         self.ckey_owners.insert(ckey.clone(), uid_str.clone());
         self.entries.insert(uid_str, entry);
@@ -853,6 +1085,22 @@ fn sanitize_display_key(raw: &str, fallback: &str) -> String {
         fallback.to_string()
     } else {
         cleaned
+    }
+}
+
+fn sanitize_namespaced_display_key(raw: &str, fallback: &str) -> String {
+    let cleaned_base: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && *c != '@')
+        .take(MAX_SS14_NS_BASE_LEN)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if sanitize_ckey(&cleaned_base).is_empty() {
+        fallback.to_string()
+    } else {
+        format!("{cleaned_base}{SS14_CKEY_SUFFIX}")
     }
 }
 
@@ -5050,6 +5298,7 @@ fn is_in_trailing_edge_ring(x: i32, y: i32, cx: i32, cy: i32, rx: i32, ry: i32) 
 struct TrailingTurf {
     app_id: u32,
     held_ids: Vec<u32>,
+    vis_children: Vec<VisChildEntry>,
 }
 
 #[derive(Debug)]
@@ -5538,7 +5787,13 @@ pub(crate) fn spawn(
         .data_dir
         .clone()
         .unwrap_or_else(|| cfg.dme_dir.join("data").join("ss14"));
-    let account_store = Ss14AccountStore::open_with_mode(&data_dir, cfg.cli.auth_mode)?;
+    let reserved_ckeys = load_reserved_ckeys(&cfg.dme_dir);
+    let account_store = Ss14AccountStore::open_with_options(
+        &data_dir,
+        cfg.cli.auth_mode,
+        cfg.cli.ckey_policy,
+        reserved_ckeys,
+    )?;
 
     let static_resources = if cfg.cli.preload_rsc {
         let scanned = scan_static_resources(&cfg.rsc_root, &cfg.declared_resources);
@@ -9138,23 +9393,30 @@ fn apply_view_core(
                 && is_in_trailing_edge_ring(old_row.x, old_row.y, cx, cy, rx, ry);
 
             if retain_trailing_turf {
-                if !old_row.cached.vis_children.is_empty() {
-                    release_stale_vis_children(
-                        session,
-                        &old_row.cached.vis_children,
-                        &[],
-                        &mut removed_vis_nets,
-                    );
-                }
                 old_row.drain_non_base_held_into(&mut session.scratch_release_ids);
+                let new_vis = std::mem::take(&mut old_row.cached.vis_children);
                 if let Some(mut prev_tt) = session.trailing_turfs.insert(
                     (old_row.x, old_row.y),
                     TrailingTurf {
                         app_id: old_row.cached.app_id,
                         held_ids: std::mem::take(&mut old_row.cached.held_ids),
+                        vis_children: new_vis,
                     },
                 ) {
                     session.scratch_release_ids.append(&mut prev_tt.held_ids);
+                    if !prev_tt.vis_children.is_empty() {
+                        let keep_vis = session
+                            .trailing_turfs
+                            .get(&(old_row.x, old_row.y))
+                            .map(|tt| tt.vis_children.clone())
+                            .unwrap_or_default();
+                        release_stale_vis_children(
+                            session,
+                            &prev_tt.vis_children,
+                            &keep_vis,
+                            &mut removed_vis_nets,
+                        );
+                    }
                 }
             } else if retain_trailing_movable {
                 if let Some(net_entity) = session
@@ -9369,14 +9631,6 @@ fn apply_view_core(
         let mut evict_atom_id = |session: &mut ClientSession, id: u32| {
             if let Some(mut old_row) = session.atoms.remove(&id) {
                 if old_row.is_turf() {
-                    if !old_row.cached.vis_children.is_empty() {
-                        release_stale_vis_children(
-                            session,
-                            &old_row.cached.vis_children,
-                            &[],
-                            &mut removed_vis_nets,
-                        );
-                    }
                     let was_active = session
                         .active_turfs
                         .get(&(old_row.x, old_row.y))
@@ -9394,16 +9648,39 @@ fn apply_view_core(
                         && is_in_trailing_edge_ring(old_row.x, old_row.y, cx, cy, rx, ry)
                     {
                         old_row.drain_non_base_held_into(&mut session.scratch_release_ids);
+                        let new_vis = std::mem::take(&mut old_row.cached.vis_children);
                         if let Some(mut prev_tt) = session.trailing_turfs.insert(
                             (old_row.x, old_row.y),
                             TrailingTurf {
                                 app_id: old_row.cached.app_id,
                                 held_ids: std::mem::take(&mut old_row.cached.held_ids),
+                                vis_children: new_vis,
                             },
                         ) {
                             session.scratch_release_ids.append(&mut prev_tt.held_ids);
+                            if !prev_tt.vis_children.is_empty() {
+                                let keep_vis = session
+                                    .trailing_turfs
+                                    .get(&(old_row.x, old_row.y))
+                                    .map(|tt| tt.vis_children.clone())
+                                    .unwrap_or_default();
+                                release_stale_vis_children(
+                                    session,
+                                    &prev_tt.vis_children,
+                                    &keep_vis,
+                                    &mut removed_vis_nets,
+                                );
+                            }
                         }
                     } else {
+                        if !old_row.cached.vis_children.is_empty() {
+                            release_stale_vis_children(
+                                session,
+                                &old_row.cached.vis_children,
+                                &[],
+                                &mut removed_vis_nets,
+                            );
+                        }
                         old_row.drain_all_held_into(&mut session.scratch_release_ids);
                         if was_active {
                             session.scratch_dirty_turfs.insert((old_row.x, old_row.y));
@@ -10042,6 +10319,20 @@ fn apply_view_core(
         for pos in drop_turfs {
             if let Some(mut tt) = session.trailing_turfs.remove(&pos) {
                 session.scratch_release_ids.append(&mut tt.held_ids);
+                if !tt.vis_children.is_empty() {
+                    let keep_vis: Vec<VisChildEntry> = session
+                        .active_turfs
+                        .get(&pos)
+                        .and_then(|&(tid, _)| session.atoms.get(&tid))
+                        .map(|r| r.cached.vis_children.clone())
+                        .unwrap_or_default();
+                    release_stale_vis_children(
+                        session,
+                        &tt.vis_children,
+                        &keep_vis,
+                        &mut removed_vis_nets,
+                    );
+                }
                 if !z_changed && !session.active_turfs.contains_key(&pos) {
                     session.scratch_dirty_turfs.insert(pos);
                 }
@@ -10063,10 +10354,15 @@ fn apply_view_core(
             if let Some(mut tm) = session.trailing_movables.remove(&dm_id) {
                 session.scratch_release_ids.append(&mut tm.held_ids);
                 if !tm.vis_children.is_empty() {
+                    let keep_vis: Vec<VisChildEntry> = session
+                        .atoms
+                        .get(&dm_id)
+                        .map(|r| r.cached.vis_children.clone())
+                        .unwrap_or_default();
                     release_stale_vis_children(
                         session,
                         &tm.vis_children,
-                        &[],
+                        &keep_vis,
                         &mut removed_vis_nets,
                     );
                 }
@@ -10549,8 +10845,11 @@ mod tests {
             let mut store = Ss14AccountStore::open(dir.path()).unwrap();
             let id1 = store.resolve_identity(u1, "Alice_Test", true);
             let id2 = store.resolve_identity(u2, "Alice Test!", true);
-            assert_eq!(id1.1, "alicetest");
-            assert_eq!(id2.1, "alicetest2");
+            assert_eq!(id1.1, "alicetest@ss14");
+            assert_eq!(id2.1, "alicetest2@ss14");
+            assert_eq!(crate::world::ckey(&id1.0), id1.1);
+            assert_eq!(crate::world::ckey(&id2.0), id2.1);
+            assert!(id1.1.len() <= 32 && id2.1.len() <= 32);
             assert_eq!(id1.2.len(), 10);
             assert!(id1.2.bytes().all(|b| b.is_ascii_digit()));
             assert_ne!(id1.2, id2.2);
@@ -10561,6 +10860,124 @@ mod tests {
         let mut reloaded = Ss14AccountStore::open(dir.path()).unwrap();
         let again = reloaded.resolve_identity(u1, "RenamedAlice", true);
         assert_eq!(again, (k1, c1, cid1));
+    }
+
+    #[test]
+    fn ckey_namespace_policy_isolates_truncates_links_and_protects_raw_reserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme_dir = dir.path().join("world");
+        std::fs::create_dir_all(dme_dir.join("data")).unwrap();
+        std::fs::create_dir_all(dme_dir.join("config")).unwrap();
+        std::fs::write(
+            dme_dir.join("data/dmrun-accounts.json"),
+            r#"{"existingplayer":"deadbeef","Alice_Legacy":"cafebabe"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dme_dir.join("config/admins.txt"),
+            "# host comment\nConfront = Host\nAdmin_Two - Game Admin\n",
+        )
+        .unwrap();
+
+        let reserved = load_reserved_ckeys(&dme_dir);
+        assert!(reserved.contains("existingplayer"));
+        assert!(reserved.contains("alicelegacy"));
+        assert!(reserved.contains("confront"));
+        assert!(reserved.contains("admintwo"));
+
+        let u_long1 = Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
+        let u_long2 = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+        let u_admin = Uuid::parse_str("33333333-3333-4333-8333-333333333333").unwrap();
+        let u_raw_ok = Uuid::parse_str("44444444-4444-4444-8444-444444444444").unwrap();
+        let u_guest = Uuid::parse_str("55555555-5555-4555-8555-555555555555").unwrap();
+
+        // 1. Default Namespace policy: 32-char safe truncation + collision suffix before `@ss14`.
+        let ns_dir = dir.path().join("ss14_ns");
+        {
+            let mut store = Ss14AccountStore::open_with_options(
+                &ns_dir,
+                AuthMode::Optional,
+                Ss14CkeyPolicy::Namespace,
+                reserved.clone(),
+            )
+            .unwrap();
+            let long_name = "a".repeat(40);
+            let (k1, c1, _) = store.resolve_identity(u_long1, &long_name, true);
+            let (k2, c2, _) = store.resolve_identity(u_long2, &long_name, true);
+            assert_eq!(c1.len(), 32);
+            assert!(c1.ends_with("@ss14"));
+            assert_eq!(c2.len(), 32);
+            assert!(c2.ends_with("2@ss14"));
+            assert_ne!(c1, c2);
+            assert_eq!(crate::world::ckey(&k1), c1);
+            assert_eq!(crate::world::ckey(&k2), c2);
+
+            let (ak, ac, _) = store.resolve_identity(u_admin, "Confront", true);
+            assert_eq!(ac, "confront@ss14");
+            assert_eq!(ak, "Confront@ss14");
+            assert_eq!(crate::world::ckey(&ak), "confront@ss14");
+        }
+
+        // 2. Explicit `linked_ckey` override in ss14_accounts.json bypasses `@ss14` for that UUID.
+        {
+            let acct_path = ns_dir.join("ss14_accounts.json");
+            let mut doc: PersistedAccountFile =
+                serde_json::from_str(&std::fs::read_to_string(&acct_path).unwrap()).unwrap();
+            doc.accounts
+                .get_mut(&u_admin.to_string())
+                .unwrap()
+                .linked_ckey = Some("Confront".into());
+            std::fs::write(&acct_path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+
+            let mut store = Ss14AccountStore::open_with_options(
+                &ns_dir,
+                AuthMode::Optional,
+                Ss14CkeyPolicy::Namespace,
+                reserved.clone(),
+            )
+            .unwrap();
+            let (lk, lc, _) = store.resolve_identity(u_admin, "Confront", true);
+            assert_eq!(lk, "Confront");
+            assert_eq!(lc, "confront");
+        }
+
+        // 3. Raw policy keeps unclaimed raw ckey, but protects reserved DMRun/BYOND & admins.txt ckeys.
+        let raw_dir = dir.path().join("ss14_raw");
+        {
+            let mut store = Ss14AccountStore::open_with_options(
+                &raw_dir,
+                AuthMode::Disabled,
+                Ss14CkeyPolicy::Raw,
+                reserved.clone(),
+            )
+            .unwrap();
+            let (rk, rc, _) = store.resolve_identity(u_admin, "Confront", true);
+            assert_eq!(rc, "confront@ss14", "raw mode must protect admins.txt ckey");
+            assert_eq!(rk, "Confront@ss14");
+
+            let (ok_k, ok_c, _) = store.resolve_identity(u_raw_ok, "FreshPlayer", true);
+            assert_eq!(ok_k, "FreshPlayer");
+            assert_eq!(ok_c, "freshplayer");
+
+            // Even under AuthMode::Disabled, unverified guest cannot claim a reserved admin ckey.
+            let (gk, gc, _) = store.resolve_identity(u_guest, "Confront", false);
+            assert_ne!(gc, "confront");
+            assert!(gk.starts_with("Guest "));
+        }
+
+        // 4. Upgrading a legacy unlinked raw store to Namespace smoothly migrates to `@ss14`.
+        {
+            let mut upgraded = Ss14AccountStore::open_with_options(
+                &raw_dir,
+                AuthMode::Optional,
+                Ss14CkeyPolicy::Namespace,
+                reserved,
+            )
+            .unwrap();
+            let (mk, mc, _) = upgraded.resolve_identity(u_raw_ok, "FreshPlayer", true);
+            assert_eq!(mk, "FreshPlayer@ss14");
+            assert_eq!(mc, "freshplayer@ss14");
+        }
     }
 
     #[test]
@@ -11294,6 +11711,7 @@ world
                     port: 0,
                     client_pack: pack_zip,
                     auth_mode: AuthMode::Optional,
+                    ckey_policy: Ss14CkeyPolicy::Namespace,
                     auth_server_url: DEFAULT_AUTH_URL.to_string(),
                     hub_urls: Vec::new(),
                     public_address: None,
@@ -12305,6 +12723,7 @@ world
                     port: 0,
                     client_pack: pack.clone(),
                     auth_mode: AuthMode::Optional,
+                    ckey_policy: Ss14CkeyPolicy::Namespace,
                     auth_server_url: DEFAULT_AUTH_URL.to_string(),
                     hub_urls: Vec::new(),
                     public_address: None,
@@ -12379,6 +12798,7 @@ world
                     port: 0,
                     client_pack: pack,
                     auth_mode: AuthMode::Optional,
+                    ckey_policy: Ss14CkeyPolicy::Namespace,
                     auth_server_url: DEFAULT_AUTH_URL.to_string(),
                     hub_urls: Vec::new(),
                     public_address: None,
@@ -13120,7 +13540,8 @@ world
 
         match net_rx.try_recv().expect("NetEvent::Connect") {
             NetEvent::Connect { login, .. } => {
-                assert_eq!(login.key, "EncryptedCaptain");
+                assert_eq!(login.key, "EncryptedCaptain@ss14");
+                assert_eq!(crate::world::ckey(&login.key), "encryptedcaptain@ss14");
                 assert_eq!(login.cid.len(), 10);
                 assert!(login.cid.bytes().all(|b| b.is_ascii_digit()));
             }
@@ -14894,7 +15315,13 @@ window "dialog"
         let guest_uid = Uuid::parse_str("11111111-2222-4333-8444-555555555555").unwrap();
 
         {
-            let mut store = Ss14AccountStore::open_with_mode(&data_dir, AuthMode::Optional).unwrap();
+            let mut store = Ss14AccountStore::open_with_options(
+                &data_dir,
+                AuthMode::Optional,
+                Ss14CkeyPolicy::Raw,
+                HashSet::new(),
+            )
+            .unwrap();
             let (admin_key, admin_ckey, _) = store.resolve_identity(admin_uid, "AdminBob", true);
             assert_eq!(admin_key, "AdminBob");
             assert_eq!(admin_ckey, "adminbob");
@@ -14919,8 +15346,13 @@ window "dialog"
         }
 
         // Reopen under AuthMode::Disabled: persisted AdminBob MUST still be protected from guest impersonation!
-        let mut disabled_store =
-            Ss14AccountStore::open_with_mode(&data_dir, AuthMode::Disabled).unwrap();
+        let mut disabled_store = Ss14AccountStore::open_with_options(
+            &data_dir,
+            AuthMode::Disabled,
+            Ss14CkeyPolicy::Raw,
+            HashSet::new(),
+        )
+        .unwrap();
         let (impostor_key, impostor_ckey, _) =
             disabled_store.resolve_identity(guest_uid, "AdminBob", false);
         assert_ne!(
@@ -16553,8 +16985,68 @@ world
         assert!(sessions[&peer_id].atoms.contains_key(&102));
 
         // Delta 1: Eye pans 1 tile East to (21, 20) (visible x in [19..=23]).
-        // Turf 10 at (18, 20) and EdgeCrate 101 at (18, 20) leave the view on the trailing west edge,
-        // while CenterCrate 102 is deleted inside the viewport.
+        // Turf 10 at (18, 20) (with a plane-10 lighting_object vis_child!) and EdgeCrate 101 at (18, 20)
+        // leave the view on the trailing west edge, while CenterCrate 102 is deleted inside the viewport.
+        let mk_lit_turf = |id: u32, x: i32, y: i32, light_id: u32| {
+            let app = Arc::new(build_ss14_app_data_from_value(
+                u64::from(id) + 5000,
+                json!({
+                    "i": "room.dmi",
+                    "s": "floor",
+                    "o": [{"i": "room.dmi", "s": "light", "vi": light_id, "p": 10, "m": 0}]
+                }),
+            ));
+            Arc::new(crate::net::Ss14AtomRowData {
+                id,
+                x,
+                y,
+                rank: 0,
+                name: "LitFloor".into(),
+                app,
+                glide: 0.0,
+                is_image: false,
+                image_loc_id: None,
+                image_anchor_x: 0.0,
+                image_anchor_y: 0.0,
+                image_mouse: None,
+                image_loc_plane: None,
+            })
+        };
+        // First upgrade turf 10 to a lit turf (carrying a vis_contents lighting_object) before panning east.
+        let delta_lit_init = crate::net::Ss14ViewPacket {
+            is_delta: true,
+            cx: 20,
+            cy: 20,
+            cz: 1,
+            rx: 2,
+            ry: 2,
+            tick_lag: 0.5,
+            world_time: Some(1.5),
+            eye_id: 0,
+            eye_step: [0.0, 0.0],
+            eye_pixel: [0.0, 0.0],
+            sight_flags: 0,
+            edge_forget: Vec::new(),
+            removed_atoms: Vec::new(),
+            removed_screen: Vec::new(),
+            pose_deltas: Vec::new(),
+            atoms: vec![mk_lit_turf(10, 18, 20, 9010)],
+            screen: Vec::new(),
+        };
+        apply_ss14_view_packet(
+            peer_id,
+            &delta_lit_init,
+            &mut server,
+            &mut sessions,
+            &rsc_ctx,
+            &catalog,
+            &mut missing,
+            &mut dyn_cache,
+            &mut shared_app_cache,
+        );
+        let light_9010_net = sessions[&peer_id].atoms[&10].cached.vis_children[0].net_entity;
+        assert!(sessions[&peer_id].active_vis_entities.contains(&light_9010_net));
+
         let delta_pan = crate::net::Ss14ViewPacket {
             is_delta: true,
             cx: 21,
@@ -16572,7 +17064,7 @@ world
             removed_atoms: vec![10, 101, 102],
             removed_screen: Vec::new(),
             pose_deltas: Vec::new(),
-            atoms: vec![mk_turf(12, 23, 20)],
+            atoms: vec![mk_lit_turf(12, 23, 20, 9012)],
             screen: Vec::new(),
         };
         apply_ss14_view_packet(
@@ -16586,11 +17078,16 @@ world
             &mut dyn_cache,
             &mut shared_app_cache,
         );
+        let light_9012_net = sessions[&peer_id].atoms[&12].cached.vis_children[0].net_entity;
         {
             let sess = &sessions[&peer_id];
             assert!(
                 sess.trailing_turfs.contains_key(&(18, 20)),
                 "trailing-edge turf (18,20) must be retained during glide"
+            );
+            assert!(
+                sess.active_vis_entities.contains(&light_9010_net),
+                "trailing-edge turf (18,20) MUST keep its lighting_object vis_child alive during glide"
             );
             assert!(
                 sess.trailing_movables.contains_key(&101),
@@ -16602,8 +17099,8 @@ world
             );
         }
 
-        // Delta 2: Eye steps 1 tile back West to (20, 20) -> EdgeCrate 101 re-enters view and MUST
-        // reuse its existing NetEntity instead of spawning a duplicate entity.
+        // Delta 2: Eye steps 1 tile back West to (20, 20) -> EdgeCrate 101 and lit turf 10 re-enter view
+        // and MUST reuse their live NetEntities cleanly while turf 12 moves to trailing_turfs with its light intact.
         let delta_back = crate::net::Ss14ViewPacket {
             is_delta: true,
             cx: 20,
@@ -16621,7 +17118,7 @@ world
             removed_atoms: vec![12],
             removed_screen: Vec::new(),
             pose_deltas: Vec::new(),
-            atoms: vec![mk_turf(10, 18, 20), mk_obj(101, 18, 20, "EdgeCrate")],
+            atoms: vec![mk_lit_turf(10, 18, 20, 9010), mk_obj(101, 18, 20, "EdgeCrate")],
             screen: Vec::new(),
         };
         apply_ss14_view_packet(
@@ -16642,6 +17139,10 @@ world
                 "re-entered turf (18,20) must leave trailing_turfs"
             );
             assert!(
+                sess.active_vis_entities.contains(&light_9010_net),
+                "re-entered lit turf (18,20) must keep its live lighting_object vis_child"
+            );
+            assert!(
                 !sess.trailing_movables.contains_key(&101),
                 "re-entered movable 101 must leave trailing_movables"
             );
@@ -16654,9 +17155,13 @@ world
                 sess.trailing_turfs.contains_key(&(23, 20)),
                 "newly departed east turf (23,20) must enter trailing_turfs"
             );
+            assert!(
+                sess.active_vis_entities.contains(&light_9012_net),
+                "newly departed east turf (23,20) must retain its lighting_object vis_child"
+            );
         }
 
-        // Delta 3: edge_forget explicitly revokes (23, 20).
+        // Delta 3: edge_forget explicitly revokes (23, 20) — BOTH the trailing turf AND its lighting vis_child must be evicted.
         let delta_forget = crate::net::Ss14ViewPacket {
             is_delta: true,
             cx: 20,
@@ -16691,6 +17196,10 @@ world
         assert!(
             !sessions[&peer_id].trailing_turfs.contains_key(&(23, 20)),
             "edge_forget must immediately revoke trailing turf (23,20)"
+        );
+        assert!(
+            !sessions[&peer_id].active_vis_entities.contains(&light_9012_net),
+            "edge_forget must also release the revoked trailing turf's lighting_object vis_child"
         );
 
         // Delta 4: pan east again to repopulate trailing buffers, then cleanup_session must release

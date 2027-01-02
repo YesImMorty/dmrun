@@ -1381,6 +1381,7 @@ fn is_run_value_flag(flag: &str) -> bool {
             | "--ss14-port"
             | "--ss14-client-pack"
             | "--ss14-auth"
+            | "--ss14-ckey-policy"
             | "--ss14-auth-url"
             | "--ss14-hub"
             | "--ss14-public-address"
@@ -1917,6 +1918,13 @@ fn resolve_ss14_config(
         None => dmrun_ss14::http::AuthMode::Optional,
     };
 
+    let ckey_policy = match clean(parse_cli_flag_str(args, "--ss14-ckey-policy")?)
+        .or_else(|| clean(lookup_env("DMRUN_SS14_CKEY_POLICY")))
+    {
+        Some(raw) => net::ss14::parse_ckey_policy(&raw)?,
+        None => net::ss14::Ss14CkeyPolicy::Namespace,
+    };
+
     let auth_server_url = clean(parse_cli_flag_str(args, "--ss14-auth-url")?)
         .or_else(|| clean(lookup_env("DMRUN_SS14_AUTH_URL")))
         .unwrap_or_else(|| net::ss14::default_auth_url().to_string());
@@ -1979,6 +1987,7 @@ fn resolve_ss14_config(
         port,
         client_pack,
         auth_mode,
+        ckey_policy,
         auth_server_url,
         hub_urls,
         public_address,
@@ -2287,7 +2296,8 @@ max_players = 100
 #   their original bare BYOND ckey (e.g. `alice`).
 # - Reminder for admins/whitelists (`config/admins.txt`, whitelists, SQL configs):
 #   append `@dmrun` (e.g. `alice@dmrun = Host`) for unlinked dmrun.org accounts,
-#   or have the admin claim/link their BYOND key!
+#   or `@ss14` (e.g. `alice@ss14 = Host`) for unlinked SS14 Launcher accounts
+#   (`--ss14-ckey-policy namespace`, default), or link the account!
 
 [hub]
 # Set enabled = true (or run `dmrun run --hub`) for one-click Hub self-registration.
@@ -3315,7 +3325,7 @@ const USAGE: &[&str] = &[
     "dmrun atelier-index file.dme [--config <dmrun.toml>] [--lenient] [-D <define>]",
     "dmrun prewarm [file.dme] [--config <dmrun.toml>] [--lenient] [-D <define>]",
     "dmrun shadow-boot [file.dme] [--config <dmrun.toml>] [--lenient] [--allow-parse-errors] [-D <define>] [--timeout <secs>] [--ticks <n>] [--max-runtime-errors <n>]",
-    "dmrun run [file.dme] [--config <dmrun.toml>] [--http 8380] [--ws <legacy-port>] [--byond-topic <port>] [--byond-native <port>] [--byond-rsc <file>] [--byond-hub <hub>] [--byond-hub-visibility auto|visible|hidden] [--byond-hub-visible|--no-byond-hub] [--byond-hub-password-file <path>] [--byond-hub-address <host:port>] [--ss14 <port>|--ss14-port <port>] [--ss14-client-pack <path>] [--ss14-auth optional|required|disabled] [--ss14-auth-url <url>] [--ss14-hub <url>]... [--ss14-public-address <url>] [--ss14-data <dir>] [--ss14-tag <tag>]... [--ss14-desc <text>] [--ss14-preload-rsc|--no-ss14-preload-rsc] [--ultrasafe|--safe|--trusted] [--no-export-net] [--worldlog-rate N] [--log <file>] [--memlimit <auto|NN%|SIZE|off>] [--once] [--invisible] [--params <str>] [--allow-parse-errors] [--no-cache] [--fast-init|--no-fast-init] [--hot-reload|--watch] [--hot-reload-interval MS] [--hot-reload-reboot-types PATH[,PATH...]] [--hot-reload-reboot-on-new-vars] [--hot-reload-post-proc PROC] [--hot-reload-rollback-window-ms MS] [--hot-reload-rollback-threshold N] [--hot-reload-rollback-burst-ms MS] [--auto-reboot-idle SECS] [--behind-proxy] [--auth-mode legacy|email|email-verify|pubkey] [--asset-cdn-url <https-url>] [--hub [url|auto]]... [--hub-token <secret>] [--hub-token-file <path>] [--server-id <id>] [--server-name <name>] [--public-url <url>] [--web-url <url>] [--max-players N] [--max-conns-per-ip N] [--prune-icons-days DAYS] [--warm-next-round auto|snapshot|live|round-end|off] [--replay-dir <dir>] [--replay-checkpoint-interval N] [--record-replay <file.dmreplay>] [--replay <file.dmreplay> [--replay-verify]] [--save-snapshot <file.dmsnap>] [--load-snapshot <file.dmsnap> [--allow-snapshot-fallback]] [--map <file.dmm>]... [--start-paused]",
+    "dmrun run [file.dme] [--config <dmrun.toml>] [--http 8380] [--ws <legacy-port>] [--byond-topic <port>] [--byond-native <port>] [--byond-rsc <file>] [--byond-hub <hub>] [--byond-hub-visibility auto|visible|hidden] [--byond-hub-visible|--no-byond-hub] [--byond-hub-password-file <path>] [--byond-hub-address <host:port>] [--ss14 <port>|--ss14-port <port>] [--ss14-client-pack <path>] [--ss14-auth optional|required|disabled] [--ss14-ckey-policy namespace|raw] [--ss14-auth-url <url>] [--ss14-hub <url>]... [--ss14-public-address <url>] [--ss14-data <dir>] [--ss14-tag <tag>]... [--ss14-desc <text>] [--ss14-preload-rsc|--no-ss14-preload-rsc] [--ultrasafe|--safe|--trusted] [--no-export-net] [--worldlog-rate N] [--log <file>] [--memlimit <auto|NN%|SIZE|off>] [--once] [--invisible] [--params <str>] [--allow-parse-errors] [--no-cache] [--fast-init|--no-fast-init] [--hot-reload|--watch] [--hot-reload-interval MS] [--hot-reload-reboot-types PATH[,PATH...]] [--hot-reload-reboot-on-new-vars] [--hot-reload-post-proc PROC] [--hot-reload-rollback-window-ms MS] [--hot-reload-rollback-threshold N] [--hot-reload-rollback-burst-ms MS] [--auto-reboot-idle SECS] [--behind-proxy] [--auth-mode legacy|email|email-verify|pubkey] [--asset-cdn-url <https-url>] [--hub [url|auto]]... [--hub-token <secret>] [--hub-token-file <path>] [--server-id <id>] [--server-name <name>] [--public-url <url>] [--web-url <url>] [--max-players N] [--max-conns-per-ip N] [--prune-icons-days DAYS] [--warm-next-round auto|snapshot|live|round-end|off] [--replay-dir <dir>] [--replay-checkpoint-interval N] [--record-replay <file.dmreplay>] [--replay <file.dmreplay> [--replay-verify]] [--save-snapshot <file.dmsnap>] [--load-snapshot <file.dmsnap> [--allow-snapshot-fallback]] [--map <file.dmm>]... [--start-paused]",
     "dmrun --replay-inspect <file.dmreplay>",
     "dmrun --snapshot-inspect <file.dmsnap>",
     "dmrun batch-diff [--dir tests/diff] [--manifest <file>] [--vm both|on|off] [--gc-verify] [--jobs N] [--ticks 5000] [--json] [--quiet] [names...]",
@@ -4414,6 +4424,8 @@ address = "toml.example.com:8382"
             "pack/Content.Client.zip",
             "--ss14-auth",
             "required",
+            "--ss14-ckey-policy",
+            "raw",
             "--ss14-auth-url",
             "https://auth.example.com/",
             "--ss14-hub",
@@ -4444,6 +4456,7 @@ address = "toml.example.com:8382"
         assert_eq!(cfg.port, 1212);
         assert_eq!(cfg.client_pack, cwd.join("pack/Content.Client.zip"));
         assert_eq!(cfg.auth_mode, dmrun_ss14::http::AuthMode::Required);
+        assert_eq!(cfg.ckey_policy, net::ss14::Ss14CkeyPolicy::Raw);
         assert_eq!(cfg.auth_server_url, "https://auth.example.com/");
         assert_eq!(
             cfg.hub_urls,
@@ -4476,6 +4489,7 @@ address = "toml.example.com:8382"
         let env_cfg = from_env.ss14.expect("ss14 from env");
         assert_eq!(env_cfg.port, 1215);
         assert_eq!(env_cfg.auth_mode, dmrun_ss14::http::AuthMode::Disabled);
+        assert_eq!(env_cfg.ckey_policy, net::ss14::Ss14CkeyPolicy::Namespace);
         assert_eq!(env_cfg.hub_urls, vec!["https://h1.test/", "https://h2.test/"]);
         assert_eq!(env_cfg.tags, vec!["lang:zh-Hans", "rp:med"]);
         assert_eq!(env_cfg.desc, "Env SS14 description");

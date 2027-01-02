@@ -1,0 +1,1801 @@
+From: DMRun Contributors
+Subject: [PATCH 13/13] Fix TGUI CEF bridge, floating popups, TGChat initial paint, screentip alignment, and smooth glide
+
+SPDX-License-Identifier: MIT
+
+1. Injects a synchronous non-clobbering `window.cef_to_byond` XHR bridge (`/__od_byond`)
+   into ephemeral browse HTML (`DreamResourceManager.StoreEphemeralBrowseHtml`) and drains
+   all `byond://` (`winset`, `winget`, `topic`) calls in strict FIFO order on the main
+   thread inside `ControlBrowser.FrameUpdate()` — preventing Chromium `location.href`
+   navigation clobbering that dropped TGUI `ready`/`visible` handshakes and eliminating
+   CEF IO-thread UI mutations.
+2. Triggers a lightweight JS repaint/resize pulse on `IsLoading` completion and initial
+   non-zero reveal in `ControlBrowser`, fixing TGChat (`tgui-panel` / `browseroutput`)
+   appearing blank white until manually switching tabs, and uses a dark panel backdrop for
+   `tgui*` windows to avoid blinding white loading flashes.
+3. Replaces secondary native `OSWindow` hosts in `BrowsePopup`, popup `ControlWindow`,
+   and `PromptWindow` with in-viewport floating `DefaultWindow`s inside `WindowRoot`,
+   eliminating Linux secondary OpenGL context freezes and uncloseable frameless TGUI
+   focus traps while keeping pooled `tgui-window-*` windows warm across `uiclose`,
+   keeping hidden utility browsers (`ime_capture` / <=8x8) invisible, and filling 100%
+   of the resized floating canvas cleanly.
+4. Parses horizontal/vertical alignment (`text-align`, `align`, `<center>`, `.center`,
+   `vertical-align`), `-dm-text-outline`, and `.context`/`.subcontext` sizing in
+   `HtmlParser` + `MapTextRenderer` so hover screentips render centered at top-center
+   with crisp 1px outlines.
+5. Adds tick-paced smooth gliding in `AtomGlideSystem` for half-tile pixel movement
+   (eliminating 25ms-move / 25ms-freeze sawtooth when `glide_size=32` on 16px steps)
+   and appearance-less local eye entities.
+
+---
+diff --git a/OpenDreamClient/Interface/BrowsePopup.cs b/OpenDreamClient/Interface/BrowsePopup.cs
+index c196be69..c64c01f9 100644
+--- a/OpenDreamClient/Interface/BrowsePopup.cs
++++ b/OpenDreamClient/Interface/BrowsePopup.cs
+@@ -16,8 +16,9 @@ internal sealed partial class BrowsePopup {
+     [Dependency] private IDreamResourceManager _resourceManager = default!;
+     [Dependency] private IDreamInterfaceManager _interfaceManager = default!;
+ 
+-    private readonly OSWindow _window;
++    private readonly FloatingControlWindow _window;
+     private readonly string _windowKey;
++    private readonly bool _isHiddenUtility;
+     private bool _closed;
+ 
+     public BrowsePopup(
+@@ -30,44 +31,53 @@ internal sealed partial class BrowsePopup {
+         _windowKey = string.IsNullOrEmpty(windowKey)
+             ? DreamInterfaceManager.SanitizeBrowseWindowKey(name)
+             : windowKey;
++        _isHiddenUtility = name.Equals("ime_capture", StringComparison.OrdinalIgnoreCase) ||
++                           (size.X > 0 && size.X <= 8 && size.Y > 0 && size.Y <= 8);
++
++        var effectiveSize = _isHiddenUtility
++            ? new Vector2i(Math.Max(size.X, 1), Math.Max(size.Y, 1))
++            : new Vector2i(size.X > 0 ? size.X : 520, size.Y > 0 ? size.Y : 420);
+ 
+         WindowDescriptor popupWindowDescriptor = new WindowDescriptor(name,
+             new() {
+                 new ControlDescriptorBrowser {
+                     _type = new DMFPropertyString("BROWSER"),
+                     Id = new DMFPropertyString("browser"),
+-                    Size = new DMFPropertySize(size),
++                    Size = new DMFPropertySize(effectiveSize),
+                     Anchor1 = new DMFPropertyPos(0, 0),
+                     Anchor2 = new DMFPropertyPos(100, 100)
+                 }
+             }) {
+                 _type = new DMFPropertyString("MAIN"),
+-                Size = new DMFPropertySize(size)
++                Size = new DMFPropertySize(effectiveSize),
++                Title = new DMFPropertyString(name),
++                IsVisible = new DMFPropertyBool(!_isHiddenUtility)
+             };
+ 
+         WindowElement = new ControlWindow(popupWindowDescriptor);
+         WindowElement.CreateChildControls();
+ 
+-        // Set Owner and StartupLocation BEFORE CreateWindow() calls window.Create()
+-        _window = WindowElement.CreateWindow(ownerWindow, WindowStartupLocation.CenterOwner);
+-        if (_window.ClydeWindow is { } clydeWindow) {
+-            _interfaceManager.RegisterClydeWindow(clydeWindow.Id, WindowElement);
+-        }
+-
+-        _window.Closed += OnWindowClosed;
++        // Open as an in-viewport floating DefaultWindow inside the main Clyde window so
++        // popups never spawn secondary GL contexts or freeze/lock the main game window.
++        _window = WindowElement.CreateFloatingWindow();
++        _window.OnClose += OnWindowClosed;
+ 
+         Browser = (ControlBrowser)WindowElement.ChildControls[0];
+     }
+ 
+     public void Open() {
+-        _window.Show();
+-        if (_window.ClydeWindow is { } clydeWindow) {
+-            _interfaceManager.RegisterClydeWindow(clydeWindow.Id, WindowElement);
++        if (!_window.IsOpen)
++            _window.OpenCentered();
++        if (_isHiddenUtility) {
++            _window.Visible = false;
++            return;
+         }
++        _window.Visible = true;
++        _window.MoveToFront();
+     }
+ 
+     public void Close() {
+-        _window.Close();
++        WindowElement.CloseChildWindow();
+     }
+ 
+     private void OnWindowClosed() {
+@@ -75,11 +85,7 @@ internal sealed partial class BrowsePopup {
+             return;
+ 
+         _closed = true;
+-        _window.Closed -= OnWindowClosed;
+-
+-        if (_window.ClydeWindow is { } clydeWindow) {
+-            _interfaceManager.UnregisterClydeWindow(clydeWindow.Id);
+-        }
++        _window.OnClose -= OnWindowClosed;
+ 
+         _resourceManager.RemoveEphemeralBrowseHtml(_windowKey);
+         WindowElement.Shutdown();
+diff --git a/OpenDreamClient/Interface/Controls/ControlBrowser.cs b/OpenDreamClient/Interface/Controls/ControlBrowser.cs
+index 43c652d8..bf58e9c0 100644
+--- a/OpenDreamClient/Interface/Controls/ControlBrowser.cs
++++ b/OpenDreamClient/Interface/Controls/ControlBrowser.cs
+@@ -61,6 +61,21 @@ internal sealed partial class ControlBrowser : InterfaceControl {
+ 
+     private const string ClipboardSetPath = "/__od_clip_set";
+     private const string ClipboardGetPath = "/__od_clip_get";
++    private const string ByondBridgePrefix = "http://127.0.0.1/__od_byond?u=";
++
++    private const string RepaintKickJs =
++        "(function(){try{requestAnimationFrame(function(){window.dispatchEvent(new Event('resize'));if(document.body){var t=document.body.style.transform;document.body.style.transform='translateZ(0)';void document.body.offsetHeight;document.body.style.transform=t;}});}catch(e){}})();";
++
++    private enum ByondCallKind {
++        Topic,
++        WinSet,
++        WinGet
++    }
++
++    private readonly struct PendingByondCall(ByondCallKind kind, string query) {
++        public readonly ByondCallKind Kind = kind;
++        public readonly string Query = query;
++    }
+ 
+     private const string ClipboardBridgeJs =
+         "(function(){" +
+@@ -155,13 +170,16 @@ internal sealed partial class ControlBrowser : InterfaceControl {
+ 
+     private void SetCurrentPagePath(string? value) => Interlocked.Exchange(ref _currentPagePath, value);
+ 
+-    private readonly ConcurrentQueue<string> _pendingTopics = new();
++    private readonly ConcurrentQueue<PendingByondCall> _pendingByondCalls = new();
+     private readonly ConcurrentQueue<ClipboardRequest> _pendingClipboardOps = new();
+     private readonly Queue<string> _pendingJs = new();
+ 
+     private bool _byondStorageEnabled;
+     private bool _storageShimInjectedForPage;
+     private bool _clipboardBridgeInjected;
++    private bool _wasLoading;
++    private bool _needsRepaintKick;
++    private Vector2i _lastVisiblePixelSize;
+     private int _deferJsFrames;
+ 
+     public ControlBrowser(ControlDescriptor controlDescriptor, ControlWindow window)
+@@ -203,7 +221,16 @@ internal sealed partial class ControlBrowser : InterfaceControl {
+ 
+         base.UpdateElementDescriptor();
+ 
+-        _panel.PanelOverride = new StyleBoxFlat(Color.White); // Always white background
++        Color panelBg;
++        if (ControlDescriptor.BackgroundColor.Value != Color.Transparent) {
++            panelBg = ControlDescriptor.BackgroundColor.Value;
++        } else if (Window != null && Window.Id.Value.StartsWith("tgui", StringComparison.OrdinalIgnoreCase)) {
++            panelBg = Color.FromHex("#1e1e24");
++        } else {
++            panelBg = Color.White;
++        }
++
++        _panel.PanelOverride = new StyleBoxFlat(panelBg);
+     }
+ 
+     public override void Shutdown() {
+@@ -212,9 +239,12 @@ internal sealed partial class ControlBrowser : InterfaceControl {
+ 
+         SetCurrentPagePath(null);
+         _deferJsFrames = 0;
++        _wasLoading = false;
++        _needsRepaintKick = false;
++        _lastVisiblePixelSize = Vector2i.Zero;
+         _pendingJs.Clear();
+ 
+-        while (_pendingTopics.TryDequeue(out _)) { }
++        while (_pendingByondCalls.TryDequeue(out _)) { }
+         while (_pendingClipboardOps.TryDequeue(out _)) { }
+ 
+         if (_webView != null) {
+@@ -229,10 +259,20 @@ internal sealed partial class ControlBrowser : InterfaceControl {
+         if (IsDisposed)
+             return;
+ 
+-        // Flush XHR topic calls enqueued from the CEF IO thread on the main thread
+-        while (_pendingTopics.TryDequeue(out var query)) {
+-            if (_netManager.IsConnected) {
+-                _netManager.ClientSendMessage(new MsgTopic { Query = query });
++        // Flush all byond:// winset, winget, and topic calls in strict FIFO order on the main thread
++        while (_pendingByondCalls.TryDequeue(out var call)) {
++            switch (call.Kind) {
++                case ByondCallKind.WinSet:
++                    HandleEmbeddedWinset(call.Query);
++                    break;
++                case ByondCallKind.WinGet:
++                    HandleEmbeddedWinget(call.Query);
++                    break;
++                case ByondCallKind.Topic:
++                    if (_netManager.IsConnected) {
++                        _netManager.ClientSendMessage(new MsgTopic { Query = call.Query });
++                    }
++                    break;
+             }
+         }
+ 
+@@ -246,11 +286,17 @@ internal sealed partial class ControlBrowser : InterfaceControl {
+         }
+ 
+         if (_webView.IsLoading) {
++            _wasLoading = true;
+             _clipboardBridgeInjected = false;
+             _storageShimInjectedForPage = false;
+             return;
+         }
+ 
++        if (_wasLoading) {
++            _wasLoading = false;
++            _needsRepaintKick = true;
++        }
++
+         if (_deferJsFrames > 0) {
+             _deferJsFrames--;
+             return;
+@@ -271,6 +317,19 @@ internal sealed partial class ControlBrowser : InterfaceControl {
+             var js = _pendingJs.Dequeue();
+             TryExecuteJsRaw(js);
+         }
++
++        if (currentPagePath != null && _webView.VisibleInTree) {
++            var pixelSize = _webView.PixelSize;
++            if (pixelSize.X > 0 && pixelSize.Y > 0 && pixelSize != _lastVisiblePixelSize) {
++                _lastVisiblePixelSize = pixelSize;
++                _needsRepaintKick = true;
++            }
++
++            if (_needsRepaintKick && pixelSize.X > 0 && pixelSize.Y > 0) {
++                _needsRepaintKick = false;
++                TryExecuteJsRaw(RepaintKickJs);
++            }
++        }
+     }
+ 
+     private async void PasteFromClipboardAsync() {
+@@ -365,6 +424,9 @@ internal sealed partial class ControlBrowser : InterfaceControl {
+         _pendingJs.Clear();
+         _clipboardBridgeInjected = false;
+         _storageShimInjectedForPage = false;
++        _wasLoading = true;
++        _needsRepaintKick = true;
++        _lastVisiblePixelSize = Vector2i.Zero;
+ 
+         if (filepath != null) {
+             // Hostname must be the localhost IP for TGUI to work properly
+@@ -467,6 +529,42 @@ internal sealed partial class ControlBrowser : InterfaceControl {
+         }
+     }
+ 
++    private void EnqueueByondUrl(string rawUrl) {
++        if (string.IsNullOrEmpty(rawUrl))
++            return;
++
++        // Parse scheme/target/query without System.Uri's 65KB length limit so huge TGUI payloads never fail.
++        var rest = rawUrl;
++        if (rest.StartsWith("byond://", StringComparison.OrdinalIgnoreCase)) {
++            rest = rest.Substring("byond://".Length);
++        } else if (rest.StartsWith("byond:", StringComparison.OrdinalIgnoreCase)) {
++            rest = rest.Substring("byond:".Length);
++        }
++
++        string target;
++        string query;
++        int qIdx = rest.IndexOf('?');
++        if (qIdx >= 0) {
++            target = rest.Substring(0, qIdx).Trim('/');
++            query = rest.Substring(qIdx);
++        } else {
++            target = rest.Trim('/');
++            query = string.Empty;
++        }
++
++        switch (target.ToLowerInvariant()) {
++            case "winset":
++                _pendingByondCalls.Enqueue(new PendingByondCall(ByondCallKind.WinSet, query));
++                return;
++            case "winget":
++                _pendingByondCalls.Enqueue(new PendingByondCall(ByondCallKind.WinGet, query));
++                return;
++            default:
++                _pendingByondCalls.Enqueue(new PendingByondCall(ByondCallKind.Topic, query));
++                return;
++        }
++    }
++
+     private void BeforeBrowseHandler(IBeforeBrowseContext context) {
+         if (IsDisposed) {
+             context.DoCancel();
+@@ -475,11 +573,16 @@ internal sealed partial class ControlBrowser : InterfaceControl {
+ 
+         // An exception in here will freeze up / crash CEF, so catch any
+         try {
++            if (context.Url.StartsWith("byond:", StringComparison.OrdinalIgnoreCase)) {
++                context.DoCancel();
++                EnqueueByondUrl(context.Url);
++                return;
++            }
++
+             Uri newUri = new Uri(context.Url);
+-            bool isByond = newUri.Scheme.Equals("byond", StringComparison.OrdinalIgnoreCase);
+ 
+             bool isSamePageTopic = false;
+-            if (!isByond && !string.IsNullOrEmpty(_webView.Url)) {
++            if (!string.IsNullOrEmpty(_webView.Url)) {
+                 try {
+                     var oldUri = new Uri(_webView.Url);
+                     isSamePageTopic =
+@@ -492,30 +595,9 @@ internal sealed partial class ControlBrowser : InterfaceControl {
+                 }
+             }
+ 
+-            if (isByond || isSamePageTopic) {
++            if (isSamePageTopic) {
+                 context.DoCancel();
+-
+-                // Support both byond://winset?... (Host="winset") and byond:winset?... (Host="", AbsolutePath="winset")
+-                var byondTarget = isByond
+-                    ? (!string.IsNullOrEmpty(newUri.Host) ? newUri.Host : newUri.AbsolutePath.Trim('/'))
+-                    : string.Empty;
+-
+-                switch (byondTarget.ToLowerInvariant()) {
+-                    case "winset":
+-                        HandleEmbeddedWinset(newUri.Query);
+-                        return;
+-                    case "winget":
+-                        HandleEmbeddedWinget(newUri.Query);
+-                        return;
+-                    default: {
+-                        if (_netManager.IsConnected) {
+-                            var msg = new MsgTopic { Query = newUri.Query };
+-                            _netManager.ClientSendMessage(msg);
+-                        }
+-                        break;
+-                    }
+-                }
+-
++                _pendingByondCalls.Enqueue(new PendingByondCall(ByondCallKind.Topic, newUri.Query));
+                 return;
+             }
+ 
+@@ -540,6 +622,15 @@ internal sealed partial class ControlBrowser : InterfaceControl {
+ 
+         // An exception in here will crash RT (and not log it because it's uncaught)
+         try {
++            // Handle non-clobbering window.cef_to_byond XHR bridge BEFORE System.Uri (supports arbitrarily large TGUI payloads)
++            if (context.Url.StartsWith(ByondBridgePrefix, StringComparison.Ordinal)) {
++                var encoded = context.Url.Substring(ByondBridgePrefix.Length);
++                var byondUrl = Uri.UnescapeDataString(encoded);
++                EnqueueByondUrl(byondUrl);
++                context.DoRespondStream(Stream.Null, "text/plain", HttpStatusCode.OK);
++                return;
++            }
++
+             Uri newUri = new Uri(context.Url);
+ 
+             if (newUri is { Scheme: "http", Host: "127.0.0.1" }) {
+@@ -566,7 +657,7 @@ internal sealed partial class ControlBrowser : InterfaceControl {
+                 // Long TGUI Byond.call (>= 2048 chars), asset_cache_preload_data, and title_browser
+                 // send Topic calls via XMLHttpRequest GET to the current browser page with a query
+                 // string, bypassing BeforeBrowseHandler (which only intercepts navigations).
+-                // Enqueue to _pendingTopics so MsgTopic is sent on the main thread rather than CEF's IO thread.
++                // Enqueue to _pendingByondCalls so MsgTopic is sent on the main thread rather than CEF's IO thread.
+                 if (!string.IsNullOrEmpty(newUri.Query)) {
+                     var currentPagePath = GetCurrentPagePath();
+                     var isCurrentPage = currentPagePath != null &&
+@@ -574,7 +665,7 @@ internal sealed partial class ControlBrowser : InterfaceControl {
+                     var isBrowsePage = resource.Filename.StartsWith("browse_", StringComparison.OrdinalIgnoreCase);
+ 
+                     if (isCurrentPage || isBrowsePage) {
+-                        _pendingTopics.Enqueue(newUri.Query);
++                        _pendingByondCalls.Enqueue(new PendingByondCall(ByondCallKind.Topic, newUri.Query));
+                         context.DoRespondStream(Stream.Null, "text/plain", HttpStatusCode.OK);
+                         return;
+                     }
+diff --git a/OpenDreamClient/Interface/Controls/ControlWindow.cs b/OpenDreamClient/Interface/Controls/ControlWindow.cs
+index ceedb774..0422d8d8 100644
+--- a/OpenDreamClient/Interface/Controls/ControlWindow.cs
++++ b/OpenDreamClient/Interface/Controls/ControlWindow.cs
+@@ -5,9 +5,26 @@ using Robust.Client.Graphics;
+ using Robust.Client.Input;
+ using Robust.Client.UserInterface;
+ using Robust.Client.UserInterface.Controls;
++using Robust.Client.UserInterface.CustomControls;
+ 
+ namespace OpenDreamClient.Interface.Controls;
+ 
++/// <summary>
++/// In-viewport floating window host for popup ControlWindows and BrowsePopups.
++/// Avoids creating secondary native OSWindows (which stall Linux Wayland/XWayland OpenGL
++/// contexts and trap modal focus) while remaining always draggable, resizable, and closeable.
++/// </summary>
++public sealed class FloatingControlWindow : DefaultWindow {
++    internal Func<bool>? InterceptClose;
++
++    public override void Close() {
++        if (InterceptClose != null && InterceptClose())
++            return;
++
++        base.Close();
++    }
++}
++
+ public sealed partial class ControlWindow : InterfaceControl {
+     [Dependency] private IClyde _clyde = default!;
+     [Dependency] private IUserInterfaceManager _uiMgr = default!;
+@@ -30,7 +47,7 @@ public sealed partial class ControlWindow : InterfaceControl {
+     private PanelContainer _menuContainer = default!;
+     private LayoutContainer _canvas = default!;
+ 
+-    private (OSWindow? osWindow, IClydeWindow? clydeWindow) _myWindow;
++    private (FloatingControlWindow? floatingWindow, IClydeWindow? clydeWindow) _myWindow;
+ 
+     private string _currentStatus = string.Empty;
+     private bool _isShuttingDown;
+@@ -41,7 +58,7 @@ public sealed partial class ControlWindow : InterfaceControl {
+     }
+ 
+     public IClydeWindow? GetClydeWindow() {
+-        return _myWindow.osWindow is null ? _myWindow.clydeWindow : _myWindow.osWindow.ClydeWindow;
++        return _myWindow.clydeWindow;
+     }
+ 
+     protected override void UpdateElementDescriptor() {
+@@ -67,10 +84,10 @@ public sealed partial class ControlWindow : InterfaceControl {
+     /// Closes the window if it is a child window. No effect if it is either a default window or a pane.
+     /// </summary>
+     public void CloseChildWindow() {
+-        if (_myWindow.osWindow is not null) {
++        if (_myWindow.floatingWindow is not null) {
+             _forceClosing = true;
+             try {
+-                _myWindow.osWindow.Close();
++                _myWindow.floatingWindow.Close();
+             } finally {
+                 _forceClosing = false;
+             }
+@@ -87,16 +104,12 @@ public sealed partial class ControlWindow : InterfaceControl {
+             ChildControls[i].Shutdown();
+         }
+ 
+-        if (_myWindow.osWindow is not null) {
+-            var osWindow = _myWindow.osWindow;
+-            var clydeWindow = osWindow.ClydeWindow;
+-            if (clydeWindow != null)
+-                InterfaceManager.UnregisterClydeWindow(clydeWindow.Id);
+-
++        if (_myWindow.floatingWindow is not null) {
++            var floating = _myWindow.floatingWindow;
+             _myWindow = (null, _myWindow.clydeWindow);
+             _forceClosing = true;
+             try {
+-                osWindow.Close();
++                floating.Close();
+             } finally {
+                 _forceClosing = false;
+             }
+@@ -113,67 +126,124 @@ public sealed partial class ControlWindow : InterfaceControl {
+         ChildControls.Clear();
+     }
+ 
+-    public OSWindow CreateWindow(
+-        IClydeWindow? owner = null,
+-        WindowStartupLocation startupLocation = WindowStartupLocation.CenterOwner) {
+-        if (_myWindow.osWindow is not null)
+-            return _myWindow.osWindow;
++    private bool IsPooledTguiWindow() {
++        return Id.Value.StartsWith("tgui-window-", StringComparison.OrdinalIgnoreCase);
++    }
+ 
+-        OSWindow window = new();
+-        if (UIElement.Parent is not null)
+-            UIElement.Orphan();
+-        window.Children.Add(UIElement);
++    private bool IsHiddenUtilityWindow() {
++        if (Id.Value.Equals("ime_capture", StringComparison.OrdinalIgnoreCase))
++            return true;
+ 
+-        // Guard Size <= 0 with float.NaN (never pass MaxWidth = Infinity, which casts to int.MinValue!)
+-        window.SetWidth = ControlDescriptor.Size.X > 0 ? ControlDescriptor.Size.X : float.NaN;
+-        window.SetHeight = ControlDescriptor.Size.Y > 0 ? ControlDescriptor.Size.Y : float.NaN;
++        return ControlDescriptor.Size.X > 0 && ControlDescriptor.Size.X <= 8 &&
++               ControlDescriptor.Size.Y > 0 && ControlDescriptor.Size.Y <= 8;
++    }
+ 
+-        var styles = OSWindowStyles.None;
+-        if (!WindowDescriptor.TitleBar.Value)
+-            styles |= OSWindowStyles.NoTitleBar;
+-        if (!WindowDescriptor.CanClose.Value && !WindowDescriptor.CanMinimize.Value)
+-            styles |= OSWindowStyles.NoTitleOptions;
+-        window.WindowStyles = styles;
++    private Vector2 ClampFloatingSize(float width, float height) {
++        var rootSize = _uiMgr.WindowRoot.Size;
++        var maxW = rootSize.X > 320f ? MathF.Floor(rootSize.X * 0.92f) : 900f;
++        var maxH = rootSize.Y > 240f ? MathF.Floor(rootSize.Y * 0.90f) : 700f;
++        var w = Math.Clamp(width > 0f ? width : 520f, 200f, maxW);
++        var h = Math.Clamp(height > 0f ? height : 420f, 120f, maxH);
++        return new Vector2(w, h);
++    }
+ 
+-        window.StartupLocation = startupLocation;
+-        window.Owner = owner ?? _clyde.MainWindow;
++    private void ClampFloatingPosition(FloatingControlWindow window) {
++        var rootSize = _uiMgr.WindowRoot.Size;
++        if (rootSize.X <= 0f || rootSize.Y <= 0f)
++            return;
++
++        var winSize = window.SetSize;
++        var w = float.IsFinite(winSize.X) && winSize.X > 0f ? winSize.X : Math.Max(window.Size.X, 200f);
++        var h = float.IsFinite(winSize.Y) && winSize.Y > 0f ? winSize.Y : Math.Max(window.Size.Y, 120f);
++        var cur = window.Position;
++        var maxX = Math.Max(0f, rootSize.X - Math.Min(w, rootSize.X));
++        var maxY = Math.Max(0f, rootSize.Y - Math.Min(h, rootSize.Y));
++        LayoutContainer.SetPosition(window, new Vector2(
++            Math.Clamp(cur.X, 0f, maxX),
++            Math.Clamp(cur.Y, 0f, maxY)));
++    }
+ 
+-        window.Closing += args => {
+-            if (!WindowDescriptor.CanClose.Value && !_isShuttingDown && !_forceClosing) {
+-                args.Cancel = true;
++    private void ReleaseFocusIfOwnedBy(Control subtreeRoot) {
++        var focused = _uiMgr.KeyboardFocused;
++        if (focused == null)
++            return;
++
++        for (var cur = focused; cur != null; cur = cur.Parent) {
++            if (cur == subtreeRoot) {
++                _uiMgr.ReleaseKeyboardFocus();
+                 return;
+             }
++        }
++    }
+ 
+-            if (window.ClydeWindow is { } closingClyde)
+-                InterfaceManager.UnregisterClydeWindow(closingClyde.Id);
++    public FloatingControlWindow CreateFloatingWindow() {
++        if (_myWindow.floatingWindow is not null)
++            return _myWindow.floatingWindow;
+ 
+-            WindowDescriptor.IsVisible = new DMFPropertyBool(false);
++        var window = new FloatingControlWindow {
++            Title = !string.IsNullOrWhiteSpace(Title) ? Title : Id.Value,
++            Resizable = true,
++            MinSize = new Vector2(200, 120)
++        };
+ 
+-            // A window can have a command set to be run when it's closed
+-            if (!_isShuttingDown && !string.IsNullOrWhiteSpace(WindowDescriptor.OnClose.Value)) {
+-                InterfaceManager.RunCommand(WindowDescriptor.OnClose.Value);
++        var initialSize = ClampFloatingSize(ControlDescriptor.Size.X, ControlDescriptor.Size.Y);
++        window.SetSize = initialSize;
++        window.Contents.Margin = new Thickness(0);
++
++        if (UIElement.Parent is not null)
++            UIElement.Orphan();
++        UIElement.HorizontalExpand = true;
++        UIElement.VerticalExpand = true;
++        window.Contents.AddChild(UIElement);
++
++        window.InterceptClose = () => {
++            if (_isShuttingDown || _forceClosing)
++                return false;
++
++            // Pooled TGUI windows (tgui-window-*) expect to remain alive when suspended via `uiclose`.
++            // Hide immediately, restore keyboard focus to the game, and fire OnClose (`uiclose <id>`)
++            // so the user is never stuck with an uncloseable popup while keeping TGUI pool warm.
++            if (IsPooledTguiWindow()) {
++                WindowDescriptor.IsVisible = new DMFPropertyBool(false);
++                window.Visible = false;
++                ReleaseFocusIfOwnedBy(window);
++                if (!string.IsNullOrWhiteSpace(WindowDescriptor.OnClose.Value)) {
++                    InterfaceManager.RunCommand(WindowDescriptor.OnClose.Value);
++                }
++
++                return true;
+             }
+ 
+-            if (_myWindow.osWindow == window)
+-                _myWindow = (null, _myWindow.clydeWindow);
++            return false;
+         };
+ 
+-        window.Closed += () => {
++        window.OnClose += () => {
+             WindowDescriptor.IsVisible = new DMFPropertyBool(false);
+-            if (_myWindow.osWindow == window)
++            ReleaseFocusIfOwnedBy(window);
++
++            if (!_isShuttingDown && !_forceClosing && !string.IsNullOrWhiteSpace(WindowDescriptor.OnClose.Value)) {
++                InterfaceManager.RunCommand(WindowDescriptor.OnClose.Value);
++            }
++
++            if (_myWindow.floatingWindow == window)
+                 _myWindow = (null, _myWindow.clydeWindow);
+         };
+ 
+         _myWindow = (window, _myWindow.clydeWindow);
+-        var createdClyde = window.Create();
+-        InterfaceManager.RegisterClydeWindow(createdClyde.Id, this);
++        window.OpenCentered();
++        if (IsHiddenUtilityWindow()) {
++            WindowDescriptor.IsVisible = new DMFPropertyBool(false);
++            window.Visible = false;
++        } else {
++            window.Visible = WindowDescriptor.IsVisible.Value;
++        }
+         UpdateWindowAttributes(_myWindow);
+         return window;
+     }
+ 
+     public void RegisterOnClydeWindow(IClydeWindow window) {
+         // todo: listen for closed.
+-        if (_myWindow.osWindow is not null) {
++        if (_myWindow.floatingWindow is not null) {
+             CloseChildWindow();
+             UIElement.Orphan();
+         }
+@@ -195,6 +265,20 @@ public sealed partial class ControlWindow : InterfaceControl {
+             var elementPos = control.Pos;
+             var elementSize = control.Size;
+ 
++            // Fast exact-fill path for single full-anchored controls (e.g. BrowsePopup browser)
++            // so programmatic `winset(size)` or user window resizing always fills 100% of _canvas
++            // without stale DMF Size vs AnchorPosition subtraction clipping.
++            if (ChildControls.Count == 1 &&
++                elementPos == new DMFPropertyPos(0, 0) &&
++                control.Anchor1 == new DMFPropertyPos(0, 0) &&
++                control.Anchor2 == new DMFPropertyPos(100, 100)) {
++                LayoutContainer.SetMarginLeft(element, 0f);
++                LayoutContainer.SetMarginTop(element, 0f);
++                element.SetWidth = Math.Max(_canvas.Width, 0f);
++                element.SetHeight = Math.Max(_canvas.Height, 0f);
++                continue;
++            }
++
+             if (control.Anchor1.HasValue) {
+                 var anchorTo = control.AnchorPosition;
+ 
+@@ -252,43 +336,51 @@ public sealed partial class ControlWindow : InterfaceControl {
+         UpdateAnchors();
+     }
+ 
+-    private void UpdateWindowAttributes((OSWindow? osWindow, IClydeWindow? clydeWindow) windowRoot) {
+-        // TODO: this would probably be cleaner if an OSWindow for MainWindow was available.
+-        var (osWindow, clydeWindow) = windowRoot;
++    private void UpdateWindowAttributes((FloatingControlWindow? floatingWindow, IClydeWindow? clydeWindow) windowRoot) {
++        var (floatingWindow, clydeWindow) = windowRoot;
+ 
+-        // Lazily create child OSWindow ONLY when this is a visible non-pane, non-default window
+-        if (osWindow == null && clydeWindow == null) {
++        // Lazily create in-viewport floating window ONLY when this is a visible non-pane, non-default window
++        if (floatingWindow == null && clydeWindow == null) {
+             if (!WindowDescriptor.IsPane.Value &&
+                 !WindowDescriptor.IsDefault.Value &&
+                 WindowDescriptor.IsVisible.Value &&
+                 !_isShuttingDown) {
+-                CreateWindow();
++                CreateFloatingWindow();
+             }
+ 
+             return;
+         }
+ 
+-        if (osWindow != null) osWindow.Title = Title;
+-        else if (clydeWindow != null) clydeWindow.Title = Title;
+-
+-        WindowRoot? root = null;
+-        if (osWindow?.Window != null)
+-            root = _uiMgr.GetWindowRoot(osWindow.Window);
+-        else if (clydeWindow != null)
+-            root = _uiMgr.GetWindowRoot(clydeWindow);
++        if (floatingWindow != null) {
++            floatingWindow.Title = !string.IsNullOrWhiteSpace(Title) ? Title : Id.Value;
++            var wasVisible = floatingWindow.Visible;
++            var wantVisible = WindowDescriptor.IsVisible.Value && !IsHiddenUtilityWindow();
++            floatingWindow.Visible = wantVisible;
++            if (wantVisible && !wasVisible) {
++                ClampFloatingPosition(floatingWindow);
++                floatingWindow.MoveToFront();
++            } else if (!wantVisible && wasVisible) {
++                ReleaseFocusIfOwnedBy(floatingWindow);
++            }
+ 
+-        if (root != null) {
+-            root.BackgroundColor = (WindowDescriptor.BackgroundColor.Value != Color.Transparent)
+-                ? WindowDescriptor.BackgroundColor.Value
+-                : DreamStylesheet.DefaultBackgroundColor;
++            return;
+         }
+ 
+-        var targetClydeWindow = osWindow?.ClydeWindow ?? clydeWindow;
+-        if (targetClydeWindow != null && !targetClydeWindow.IsDisposed) {
+-            targetClydeWindow.IsVisible = WindowDescriptor.IsVisible.Value;
++        if (clydeWindow != null) {
++            clydeWindow.Title = Title;
++            var root = _uiMgr.GetWindowRoot(clydeWindow);
++            if (root != null) {
++                root.BackgroundColor = (WindowDescriptor.BackgroundColor.Value != Color.Transparent)
++                    ? WindowDescriptor.BackgroundColor.Value
++                    : DreamStylesheet.DefaultBackgroundColor;
++            }
++
++            if (!clydeWindow.IsDisposed) {
++                clydeWindow.IsVisible = WindowDescriptor.IsVisible.Value;
+ 
+-            if (WindowDescriptor.IsMaximized.Value) {
+-                targetClydeWindow.Maximize();
++                if (WindowDescriptor.IsMaximized.Value) {
++                    clydeWindow.Maximize();
++                }
+             }
+         }
+     }
+@@ -378,7 +470,20 @@ public sealed partial class ControlWindow : InterfaceControl {
+ 
+     public override bool TryGetProperty(string property, [NotNullWhen(true)] out IDMFProperty? value) {
+         switch (property) {
++            case "pos":
++                if (_myWindow.floatingWindow is not null) {
++                    value = new DMFPropertyPos(_myWindow.floatingWindow.Position);
++                    return true;
++                }
++                return base.TryGetProperty(property, out value);
+             case "size": // ControlWindow has its own getter for this because it doesn't use SetSize
++                if (_myWindow.floatingWindow is not null) {
++                    var fw = _myWindow.floatingWindow;
++                    var w = fw.Size.X > 0f ? (int)fw.Size.X : (float.IsFinite(fw.SetWidth) && fw.SetWidth > 0f ? (int)fw.SetWidth : ControlDescriptor.Size.X);
++                    var h = fw.Size.Y > 0f ? (int)fw.Size.Y : (float.IsFinite(fw.SetHeight) && fw.SetHeight > 0f ? (int)fw.SetHeight : ControlDescriptor.Size.Y);
++                    value = new DMFPropertySize(Math.Max(w, 0), Math.Max(h, 0));
++                    return true;
++                }
+                 value = UIElement.Size.X > 0 && UIElement.Size.Y > 0
+                     ? new DMFPropertySize(UIElement.Size)
+                     : ControlDescriptor.Size;
+@@ -387,17 +492,11 @@ public sealed partial class ControlWindow : InterfaceControl {
+                 value = new DMFPropertySize((int)_canvas.Width, (int)_canvas.Height);
+                 return true;
+             case "outer-size":
+-                if (_myWindow.osWindow is not null) {
+-                    if (_myWindow.osWindow.Width > 0 && _myWindow.osWindow.Height > 0) {
+-                        value = new DMFPropertySize((int)_myWindow.osWindow.Width, (int)_myWindow.osWindow.Height);
+-                    } else if (_myWindow.osWindow.ClydeWindow is { } osClyde) {
+-                        var scale = _myWindow.osWindow.UIScale > 0f ? _myWindow.osWindow.UIScale : 1f;
+-                        value = new DMFPropertySize(
+-                            (int)MathF.Round(osClyde.Size.X / scale),
+-                            (int)MathF.Round(osClyde.Size.Y / scale));
+-                    } else {
+-                        value = ControlDescriptor.Size;
+-                    }
++                if (_myWindow.floatingWindow is not null) {
++                    var fw = _myWindow.floatingWindow;
++                    var w = fw.Size.X > 0f ? (int)fw.Size.X : (float.IsFinite(fw.SetWidth) && fw.SetWidth > 0f ? (int)fw.SetWidth : ControlDescriptor.Size.X);
++                    var h = fw.Size.Y > 0f ? (int)fw.Size.Y : (float.IsFinite(fw.SetHeight) && fw.SetHeight > 0f ? (int)fw.SetHeight : ControlDescriptor.Size.Y);
++                    value = new DMFPropertySize(Math.Max(w, 0), Math.Max(h, 0));
+                     return true;
+                 } else if (_myWindow.clydeWindow is not null) {
+                     var scaleX = UIElement.UIScale > 0f
+@@ -415,10 +514,7 @@ public sealed partial class ControlWindow : InterfaceControl {
+                     return true;
+                 }
+             case "is-minimized":
+-                if (_myWindow.osWindow?.ClydeWindow != null) {
+-                    value = new DMFPropertyBool(_myWindow.osWindow.ClydeWindow.IsMinimized);
+-                    return true;
+-                } else if (_myWindow.clydeWindow is not null) {
++                if (_myWindow.clydeWindow is not null) {
+                     value = new DMFPropertyBool(_myWindow.clydeWindow.IsMinimized);
+                     return true;
+                 } else {
+@@ -448,14 +544,17 @@ public sealed partial class ControlWindow : InterfaceControl {
+                 size.Y = Math.Max(size.Y, 0);
+                 ControlDescriptor.Size = size;
+ 
+-                if (_myWindow.osWindow is { ClydeWindow: { } osClyde } && !osClyde.IsDisposed) {
++                if (_myWindow.floatingWindow is { } floatingWindow) {
+                     if (size.X > 0 && size.Y > 0) {
+-                        var uiScale = _myWindow.osWindow.UIScale > 0f ? _myWindow.osWindow.UIScale : 1f;
+-                        _myWindow.osWindow.SetWidth = size.X;
+-                        _myWindow.osWindow.SetHeight = size.Y;
+-                        osClyde.Size = new Vector2i(
+-                            Math.Max((int)MathF.Round(size.X * uiScale), 1),
+-                            Math.Max((int)MathF.Round(size.Y * uiScale), 1));
++                        if (size.X <= 8 && size.Y <= 8) {
++                            floatingWindow.Visible = false;
++                            return;
++                        }
++
++                        // Add a small header allowance so TGUI content area matches requested height cleanly
++                        floatingWindow.SetSize = ClampFloatingSize(size.X, size.Y + 26f);
++                        ClampFloatingPosition(floatingWindow);
++                        UpdateAnchors();
+                     }
+                 } else if (_myWindow.clydeWindow is { } clydeWindow && !clydeWindow.IsDisposed) {
+                     if (size.X > 0 && size.Y > 0) {
+@@ -473,9 +572,32 @@ public sealed partial class ControlWindow : InterfaceControl {
+ 
+                 return;
+             }
+-            case "pos":
+-                // TODO: RT offers no ability to position windows
++            case "pos": {
++                if (_myWindow.floatingWindow is { } floatingWindow) {
++                    try {
++                        var pos = new DMFPropertyPos(value);
++                        ControlDescriptor.Pos = pos;
++                        // Keep centered when TGUI's initial off-screen/taskbar offset computes <= (0,0)
++                        if (pos.X <= 0 && pos.Y <= 0) {
++                            var rootSize = _uiMgr.WindowRoot.Size;
++                            var winSize = floatingWindow.SetSize;
++                            var w = float.IsFinite(winSize.X) && winSize.X > 0f ? winSize.X : Math.Max(floatingWindow.Size.X, 200f);
++                            var h = float.IsFinite(winSize.Y) && winSize.Y > 0f ? winSize.Y : Math.Max(floatingWindow.Size.Y, 120f);
++                            if (rootSize.X > 0f && rootSize.Y > 0f) {
++                                LayoutContainer.SetPosition(floatingWindow, new Vector2(
++                                    MathF.Max(0f, MathF.Floor((rootSize.X - w) * 0.5f)),
++                                    MathF.Max(0f, MathF.Floor((rootSize.Y - h) * 0.5f))));
++                                return;
++                            }
++                        }
++                        LayoutContainer.SetPosition(floatingWindow, new Vector2(pos.X, pos.Y));
++                        ClampFloatingPosition(floatingWindow);
++                    } catch (Exception e) {
++                        _sawmill.Warning($"Invalid pos value \"{value}\" for window \"{Id}\": {e.Message}");
++                    }
++                }
+                 return;
++            }
+         }
+ 
+         base.SetProperty(property, value, manualWinset);
+diff --git a/OpenDreamClient/Interface/DebugWindows/MacrosWindow.cs b/OpenDreamClient/Interface/DebugWindows/MacrosWindow.cs
+index e2644f3e..1d39fa0b 100644
+--- a/OpenDreamClient/Interface/DebugWindows/MacrosWindow.cs
++++ b/OpenDreamClient/Interface/DebugWindows/MacrosWindow.cs
+@@ -59,8 +59,7 @@ internal sealed partial class MacrosWindow : OSWindow {
+                         _interfaceManager.RunCommand(macro.Command.Replace("[[*]]", (string)value));
+                     });
+ 
+-                    prompt.Owner = ClydeWindow;
+-                    prompt.Show();
++                    prompt.OpenCentered();
+                 } else {
+                     _interfaceManager.RunCommand(macro.Command);
+                 }
+diff --git a/OpenDreamClient/Interface/DreamInterfaceManager.cs b/OpenDreamClient/Interface/DreamInterfaceManager.cs
+index ef4a62ea..5aa626cb 100644
+--- a/OpenDreamClient/Interface/DreamInterfaceManager.cs
++++ b/OpenDreamClient/Interface/DreamInterfaceManager.cs
+@@ -476,9 +476,8 @@ internal sealed partial class DreamInterfaceManager : IDreamInterfaceManager {
+ 
+     private void ShowPrompt(PromptWindow prompt) {
+         _openPrompts.Add(prompt);
+-        prompt.Closed += () => _openPrompts.Remove(prompt);
+-        prompt.Owner = _clyde.MainWindow;
+-        prompt.Show();
++        prompt.OnClose += () => _openPrompts.Remove(prompt);
++        prompt.OpenCentered();
+     }
+ 
+     public void FrameUpdate(FrameEventArgs frameEventArgs) {
+diff --git a/OpenDreamClient/Interface/DreamStylesheet.cs b/OpenDreamClient/Interface/DreamStylesheet.cs
+index c0df4995..316d485f 100644
+--- a/OpenDreamClient/Interface/DreamStylesheet.cs
++++ b/OpenDreamClient/Interface/DreamStylesheet.cs
+@@ -105,21 +105,26 @@ public static class DreamStylesheet {
+             Element<HScrollBar>().Pseudo(ScrollBar.StylePseudoClassGrabbed)
+                 .Prop(ScrollBar.StylePropertyGrabber, scrollBarGrabbed),
+ 
+-            // Window background default color.
++            // Window background default color (clean high-contrast surface for in-viewport popups & prompts).
+             Element().Class(DefaultWindow.StyleClassWindowPanel)
+-                .Prop("panel", new StyleBoxFlat { BackgroundColor = Color.FromHex("#4A4A4A") }),
++                .Prop("panel", new StyleBoxFlat {
++                    BackgroundColor = Color.FromHex("#EFEFF2"),
++                    BorderColor = Color.FromHex("#4E566E"),
++                    BorderThickness = new Thickness(1)
++                }),
+ 
+             // Window title properties
+             Element().Class(DefaultWindow.StyleClassWindowTitle)
+                 // Color
+-                .Prop(Label.StylePropertyFontColor, Color.FromHex("#000000"))
++                .Prop(Label.StylePropertyFontColor, Color.FromHex("#F2F4F8"))
+                 // Font
+                 .Prop(Label.StylePropertyFont, notoSansBoldFont14),
+ 
+             // Window header color.
+             Element().Class(DefaultWindow.StyleClassWindowHeader)
+                 .Prop(PanelContainer.StylePropertyPanel, new StyleBoxFlat {
+-                    BackgroundColor = Color.FromHex("#636396"), Padding = new Thickness(1, 1)
++                    BackgroundColor = Color.FromHex("#2B3042"),
++                    Padding = new Thickness(6, 2)
+                 }),
+ 
+             // Window close button
+@@ -127,15 +132,15 @@ public static class DreamStylesheet {
+                 // Button texture
+                 .Prop(TextureButton.StylePropertyTexture, textureCloseButton)
+                 // Normal button color
+-                .Prop(Control.StylePropertyModulateSelf, Color.FromHex("#000000")),
++                .Prop(Control.StylePropertyModulateSelf, Color.FromHex("#E6E8EE")),
+ 
+             // Window close button hover color
+             Element().Class(DefaultWindow.StyleClassWindowCloseButton).Pseudo(TextureButton.StylePseudoClassHover)
+-                .Prop(Control.StylePropertyModulateSelf, Color.FromHex("#505050")),
++                .Prop(Control.StylePropertyModulateSelf, Color.FromHex("#FF6B6B")),
+ 
+             // Window close button pressed color
+             Element().Class(DefaultWindow.StyleClassWindowCloseButton).Pseudo(TextureButton.StylePseudoClassPressed)
+-                .Prop(Control.StylePropertyModulateSelf, Color.FromHex("#808080")),
++                .Prop(Control.StylePropertyModulateSelf, Color.FromHex("#FF4444")),
+ 
+             // Button style normal
+             Element<ContainerButton>().Class(ContainerButton.StyleClassButton).Pseudo(ContainerButton.StylePseudoClassNormal)
+diff --git a/OpenDreamClient/Interface/Html/HtmlParser.cs b/OpenDreamClient/Interface/Html/HtmlParser.cs
+index 348fc064..cd729da1 100644
+--- a/OpenDreamClient/Interface/Html/HtmlParser.cs
++++ b/OpenDreamClient/Interface/Html/HtmlParser.cs
+@@ -7,6 +7,25 @@ using Robust.Shared.Utility;
+ 
+ namespace OpenDreamClient.Interface.Html;
+ 
++public enum MapTextHorizontalAlign : byte {
++    Left = 0,
++    Center = 1,
++    Right = 2
++}
++
++public enum MapTextVerticalAlign : byte {
++    Bottom = 0,
++    Middle = 1,
++    Top = 2
++}
++
++public struct MapTextStyleOptions {
++    public MapTextHorizontalAlign HorizontalAlign;
++    public MapTextVerticalAlign VerticalAlign;
++    public Color? OutlineColor;
++    public int OutlineWidth;
++}
++
+ // Resilient HTML parser for displaying formatted messages throughout the interface
+ public static class HtmlParser {
+     public static readonly Type[] AllowedHtmlTags = {
+@@ -31,6 +50,11 @@ public static class HtmlParser {
+     }
+ 
+     public static void Parse(string text, FormattedMessage appendTo) {
++        Parse(text, appendTo, isMapText: false, out _);
++    }
++
++    public static void Parse(string text, FormattedMessage appendTo, bool isMapText, out MapTextStyleOptions mapTextStyle) {
++        mapTextStyle = default;
+         if (string.IsNullOrEmpty(text))
+             return;
+ 
+@@ -166,7 +190,7 @@ public static class HtmlParser {
+                     }
+ 
+                     // Emit supported formatting nodes and record exact push count for balanced unwinding
+-                    int pushCount = PushOpenTagNodes(tagType, rawAttrs, isSelfClosing, appendTo);
++                    int pushCount = PushOpenTagNodes(tagType, rawAttrs, isSelfClosing, isMapText, ref mapTextStyle, appendTo);
+                     if (!isSelfClosing) {
+                         tags.Push((tagType, pushCount));
+                     }
+@@ -331,6 +355,8 @@ public static class HtmlParser {
+         string tagType,
+         Dictionary<string, string>? rawAttrs,
+         bool isSelfClosing,
++        bool isMapText,
++        ref MapTextStyleOptions mapTextStyle,
+         FormattedMessage appendTo) {
+         if (isSelfClosing)
+             return 0;
+@@ -339,8 +365,13 @@ public static class HtmlParser {
+         bool alreadyBold = false;
+         bool alreadyItalic = false;
+         bool alreadyColor = false;
++        bool alreadyFont = false;
+ 
+         switch (tagType) {
++            case "center":
++                mapTextStyle.HorizontalAlign = MapTextHorizontalAlign.Center;
++                break;
++
+             case "b":
+             case "strong":
+                 appendTo.PushTag(new MarkupNode("bold", null, null));
+@@ -389,7 +420,7 @@ public static class HtmlParser {
+                     }
+ 
+                     foreach (var attrName in rawAttrs.Keys) {
+-                        if (attrName is not ("size" or "color" or "style" or "class" or "face" or "title")) {
++                        if (attrName is not ("size" or "color" or "style" or "class" or "face" or "title" or "align")) {
+                             if (WarnedAttributes.Add(attrName))
+                                 Sawmill.Debug($"Unimplemented HTML attribute \"{attrName}\"");
+                         }
+@@ -398,6 +429,7 @@ public static class HtmlParser {
+ 
+                 appendTo.PushTag(new MarkupNode("font", null, parsedAttrs));
+                 pushed++;
++                alreadyFont = true;
+                 break;
+             }
+         }
+@@ -406,15 +438,47 @@ public static class HtmlParser {
+             Color? styleColor = null;
+             bool styleBold = false;
+             bool styleItalic = false;
++            long? styleFontSize = null;
++
++            if (rawAttrs.TryGetValue("align", out var alignAttr) && !string.IsNullOrWhiteSpace(alignAttr)) {
++                if (TryParseHorizontalAlign(alignAttr.AsSpan().Trim(), out var hAlign))
++                    mapTextStyle.HorizontalAlign = hAlign;
++            }
+ 
+             if (rawAttrs.TryGetValue("style", out var styleAttr) && !string.IsNullOrWhiteSpace(styleAttr)) {
+-                ParseStyleAttribute(styleAttr, out styleColor, out styleBold, out styleItalic);
++                ParseStyleAttribute(
++                    styleAttr,
++                    isMapText,
++                    ref mapTextStyle,
++                    out styleColor,
++                    out styleBold,
++                    out styleItalic,
++                    out styleFontSize);
+             }
+ 
+             if (rawAttrs.TryGetValue("class", out var classAttr) && !string.IsNullOrWhiteSpace(classAttr)) {
+-                ParseClassAttribute(classAttr, out var classBold, out var classItalic);
++                ParseClassAttribute(
++                    classAttr,
++                    isMapText,
++                    ref mapTextStyle,
++                    out var classBold,
++                    out var classItalic,
++                    out var classFontSize);
+                 styleBold |= classBold;
+                 styleItalic |= classItalic;
++                styleFontSize ??= classFontSize;
++            }
++
++            if (isMapText && styleFontSize.HasValue && !alreadyFont) {
++                var fontAttrs = new Dictionary<string, MarkupParameter> {
++                    ["size"] = new MarkupParameter(styleFontSize.Value)
++                };
++                if (styleColor.HasValue && !alreadyColor) {
++                    fontAttrs["color"] = new MarkupParameter(styleColor.Value);
++                    alreadyColor = true;
++                }
++                appendTo.PushTag(new MarkupNode("font", null, fontAttrs));
++                pushed++;
+             }
+ 
+             if (styleColor.HasValue && !alreadyColor) {
+@@ -609,10 +673,73 @@ public static class HtmlParser {
+         return sb.ToString();
+     }
+ 
+-    private static void ParseStyleAttribute(string style, out Color? color, out bool bold, out bool italic) {
++    private static bool TryParseHorizontalAlign(ReadOnlySpan<char> val, out MapTextHorizontalAlign align) {
++        if (val.Equals("center", StringComparison.OrdinalIgnoreCase)) {
++            align = MapTextHorizontalAlign.Center;
++            return true;
++        }
++        if (val.Equals("right", StringComparison.OrdinalIgnoreCase)) {
++            align = MapTextHorizontalAlign.Right;
++            return true;
++        }
++        if (val.Equals("left", StringComparison.OrdinalIgnoreCase)) {
++            align = MapTextHorizontalAlign.Left;
++            return true;
++        }
++
++        align = default;
++        return false;
++    }
++
++    private static bool TryParseVerticalAlign(ReadOnlySpan<char> val, out MapTextVerticalAlign align) {
++        if (val.Equals("top", StringComparison.OrdinalIgnoreCase)) {
++            align = MapTextVerticalAlign.Top;
++            return true;
++        }
++        if (val.Equals("middle", StringComparison.OrdinalIgnoreCase) ||
++            val.Equals("center", StringComparison.OrdinalIgnoreCase)) {
++            align = MapTextVerticalAlign.Middle;
++            return true;
++        }
++        if (val.Equals("bottom", StringComparison.OrdinalIgnoreCase)) {
++            align = MapTextVerticalAlign.Bottom;
++            return true;
++        }
++
++        align = default;
++        return false;
++    }
++
++    private static long? ParseCssFontSizeToByondSize(ReadOnlySpan<char> val) {
++        int end = 0;
++        while (end < val.Length && (char.IsAsciiDigit(val[end]) || val[end] == '.'))
++            end++;
++
++        if (end == 0 || !float.TryParse(val.Slice(0, end), NumberStyles.Float, CultureInfo.InvariantCulture, out var num))
++            return null;
++
++        var unit = val.Slice(end).Trim();
++        float px = unit.Equals("pt", StringComparison.OrdinalIgnoreCase) ? num * (4f / 3f) : num;
++        if (px <= 10.5f) return 1; // 10px
++        if (px <= 13f) return 2;   // 12px
++        if (px <= 15f) return 3;   // 14px
++        if (px <= 17f) return 4;   // 16px
++        if (px <= 20f) return 5;   // 18px
++        return 6;                  // 20px
++    }
++
++    private static void ParseStyleAttribute(
++        string style,
++        bool isMapText,
++        ref MapTextStyleOptions mapTextStyle,
++        out Color? color,
++        out bool bold,
++        out bool italic,
++        out long? fontSize) {
+         color = null;
+         bold = false;
+         italic = false;
++        fontSize = null;
+ 
+         int pos = 0;
+         while (pos < style.Length) {
+@@ -638,6 +765,26 @@ public static class HtmlParser {
+                         val.Equals("oblique", StringComparison.OrdinalIgnoreCase)) {
+                         italic = true;
+                     }
++                } else if (prop.Equals("text-align", StringComparison.OrdinalIgnoreCase)) {
++                    if (TryParseHorizontalAlign(val, out var hAlign))
++                        mapTextStyle.HorizontalAlign = hAlign;
++                } else if (prop.Equals("vertical-align", StringComparison.OrdinalIgnoreCase)) {
++                    if (TryParseVerticalAlign(val, out var vAlign))
++                        mapTextStyle.VerticalAlign = vAlign;
++                } else if (isMapText && prop.Equals("font-size", StringComparison.OrdinalIgnoreCase)) {
++                    fontSize = ParseCssFontSizeToByondSize(val);
++                } else if (isMapText && prop.Equals("-dm-text-outline", StringComparison.OrdinalIgnoreCase)) {
++                    var parts = val.ToString().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
++                    if (parts.Length >= 1) {
++                        var widthStr = parts[0].Replace("px", "", StringComparison.OrdinalIgnoreCase);
++                        if (int.TryParse(widthStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out var w) && w > 0) {
++                            mapTextStyle.OutlineWidth = Math.Clamp(w, 1, 2);
++                            if (parts.Length >= 2 && TryParseColor(parts[1], out var oc))
++                                mapTextStyle.OutlineColor = oc;
++                            else
++                                mapTextStyle.OutlineColor ??= Color.Black;
++                        }
++                    }
+                 }
+             }
+ 
+@@ -647,17 +794,49 @@ public static class HtmlParser {
+         }
+     }
+ 
+-    private static void ParseClassAttribute(string classAttr, out bool bold, out bool italic) {
++    private static void ParseClassAttribute(
++        string classAttr,
++        bool isMapText,
++        ref MapTextStyleOptions mapTextStyle,
++        out bool bold,
++        out bool italic,
++        out long? fontSize) {
+         bold = false;
+         italic = false;
++        fontSize = null;
+ 
+         var tokens = classAttr.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+         foreach (var token in tokens) {
+             if (token.Equals("bold", StringComparison.OrdinalIgnoreCase) ||
+                 token.StartsWith("bold", StringComparison.OrdinalIgnoreCase)) {
+                 bold = true;
+-            } else if (token.Equals("italic", StringComparison.OrdinalIgnoreCase)) {
++            } else if (token.Equals("italic", StringComparison.OrdinalIgnoreCase) ||
++                       token.Equals("italics", StringComparison.OrdinalIgnoreCase)) {
+                 italic = true;
++            } else if (isMapText) {
++                if (token.Equals("center", StringComparison.OrdinalIgnoreCase)) {
++                    mapTextStyle.HorizontalAlign = MapTextHorizontalAlign.Center;
++                    mapTextStyle.OutlineColor ??= Color.Black;
++                    mapTextStyle.OutlineWidth = Math.Max(mapTextStyle.OutlineWidth, 1);
++                    fontSize ??= 2;
++                } else if (token.Equals("context", StringComparison.OrdinalIgnoreCase)) {
++                    mapTextStyle.OutlineColor ??= Color.Black;
++                    mapTextStyle.OutlineWidth = Math.Max(mapTextStyle.OutlineWidth, 1);
++                    fontSize ??= 2;
++                } else if (token.Equals("subcontext", StringComparison.OrdinalIgnoreCase) ||
++                           token.Equals("small", StringComparison.OrdinalIgnoreCase)) {
++                    mapTextStyle.OutlineColor ??= Color.Black;
++                    mapTextStyle.OutlineWidth = Math.Max(mapTextStyle.OutlineWidth, 1);
++                    fontSize ??= 1;
++                } else if (token.Equals("maptext", StringComparison.OrdinalIgnoreCase)) {
++                    mapTextStyle.OutlineColor ??= Color.Black;
++                    mapTextStyle.OutlineWidth = Math.Max(mapTextStyle.OutlineWidth, 1);
++                } else if (token.Equals("big", StringComparison.OrdinalIgnoreCase)) {
++                    fontSize ??= 5;
++                } else if (token.Equals("reallybig", StringComparison.OrdinalIgnoreCase) ||
++                           token.Equals("extremelybig", StringComparison.OrdinalIgnoreCase)) {
++                    fontSize ??= 4;
++                }
+             }
+         }
+     }
+diff --git a/OpenDreamClient/Interface/Prompts/InputWindow.cs b/OpenDreamClient/Interface/Prompts/InputWindow.cs
+index 69f8f0bd..70920940 100644
+--- a/OpenDreamClient/Interface/Prompts/InputWindow.cs
++++ b/OpenDreamClient/Interface/Prompts/InputWindow.cs
+@@ -36,8 +36,8 @@ internal class InputWindow : PromptWindow {
+         };
+     }
+ 
+-    protected override void Shown() {
+-        base.Shown();
++    protected override void Opened() {
++        base.Opened();
+ 
+         _focusControl?.GrabKeyboardFocus();
+     }
+diff --git a/OpenDreamClient/Interface/Prompts/PromptWindow.cs b/OpenDreamClient/Interface/Prompts/PromptWindow.cs
+index 0ffe1b9b..73cee9bb 100644
+--- a/OpenDreamClient/Interface/Prompts/PromptWindow.cs
++++ b/OpenDreamClient/Interface/Prompts/PromptWindow.cs
+@@ -1,13 +1,12 @@
+-﻿using System.ComponentModel;
+-using OpenDreamShared.Dream;
+-using Robust.Client.Graphics;
++﻿using OpenDreamShared.Dream;
+ using Robust.Client.UserInterface;
+ using Robust.Client.UserInterface.Controls;
++using Robust.Client.UserInterface.CustomControls;
+ using Robust.Shared.Input;
+ 
+ namespace OpenDreamClient.Interface.Prompts;
+ 
+-public abstract class PromptWindow : OSWindow {
++public abstract class PromptWindow : DefaultWindow {
+     protected readonly Control InputControl;
+     protected string DefaultButton = string.Empty;
+     protected bool CanCancel { get; }
+@@ -26,6 +25,7 @@ public abstract class PromptWindow : OSWindow {
+         CanCancel = canCancel;
+ 
+         Title = !string.IsNullOrEmpty(title) ? title : "OpenDream";
++        Resizable = true;
+ 
+         var messageLabel = new RichTextLabel {
+             Margin = new Thickness(5),
+@@ -48,26 +48,47 @@ public abstract class PromptWindow : OSWindow {
+ 
+         var dockPanel = new BoxContainer {
+             Orientation = BoxContainer.LayoutOrientation.Vertical,
+-            Margin = new Thickness(5)
++            Margin = new Thickness(5),
++            HorizontalExpand = true,
++            VerticalExpand = true
+         };
+         dockPanel.Children.Add(messageLabel);
+         dockPanel.Children.Add(InputControl);
+         dockPanel.Children.Add(_buttonPanel);
+ 
+-        SizeToContent = WindowSizeToContent.WidthAndHeight;
+-        MinWidth = 300;
++        MinWidth = 320;
+         MinHeight = 150;
+-        StartupLocation = WindowStartupLocation.CenterOwner;
+-        Closing += PromptWindow_Closing;
+-        Closed += PromptWindow_Closed;
+-        WindowStyles = canCancel ? OSWindowStyles.None : OSWindowStyles.NoTitleOptions;
++        CloseButton.Visible = canCancel;
++        OnClose += PromptWindow_Closed;
+ 
+-        AddChild(dockPanel);
++        Contents.AddChild(dockPanel);
+     }
+ 
+     public void CloseSilently() {
+         _promptFinished = true;
+-        Close();
++        base.Close();
++    }
++
++    public override void Close() {
++        if (!_promptFinished) {
++            if (CanCancel) {
++                FinishPrompt(DreamValueType.Null, null);
++            } else {
++                // Don't allow closing if there hasn't been a response to a non-cancellable prompt
++                return;
++            }
++        }
++
++        base.Close();
++    }
++
++    private void PromptWindow_Closed() {
++        // Fallback if forcibly closed so DM input()/alert() never hangs
++        if (!_promptFinished) {
++            OnForceClosed();
++        }
++
++        IoCManager.Resolve<IUserInterfaceManager>().ReleaseKeyboardFocus();
+     }
+ 
+     protected void CreateButton(string text, bool isDefault) {
+@@ -85,7 +106,7 @@ public abstract class PromptWindow : OSWindow {
+ 
+     protected virtual void ButtonClicked(string button) {
+         if (_promptFinished)
+-            Close();
++            base.Close();
+     }
+ 
+     protected void FinishPrompt(DreamValueType responseType, object? value) {
+@@ -101,7 +122,7 @@ public abstract class PromptWindow : OSWindow {
+             return;
+ 
+         FinishPrompt(DreamValueType.Null, null);
+-        Close();
++        base.Close();
+     }
+ 
+     protected virtual void OnForceClosed() {
+@@ -122,27 +143,4 @@ public abstract class PromptWindow : OSWindow {
+             CancelIfAllowed();
+         }
+     }
+-
+-    private void PromptWindow_Closing(CancelEventArgs e) {
+-        if (!_promptFinished) {
+-            if (CanCancel) {
+-                FinishPrompt(DreamValueType.Null, null);
+-            } else {
+-                // Don't allow closing if there hasn't been a response to a non-cancellable prompt
+-                e.Cancel = true;
+-                return;
+-            }
+-        }
+-
+-        Owner = null;
+-    }
+-
+-    private void PromptWindow_Closed() {
+-        Owner = null;
+-
+-        // Fallback if the OS/WM force-closed the window so DM input()/alert() never hangs
+-        if (!_promptFinished) {
+-            OnForceClosed();
+-        }
+-    }
+ }
+diff --git a/OpenDreamClient/Rendering/AtomGlideSystem.cs b/OpenDreamClient/Rendering/AtomGlideSystem.cs
+index 03c75ac8..895ba87e 100644
+--- a/OpenDreamClient/Rendering/AtomGlideSystem.cs
++++ b/OpenDreamClient/Rendering/AtomGlideSystem.cs
+@@ -1,26 +1,43 @@
+ ﻿using OpenDreamClient.Interface;
+ using OpenDreamShared.Dream;
+ using Robust.Client.GameObjects;
++using Robust.Client.Player;
++using Robust.Shared.Timing;
+ 
+ namespace OpenDreamClient.Rendering;
+ 
+ /// <summary>
+-/// Disables RobustToolbox's transform lerping and replaces it with our own gliding
++/// Disables RobustToolbox's transform lerping and replaces it with smooth BYOND-compatible
++/// gliding (including tick-paced half-tile pixel movement and appearance-less eye entities).
+ /// </summary>
+ public sealed partial class AtomGlideSystem : EntitySystem {
+-    private sealed class Glide(EntityUid uid, TransformComponent transform, DMISpriteComponent sprite) {
++    private const float DefaultTickInterval = 0.05f; // 20 TPS server tick
++    private const float MinPacedInterval = 0.048f;
++    private const float MaxPacedInterval = 0.22f;
++
++    private sealed class Glide(EntityUid uid, TransformComponent transform, DMISpriteComponent? sprite) {
+         public readonly EntityUid Uid = uid;
+         public readonly TransformComponent Transform = transform;
+-        public readonly DMISpriteComponent Sprite = sprite;
++        public DMISpriteComponent? Sprite = sprite;
+         public Vector2 EndPos;
++        public float LastStepDist;
++        public float PacedInterval = DefaultTickInterval;
++    }
++
++    private struct MovePacing {
++        public double LastMoveTime;
++        public float SmoothedInterval;
+     }
+ 
+     [Dependency] private TransformSystem _transformSystem = default!;
+     [Dependency] private IEntityManager _entityManager = default!;
+     [Dependency] private IDreamInterfaceManager _interfaceManager = default!;
++    [Dependency] private IPlayerManager _playerManager = default!;
++    [Dependency] private IGameTiming _gameTiming = default!;
+     private EntityQuery<DMISpriteComponent> _spriteQuery;
+ 
+     private readonly Dictionary<EntityUid, Glide> _currentGlides = new();
++    private readonly Dictionary<EntityUid, MovePacing> _movePacing = new();
+     private readonly List<EntityUid> _finishedGlides = new();
+ 
+     /// <summary>
+@@ -40,6 +57,7 @@ public sealed partial class AtomGlideSystem : EntitySystem {
+     public override void Shutdown() {
+         _transformSystem.OnGlobalMoveEvent -= OnTransformMove;
+         _currentGlides.Clear();
++        _movePacing.Clear();
+         _finishedGlides.Clear();
+     }
+ 
+@@ -54,43 +72,62 @@ public sealed partial class AtomGlideSystem : EntitySystem {
+             return;
+ 
+         _finishedGlides.Clear();
++        var localEye = _playerManager.LocalSession?.AttachedEntity;
+ 
+         foreach (var (uid, glide) in _currentGlides) {
+-            var appearance = glide.Sprite.Icon?.Appearance;
+-            if (_entityManager.Deleted(uid) || appearance == null) {
++            if (_entityManager.Deleted(uid)) {
++                _finishedGlides.Add(uid);
++                _movePacing.Remove(uid);
++                continue;
++            }
++
++            var isLocalEye = localEye.HasValue && uid == localEye.Value;
++            var appearance = glide.Sprite?.Icon?.Appearance;
++            if (!isLocalEye && appearance == null) {
+                 _finishedGlides.Add(uid);
+                 continue;
+             }
+ 
+             var currentPos = glide.Transform.LocalPosition;
+-            var newPos = currentPos;
+-            var movementSpeed = CalculateMovementSpeed(_interfaceManager.IconSize, appearance.GlideSize);
+-            var movement = movementSpeed * frameTime;
++            var delta = glide.EndPos - currentPos;
++            var remainingDist = delta.Length();
++
++            if (remainingDist <= 0.0005f || !float.IsFinite(remainingDist)) {
++                try {
++                    _ignoreMoveEvent = true;
++                    _transformSystem.SetLocalPositionNoLerp(uid, glide.EndPos, glide.Transform);
++                } finally {
++                    _ignoreMoveEvent = false;
++                }
++                _finishedGlides.Add(uid);
++                continue;
++            }
++
++            var glideSize = appearance?.GlideSize ?? 16f;
++            var byondSpeed = CalculateMovementSpeed(_interfaceManager.IconSize, glideSize);
++            var interval = Math.Clamp(glide.PacedInterval, MinPacedInterval, MaxPacedInterval);
++
++            // Pace half-tile / sub-tile pixel movement across the full server tick interval so
++            // high glide_size (e.g. observer glide_size=32 on 16px steps) glides smoothly instead
++            // of snapping in 25ms and stalling for the other 25ms of every tick.
++            var pacedSpeed = glide.LastStepDist > 0.001f
++                ? glide.LastStepDist / interval
++                : byondSpeed;
++            var effectiveSpeed = MathF.Min(byondSpeed, pacedSpeed);
++
++            // If we fell behind by more than one step (network burst or speed increase), catch up smoothly.
++            if (glide.LastStepDist > 0.001f && remainingDist > glide.LastStepDist * 1.15f) {
++                var catchUpSpeed = remainingDist / interval;
++                effectiveSpeed = MathF.Min(MathF.Max(byondSpeed, catchUpSpeed), MathF.Max(effectiveSpeed, catchUpSpeed));
++            }
+ 
+-            if (movement <= 0f || !float.IsFinite(movement)) {
++            var movement = effectiveSpeed * frameTime;
++            Vector2 newPos;
++            if (movement <= 0f || !float.IsFinite(movement) || movement >= remainingDist) {
+                 newPos = glide.EndPos;
+                 _finishedGlides.Add(uid);
+             } else {
+-                // Move X towards the end position at a constant speed
+-                if (!MathHelper.CloseTo(currentPos.X, glide.EndPos.X)) {
+-                    if (currentPos.X < glide.EndPos.X)
+-                        newPos.X = Math.Min(glide.EndPos.X, newPos.X + movement);
+-                    else if (currentPos.X > glide.EndPos.X)
+-                        newPos.X = Math.Max(glide.EndPos.X, newPos.X - movement);
+-                }
+-
+-                // Move Y towards the end position at a constant speed
+-                if (!MathHelper.CloseTo(currentPos.Y, glide.EndPos.Y)) {
+-                    if (currentPos.Y < glide.EndPos.Y)
+-                        newPos.Y = Math.Min(glide.EndPos.Y, newPos.Y + movement);
+-                    else if (currentPos.Y > glide.EndPos.Y)
+-                        newPos.Y = Math.Max(glide.EndPos.Y, newPos.Y - movement);
+-                }
+-
+-                if (newPos.EqualsApprox(glide.EndPos)) {
+-                    newPos = glide.EndPos;
+-                    _finishedGlides.Add(uid);
+-                }
++                newPos = currentPos + delta * (movement / remainingDist);
+             }
+ 
+             try {
+@@ -114,10 +151,16 @@ public sealed partial class AtomGlideSystem : EntitySystem {
+ 
+         if (e.ParentChanged) {
+             _currentGlides.Remove(e.Sender);
++            _movePacing.Remove(e.Sender);
+             return;
+         }
+ 
+-        if (!_spriteQuery.TryGetComponent(e.Sender, out var sprite) || sprite.Icon?.Appearance is not { } appearance)
++        var localEye = _playerManager.LocalSession?.AttachedEntity;
++        var isLocalEye = localEye.HasValue && e.Sender == localEye.Value;
++        _spriteQuery.TryGetComponent(e.Sender, out var sprite);
++        var appearance = sprite?.Icon?.Appearance;
++
++        if (!isLocalEye && appearance == null)
+             return;
+ 
+         // Continue from OldPosition (actual visual position) instead of snapping forward to glide.EndPos
+@@ -130,16 +173,41 @@ public sealed partial class AtomGlideSystem : EntitySystem {
+             return;
+         }
+ 
++        var visualDist = (glidingTo - startingFrom).Length();
++        if (visualDist <= 0.0005f)
++            return;
++
+         // Moving a greater distance than 2 tiles without LONG_GLIDE: snap instead of gliding.
+-        var longGlide = (appearance.AppearanceFlags & AppearanceFlags.LongGlide) != 0;
+-        if (!longGlide && (glidingTo - startingFrom).Length() > 2f) {
++        var longGlide = appearance != null && (appearance.AppearanceFlags & AppearanceFlags.LongGlide) != 0;
++        if (!longGlide && visualDist > 2f) {
+             _currentGlides.Remove(e.Sender);
++            _movePacing.Remove(e.Sender);
+             return;
+         }
+ 
++        var now = _gameTiming.RealTime.TotalSeconds;
++        var smoothedInterval = DefaultTickInterval;
++        if (_movePacing.TryGetValue(e.Sender, out var pacing)) {
++            var elapsed = (float)(now - pacing.LastMoveTime);
++            if (elapsed >= 0.02f && elapsed <= 0.28f) {
++                var clamped = Math.Clamp(elapsed, MinPacedInterval, MaxPacedInterval);
++                smoothedInterval = pacing.SmoothedInterval * 0.7f + clamped * 0.3f;
++            }
++        }
++        _movePacing[e.Sender] = new MovePacing {
++            LastMoveTime = now,
++            SmoothedInterval = smoothedInterval
++        };
++
++        float serverStepDist;
+         if (!_currentGlides.TryGetValue(e.Sender, out var glide)) {
+             glide = new(e.Sender, e.Component, sprite);
+             _currentGlides.Add(e.Sender, glide);
++            serverStepDist = visualDist;
++        } else {
++            glide.Sprite = sprite;
++            var logicalStep = (glidingTo - glide.EndPos).Length();
++            serverStepDist = logicalStep > 0.001f ? logicalStep : visualDist;
+         }
+ 
+         try {
+@@ -151,6 +219,8 @@ public sealed partial class AtomGlideSystem : EntitySystem {
+         }
+ 
+         glide.EndPos = glidingTo;
++        glide.LastStepDist = serverStepDist;
++        glide.PacedInterval = smoothedInterval;
+     }
+ 
+     private static float CalculateMovementSpeed(int iconSize, float glideSize) {
+diff --git a/OpenDreamClient/Rendering/MapTextRenderer.cs b/OpenDreamClient/Rendering/MapTextRenderer.cs
+index b9891c6a..e95a717e 100644
+--- a/OpenDreamClient/Rendering/MapTextRenderer.cs
++++ b/OpenDreamClient/Rendering/MapTextRenderer.cs
+@@ -36,6 +36,7 @@ public sealed class MapTextRenderer(IClyde clyde, IResourceCache resourceCache,
+     private readonly MarkupDrawingContext _wrapContext = new();
+     private readonly List<int> _lineBreaks = new();
+     private readonly List<int> _lineHeights = new();
++    private readonly List<float> _lineWidths = new();
+     private bool _disposed;
+ 
+     public Texture GetOrRender(DrawingHandleWorld handle, string maptext, Vector2i size) {
+@@ -125,8 +126,9 @@ public sealed class MapTextRenderer(IClyde clyde, IResourceCache resourceCache,
+ 
+             var message = _scratchMessage;
+             message.Clear();
++            MapTextStyleOptions styleOptions;
+             try {
+-                HtmlParser.Parse(StringFormatDecoder.RemoveFormatting(maptext), message);
++                HtmlParser.Parse(StringFormatDecoder.RemoveFormatting(maptext), message, isMapText: true, out styleOptions);
+             } catch {
+                 // Ensure any half-pushed tag stack is discarded if parsing throws
+                 _scratchMessage = new FormattedMessage();
+@@ -136,6 +138,8 @@ public sealed class MapTextRenderer(IClyde clyde, IResourceCache resourceCache,
+             var height = ProcessWordWrap(message, texture.Size.X, _lineBreaks, _lineHeights);
+             var lineBreaks = _lineBreaks;
+             var lineHeights = _lineHeights;
++            MeasureLineWidths(message, lineBreaks, _lineWidths);
++
+             var defaultLineHeight = _defaultFont.GetLineHeight(Scale);
+             var context = _drawContext;
+             context.Color.Clear();
+@@ -145,9 +149,17 @@ public sealed class MapTextRenderer(IClyde clyde, IResourceCache resourceCache,
+ 
+             var currentLineIndex = 0;
+             var currentLineHeight = lineHeights.Count > 0 ? lineHeights[0] : defaultLineHeight;
+-            var baseLine = new Vector2(0, height - currentLineHeight);
++            var startY = styleOptions.VerticalAlign switch {
++                MapTextVerticalAlign.Top => texture.Size.Y - currentLineHeight,
++                MapTextVerticalAlign.Middle => MathF.Floor((texture.Size.Y + height) * 0.5f) - currentLineHeight,
++                _ => height - currentLineHeight
++            };
++            var baseLine = new Vector2(GetLineStartX(0, texture.Size.X, styleOptions.HorizontalAlign), startY);
+             var lineBreakIndex = 0;
+             var globalBreakCounter = 0;
++            var hasOutline = styleOptions.OutlineColor.HasValue && styleOptions.OutlineWidth > 0;
++            var outlineColor = styleOptions.OutlineColor ?? Color.Black;
++            var outlineStep = Math.Clamp(styleOptions.OutlineWidth, 1, 2);
+ 
+             foreach (var node in message) {
+                 var text = ProcessNode(node, context);
+@@ -162,7 +174,8 @@ public sealed class MapTextRenderer(IClyde clyde, IResourceCache resourceCache,
+                         var nextLineHeight = currentLineIndex < lineHeights.Count
+                             ? lineHeights[currentLineIndex]
+                             : defaultLineHeight;
+-                        baseLine = new(0, baseLine.Y - nextLineHeight);
++                        var nextLineX = GetLineStartX(currentLineIndex, texture.Size.X, styleOptions.HorizontalAlign);
++                        baseLine = new(nextLineX, baseLine.Y - nextLineHeight);
+                         lineBreakIndex += 1;
+                     }
+ 
+@@ -176,7 +189,15 @@ public sealed class MapTextRenderer(IClyde clyde, IResourceCache resourceCache,
+                     if (metric.HasValue)
+                         mod.Y += metric.Value.BearingY - (metric.Value.Height - metric.Value.BearingY);
+ 
+-                    var advance = font.DrawChar(handle, rune, baseLine + mod, Scale, color);
++                    var drawPos = baseLine + mod;
++                    if (hasOutline) {
++                        font.DrawChar(handle, rune, drawPos + new Vector2(-outlineStep, 0), Scale, outlineColor);
++                        font.DrawChar(handle, rune, drawPos + new Vector2(outlineStep, 0), Scale, outlineColor);
++                        font.DrawChar(handle, rune, drawPos + new Vector2(0, -outlineStep), Scale, outlineColor);
++                        font.DrawChar(handle, rune, drawPos + new Vector2(0, outlineStep), Scale, outlineColor);
++                    }
++
++                    var advance = font.DrawChar(handle, rune, drawPos, Scale, color);
+                     baseLine.X += advance;
+ 
+                     globalBreakCounter += rune.Utf16SequenceLength;
+@@ -189,6 +210,60 @@ public sealed class MapTextRenderer(IClyde clyde, IResourceCache resourceCache,
+         }, new Color());
+     }
+ 
++    private float GetLineStartX(int lineIndex, int textureWidth, MapTextHorizontalAlign align) {
++        if (align == MapTextHorizontalAlign.Left)
++            return 0f;
++
++        var lineWidth = lineIndex >= 0 && lineIndex < _lineWidths.Count ? _lineWidths[lineIndex] : 0f;
++        return align switch {
++            MapTextHorizontalAlign.Center => MathF.Max(0f, MathF.Floor((textureWidth - lineWidth) * 0.5f)),
++            MapTextHorizontalAlign.Right => MathF.Max(0f, MathF.Floor(textureWidth - lineWidth)),
++            _ => 0f
++        };
++    }
++
++    private void MeasureLineWidths(FormattedMessage message, List<int> lineBreaks, List<float> lineWidths) {
++        lineWidths.Clear();
++
++        var context = _wrapContext;
++        context.Color.Clear();
++        context.Font.Clear();
++        context.Color.Push(_defaultColor);
++        context.Font.Push(_defaultFont);
++
++        float currentWidth = 0f;
++        int lineBreakIndex = 0;
++        int globalBreakCounter = 0;
++
++        foreach (var node in message) {
++            var text = ProcessNode(node, context);
++            if (!context.Font.TryPeek(out var font))
++                font = _defaultFont;
++
++            foreach (var rune in text.EnumerateRunes()) {
++                while (lineBreakIndex < lineBreaks.Count && lineBreaks[lineBreakIndex] == globalBreakCounter) {
++                    lineWidths.Add(currentWidth);
++                    currentWidth = 0f;
++                    lineBreakIndex++;
++                }
++
++                if (rune == new Rune('\n') || rune == new Rune('\r')) {
++                    globalBreakCounter += rune.Utf16SequenceLength;
++                    continue;
++                }
++
++                if (font.TryGetCharMetrics(rune, Scale, out var metric))
++                    currentWidth += metric.Advance;
++
++                globalBreakCounter += rune.Utf16SequenceLength;
++            }
++        }
++
++        lineWidths.Add(currentWidth);
++        context.Color.Clear();
++        context.Font.Clear();
++    }
++
+     private string ProcessNode(MarkupNode node, MarkupDrawingContext context) {
+         // If a node's name is null it's a text node.
+         if (node.Name == null)
+diff --git a/OpenDreamClient/Resources/DreamResourceManager.cs b/OpenDreamClient/Resources/DreamResourceManager.cs
+index 802c8c36..6a291f25 100644
+--- a/OpenDreamClient/Resources/DreamResourceManager.cs
++++ b/OpenDreamClient/Resources/DreamResourceManager.cs
+@@ -833,9 +833,45 @@ internal sealed partial class DreamResourceManager : IDreamResourceManager {
+         return TryReadCacheFile(filename, out data);
+     }
+ 
++    private const string CefByondBridgeTag =
++        "<script>(function(){if(window.cef_to_byond)return;window.cef_to_byond=function(u){try{var x=new XMLHttpRequest();x.open('GET','http://127.0.0.1/__od_byond?u='+encodeURIComponent(String(u||'')),true);x.send();}catch(e){}};})();</script>";
++
++    private static byte[] InjectCefByondBridge(byte[] data) {
++        if (data.Length == 0)
++            return data;
++
++        var html = Encoding.UTF8.GetString(data);
++        if (html.Contains("__od_byond", StringComparison.Ordinal))
++            return data;
++
++        int insertAt = -1;
++        int headIdx = html.IndexOf("<head", StringComparison.OrdinalIgnoreCase);
++        if (headIdx >= 0) {
++            int headClose = html.IndexOf('>', headIdx);
++            if (headClose >= 0)
++                insertAt = headClose + 1;
++        }
++
++        if (insertAt < 0) {
++            int doctypeIdx = html.IndexOf("<!doctype", StringComparison.OrdinalIgnoreCase);
++            if (doctypeIdx >= 0) {
++                int doctypeClose = html.IndexOf('>', doctypeIdx);
++                if (doctypeClose >= 0)
++                    insertAt = doctypeClose + 1;
++            }
++        }
++
++        if (insertAt < 0)
++            insertAt = 0;
++
++        var injected = string.Concat(html.AsSpan(0, insertAt), CefByondBridgeTag, html.AsSpan(insertAt));
++        return Encoding.UTF8.GetBytes(injected);
++    }
++
+     public ResPath StoreEphemeralBrowseHtml(string windowKey, byte[] data) {
+         var normalizedWindowKey = string.IsNullOrEmpty(windowKey) ? "__default__" : windowKey;
+         var safeToken = SanitizeEphemeralWindowToken(windowKey);
++        var bridgedData = InjectCefByondBridge(data);
+ 
+         string filename;
+         lock (_memoryCacheLock) {
+@@ -846,7 +882,7 @@ internal sealed partial class DreamResourceManager : IDreamResourceManager {
+             _ephemeralBrowseSeq++;
+             filename = $"browse_{safeToken}_{_ephemeralBrowseSeq}.html";
+             _ephemeralBrowseHtmlByWindow[normalizedWindowKey] = filename;
+-            StoreInMemoryCacheLocked(filename, data, hash: null, allowExceedMax: true);
++            StoreInMemoryCacheLocked(filename, bridgedData, hash: null, allowExceedMax: true);
+         }
+ 
+         return new ResPath(filename);
