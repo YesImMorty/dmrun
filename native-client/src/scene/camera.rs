@@ -1889,11 +1889,8 @@ impl HitTestCache {
                 None
             };
 
-            // Only early-stop static scanning when the dynamic partition found an exact hit;
-            // a lower-priority missing-icon fallback must never hide a loaded static sprite below it.
             let dyn_root_op = dyn_hit
                 .as_ref()
-                .filter(|dh| !dh.is_fallback)
                 .map(|dh| &self.local_ordered_dynamic_ops[dh.root_idx]);
             let static_hit = if !self.local_static_ops.is_empty() {
                 hit_test_slice_with_rank(
@@ -1916,13 +1913,7 @@ impl HitTestCache {
 
             match (static_hit, dyn_hit) {
                 (Some(sh), Some(dh)) => {
-                    if sh.is_fallback != dh.is_fallback {
-                        if !sh.is_fallback {
-                            Some(sh.hit)
-                        } else {
-                            Some(dh.hit)
-                        }
-                    } else if compare_hit_root_ops(
+                    if compare_hit_root_ops(
                         &self.local_static_ops[sh.root_idx],
                         &self.local_ordered_dynamic_ops[dh.root_idx],
                         self.cached_side_map,
@@ -2109,7 +2100,191 @@ where
 struct RankedHit {
     hit: HitResult,
     root_idx: usize,
-    is_fallback: bool,
+}
+
+#[inline]
+fn collect_op_group_chain(
+    ops: &[DrawOp],
+    anchors: &HashMap<u64, usize>,
+    op: &DrawOp,
+    chain: &mut [usize; 16],
+) -> usize {
+    let mut chain_len = 0usize;
+    if !anchors.is_empty() {
+        if let Some(mut gid) = op.group {
+            while let Some(&anchor_idx) = anchors.get(&gid) {
+                chain[chain_len] = anchor_idx;
+                chain_len += 1;
+                if chain_len >= chain.len() {
+                    break;
+                }
+                match ops[anchor_idx].parent_group {
+                    Some(p) => gid = p,
+                    None => break,
+                }
+            }
+        }
+    }
+    chain_len
+}
+
+#[inline]
+fn resolve_frame_cell<S: HitTestSpriteSheet>(
+    sheet: &S,
+    op: &DrawOp,
+    camera: &CameraFollow,
+    now_ms: f64,
+    time_ds: f64,
+) -> Option<(u32, u32, u32, u32)> {
+    let meta = sheet.meta();
+    let sheet_w = sheet.sheet_width();
+    let moving = !op.screen && camera.is_atom_moving(op.id, now_ms);
+    let frame_slot = if meta.states.is_empty() {
+        0
+    } else {
+        let st = lookup_state(meta, &op.state, moving)?;
+        let dir_slot = dir_to_slot(op.dir, st.dirs);
+        let fidx = select_frame_index_with_loop(st, time_ds, op.flick_elapsed_ds);
+        st.first_frame + fidx * usize::from(st.dirs.max(1)) + dir_slot
+    };
+    let cols = (sheet_w / meta.width.max(1)).max(1) as usize;
+    let cell_x = (frame_slot % cols) as u32 * meta.width;
+    let cell_y = (frame_slot / cols) as u32 * meta.height;
+    Some((cell_x, cell_y, meta.width, meta.height))
+}
+
+fn frame_has_opaque_pixel<S: HitTestSpriteSheet>(
+    sheet: &S,
+    cell_x: u32,
+    cell_y: u32,
+    frame_w: u32,
+    frame_h: u32,
+    color_mats: &[[f32; 20]],
+) -> bool {
+    let max_x = cell_x.saturating_add(frame_w).min(sheet.sheet_width());
+    let max_y = cell_y.saturating_add(frame_h).min(sheet.sheet_height());
+    if cell_x >= max_x || cell_y >= max_y {
+        return false;
+    }
+    let pixel_is_opaque = |px: u32, py: u32| -> bool {
+        let Some(mut pixel) = sheet.sample_rgba(px, py) else {
+            return false;
+        };
+        for mat in color_mats {
+            apply_color_matrix_rgba(&mut pixel, mat);
+        }
+        pixel[3] > 0
+    };
+    // Probe frame center first so typical centered sprites exit on the first sample.
+    let mid_x = cell_x + (max_x - cell_x) / 2;
+    let mid_y = cell_y + (max_y - cell_y) / 2;
+    if pixel_is_opaque(mid_x, mid_y) {
+        return true;
+    }
+    for py in cell_y..max_y {
+        for px in cell_x..max_x {
+            if pixel_is_opaque(px, py) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when `(target_id, screen)` already owns a resident clickable sprite in `ops`
+/// (either an explicit `mouse_opacity == 2` box or a loaded `mouse_opacity == 1` sprite whose
+/// active frame contains at least one opaque pixel).
+///
+/// Used ONLY on the unloaded-sprite (`sheet.is_none()`) path so a pending/evicted secondary
+/// overlay (such as a lamp's unloaded overlay over a loaded 1-pixel base sprite, or an unloaded
+/// hat over a loaded human body) never expands an already-resident atom into a 32×32 box, while
+/// genuinely unloaded entities (including human mobs whose loaded base is an all-transparent
+/// `blanks/32x32.dmi` `"nothing"` placeholder) stay clickable in proper front-to-back draw order.
+#[allow(clippy::too_many_arguments)]
+fn target_has_resident_clickable_sprite<'a, S, F>(
+    ops: &'a [DrawOp],
+    anchors: &HashMap<u64, usize>,
+    plane_modes: Option<&HashMap<i32, PlaneHitMode>>,
+    target_id: u64,
+    screen: bool,
+    camera: &CameraFollow,
+    now_ms: f64,
+    time_ds: f64,
+    sheet_cache: &mut HashMap<&'a str, Option<S>>,
+    sheet_lookup: &mut F,
+) -> bool
+where
+    S: HitTestSpriteSheet,
+    F: FnMut(&str) -> Option<S>,
+{
+    let mut color_mats: Vec<[f32; 20]> = Vec::new();
+    for other in ops {
+        if other.group_anchor
+            || other.screen != screen
+            || other.hit_id.unwrap_or(other.id) != target_id
+            || other.target.as_deref().is_some_and(|rt| rt.starts_with('*'))
+        {
+            continue;
+        }
+        let other_mo = effective_mouse_opacity(other, plane_modes);
+        if other_mo == 0 {
+            continue;
+        }
+        if let Some(tr) = other.transform {
+            if inverse_point(tr, 0.0, 0.0).is_none() {
+                continue;
+            }
+        }
+        let mut chain = [0usize; 16];
+        let chain_len = collect_op_group_chain(ops, anchors, other, &mut chain);
+        let mut anchor_tr_ok = true;
+        for &anchor_idx in chain[..chain_len].iter().rev() {
+            if let Some(gtr) = ops[anchor_idx].transform {
+                if inverse_point(gtr, 0.0, 0.0).is_none() {
+                    anchor_tr_ok = false;
+                    break;
+                }
+            }
+        }
+        if !anchor_tr_ok {
+            continue;
+        }
+        if other_mo == 2 {
+            return true;
+        }
+        if other.icon.is_empty() {
+            continue;
+        }
+        let Some(other_sheet) = sheet_cache
+            .entry(other.icon.as_str())
+            .or_insert_with(|| sheet_lookup(other.icon.as_str()))
+            .as_ref()
+        else {
+            continue;
+        };
+        let Some((cell_x, cell_y, frame_w, frame_h)) =
+            resolve_frame_cell(other_sheet, other, camera, now_ms, time_ds)
+        else {
+            continue;
+        };
+        color_mats.clear();
+        for color in &other.colors {
+            if let Some(mat) = parse_color(color) {
+                color_mats.push(mat);
+            }
+        }
+        for &anchor_idx in chain[..chain_len].iter().rev() {
+            for color in &ops[anchor_idx].colors {
+                if let Some(mat) = parse_color(color) {
+                    color_mats.push(mat);
+                }
+            }
+        }
+        if frame_has_opaque_pixel(other_sheet, cell_x, cell_y, frame_w, frame_h, &color_mats) {
+            return true;
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2145,7 +2320,9 @@ where
         }
     };
 
-    let mut fallback_hit: Option<RankedHit> = None;
+    // Lazily memoizes `(target_id, screen) -> has_resident_clickable_sprite` ONLY when an unloaded
+    // `mouse_opacity == 1` op covers the cursor (zero allocations on the normal loaded path).
+    let mut resident_target_cache: Vec<((u64, bool), bool)> = Vec::new();
 
     for (idx, op) in ops.iter().enumerate().rev() {
         let root_idx = root_indices.map_or(idx, |roots| roots[idx]);
@@ -2183,50 +2360,37 @@ where
         // using a stack array (zero heap allocs per op) and computing pivot position lazily.
         let (mut cur_x, mut cur_y) = (cx, cy);
         let mut chain = [0usize; 16];
-        let mut chain_len = 0usize;
-        if !anchors.is_empty() {
-            if let Some(mut gid) = op.group {
-                while let Some(&anchor_idx) = anchors.get(&gid) {
-                    chain[chain_len] = anchor_idx;
-                    chain_len += 1;
-                    if chain_len >= 16 {
+        let chain_len = collect_op_group_chain(ops, anchors, op, &mut chain);
+        if chain_len > 0 {
+            let mut transform_ok = true;
+            for &anchor_idx in chain[..chain_len].iter().rev() {
+                let anchor = &ops[anchor_idx];
+                if let Some(gtr) = anchor.transform {
+                    let pivot_pos = camera.sprite_logical_pos_at(anchor, now_ms, time_ds);
+                    let (aw, ah) = if !anchor.icon.is_empty() {
+                        sheet_cache
+                            .entry(anchor.icon.as_str())
+                            .or_insert_with(|| sheet_lookup(anchor.icon.as_str()))
+                            .as_ref()
+                            .map_or((32.0, 32.0), |s| {
+                                let m = s.meta();
+                                (m.width as f32, m.height as f32)
+                            })
+                    } else {
+                        (32.0, 32.0)
+                    };
+                    let px = pivot_pos[0] + aw * 0.5;
+                    let py = pivot_pos[1] + ah * 0.5;
+                    let Some([ix, iy]) = inverse_point(gtr, cur_x - px, cur_y - py) else {
+                        transform_ok = false;
                         break;
-                    }
-                    match ops[anchor_idx].parent_group {
-                        Some(p) => gid = p,
-                        None => break,
-                    }
+                    };
+                    cur_x = ix + px;
+                    cur_y = iy + py;
                 }
-                let mut transform_ok = true;
-                for &anchor_idx in chain[..chain_len].iter().rev() {
-                    let anchor = &ops[anchor_idx];
-                    if let Some(gtr) = anchor.transform {
-                        let pivot_pos = camera.sprite_logical_pos_at(anchor, now_ms, time_ds);
-                        let (aw, ah) = if !anchor.icon.is_empty() {
-                            sheet_cache
-                                .entry(anchor.icon.as_str())
-                                .or_insert_with(|| sheet_lookup(anchor.icon.as_str()))
-                                .as_ref()
-                                .map_or((32.0, 32.0), |s| {
-                                    let m = s.meta();
-                                    (m.width as f32, m.height as f32)
-                                })
-                        } else {
-                            (32.0, 32.0)
-                        };
-                        let px = pivot_pos[0] + aw * 0.5;
-                        let py = pivot_pos[1] + ah * 0.5;
-                        let Some([ix, iy]) = inverse_point(gtr, cur_x - px, cur_y - py) else {
-                            transform_ok = false;
-                            break;
-                        };
-                        cur_x = ix + px;
-                        cur_y = iy + py;
-                    }
-                }
-                if !transform_ok {
-                    continue;
-                }
+            }
+            if !transform_ok {
+                continue;
             }
         }
 
@@ -2238,18 +2402,18 @@ where
             continue;
         }
 
-        let sheet = if !op.icon.is_empty() {
+        let (icon_w, icon_h, has_sheet) = if !op.icon.is_empty() {
             sheet_cache
                 .entry(op.icon.as_str())
                 .or_insert_with(|| sheet_lookup(op.icon.as_str()))
                 .as_ref()
+                .map_or((32.0, 32.0, false), |s| {
+                    let m = s.meta();
+                    (m.width as f32, m.height as f32, true)
+                })
         } else {
-            None
+            (32.0, 32.0, false)
         };
-        let (icon_w, icon_h) = sheet.map_or((32.0, 32.0), |s| {
-            let m = s.meta();
-            (m.width as f32, m.height as f32)
-        });
 
         // Transform cursor into icon-local space (+Y up, origin at bottom-left of sprite).
         let (local_x, local_y, vx, vy) = if let Some(tr) = op.transform {
@@ -2290,37 +2454,24 @@ where
                     layer: op.layer,
                 },
                 root_idx,
-                is_fallback: false,
             });
         }
 
-        // Exact pixel hit-testing takes full priority when the sprite sheet is resident.
-        // If an op with `mouse_opacity == 1` has an unloaded/failed sprite (`sheet.is_none()`),
-        // record ONLY the topmost such op as a lower-priority bounding-box fallback so clicks on
-        // HUD/items/mobs remain usable during asset outages while NEVER overriding a loaded
-        // sprite or `mouse_opacity == 2` atom behind it!
-        if let Some(sheet) = sheet {
-            let meta = sheet.meta();
+        // Exact pixel hit-testing when the sprite sheet is resident.
+        if has_sheet {
+            let Some(sheet) = sheet_cache.get(op.icon.as_str()).and_then(Option::as_ref) else {
+                continue;
+            };
+            let Some((cell_x, cell_y, _frame_w, frame_h)) =
+                resolve_frame_cell(sheet, op, camera, now_ms, time_ds)
+            else {
+                continue;
+            };
             let sheet_w = sheet.sheet_width();
             let sheet_h = sheet.sheet_height();
-            let moving = !op.screen && camera.is_atom_moving(op.id, now_ms);
-            let frame_slot = if meta.states.is_empty() {
-                0
-            } else {
-                let Some(st) = lookup_state(meta, &op.state, moving) else {
-                    continue;
-                };
-                let dir_slot = dir_to_slot(op.dir, st.dirs);
-                let fidx = select_frame_index_with_loop(st, time_ds, op.flick_elapsed_ds);
-                st.first_frame + fidx * usize::from(st.dirs.max(1)) + dir_slot
-            };
-
-            let cols = (sheet_w / meta.width.max(1)).max(1) as usize;
-            let cell_x = (frame_slot % cols) as u32 * meta.width;
-            let cell_y = (frame_slot / cols) as u32 * meta.height;
             // PNG rows are top-down while BYOND `iy` is bottom-up.
             let px_x = cell_x + ix as u32;
-            let px_y = cell_y + (meta.height.saturating_sub(1)).saturating_sub(iy as u32);
+            let px_y = cell_y + (frame_h.saturating_sub(1)).saturating_sub(iy as u32);
             if px_x < sheet_w && px_y < sheet_h {
                 if let Some(mut pixel) = sheet.sample_rgba(px_x, px_y) {
                     for color in &op.colors {
@@ -2348,29 +2499,81 @@ where
                                 layer: op.layer,
                             },
                             root_idx,
-                            is_fallback: false,
                         });
                     }
                 }
             }
-        } else if fallback_hit.is_none() {
-            fallback_hit = Some(RankedHit {
-                hit: HitResult {
-                    id: target_id,
-                    ix,
-                    iy,
-                    vx,
-                    vy,
-                    screen: op.screen,
-                    plane: op.plane,
-                    layer: op.layer,
-                },
-                root_idx,
-                is_fallback: true,
-            });
+        } else {
+            // Unloaded/failed sprite (`mouse_opacity == 1`, `sheet.is_none()`):
+            // 1. Honor explicit alpha-zeroing color matrices on the op or its enclosing group.
+            if !op.colors.is_empty() || chain_len > 0 {
+                let mut white = [255u8, 255, 255, 255];
+                let mut black = [0u8, 0, 0, 255];
+                for color in &op.colors {
+                    if let Some(mat) = parse_color(color) {
+                        apply_color_matrix_rgba(&mut white, &mat);
+                        apply_color_matrix_rgba(&mut black, &mat);
+                    }
+                }
+                for &anchor_idx in chain[..chain_len].iter().rev() {
+                    for color in &ops[anchor_idx].colors {
+                        if let Some(mat) = parse_color(color) {
+                            apply_color_matrix_rgba(&mut white, &mat);
+                            apply_color_matrix_rgba(&mut black, &mat);
+                        }
+                    }
+                }
+                if white[3] == 0 && black[3] == 0 {
+                    continue;
+                }
+            }
+
+            // 2. If the same `(target_id, op.screen)` already owns a resident clickable sprite
+            //    (e.g., a wall fixture whose base sprite is loaded while a secondary overlay is
+            //    still pending, or a mob with loaded bodyparts and an unloaded hat), do NOT expand
+            //    it into a 32×32 box — let its resident sprite decide exact pixel hits!
+            // 3. Otherwise the entity itself is genuinely unloaded (e.g., unloaded mob, dropped
+            //    item, inventory item, or HUD button): return immediately in front-to-back draw
+            //    order so loaded lower layers (floor turfs, tables, inventory slot backgrounds,
+            //    or world tiles beneath HUD) never override and hide the foreground target!
+            let key = (target_id, op.screen);
+            let has_resident = match resident_target_cache.iter().find(|(k, _)| *k == key) {
+                Some(&(_, cached)) => cached,
+                None => {
+                    let computed = target_has_resident_clickable_sprite(
+                        ops,
+                        anchors,
+                        plane_modes,
+                        target_id,
+                        op.screen,
+                        camera,
+                        now_ms,
+                        time_ds,
+                        sheet_cache,
+                        sheet_lookup,
+                    );
+                    resident_target_cache.push((key, computed));
+                    computed
+                }
+            };
+            if !has_resident {
+                return Some(RankedHit {
+                    hit: HitResult {
+                        id: target_id,
+                        ix,
+                        iy,
+                        vx,
+                        vy,
+                        screen: op.screen,
+                        plane: op.plane,
+                        layer: op.layer,
+                    },
+                    root_idx,
+                });
+            }
         }
     }
-    fallback_hit
+    None
 }
 
 /// Helper to format a BYOND screen-loc click parameter (`"tileX:pxX,tileY:pxY"`).
@@ -4986,146 +5189,379 @@ mod tests {
     }
 
     #[test]
-    fn unloaded_sprite_lower_priority_bbox_fallback_never_overrides_loaded_sprites() {
-        let opaque_sheet = Arc::new(DecodedSpriteSheet {
-            path: "loaded_base.dmi".into(),
-            width: 32,
-            height: 32,
-            rgba: vec![255; 32 * 32 * 4],
-            meta: DmiMetadata {
-                version: "4.0".into(),
+    fn unloaded_foreground_sprites_win_in_draw_order_without_bloating_resident_atoms_fb405() {
+        let mk_sheet = |path: &str, rgba: Vec<u8>| {
+            Arc::new(DecodedSpriteSheet {
+                path: path.into(),
                 width: 32,
                 height: 32,
-                states: Default::default(),
-                total_frames: 1,
-            },
-        });
-        // Loaded overlay opaque ONLY in center 12..20 x 12..20 (transparent border elsewhere).
-        let mut overlay_rgba = vec![0u8; 32 * 32 * 4];
+                rgba,
+                meta: DmiMetadata {
+                    version: "4.0".into(),
+                    width: 32,
+                    height: 32,
+                    states: Default::default(),
+                    total_frames: 1,
+                },
+            })
+        };
+        let opaque_sheet = mk_sheet("loaded_opaque.dmi", vec![255; 32 * 32 * 4]);
+        let blank_sheet = mk_sheet("icons/blanks/32x32.dmi", vec![0; 32 * 32 * 4]);
+        // Loaded sprite opaque ONLY in center 12..20 x 12..20 (transparent border elsewhere).
+        let mut center_rgba = vec![0u8; 32 * 32 * 4];
         for py in 12..20 {
             for px in 12..20 {
                 let i = (py * 32 + px) * 4;
-                overlay_rgba[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+                center_rgba[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
             }
         }
-        let overlay_sheet = Arc::new(DecodedSpriteSheet {
-            path: "loaded_overlay.dmi".into(),
-            width: 32,
-            height: 32,
-            rgba: overlay_rgba,
-            meta: DmiMetadata {
-                version: "4.0".into(),
-                width: 32,
-                height: 32,
-                states: Default::default(),
-                total_frames: 1,
-            },
-        });
+        let center_sheet = mk_sheet("loaded_center.dmi", center_rgba);
 
         let lookup = |p: &str| match p {
-            "loaded_base.dmi" => Some(Arc::clone(&opaque_sheet)),
-            "loaded_overlay.dmi" => Some(Arc::clone(&overlay_sheet)),
+            "loaded_floor.dmi"
+            | "loaded_table.dmi"
+            | "loaded_slot.dmi"
+            | "loaded_emissive.dmi" => Some(Arc::clone(&opaque_sheet)),
+            "loaded_mob.dmi" | "loaded_overlay.dmi" => Some(Arc::clone(&center_sheet)),
+            "icons/blanks/32x32.dmi" => Some(Arc::clone(&blank_sheet)),
             _ => None,
         };
 
-        let mut view = empty_view(10, 10, 1, 1);
-        let mk_atom = |id: u64, x: i32, y: i32, rank: u8, icon: &str, layer: f32, mo: u8| AtomRow {
-            id,
-            x,
-            y,
-            rank,
-            name: format!("atom_{id}").into(),
-            app: Arc::new(App {
-                i: Some(icon.into()),
-                p: Some(-4),
-                l: Some(layer),
-                m: Some(mo),
-                ..Default::default()
-            }),
-            glide: None,
-            loc: None,
-            anchor_x: None,
-            anchor_y: None,
-            loc_mouse: None,
-            loc_plane: None,
-            pose: None,
-        };
+        let mk_atom =
+            |id: u64, x: i32, y: i32, rank: u8, icon: &str, plane: i32, layer: f32, mo: u8| {
+                AtomRow {
+                    id,
+                    x,
+                    y,
+                    rank,
+                    name: format!("atom_{id}").into(),
+                    app: Arc::new(App {
+                        i: Some(icon.into()),
+                        p: Some(plane),
+                        l: Some(layer),
+                        m: Some(mo),
+                        ..Default::default()
+                    }),
+                    glide: None,
+                    loc: None,
+                    anchor_x: None,
+                    anchor_y: None,
+                    loc_mouse: None,
+                    loc_plane: None,
+                    pose: None,
+                }
+            };
 
-        // Case 1: Tile (10,10) has ONLY unloaded sprites (unloaded turf + unloaded mob + unloaded HUD).
-        // Topmost unloaded HUD button (screen) must win via lower-priority bbox fallback!
-        view.atoms.push(mk_atom(100, 10, 10, 0, "missing_floor.dmi", 2.0, 1));
-        view.atoms.push(mk_atom(200, 10, 10, 2, "missing_mob.dmi", 4.0, 1));
-        view.screen.push(ScreenObjRow {
-            id: 300,
-            screen_loc: "2,2".into(),
-            name: "hud_btn".into(),
-            app: Arc::new(App {
-                i: Some("missing_hud.dmi".into()),
-                p: Some(20),
-                l: Some(1.0),
-                m: Some(1),
-                ..Default::default()
-            }),
-        });
-        let mut cam = CameraFollow::default();
-        cam.on_view(&view, 0.0);
-        let ops = build_hit_test_ops(&view);
         let anim = crate::scene::animate_state::AnimationState::default();
         let mut cache = HitTestCache::default();
+        let mut rev = 1u64;
+        // Tile (10,10) in rx=1,ry=1 view occupies logical [32..64, 32..64], matching screen_loc "2,2".
+        let center = LogicalVec2::new(48.0, 48.0);
+        let corner = LogicalVec2::new(35.0, 35.0);
 
-        // Tile (10,10) is logical [32..64, 32..64], same cell as screen_loc "2,2".
-        assert_eq!(
-            hit_test(&ops, &cam, LogicalVec2::new(48.0, 48.0), 0.0, 0.0, lookup).map(|h| h.id),
-            Some(300),
-            "topmost unloaded HUD button must be clickable via bbox fallback"
-        );
-        assert_eq!(
-            cache
-                .hit_test(&view, 1, &anim, 0.0, 0.0, &cam, LogicalVec2::new(48.0, 48.0), 0.0, 0.0, lookup)
-                .map(|h| h.id),
-            Some(300),
-            "HitTestCache must match standalone hit_test for unloaded fallback"
-        );
+        let mut check_both = |view: &DecodedView, pt: LogicalVec2, expected: Option<u64>, msg: &str| {
+            let mut cam = CameraFollow::default();
+            cam.on_view(view, 0.0);
+            let ops = build_hit_test_ops(view);
+            let direct = hit_test(&ops, &cam, pt, 0.0, 0.0, lookup).map(|h| h.id);
+            assert_eq!(direct, expected, "direct hit_test: {msg}");
+            let cached = cache
+                .hit_test(view, rev, &anim, 0.0, 0.0, &cam, pt, 0.0, 0.0, lookup)
+                .map(|h| h.id);
+            rev += 1;
+            assert_eq!(cached, expected, "HitTestCache: {msg}");
+        };
 
-        // Case 2: Remove HUD button -> unloaded mob (200, higher layer) wins over unloaded floor (100).
-        view.screen.clear();
-        let ops2 = build_hit_test_ops(&view);
-        assert_eq!(
-            hit_test(&ops2, &cam, LogicalVec2::new(48.0, 48.0), 0.0, 0.0, lookup).map(|h| h.id),
-            Some(200)
-        );
-        assert_eq!(
-            cache
-                .hit_test(&view, 2, &anim, 0.0, 0.0, &cam, LogicalVec2::new(48.0, 48.0), 0.0, 0.0, lookup)
-                .map(|h| h.id),
-            Some(200)
-        );
+        // 1. Unloaded mob (GAME_PLANE=-4, layer=4.0, mo=1) standing on loaded floor (FLOOR_PLANE=-6, layer=2.0).
+        {
+            let mut view = empty_view(10, 10, 1, 1);
+            view.atoms.push(mk_atom(100, 10, 10, 0, "loaded_floor.dmi", -6, 2.0, 1));
+            view.atoms.push(mk_atom(200, 10, 10, 2, "missing_mob.dmi", -4, 4.0, 1));
+            check_both(&view, center, Some(200), "unloaded mob on loaded floor must hit mob");
+            check_both(&view, corner, Some(200), "unloaded mob bbox corner on loaded floor must hit mob");
 
-        // Case 3: Loaded opaque base sprite (101) BEHIND an unloaded higher-layer sprite (200)
-        // MUST still win cleanly over the lower-priority missing-icon fallback!
-        // Also test transparent pixel on loaded overlay (250) in front of both:
-        // - center pixel (48, 48) hits loaded overlay (250)
-        // - transparent border pixel (35, 35) passes through loaded overlay AND unloaded mob (200)
-        //   to hit loaded base sprite (101)!
-        view.atoms.push(mk_atom(101, 10, 10, 0, "loaded_base.dmi", 2.5, 1));
-        view.atoms.push(mk_atom(250, 10, 10, 2, "loaded_overlay.dmi", 4.5, 1));
-        let ops3 = build_hit_test_ops(&view);
-        assert_eq!(
-            hit_test(&ops3, &cam, LogicalVec2::new(48.0, 48.0), 0.0, 0.0, lookup).map(|h| h.id),
-            Some(250),
-            "loaded opaque overlay pixel in front must win"
-        );
-        assert_eq!(
-            hit_test(&ops3, &cam, LogicalVec2::new(35.0, 35.0), 0.0, 0.0, lookup).map(|h| h.id),
-            Some(101),
-            "transparent pixel on loaded overlay + unloaded sprite above must fall through to loaded base sprite"
-        );
-        assert_eq!(
-            cache
-                .hit_test(&view, 3, &anim, 0.0, 0.0, &cam, LogicalVec2::new(35.0, 35.0), 0.0, 0.0, lookup)
-                .map(|h| h.id),
-            Some(101),
-            "HitTestCache must prefer loaded static base sprite over unloaded fallback"
-        );
+            // Also verify SIDE_MAP static-floor vs dynamic-mob partition parity!
+            let mut side_cache = HitTestCache::default();
+            side_cache.set_map_format(Some(SIDE_MAP));
+            let mut cam = CameraFollow::default();
+            cam.on_view(&view, 0.0);
+            assert_eq!(
+                side_cache
+                    .hit_test(&view, 1, &anim, 0.0, 0.0, &cam, center, 0.0, 0.0, lookup)
+                    .map(|h| h.id),
+                Some(200),
+                "SIDE_MAP dynamic unloaded mob must beat static loaded floor"
+            );
+        }
+
+        // 1b. Unloaded human mob whose base is loaded all-transparent `blanks/32x32.dmi` + unloaded
+        //     bodyparts overlay, plus a loaded click-through EMISSIVE_PLANE (-46) overlay.
+        {
+            let mut view = empty_view(10, 10, 1, 1);
+            view.screen.push(ScreenObjRow {
+                id: 50,
+                screen_loc: "CENTER".into(),
+                name: "emissive_pm".into(),
+                app: Arc::new(App {
+                    f: Some(PLANE_MASTER),
+                    p: Some(-46),
+                    m: Some(0),
+                    ..Default::default()
+                }),
+            });
+            view.atoms.push(mk_atom(100, 10, 10, 0, "loaded_floor.dmi", -6, 2.0, 1));
+            view.atoms.push(AtomRow {
+                id: 205,
+                x: 10,
+                y: 10,
+                rank: 2,
+                name: "unloaded_human".into(),
+                app: Arc::new(App {
+                    i: Some("icons/blanks/32x32.dmi".into()),
+                    p: Some(-4),
+                    l: Some(4.0),
+                    m: Some(1),
+                    o: Some(vec![
+                        App {
+                            i: Some("missing_bodyparts.dmi".into()),
+                            ..Default::default()
+                        },
+                        App {
+                            i: Some("loaded_emissive.dmi".into()),
+                            p: Some(-46),
+                            ..Default::default()
+                        },
+                    ]),
+                    ..Default::default()
+                }),
+                glide: None,
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+                pose: None,
+            });
+            check_both(
+                &view,
+                center,
+                Some(205),
+                "unloaded human with transparent blank base + click-through emissive must hit human",
+            );
+        }
+
+        // 2. Unloaded dropped item (GAME_PLANE=-4, layer=3.0, mo=1) on loaded floor & loaded table.
+        {
+            let mut view = empty_view(10, 10, 1, 1);
+            view.atoms.push(mk_atom(100, 10, 10, 0, "loaded_floor.dmi", -6, 2.0, 1));
+            view.atoms.push(mk_atom(150, 10, 10, 1, "loaded_table.dmi", -4, 2.8, 1));
+            view.atoms.push(mk_atom(210, 10, 10, 1, "missing_item.dmi", -4, 3.0, 1));
+            check_both(
+                &view,
+                center,
+                Some(210),
+                "unloaded dropped item on loaded floor/table must hit item",
+            );
+        }
+
+        // 3. Unloaded inventory item (screen=true, HUD_PLANE=40, layer=20.0, mo=1) over loaded
+        //    inventory slot (screen=true, HUD_PLANE=40, layer=19.0, mo=1) and loaded world.
+        {
+            let mut view = empty_view(10, 10, 1, 1);
+            view.atoms.push(mk_atom(100, 10, 10, 0, "loaded_floor.dmi", -6, 2.0, 1));
+            view.screen.push(ScreenObjRow {
+                id: 300,
+                screen_loc: "2,2".into(),
+                name: "inv_slot".into(),
+                app: Arc::new(App {
+                    i: Some("loaded_slot.dmi".into()),
+                    p: Some(40),
+                    l: Some(19.0),
+                    m: Some(1),
+                    ..Default::default()
+                }),
+            });
+            view.screen.push(ScreenObjRow {
+                id: 301,
+                screen_loc: "2,2".into(),
+                name: "inv_item".into(),
+                app: Arc::new(App {
+                    i: Some("missing_inv_item.dmi".into()),
+                    p: Some(40),
+                    l: Some(20.0),
+                    m: Some(1),
+                    ..Default::default()
+                }),
+            });
+            check_both(
+                &view,
+                center,
+                Some(301),
+                "unloaded inventory item over loaded inventory slot must hit item",
+            );
+
+            // Also verify unloaded vis_contents item inside a loaded inventory slot hits child vi!
+            view.screen.pop();
+            Arc::make_mut(&mut view.screen[0].app).o = Some(vec![App {
+                i: Some("missing_vis_item.dmi".into()),
+                vi: Some(302),
+                l: Some(20.0),
+                m: Some(1),
+                ..Default::default()
+            }]);
+            check_both(
+                &view,
+                center,
+                Some(302),
+                "unloaded vis_contents inventory item inside loaded slot must hit child item",
+            );
+        }
+
+        // 4. Unloaded HUD button (screen=true, mo=1) over loaded game world (screen=false).
+        {
+            let mut view = empty_view(10, 10, 1, 1);
+            view.atoms.push(mk_atom(100, 10, 10, 0, "loaded_floor.dmi", -6, 2.0, 1));
+            view.atoms.push(mk_atom(200, 10, 10, 2, "loaded_mob.dmi", -4, 4.0, 1));
+            view.screen.push(ScreenObjRow {
+                id: 310,
+                screen_loc: "2,2".into(),
+                name: "hud_btn".into(),
+                app: Arc::new(App {
+                    i: Some("missing_hud.dmi".into()),
+                    p: Some(40),
+                    l: Some(20.0),
+                    m: Some(1),
+                    ..Default::default()
+                }),
+            });
+            check_both(
+                &view,
+                center,
+                Some(310),
+                "unloaded HUD button over loaded world must hit HUD button",
+            );
+        }
+
+        // 5. Unloaded mouse_opacity=0 fullscreen overlay (`screen_full.dmi`) over loaded mob/floor
+        //    must remain 100% click-through!
+        {
+            let mut view = empty_view(10, 10, 1, 1);
+            view.atoms.push(mk_atom(100, 10, 10, 0, "loaded_floor.dmi", -6, 2.0, 1));
+            view.atoms.push(mk_atom(200, 10, 10, 2, "loaded_mob.dmi", -4, 4.0, 1));
+            view.screen.push(ScreenObjRow {
+                id: 399,
+                screen_loc: "2,2".into(),
+                name: "fullscreen_tint".into(),
+                app: Arc::new(App {
+                    i: Some("icons/hud/screen_full.dmi".into()),
+                    p: Some(50),
+                    l: Some(1.0),
+                    m: Some(0),
+                    ..Default::default()
+                }),
+            });
+            check_both(
+                &view,
+                center,
+                Some(200),
+                "unloaded mouse_opacity=0 fullscreen overlay must click through to loaded mob",
+            );
+            check_both(
+                &view,
+                corner,
+                Some(100),
+                "unloaded mouse_opacity=0 fullscreen overlay must click through mob border to floor",
+            );
+        }
+
+        // 6 & 7. Loaded mob (mo=1, opaque center / transparent corner) above unloaded floor (mo=1):
+        //        - opaque center pixel hits loaded mob
+        //        - transparent corner pixel falls through to unloaded floor!
+        {
+            let mut view = empty_view(10, 10, 1, 1);
+            view.atoms.push(mk_atom(100, 10, 10, 0, "missing_floor.dmi", -6, 2.0, 1));
+            view.atoms.push(mk_atom(200, 10, 10, 2, "loaded_mob.dmi", -4, 4.0, 1));
+            check_both(
+                &view,
+                center,
+                Some(200),
+                "loaded mob opaque center pixel above unloaded floor must hit mob",
+            );
+            check_both(
+                &view,
+                corner,
+                Some(100),
+                "loaded mob transparent corner pixel above unloaded floor must fall through to floor",
+            );
+        }
+
+        // 8. Loaded foreground mob (250, opaque center only) in front of unloaded mob (200)
+        //    standing on loaded floor (101):
+        //    - opaque center hits loaded foreground mob (250)
+        //    - transparent border falls through 250 to hit unloaded mob (200), NOT floor (101)!
+        {
+            let mut view = empty_view(10, 10, 1, 1);
+            view.atoms.push(mk_atom(101, 10, 10, 0, "loaded_floor.dmi", -6, 2.5, 1));
+            view.atoms.push(mk_atom(200, 10, 10, 2, "missing_mob.dmi", -4, 4.0, 1));
+            view.atoms.push(mk_atom(250, 10, 10, 2, "loaded_overlay.dmi", -4, 4.5, 1));
+            check_both(
+                &view,
+                center,
+                Some(250),
+                "loaded opaque foreground pixel in front of unloaded mob must win",
+            );
+            check_both(
+                &view,
+                corner,
+                Some(200),
+                "transparent pixel on foreground mob must hit unloaded mob behind it, not floor",
+            );
+        }
+
+        // 9. Partially loaded mob (loaded body opaque in center, transparent in border + unloaded
+        //    hat overlay on the SAME atom) over loaded floor:
+        //    - center hits mob via resident body
+        //    - border passes through to loaded floor without unloaded hat turning mob into a box!
+        {
+            let mut view = empty_view(10, 10, 1, 1);
+            view.atoms.push(mk_atom(100, 10, 10, 0, "loaded_floor.dmi", -6, 2.0, 1));
+            view.atoms.push(AtomRow {
+                id: 260,
+                x: 10,
+                y: 10,
+                rank: 2,
+                name: "mob_with_unloaded_hat".into(),
+                app: Arc::new(App {
+                    i: Some("loaded_mob.dmi".into()),
+                    p: Some(-4),
+                    l: Some(4.0),
+                    m: Some(1),
+                    o: Some(vec![App {
+                        i: Some("missing_hat.dmi".into()),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                glide: None,
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+                pose: None,
+            });
+            check_both(
+                &view,
+                center,
+                Some(260),
+                "partially loaded mob center must still hit mob via resident body sprite",
+            );
+            check_both(
+                &view,
+                corner,
+                Some(100),
+                "unloaded overlay on already-resident mob must not bloat hitbox over floor",
+            );
+        }
     }
 }

@@ -85,19 +85,26 @@ pub fn is_disk_cache_disabled_by_env() -> bool {
     }
     false
 }
-/// Default decoded-RGBA RAM budget for live streamed sprite sheets (`128 MiB`, down from `256 MiB`).
+/// Default decoded-RGBA RAM budget for live streamed sprite sheets (`256 MiB` CPU system RAM).
 /// Sheets already uploaded into the GPU Mega-Atlas remain resident on GPU, and evicted sheets
 /// reload in <2 ms from the persistent local disk cache if a new sub-cell is ever needed.
-pub const DEFAULT_ASSET_RAM_BYTES: usize = 128 * 1024 * 1024;
-/// Tighter decoded-RGBA RAM budget for `GpuMemoryTier::Low` devices (`64 MiB`).
-pub const LOW_VRAM_ASSET_RAM_BYTES: usize = 64 * 1024 * 1024;
-/// Sheets at or below this decoded RGBA byte size (`64 KiB`, e.g. 1.5 KiB `lighting_object.dmi`
-/// or `<= 128×128` effect/lighting DMIs) stay protected from CPU RAM LRU eviction while larger
-/// sheets can satisfy the budget and total tiny-sheet bytes stay under `TINY_SHEET_EXEMPT_BUDGET_BYTES`.
-const TINY_SHEET_EXEMPT_MAX_BYTES: usize = 64 * 1024;
-/// Upper cap on total CPU RAM bytes protected for tiny sheets (`8 MiB`) so pathological scenes
+pub const DEFAULT_ASSET_RAM_BYTES: usize = 256 * 1024 * 1024;
+/// Tighter decoded-RGBA RAM budget for `GpuMemoryTier::Low` devices (`128 MiB` CPU system RAM).
+pub const LOW_VRAM_ASSET_RAM_BYTES: usize = 128 * 1024 * 1024;
+/// Decoded-RGBA byte threshold above which a sprite sheet is classified as "giant"
+/// (e.g. 79.1 MiB `screen_full.dmi`, 56.25 MiB `carrier_fullscreen.dmi`, 144 MiB
+/// `station_explosion.dmi`). Giant sheets are evicted FIRST under RAM pressure before normal
+/// HUD/floor/mob/item sheets so one fullscreen DMI can never massacre hundreds of ordinary sheets.
+pub(crate) const GIANT_SHEET_RGBA_BYTES: usize = 24 * 1024 * 1024;
+/// Sheets at or below this decoded RGBA byte size (`512 KiB`, protecting critical HUD/mob/turf
+/// sheets like `lighting_object.dmi` 1.5 KiB, `screen_midnight.dmi` 288 KiB, `screen_ghost.dmi`
+/// 320 KiB, `human.dmi` 320 KiB, and `floors_misc.dmi` 470 KiB) stay protected from CPU RAM LRU
+/// eviction while larger sheets can satisfy the budget and total tiny-sheet bytes stay under
+/// `TINY_SHEET_EXEMPT_BUDGET_BYTES`.
+const TINY_SHEET_EXEMPT_MAX_BYTES: usize = 512 * 1024;
+/// Upper cap on total CPU RAM bytes protected for tiny sheets (`16 MiB`) so pathological scenes
 /// with thousands of tiny sheets cannot OOM.
-const TINY_SHEET_EXEMPT_BUDGET_BYTES: usize = 8 * 1024 * 1024;
+const TINY_SHEET_EXEMPT_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 /// Default RAM budget for compact 1-bit alpha hit-test masks retained after RGBA eviction (`24 MiB`).
 pub const DEFAULT_HIT_MASK_RAM_BYTES: usize = 24 * 1024 * 1024;
 /// Tighter 1-bit hit-test mask RAM budget for `GpuMemoryTier::Low` devices (`12 MiB`).
@@ -225,11 +232,89 @@ fn normalize_cache_path(raw: &str) -> String {
 }
 
 /// Returns `true` when `path` contains a 32-char (128-bit) or 64-char (256-bit)
-/// hexadecimal content hash token (allowing immutable `/cache/` blobs to be cached safely).
+/// hexadecimal content hash token (allowing immutable `/cache/` blobs to be cached safely
+/// and identifying content-addressed `data/dmrun-rsc/` sprites).
 fn contains_hex_content_hash(path: &str) -> bool {
-    path.split(['/', '.', '_', '-']).any(|tok| {
+    path.split(['/', '\\', '.', '_', '-', '#']).any(|tok| {
         (tok.len() == 32 || tok.len() == 64) && tok.bytes().all(|b| b.is_ascii_hexdigit())
     })
+}
+
+fn has_known_asset_extension(s: &str) -> bool {
+    let Some((_, ext)) = s.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "dmi"
+            | "png"
+            | "gif"
+            | "webp"
+            | "jpg"
+            | "jpeg"
+            | "bmp"
+            | "svg"
+            | "ttf"
+            | "otf"
+            | "ttc"
+            | "woff"
+            | "woff2"
+            | "ogg"
+            | "wav"
+            | "mp3"
+            | "flac"
+            | "mid"
+            | "midi"
+            | "mod"
+            | "it"
+            | "s3m"
+            | "xm"
+    )
+}
+
+/// Returns `true` when `path` contains a `#` that looks like a URL fragment (e.g. `foo.dmi#frag`,
+/// `icons/test.dmi#v2`, `foo.png#bar`, `#only`, `dir#frag/foo.dmi`, `a.dmi#b.dmi`) rather than a
+/// literal `#` inside a media filename such as GAGS color tags
+/// (`data/dmrun-rsc/<md5>-gags-tablet-#4C76C8#FFE243.dmi`).
+fn has_disallowed_hash(path: &str) -> bool {
+    if !path.contains('#') {
+        return false;
+    }
+    let (dir, filename) = match path.rsplit_once('/') {
+        Some((d, f)) => (d, f),
+        None => ("", path),
+    };
+    if dir.contains('#') || filename.is_empty() || filename.starts_with('#') {
+        return true;
+    }
+    let Some((stem, ext)) = filename.rsplit_once('.') else {
+        return true;
+    };
+    if stem.is_empty() || ext.contains('#') || !has_known_asset_extension(filename) {
+        return true;
+    }
+    if let Some((before_hash, _)) = stem.split_once('#') {
+        if before_hash.is_empty() || has_known_asset_extension(before_hash) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `path` is a HUD/screen UI sprite that should jump ahead of ordinary
+/// world sprites in both Stage 1 (disk decode) and Stage 2 (HTTP dispatch).
+pub(crate) fn is_high_priority_sprite_path(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    let norm = if lower.contains('\\') {
+        Cow::Owned(lower.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(lower.as_str())
+    };
+    let trimmed = norm.trim_start_matches('/');
+    trimmed.starts_with("icons/hud/") || trimmed.contains("/hud/") || trimmed.contains("screen_")
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -267,11 +352,14 @@ fn rename_atomic_file(tmp: &Path, dst: &Path) -> std::io::Result<()> {
 
 /// Returns `true` when `path` is eligible for `/rsc-batch` (matching `server/src/net.rs`
 /// and `client/src/sprites.ts`): must end with `.dmi` or `.png` (case-insensitive), contain
-/// no `?`, `\`, `:`, `#`, or control characters, and have no empty/`.`/`..` path segments.
+/// no `?`, `\`, `:`, control characters, or URL-fragment `#`, and have no empty/`.`/`..` path
+/// segments. Literal `#` inside filenames (such as GAGS `#RRGGBB` color tags before `.dmi`/`.png`)
+/// IS allowed because `encode_batch_path_value` percent-encodes `#` to `%23`.
 pub(crate) fn is_batch_eligible_path(path: &str) -> bool {
     if path.is_empty()
-        || path.contains(['?', '\\', ':', '#'])
+        || path.contains(['?', '\\', ':'])
         || path.chars().any(char::is_control)
+        || has_disallowed_hash(path)
     {
         return false;
     }
@@ -286,30 +374,29 @@ fn batch_param_byte_len(path: &str) -> usize {
     5 + encode_batch_path_value(path).len()
 }
 
-/// Pop the next HTTP dispatch unit `(items, use_batch)` from the Stage-2 queues while
-/// honoring `effective_batch_size`, `batch_unsupported`, and `MAX_BATCH_QUERY_BYTES`.
-fn pop_next_http_dispatch_by<T>(
-    batchable: &mut VecDeque<T>,
-    singles: &mut VecDeque<T>,
+/// Maximum consecutive batched HTTP dispatches before yielding one turn to `singles` within
+/// the same priority tier so neither queue can ever starve while giving batches (up to 32
+/// sheets/request) priority throughput over single-file fetches.
+const MAX_CONSECUTIVE_BATCH_BEFORE_SINGLE: u8 = 3;
+
+fn slice_batch_from_deque<T>(
+    queue: &mut VecDeque<T>,
     max_batch: usize,
     batch_unsupported: bool,
-    path_of: impl Fn(&T) -> &str,
+    path_of: &impl Fn(&T) -> &str,
 ) -> Option<(Vec<T>, bool)> {
-    if let Some(item) = singles.pop_front() {
-        return Some((vec![item], false));
-    }
-    if batchable.is_empty() {
+    if queue.is_empty() {
         return None;
     }
     let cap = max_batch.clamp(1, MAX_SPRITE_BATCH_SIZE);
     if batch_unsupported || cap <= 1 {
-        let item = batchable.pop_front()?;
+        let item = queue.pop_front()?;
         return Some((vec![item], false));
     }
-    let mut batch = Vec::with_capacity(cap.min(batchable.len()));
+    let mut batch = Vec::with_capacity(cap.min(queue.len()));
     let mut query_bytes = 0usize;
     while batch.len() < cap {
-        let Some(front) = batchable.front() else {
+        let Some(front) = queue.front() else {
             break;
         };
         let param_len = batch_param_byte_len(path_of(front));
@@ -321,7 +408,7 @@ fn pop_next_http_dispatch_by<T>(
         if !batch.is_empty() && query_bytes + added > MAX_BATCH_QUERY_BYTES {
             break;
         }
-        let item = batchable.pop_front().expect("checked non-empty front");
+        let item = queue.pop_front().expect("checked non-empty front");
         query_bytes += added;
         batch.push(item);
         if batch.len() == 1 && query_bytes > MAX_BATCH_QUERY_BYTES {
@@ -332,16 +419,57 @@ fn pop_next_http_dispatch_by<T>(
     Some((batch, use_batch))
 }
 
+/// Pop the next HTTP dispatch unit `(items, use_batch)` from a Stage-2 priority tier's
+/// `(batchable, singles)` queues while honoring `effective_batch_size`, `batch_unsupported`,
+/// `MAX_BATCH_QUERY_BYTES`, and weighted fair interleaving (preferring `batchable` ahead of
+/// `singles` up to `MAX_CONSECUTIVE_BATCH_BEFORE_SINGLE` dispatches so `singles` can never
+/// starve `batchable`, nor `batchable` starve `singles`).
+fn pop_next_http_dispatch_by<T>(
+    batchable: &mut VecDeque<T>,
+    singles: &mut VecDeque<T>,
+    batch_streak: &mut u8,
+    max_batch: usize,
+    batch_unsupported: bool,
+    path_of: impl Fn(&T) -> &str,
+) -> Option<(Vec<T>, bool)> {
+    let yield_to_single = !singles.is_empty()
+        && (batchable.is_empty() || *batch_streak >= MAX_CONSECUTIVE_BATCH_BEFORE_SINGLE);
+    if yield_to_single {
+        *batch_streak = 0;
+        let item = singles.pop_front()?;
+        return Some((vec![item], false));
+    }
+    if let Some(res) = slice_batch_from_deque(batchable, max_batch, batch_unsupported, &path_of) {
+        if !singles.is_empty() {
+            *batch_streak = batch_streak.saturating_add(1);
+        } else {
+            *batch_streak = 0;
+        }
+        return Some(res);
+    }
+    if let Some(item) = singles.pop_front() {
+        *batch_streak = 0;
+        return Some((vec![item], false));
+    }
+    None
+}
+
 #[cfg(test)]
 fn pop_next_http_dispatch(
     batchable: &mut VecDeque<String>,
     singles: &mut VecDeque<String>,
+    batch_streak: &mut u8,
     max_batch: usize,
     batch_unsupported: bool,
 ) -> Option<(Vec<String>, bool)> {
-    pop_next_http_dispatch_by(batchable, singles, max_batch, batch_unsupported, |s| {
-        s.as_str()
-    })
+    pop_next_http_dispatch_by(
+        batchable,
+        singles,
+        batch_streak,
+        max_batch,
+        batch_unsupported,
+        |s| s.as_str(),
+    )
 }
 
 struct BatchAdaptiveState {
@@ -476,6 +604,7 @@ impl BatchAdaptiveState {
 struct InFlightGuard {
     inner: Arc<RwLock<AssetCacheInner>>,
     paths: Vec<(String, u64)>,
+    released: Vec<bool>,
     attach_gen: u64,
     is_font: bool,
 }
@@ -490,6 +619,7 @@ impl InFlightGuard {
         Self {
             inner,
             paths,
+            released: Vec::new(),
             attach_gen,
             is_font,
         }
@@ -503,8 +633,38 @@ impl InFlightGuard {
         self.attach_gen
     }
 
+    /// Release ownership of slot `idx` (e.g. when handing off a missing `/rsc-batch` slot back
+    /// to Stage 2 as an individual single fetch so it remains owned in `in_flight` without this
+    /// guard removing it on completion or drop).
+    fn release_slot(&mut self, idx: usize) {
+        if idx >= self.paths.len() {
+            return;
+        }
+        if self.released.is_empty() {
+            self.released = vec![false; self.paths.len()];
+        }
+        self.released[idx] = true;
+    }
+
+    fn unrelease_slot(&mut self, idx: usize) {
+        if let Some(slot) = self.released.get_mut(idx) {
+            *slot = false;
+        }
+    }
+
     fn disarm(&mut self) -> Vec<(String, u64)> {
-        std::mem::take(&mut self.paths)
+        let paths = std::mem::take(&mut self.paths);
+        let released = std::mem::take(&mut self.released);
+        if released.is_empty() {
+            paths
+        } else {
+            paths
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| !released.get(*i).copied().unwrap_or(false))
+                .map(|(_, item)| item)
+                .collect()
+        }
     }
 }
 
@@ -519,13 +679,19 @@ impl Drop for InFlightGuard {
         }
         let cur_epoch = guard.full_clear_epoch;
         if self.is_font {
-            for (p, ep) in &self.paths {
+            for (idx, (p, ep)) in self.paths.iter().enumerate() {
+                if self.released.get(idx).copied().unwrap_or(false) {
+                    continue;
+                }
                 if *ep == cur_epoch {
                     guard.fonts_in_flight.remove(p);
                 }
             }
         } else {
-            for (p, ep) in &self.paths {
+            for (idx, (p, ep)) in self.paths.iter().enumerate() {
+                if self.released.get(idx).copied().unwrap_or(false) {
+                    continue;
+                }
                 if *ep == cur_epoch {
                     guard.in_flight.remove(p);
                 }
@@ -534,41 +700,68 @@ impl Drop for InFlightGuard {
     }
 }
 
-struct PendingHttpQueues {
-    inner: Arc<RwLock<AssetCacheInner>>,
-    attach_gen: u64,
-    batchable: VecDeque<(String, u64)>,
-    singles: VecDeque<(String, u64)>,
+#[derive(Debug, Clone)]
+struct SpriteHttpReq {
+    path: String,
+    clear_epoch: u64,
+    high_priority: bool,
+    force_single: bool,
 }
 
-impl PendingHttpQueues {
+struct PendingDiskQueues {
+    inner: Arc<RwLock<AssetCacheInner>>,
+    attach_gen: u64,
+    high: VecDeque<SpriteFetchReq>,
+    normal: VecDeque<SpriteFetchReq>,
+}
+
+impl PendingDiskQueues {
     fn new(inner: Arc<RwLock<AssetCacheInner>>, attach_gen: u64) -> Self {
         Self {
             inner,
             attach_gen,
-            batchable: VecDeque::new(),
-            singles: VecDeque::new(),
+            high: VecDeque::new(),
+            normal: VecDeque::new(),
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.batchable.is_empty() && self.singles.is_empty()
+        self.high.is_empty() && self.normal.is_empty()
     }
 
-    fn push(&mut self, item: (String, u64)) {
-        if is_batch_eligible_path(&item.0)
-            && batch_param_byte_len(&item.0) <= MAX_BATCH_QUERY_BYTES
-        {
-            self.batchable.push_back(item);
-        } else {
-            self.singles.push_back(item);
+    fn push(&mut self, mut req: SpriteFetchReq) {
+        if !req.high_priority && is_high_priority_sprite_path(&req.path) {
+            req.high_priority = true;
         }
+        if req.high_priority {
+            self.high.push_back(req);
+        } else {
+            self.normal.push_back(req);
+        }
+    }
+
+    /// Pop up to `max_len` requests strictly from the high-priority HUD/screen queue whenever
+    /// any are waiting so giant world sprite disk decodes never head-of-line block UI sprites.
+    fn pop_batch(&mut self, max_len: usize) -> Vec<SpriteFetchReq> {
+        let src = if !self.high.is_empty() {
+            &mut self.high
+        } else {
+            &mut self.normal
+        };
+        let n = max_len.min(src.len());
+        let mut batch = Vec::with_capacity(n);
+        for _ in 0..n {
+            if let Some(req) = src.pop_front() {
+                batch.push(req);
+            }
+        }
+        batch
     }
 }
 
-impl Drop for PendingHttpQueues {
+impl Drop for PendingDiskQueues {
     fn drop(&mut self) {
-        if self.batchable.is_empty() && self.singles.is_empty() {
+        if self.is_empty() {
             return;
         }
         let mut guard = self.inner.write();
@@ -576,18 +769,113 @@ impl Drop for PendingHttpQueues {
             return;
         }
         let cur_epoch = guard.full_clear_epoch;
-        for (p, ep) in self.batchable.drain(..) {
-            if ep == cur_epoch {
-                guard.in_flight.remove(&p);
+        for req in self.high.drain(..).chain(self.normal.drain(..)) {
+            if req.clear_epoch == cur_epoch {
+                guard.in_flight.remove(&req.path);
             }
         }
-        for (p, ep) in self.singles.drain(..) {
+    }
+}
+
+struct PendingHttpQueues {
+    inner: Arc<RwLock<AssetCacheInner>>,
+    attach_gen: u64,
+    high_batchable: VecDeque<(String, u64, bool)>,
+    high_singles: VecDeque<(String, u64, bool)>,
+    high_batch_streak: u8,
+    batchable: VecDeque<(String, u64, bool)>,
+    singles: VecDeque<(String, u64, bool)>,
+    normal_batch_streak: u8,
+}
+
+impl PendingHttpQueues {
+    fn new(inner: Arc<RwLock<AssetCacheInner>>, attach_gen: u64) -> Self {
+        Self {
+            inner,
+            attach_gen,
+            high_batchable: VecDeque::new(),
+            high_singles: VecDeque::new(),
+            high_batch_streak: 0,
+            batchable: VecDeque::new(),
+            singles: VecDeque::new(),
+            normal_batch_streak: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.high_batchable.is_empty()
+            && self.high_singles.is_empty()
+            && self.batchable.is_empty()
+            && self.singles.is_empty()
+    }
+
+    fn push(&mut self, req: SpriteHttpReq) {
+        let high_priority = req.high_priority || is_high_priority_sprite_path(&req.path);
+        let can_batch = !req.force_single
+            && is_batch_eligible_path(&req.path)
+            && batch_param_byte_len(&req.path) <= MAX_BATCH_QUERY_BYTES;
+        let item = (req.path, req.clear_epoch, high_priority);
+        match (high_priority, can_batch) {
+            (true, true) => self.high_batchable.push_back(item),
+            (true, false) => self.high_singles.push_back(item),
+            (false, true) => self.batchable.push_back(item),
+            (false, false) => self.singles.push_back(item),
+        }
+    }
+
+    fn pop_next(
+        &mut self,
+        max_batch: usize,
+        batch_unsupported: bool,
+    ) -> Option<(Vec<(String, u64, bool)>, bool)> {
+        if let Some(res) = pop_next_http_dispatch_by(
+            &mut self.high_batchable,
+            &mut self.high_singles,
+            &mut self.high_batch_streak,
+            max_batch,
+            batch_unsupported,
+            |(p, _, _)| p.as_str(),
+        ) {
+            return Some(res);
+        }
+        pop_next_http_dispatch_by(
+            &mut self.batchable,
+            &mut self.singles,
+            &mut self.normal_batch_streak,
+            max_batch,
+            batch_unsupported,
+            |(p, _, _)| p.as_str(),
+        )
+    }
+}
+
+impl Drop for PendingHttpQueues {
+    fn drop(&mut self) {
+        if self.is_empty() {
+            return;
+        }
+        let mut guard = self.inner.write();
+        if guard.attach_gen != self.attach_gen {
+            return;
+        }
+        let cur_epoch = guard.full_clear_epoch;
+        for (p, ep, _) in self
+            .high_batchable
+            .drain(..)
+            .chain(self.high_singles.drain(..))
+            .chain(self.batchable.drain(..))
+            .chain(self.singles.drain(..))
+        {
             if ep == cur_epoch {
                 guard.in_flight.remove(&p);
             }
         }
     }
 }
+
+/// Bounded entry cap for per-path `DiskCache::remove` invalidation tracking before promoting
+/// to a global `invalidation_epoch` bump.
+const MAX_TRACKED_PATH_INVALIDATIONS: usize = 4096;
 
 /// Bounded, crash-safe persistent on-disk raw-byte cache shared by `AssetManager`
 /// (`<cache_dir>/dmrun-assets/`, 512 MiB) and `AudioHost` (`<cache_dir>/dmrun-audio/`, 256 MiB).
@@ -602,7 +890,15 @@ pub(crate) struct DiskCache {
     pruning: AtomicBool,
     initial_prune_scheduled: AtomicBool,
     created_dirs: Mutex<HashSet<PathBuf>>,
+    /// Global invalidation epoch bumped ONLY on full/server-wide invalidations (`clear_all`,
+    /// `remove_server`, `bump_invalidation_epoch` on directory hot-swap, or overflow of the
+    /// bounded per-entry map).
     invalidation_epoch: AtomicU64,
+    /// Monotonic sequence advanced by single-path `remove()` so removing one path NEVER causes
+    /// `DiskWriteQueue` to drop queued writes for unrelated paths.
+    entry_invalidation_seq: AtomicU64,
+    /// Maps normalized disk entry path -> latest `entry_invalidation_seq` recorded by `remove()`.
+    path_invalidation_epochs: Mutex<HashMap<PathBuf, u64>>,
 }
 
 impl DiskCache {
@@ -626,6 +922,8 @@ impl DiskCache {
             initial_prune_scheduled: AtomicBool::new(false),
             created_dirs: Mutex::new(HashSet::new()),
             invalidation_epoch: AtomicU64::new(0),
+            entry_invalidation_seq: AtomicU64::new(0),
+            path_invalidation_epochs: Mutex::new(HashMap::new()),
         }
     }
 
@@ -639,6 +937,32 @@ impl DiskCache {
 
     pub(crate) fn bump_invalidation_epoch(&self) {
         self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn entry_invalidation_seq(&self) -> u64 {
+        self.entry_invalidation_seq.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if a queued write captured at `(global_epoch, entry_seq)` is still valid
+    /// for `(base_url, kind, raw_path)` — skipping ONLY if a global invalidation occurred OR
+    /// `remove()` specifically invalidated THIS entry after `entry_seq`.
+    fn is_queued_write_valid(
+        &self,
+        global_epoch: u64,
+        entry_seq: u64,
+        base_url: &str,
+        kind: &str,
+        raw_path: &str,
+    ) -> bool {
+        if self.invalidation_epoch.load(Ordering::Acquire) != global_epoch {
+            return false;
+        }
+        if self.entry_invalidation_seq.load(Ordering::Acquire) == entry_seq {
+            return true;
+        }
+        let path = self.entry_path(base_url, kind, raw_path);
+        let map = self.path_invalidation_epochs.lock();
+        !map.get(&path).is_some_and(|&inv_seq| inv_seq > entry_seq)
     }
 
     fn ensure_dir(&self, dir: &Path) -> std::io::Result<()> {
@@ -674,16 +998,21 @@ impl DiskCache {
 
     /// Determine whether `(is_cache_endpoint, raw_path)` is safe to store on disk.
     ///
-    /// - Skips dynamic/query-parameterized URLs (e.g. `?v=...`, auth tokens).
+    /// - Skips dynamic/query-parameterized URLs (e.g. `?v=...`, auth tokens) and URL fragments
+    ///   (e.g. `foo.dmi#frag`), while allowing literal `#` inside media filenames such as GAGS
+    ///   color tags (`data/dmrun-rsc/<md5>-gags-tablet-#4C76C8#FFE243.dmi`).
     /// - Skips `/cache/` dynamic files unless they contain a 32- or 64-char hex content hash.
     /// - Caches static `/rsc/` sprites, fonts, and audio files.
     pub(crate) fn is_cacheable(is_cache_endpoint: bool, raw_path: &str) -> bool {
         let trimmed = raw_path.trim();
-        if trimmed.is_empty() || trimmed.contains('?') || trimmed.contains('#') {
+        if trimmed.is_empty() || trimmed.contains('?') {
             return false;
         }
         let norm = normalize_cache_path(trimmed);
-        if norm.is_empty() || norm.split('/').any(|seg| seg == "..") {
+        if norm.is_empty()
+            || norm.split('/').any(|seg| seg == "..")
+            || has_disallowed_hash(&norm)
+        {
             return false;
         }
         if is_cache_endpoint || norm.starts_with("cache/") {
@@ -929,6 +1258,7 @@ impl DiskCache {
 
     pub(crate) fn clear_all(&self) {
         self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
+        self.path_invalidation_epochs.lock().clear();
         self.created_dirs.lock().clear();
         if let Ok(entries) = fs::read_dir(&self.root) {
             for entry in entries.flatten() {
@@ -943,14 +1273,26 @@ impl DiskCache {
     }
 
     pub(crate) fn remove(&self, base_url: &str, kind: &str, raw_path: &str) {
-        self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
         let path = self.entry_path(base_url, kind, raw_path);
+        {
+            let mut map = self.path_invalidation_epochs.lock();
+            let seq = self.entry_invalidation_seq.load(Ordering::Relaxed) + 1;
+            if map.len() >= MAX_TRACKED_PATH_INVALIDATIONS && !map.contains_key(&path) {
+                map.clear();
+                self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            map.insert(path.clone(), seq);
+            self.entry_invalidation_seq.store(seq, Ordering::Release);
+        }
         let _ = fs::remove_file(path);
     }
 
     pub(crate) fn remove_server(&self, base_url: &str) {
         self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
         let dir = self.server_dir(base_url);
+        self.path_invalidation_epochs
+            .lock()
+            .retain(|p, _| !p.starts_with(&dir));
         self.created_dirs.lock().remove(&dir);
         let _ = fs::remove_dir_all(dir);
     }
@@ -1377,6 +1719,7 @@ struct SpriteFetchReq {
     path: String,
     bypass_disk: bool,
     clear_epoch: u64,
+    high_priority: bool,
 }
 
 /// Snapshot of `AssetCacheInner` clear/invalidation counters taken when sheets are evicted
@@ -1630,12 +1973,65 @@ impl AssetCacheInner {
         }
     }
 
+    #[inline]
+    fn giant_sheet_threshold(&self) -> usize {
+        GIANT_SHEET_RGBA_BYTES
+            .min(self.max_ram_bytes / 4)
+            .max(TINY_SHEET_EXEMPT_MAX_BYTES)
+    }
+
+    fn evict_giant_sheet(
+        &mut self,
+        giant_threshold: usize,
+        force_touched: bool,
+        skip_keys: Option<&HashSet<String>>,
+    ) -> Option<Arc<DecodedSpriteSheet>> {
+        let mut candidate_cold: Option<String> = None;
+        let mut candidate_hot: Option<String> = None;
+        for (key, (sheet, _, touched)) in self.sheets.iter().rev() {
+            if sheet.rgba.len() <= giant_threshold {
+                continue;
+            }
+            if skip_keys.is_some_and(|s| s.contains(key)) {
+                continue;
+            }
+            if !touched.load(Ordering::Relaxed) {
+                candidate_cold = Some(key.clone());
+                break;
+            } else if force_touched && candidate_hot.is_none() {
+                candidate_hot = Some(key.clone());
+            }
+        }
+        let victim = candidate_cold.or(candidate_hot)?;
+        if let Some((removed, _, _)) = self.sheets.pop(&victim) {
+            let len = removed.rgba.len();
+            self.sheets_bytes = self.sheets_bytes.saturating_sub(len);
+            if Self::is_tiny_sheet(&removed) {
+                self.tiny_sheets_bytes = self.tiny_sheets_bytes.saturating_sub(len);
+            }
+            return Some(removed);
+        }
+        None
+    }
+
     fn evict_cold_sheet(&mut self, protect_tiny: bool) -> Option<Arc<DecodedSpriteSheet>> {
+        self.evict_cold_sheet_skip(protect_tiny, None)
+    }
+
+    fn evict_cold_sheet_skip(
+        &mut self,
+        protect_tiny: bool,
+        skip_keys: Option<&HashSet<String>>,
+    ) -> Option<Arc<DecodedSpriteSheet>> {
         let max_steps = self.sheets.len().saturating_mul(2);
         for _ in 0..max_steps {
             let Some((key, (sheet, meta, mut touched))) = self.sheets.pop_lru() else {
                 return None;
             };
+            if skip_keys.is_some_and(|s| s.contains(&key)) {
+                self.sheets.put(key, (sheet, meta, touched));
+                continue;
+            }
             let is_tiny = Self::is_tiny_sheet(&sheet);
             if protect_tiny && is_tiny {
                 *touched.get_mut() = false;
@@ -1657,11 +2053,72 @@ impl AssetCacheInner {
     }
 
     fn evict_to_ram_budget(&mut self, evicted: &mut Vec<Arc<DecodedSpriteSheet>>) {
-        while self.sheets_bytes > self.max_ram_bytes && self.sheets.len() > 8 {
+        self.evict_to_ram_budget_with_skip(evicted, None);
+    }
+
+    fn evict_to_ram_budget_with_skip(
+        &mut self,
+        evicted: &mut Vec<Arc<DecodedSpriteSheet>>,
+        skip_newly_loaded_giants: Option<&HashSet<String>>,
+    ) {
+        let giant_threshold = self.giant_sheet_threshold();
+        let giant_force_cap = self.max_ram_bytes / 2;
+
+        // Phase 1: Whenever over RAM budget, evict GIANT sheets (> 24 MiB, or > max_ram_bytes/4)
+        // FIRST before touching normal HUD/floor/mob/item sheets so a single 79 MiB
+        // `screen_full.dmi` or 144 MiB `station_explosion.dmi` can never massacre hundreds of
+        // ordinary sprite sheets. If giant sheets alone exceed `max_ram_bytes / 2`, evict even
+        // recently-touched giant sheets immediately.
+        while self.sheets_bytes > self.max_ram_bytes && self.sheets.len() > 1 {
+            let mut total_giant_bytes = 0usize;
+            for (_, (sheet, _, _)) in self.sheets.iter() {
+                if sheet.rgba.len() > giant_threshold {
+                    total_giant_bytes = total_giant_bytes.saturating_add(sheet.rgba.len());
+                }
+            }
+            if total_giant_bytes == 0 {
+                break;
+            }
+            let force_touched = total_giant_bytes > giant_force_cap;
+            if let Some(giant) =
+                self.evict_giant_sheet(giant_threshold, force_touched, skip_newly_loaded_giants)
+            {
+                evicted.push(giant);
+            } else {
+                break;
+            }
+        }
+
+        // Freshly-loaded giant sheets from the current decode batch get a 1-cycle delivery grace
+        // so the compositor can upload their active subrect to Mega-Atlas; exclude their bytes
+        // from triggering mass eviction of normal/small sheets in Phase 2.
+        let skipped_giant_bytes: usize = skip_newly_loaded_giants.map_or(0, |skip| {
+            if skip.is_empty() {
+                0
+            } else {
+                skip.iter()
+                    .filter_map(|k| self.sheets.peek(k))
+                    .map(|(s, _, _)| s.rgba.len())
+                    .filter(|&len| len > giant_threshold)
+                    .sum()
+            }
+        });
+
+        // Phase 2: Standard LRU eviction for remaining bytes above budget, still preferring any
+        // remaining (non-skipped) giant sheet before evicting ordinary or tiny sheets.
+        while self.sheets_bytes.saturating_sub(skipped_giant_bytes) > self.max_ram_bytes
+            && self.sheets.len() > 8
+        {
+            if let Some(giant) =
+                self.evict_giant_sheet(giant_threshold, true, skip_newly_loaded_giants)
+            {
+                evicted.push(giant);
+                continue;
+            }
             let protect_tiny = self.tiny_sheets_bytes
                 <= TINY_SHEET_EXEMPT_BUDGET_BYTES.min(self.max_ram_bytes)
                 && self.sheets_bytes > self.tiny_sheets_bytes;
-            if let Some(cold) = self.evict_cold_sheet(protect_tiny) {
+            if let Some(cold) = self.evict_cold_sheet_skip(protect_tiny, skip_newly_loaded_giants) {
                 evicted.push(cold);
             } else {
                 break;
@@ -1747,8 +2204,11 @@ enum DiskWriteMsg {
         ver: Option<u64>,
         bytes: Vec<u8>,
         epoch: u64,
+        entry_seq: u64,
         rt: tokio::runtime::Handle,
     },
+    #[cfg(test)]
+    Pause(std::sync::mpsc::Receiver<()>),
     #[cfg(test)]
     Flush(std::sync::mpsc::SyncSender<()>),
 }
@@ -1788,9 +2248,16 @@ impl DiskWriteQueue {
                             ver,
                             bytes,
                             epoch,
+                            entry_seq,
                             rt,
                         } => {
-                            if disk.invalidation_epoch.load(Ordering::Acquire) != epoch {
+                            if !disk.is_queued_write_valid(
+                                epoch,
+                                entry_seq,
+                                &base_url,
+                                kind,
+                                &raw_path,
+                            ) {
                                 continue;
                             }
                             if disk.put_with_version(
@@ -1803,6 +2270,10 @@ impl DiskWriteQueue {
                             ) {
                                 disk.maybe_schedule_prune(&rt, false);
                             }
+                        }
+                        #[cfg(test)]
+                        DiskWriteMsg::Pause(gate) => {
+                            let _ = gate.recv();
                         }
                         #[cfg(test)]
                         DiskWriteMsg::Flush(done) => {
@@ -1836,6 +2307,7 @@ impl DiskWriteQueue {
             return;
         }
         let epoch = self.disk.invalidation_epoch.load(Ordering::Acquire);
+        let entry_seq = self.disk.entry_invalidation_seq();
         if let Some(tx) = self.sender() {
             let _ = tx.try_send(DiskWriteMsg::Write {
                 base_url,
@@ -1845,9 +2317,19 @@ impl DiskWriteQueue {
                 ver,
                 bytes,
                 epoch,
+                entry_seq,
                 rt,
             });
         }
+    }
+
+    #[cfg(test)]
+    fn pause_for_test(&self) -> std::sync::mpsc::SyncSender<()> {
+        let (gate_tx, gate_rx) = std::sync::mpsc::sync_channel(1);
+        if let Some(tx) = self.sender() {
+            let _ = tx.send(DiskWriteMsg::Pause(gate_rx));
+        }
+        gate_tx
     }
 
     #[cfg(test)]
@@ -1894,7 +2376,7 @@ pub struct AssetManager {
 
 impl Default for AssetManager {
     fn default() -> Self {
-        Self::new(512)
+        Self::new(2048)
     }
 }
 
@@ -2068,36 +2550,53 @@ impl AssetManager {
         *self.font_http_sem.write() = Arc::clone(&font_http_sem);
 
         let (tx, mut rx) = mpsc::unbounded_channel::<SpriteFetchReq>();
-        let (http_miss_tx, mut http_miss_rx) = mpsc::unbounded_channel::<(String, u64)>();
+        let (http_miss_tx, mut http_miss_rx) = mpsc::unbounded_channel::<SpriteHttpReq>();
+        let http_requeue_weak = http_miss_tx.downgrade();
         let (font_tx, mut font_rx) = mpsc::unbounded_channel::<FontFetchJob>();
         let (font_http_tx, mut font_http_rx) = mpsc::unbounded_channel::<FontFetchJob>();
         *self.req_tx.lock() = Some(tx);
         *self.font_req_tx.lock() = Some(font_tx);
 
         // Stage 1 (Sprite Disk-Read Worker): resolves ALL local `DiskCache` hits immediately
-        // without EVER awaiting `http_sem`, forwarding ONLY HTTP misses to Stage 2.
+        // without EVER awaiting `http_sem`, prioritizing HUD/screen sprites ahead of world sprites
+        // and forwarding ONLY HTTP misses to Stage 2.
         let inner_disk_stage = Arc::clone(&self.inner);
         let revision_disk_stage = Arc::clone(&self.revision);
         let wake_disk_stage = Arc::clone(&self.wake_cb);
         let ep_disk_stage = endpoint.clone();
         let disk_slot_stage = Arc::clone(&self.disk_slot);
         rt.spawn(async move {
-            while let Some(first) = rx.recv().await {
-                let mut batch = vec![first];
-                while batch.len() < MAX_SPRITE_BATCH_SIZE {
+            let mut disk_queues =
+                PendingDiskQueues::new(Arc::clone(&inner_disk_stage), worker_gen);
+            loop {
+                if disk_queues.is_empty() {
+                    let Some(first) = rx.recv().await else {
+                        break;
+                    };
+                    disk_queues.push(first);
+                }
+                for _ in 0..4096 {
                     match rx.try_recv() {
-                        Ok(p) => batch.push(p),
+                        Ok(req) => disk_queues.push(req),
                         Err(_) => break,
                     }
                 }
+                let batch = disk_queues.pop_batch(MAX_SPRITE_BATCH_SIZE);
+                if batch.is_empty() {
+                    continue;
+                }
 
                 let mut disk_candidates = Vec::with_capacity(batch.len());
+                let mut disk_priorities = Vec::with_capacity(batch.len());
                 let mut forced_http = Vec::new();
+                let mut forced_priorities = Vec::new();
                 for req in batch {
                     if req.bypass_disk {
                         forced_http.push((req.path, req.clear_epoch));
+                        forced_priorities.push(req.high_priority);
                     } else {
                         disk_candidates.push((req.path, req.clear_epoch));
+                        disk_priorities.push(req.high_priority);
                     }
                 }
 
@@ -2130,6 +2629,7 @@ impl AssetManager {
                             &dc,
                             &ep_disk,
                             guard,
+                            &disk_priorities,
                             &inner_disk,
                             &rev_disk,
                             &wake_disk,
@@ -2142,14 +2642,34 @@ impl AssetManager {
                     }
                 } else {
                     disk_candidates
+                        .into_iter()
+                        .zip(disk_priorities)
+                        .map(|((path, clear_epoch), high_priority)| SpriteHttpReq {
+                            path,
+                            clear_epoch,
+                            high_priority,
+                            force_single: false,
+                        })
+                        .collect()
                 };
-                missed.extend(forced_guard.disarm());
+                missed.extend(
+                    forced_guard
+                        .disarm()
+                        .into_iter()
+                        .zip(forced_priorities)
+                        .map(|((path, clear_epoch), high_priority)| SpriteHttpReq {
+                            path,
+                            clear_epoch,
+                            high_priority,
+                            force_single: false,
+                        }),
+                );
 
                 if !missed.is_empty() {
                     let mut failed_to_hand_off = Vec::new();
                     for item in missed {
                         if let Err(mpsc::error::SendError(unsent)) = http_miss_tx.send(item) {
-                            failed_to_hand_off.push(unsent);
+                            failed_to_hand_off.push((unsent.path, unsent.clear_epoch));
                         }
                     }
                     if !failed_to_hand_off.is_empty() {
@@ -2169,8 +2689,9 @@ impl AssetManager {
         });
 
         // Stage 2 (Sprite HTTP Dispatch Worker): bounds concurrent sprite HTTP batches with
-        // dedicated per-connection `http_sem` (4 permits), enforces `/rsc-batch` eligibility,
-        // query byte cap, and adaptive batch size.
+        // dedicated per-connection `http_sem` (4 permits), prioritizes HUD/screen sprites,
+        // prevents single-fetch starvation of batched sheets, and enforces `/rsc-batch`
+        // eligibility, query byte cap, and adaptive batch size.
         let inner_http_stage = Arc::clone(&self.inner);
         let revision_http_stage = Arc::clone(&self.revision);
         let wake_http_stage = Arc::clone(&self.wake_cb);
@@ -2197,8 +2718,9 @@ impl AssetManager {
                     break;
                 };
 
-                // Drain up to 256 ready misses into the batchable/single queues.
-                for _ in 0..256 {
+                // Drain ready misses into the prioritized batchable/single queues so newly arrived
+                // HUD/screen sprites jump ahead of queued world sprites immediately.
+                for _ in 0..4096 {
                     match http_miss_rx.try_recv() {
                         Ok(p) => queues.push(p),
                         Err(_) => break,
@@ -2207,16 +2729,18 @@ impl AssetManager {
 
                 let max_batch = batch_state_sprites.effective_batch_size();
                 let batch_unsupported = batch_state_sprites.is_batch_unsupported();
-                let Some((dispatch_paths, use_batch)) = pop_next_http_dispatch_by(
-                    &mut queues.batchable,
-                    &mut queues.singles,
-                    max_batch,
-                    batch_unsupported,
-                    |(p, _)| p.as_str(),
-                ) else {
+                let Some((dispatch_items, use_batch)) =
+                    queues.pop_next(max_batch, batch_unsupported)
+                else {
                     drop(permit);
                     continue;
                 };
+                let mut dispatch_paths = Vec::with_capacity(dispatch_items.len());
+                let mut dispatch_priorities = Vec::with_capacity(dispatch_items.len());
+                for (path, clear_epoch, high_priority) in dispatch_items {
+                    dispatch_paths.push((path, clear_epoch));
+                    dispatch_priorities.push(high_priority);
+                }
 
                 let http_cl = http_sprites.clone();
                 let ep_cl = ep_sprites.clone();
@@ -2227,6 +2751,7 @@ impl AssetManager {
                 let rt_cl = rt_sprites.clone();
                 let batch_state_cl = Arc::clone(&batch_state_sprites);
                 let retry_notify_cl = Arc::clone(&retry_notify_sprites);
+                let requeue_cl = http_requeue_weak.clone();
                 let in_flight_guard = InFlightGuard::new(
                     Arc::clone(&inner_http_stage),
                     dispatch_paths,
@@ -2239,6 +2764,7 @@ impl AssetManager {
                         &http_cl,
                         &ep_cl,
                         in_flight_guard,
+                        &dispatch_priorities,
                         use_batch,
                         &inner_cl,
                         &rev_cl,
@@ -2248,6 +2774,7 @@ impl AssetManager {
                         &rt_cl,
                         &batch_state_cl,
                         &retry_notify_cl,
+                        Some(&requeue_cl),
                     );
                 });
             }
@@ -2695,11 +3222,13 @@ impl AssetManager {
                 };
                 let mut failed_send = Vec::new();
                 for path in to_send {
+                    let high_priority = is_high_priority_sprite_path(&path);
                     if tx
                         .send(SpriteFetchReq {
                             path: path.clone(),
                             bypass_disk: true,
                             clear_epoch,
+                            high_priority,
                         })
                         .is_err()
                     {
@@ -2726,7 +3255,7 @@ impl AssetManager {
     /// Evicts the stale cached sheet at most once per path per session and re-fetches it
     /// directly over HTTP. Returns `true` if a refresh was triggered.
     pub fn maybe_refresh_missing_state(&self, path: &str, state: &str) -> bool {
-        if path.is_empty() || state.is_empty() {
+        if path.is_empty() || state.is_empty() || contains_hex_content_hash(path) {
             return false;
         }
         {
@@ -2789,6 +3318,7 @@ impl AssetManager {
                         path: path.to_string(),
                         bypass_disk: true,
                         clear_epoch,
+                        high_priority: is_high_priority_sprite_path(path),
                     })
                     .is_err()
                 {
@@ -2930,6 +3460,17 @@ impl AssetManager {
     /// Look up a decoded sprite sheet immediately; if absent, enqueue an async fetch
     /// (with exponential backoff retries after transient network errors) without blocking.
     pub fn get_or_request(&self, path: &str) -> Option<Arc<DecodedSpriteSheet>> {
+        self.get_or_request_with_priority(path, false)
+    }
+
+    /// Look up a decoded sprite sheet immediately; if absent, enqueue an async fetch with
+    /// explicit HUD/screen priority (`high_priority = true` jumps ahead of ordinary world
+    /// sprites in both Stage 1 disk decode and Stage 2 HTTP dispatch).
+    pub fn get_or_request_with_priority(
+        &self,
+        path: &str,
+        high_priority: bool,
+    ) -> Option<Arc<DecodedSpriteSheet>> {
         if path.is_empty() {
             return None;
         }
@@ -2965,11 +3506,13 @@ impl AssetManager {
         let clear_epoch = guard.full_clear_epoch;
         guard.in_flight.insert(path.to_string());
         drop(guard);
+        let eff_high_priority = high_priority || is_high_priority_sprite_path(path);
         if tx
             .send(SpriteFetchReq {
                 path: path.to_string(),
                 bypass_disk: false,
                 clear_epoch,
+                high_priority: eff_high_priority,
             })
             .is_err()
         {
@@ -3294,11 +3837,13 @@ fn enqueue_due_retries_inner(
     let mut failed_sprites = Vec::new();
     if let Some(tx) = req_tx {
         for path in due_sprites {
+            let high_priority = is_high_priority_sprite_path(&path);
             if tx
                 .send(SpriteFetchReq {
                     path: path.clone(),
                     bypass_disk: false,
                     clear_epoch,
+                    high_priority,
                 })
                 .is_ok()
             {
@@ -3727,10 +4272,11 @@ fn load_batch_from_disk_blocking(
     disk: &DiskCache,
     endpoint: &ServerEndpoint,
     mut in_flight_guard: InFlightGuard,
+    priorities: &[bool],
     inner: &Arc<RwLock<AssetCacheInner>>,
     revision: &Arc<AtomicU64>,
     wake_cb: &WakeCallbackSlot,
-) -> Vec<(String, u64)> {
+) -> Vec<SpriteHttpReq> {
     let worker_gen = in_flight_guard.attach_gen();
     let entries = in_flight_guard.paths();
     let mut missed = Vec::new();
@@ -3784,11 +4330,20 @@ fn load_batch_from_disk_blocking(
     // Disarm guard ONLY after parallel decoding succeeds; hits are removed from `in_flight`
     // below while misses remain protected by Stage 1's handoff into Stage 2.
     let owned_entries = in_flight_guard.disarm();
-    for ((path, clear_epoch), result) in owned_entries.into_iter().zip(results) {
+    for (idx, ((path, clear_epoch), result)) in owned_entries.into_iter().zip(results).enumerate() {
         if let Some((sheet, cached_ver)) = result {
             decoded_hits.push((path, clear_epoch, sheet, cached_ver));
         } else {
-            missed.push((path, clear_epoch));
+            let high_priority = priorities
+                .get(idx)
+                .copied()
+                .unwrap_or_else(|| is_high_priority_sprite_path(&path));
+            missed.push(SpriteHttpReq {
+                path,
+                clear_epoch,
+                high_priority,
+                force_single: false,
+            });
         }
     }
 
@@ -3801,9 +4356,16 @@ fn load_batch_from_disk_blocking(
                 && guard.attached_http_base.as_deref() == Some(endpoint.http_base.as_str())
             {
                 let cur_epoch = guard.full_clear_epoch;
+                let giant_threshold = guard.giant_sheet_threshold();
+                let mut newly_loaded_giants: Option<HashSet<String>> = None;
                 for (path, item_epoch, sheet, cached_ver) in decoded_hits {
                     if item_epoch != cur_epoch {
                         continue;
+                    }
+                    if sheet.rgba.len() > giant_threshold {
+                        newly_loaded_giants
+                            .get_or_insert_with(HashSet::new)
+                            .insert(path.clone());
                     }
                     guard.in_flight.remove(&path);
                     guard.failed.remove(&path);
@@ -3820,7 +4382,10 @@ fn load_batch_from_disk_blocking(
                     any_inserted = true;
                 }
                 if any_inserted {
-                    guard.evict_to_ram_budget(&mut evicted);
+                    guard.evict_to_ram_budget_with_skip(
+                        &mut evicted,
+                        newly_loaded_giants.as_ref(),
+                    );
                     revision.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -3884,6 +4449,7 @@ fn load_batch_http_blocking(
     http: &HttpClient,
     endpoint: &ServerEndpoint,
     mut in_flight_guard: InFlightGuard,
+    priorities: &[bool],
     use_batch: bool,
     inner: &Arc<RwLock<AssetCacheInner>>,
     revision: &Arc<AtomicU64>,
@@ -3893,6 +4459,7 @@ fn load_batch_http_blocking(
     rt: &tokio::runtime::Handle,
     batch_state: &BatchAdaptiveState,
     retry_notify: &Notify,
+    requeue_tx: Option<&mpsc::WeakUnboundedSender<SpriteHttpReq>>,
 ) {
     #[derive(Clone, Copy)]
     enum FailureKind {
@@ -3907,6 +4474,7 @@ fn load_batch_http_blocking(
     let paths: Vec<String> = entries.iter().map(|(p, _)| p.clone()).collect();
     let mut raw_batch: Vec<Option<Vec<u8>>> = vec![None; paths.len()];
     let mut failure_kinds: Vec<Option<FailureKind>> = vec![None; paths.len()];
+    let mut requeued: Vec<bool> = vec![false; paths.len()];
 
     // Helper: fetch selected slots individually via `/rsc/<path>`, stopping EARLY on the
     // first transient network/timeout/rate-limit/5xx error so one outage never multiplies
@@ -3983,15 +4551,48 @@ fn load_batch_http_blocking(
                         missing_indices.push(i);
                     }
                 }
-                // Only fetch individual `/rsc/` for explicit `None` (`len == 0` oversize/missing)
-                // slots, stopping early on the first transient network error.
+                // Re-queue explicit `None` (`len == 0`, e.g. >4 MiB giant sheets or 404s) back
+                // into Stage 2 as independent `force_single` requests so:
+                //  - already-downloaded batch members release `permit`, decode, and render
+                //    immediately without waiting behind a slow >4 MiB single download;
+                //  - multiple missing slots run concurrently across separate permits instead of
+                //    blocking serially behind one giant file.
                 if !missing_indices.is_empty() {
-                    fetch_singles_with_early_stop(
-                        &missing_indices,
-                        &mut raw_batch,
-                        &mut failure_kinds,
-                        false,
-                    );
+                    match requeue_tx {
+                        Some(weak_tx) => {
+                            if let Some(tx) = weak_tx.upgrade() {
+                                for &idx in &missing_indices {
+                                    let (ref path, clear_epoch) = entries[idx];
+                                    let high_priority = priorities
+                                        .get(idx)
+                                        .copied()
+                                        .unwrap_or_else(|| is_high_priority_sprite_path(path));
+                                    in_flight_guard.release_slot(idx);
+                                    if tx
+                                        .send(SpriteHttpReq {
+                                            path: path.clone(),
+                                            clear_epoch,
+                                            high_priority,
+                                            force_single: true,
+                                        })
+                                        .is_ok()
+                                    {
+                                        requeued[idx] = true;
+                                    } else {
+                                        in_flight_guard.unrelease_slot(idx);
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            fetch_singles_with_early_stop(
+                                &missing_indices,
+                                &mut raw_batch,
+                                &mut failure_kinds,
+                                false,
+                            );
+                        }
+                    }
                 }
             }
             Err(AssetHttpError::Transient {
@@ -4062,12 +4663,16 @@ fn load_batch_http_blocking(
     let mut failed: Vec<(String, u64, FailureKind)> = Vec::new();
     let mut to_persist: Vec<(String, u64, Vec<u8>)> = Vec::with_capacity(entries.len());
     let mut purge_disk_paths: Vec<String> = Vec::new();
-    for ((((path, clear_epoch), raw_opt), decoded_opt), fail_kind_opt) in entries
+    for (idx, ((((path, clear_epoch), raw_opt), decoded_opt), fail_kind_opt)) in entries
         .into_iter()
         .zip(raw_batch.into_iter())
         .zip(decoded_batch.into_iter())
         .zip(failure_kinds.into_iter())
+        .enumerate()
     {
+        if requeued[idx] {
+            continue;
+        }
         match decoded_opt {
             Some(sheet) => {
                 loaded.push((path.clone(), clear_epoch, Arc::new(sheet)));
@@ -4129,9 +4734,16 @@ fn load_batch_http_blocking(
                 }
             }
             let mut any_loaded = false;
+            let giant_threshold = guard.giant_sheet_threshold();
+            let mut newly_loaded_giants: Option<HashSet<String>> = None;
             for (path, item_epoch, sheet) in loaded {
                 if item_epoch != cur_epoch {
                     continue;
+                }
+                if sheet.rgba.len() > giant_threshold {
+                    newly_loaded_giants
+                        .get_or_insert_with(HashSet::new)
+                        .insert(path.clone());
                 }
                 let cached_ver = guard.expected_ver_for(&path);
                 guard.failed.remove(&path);
@@ -4177,7 +4789,7 @@ fn load_batch_http_blocking(
                 }
             }
             if any_loaded {
-                guard.evict_to_ram_budget(&mut evicted);
+                guard.evict_to_ram_budget_with_skip(&mut evicted, newly_loaded_giants.as_ref());
                 revision.fetch_add(1, Ordering::Relaxed);
                 bumped_rev = true;
             }
@@ -5645,9 +6257,12 @@ fn batch_path_filtering_query_cap_percent20_and_disk_queue_hardening() {
     assert!(!is_batch_eligible_path("icons//mob/human.dmi"));
     assert!(!is_batch_eligible_path("icons/../mob/human.dmi"));
 
-    // 2. Query byte cap slices batches strictly <= MAX_BATCH_QUERY_BYTES (6800 < 7000 server limit).
+    // 2. Query byte cap slices batches strictly <= MAX_BATCH_QUERY_BYTES (6800 < 7000 server limit)
+    //    and prefers `batchable` ahead of `singles` so singles cannot starve batched sheets while
+    //    still draining singles fairly.
     let mut batchable = VecDeque::new();
     let mut singles = VecDeque::new();
+    let mut batch_streak = 0u8;
     singles.push_back("icons/non_batch.gif".to_string());
     for i in 0..30 {
         // Each encoded param is ~300 bytes -> 30 * 300 = 9000 > 6800 -> must split into >= 2 batches.
@@ -5656,27 +6271,31 @@ fn batch_path_filtering_query_cap_percent20_and_disk_queue_hardening() {
             "a".repeat(270)
         ));
     }
-    let first = pop_next_http_dispatch(&mut batchable, &mut singles, 32, false).unwrap();
-    assert_eq!(first, (vec!["icons/non_batch.gif".to_string()], false));
 
     let mut total_sliced = 0usize;
     let mut batch_count = 0usize;
+    let mut saw_single = false;
     while let Some((paths, use_batch)) =
-        pop_next_http_dispatch(&mut batchable, &mut singles, 32, false)
+        pop_next_http_dispatch(&mut batchable, &mut singles, &mut batch_streak, 32, false)
     {
-        assert!(use_batch);
-        let q = crate::protocol::http::encode_batch_query(&paths);
-        assert!(
-            q.len() <= MAX_BATCH_QUERY_BYTES,
-            "sliced batch query {} exceeded MAX_BATCH_QUERY_BYTES ({})",
-            q.len(),
-            MAX_BATCH_QUERY_BYTES
-        );
-        total_sliced += paths.len();
-        batch_count += 1;
+        if use_batch {
+            let q = crate::protocol::http::encode_batch_query(&paths);
+            assert!(
+                q.len() <= MAX_BATCH_QUERY_BYTES,
+                "sliced batch query {} exceeded MAX_BATCH_QUERY_BYTES ({})",
+                q.len(),
+                MAX_BATCH_QUERY_BYTES
+            );
+            total_sliced += paths.len();
+            batch_count += 1;
+        } else {
+            assert_eq!(paths, vec!["icons/non_batch.gif".to_string()]);
+            saw_single = true;
+        }
     }
     assert_eq!(total_sliced, 30);
     assert!(batch_count >= 2);
+    assert!(saw_single, "single queue must still be drained cleanly");
 
     // 3. Hardened DiskWriteQueue depth & Windows Defender rename backoff window.
     assert_eq!(MAX_DISK_WRITE_QUEUE, 2048);
@@ -5977,7 +6596,12 @@ fn attach_gen_isolates_stale_workers_per_connection_semaphores_and_forced_http_g
         false,
     );
     let mut stale_queues = PendingHttpQueues::new(Arc::clone(&mgr.inner), gen1);
-    stale_queues.push(("icons/shared.dmi".into(), 0));
+    stale_queues.push(SpriteHttpReq {
+        path: "icons/shared.dmi".into(),
+        clear_epoch: 0,
+        high_priority: false,
+        force_single: false,
+    });
 
     // Reconnect to the SAME server URL -> advances `attach_gen` and swaps fresh semaphores.
     mgr.attach_endpoint(rt.handle(), ep.clone());
@@ -6021,6 +6645,7 @@ fn attach_gen_isolates_stale_workers_per_connection_semaphores_and_forced_http_g
         &mgr.http,
         &ep,
         stale_http_guard,
+        &[false],
         false,
         &mgr.inner,
         &mgr.revision,
@@ -6030,6 +6655,7 @@ fn attach_gen_isolates_stale_workers_per_connection_semaphores_and_forced_http_g
         rt.handle(),
         &BatchAdaptiveState::new(),
         &mgr.retry_notify,
+        None,
     );
     assert!(
         mgr.is_in_flight("icons/shared.dmi"),
@@ -6082,4 +6708,579 @@ fn attach_gen_isolates_stale_workers_per_connection_semaphores_and_forced_http_g
 
     drop(held_conn1_permits);
     mgr.detach();
+}
+
+#[test]
+fn gags_hex_color_hash_paths_are_cacheable_and_batch_eligible_while_url_fragments_stay_rejected() {
+    let gags_paths = [
+        "data/dmrun-rsc/0004b6cbfca481fc0260efd9bf1cbccc-gags-tablet-#4C76C8#FFE243.dmi",
+        "data/dmrun-rsc/0004b6cbfca481fc0260efd9bf1cbccc-gags-suit-#112233#445566#778899.DMI",
+        "icons/gags/hat-#FF00AA.png",
+        "icons/name+#.DMI",
+    ];
+    for path in gags_paths {
+        assert!(
+            is_batch_eligible_path(path),
+            "GAGS/literal-# media filename must be batch-eligible: {path}"
+        );
+        assert!(
+            DiskCache::is_cacheable(false, path),
+            "GAGS/literal-# media filename must be disk-cacheable: {path}"
+        );
+    }
+    // Content-hashed GAGS paths are also cacheable on `/cache/` endpoints.
+    assert!(DiskCache::is_cacheable(
+        true,
+        "scope1/0004b6cbfca481fc0260efd9bf1cbccc-gags-tablet-#4C76C8#FFE243.dmi"
+    ));
+    // Verify `#` is percent-encoded as `%23` for `/rsc-batch?path=...`.
+    let encoded = encode_batch_path_value(gags_paths[0]);
+    assert!(
+        encoded.contains("%234C76C8%23FFE243.dmi") && !encoded.contains('#'),
+        "encode_batch_path_value must percent-encode literal # to %23: {encoded}"
+    );
+
+    // Round-trip write/read in DiskCache with real GAGS filename.
+    let dir = tests::unique_temp_dir("gags_hash_cache");
+    let dc = DiskCache::new(dir.clone(), 4 * 1024 * 1024);
+    let base = "https://tg13.example.org/";
+    dc.put(base, "rsc", gags_paths[0], false, b"gags-dmi-bytes");
+    assert_eq!(
+        dc.get(base, "rsc", gags_paths[0], false),
+        Some(b"gags-dmi-bytes".to_vec())
+    );
+    let _ = fs::remove_dir_all(&dir);
+
+    // URL fragments and malformed `#` paths MUST still be rejected by BOTH helpers!
+    let rejected = [
+        "foo.dmi#frag",
+        "icons/test.dmi#v2",
+        "foo.png#bar",
+        "foo.dmi#v2.0",
+        "a.dmi#b.dmi",
+        "a.png#b.png",
+        "#only",
+        "#only.dmi",
+        "icons/#only.dmi",
+        "dir#frag/foo.dmi",
+        "icons/mob/human.dmi#",
+        "icons/mob/human.dmi?v=1#4C76C8.dmi",
+    ];
+    for bad in rejected {
+        assert!(
+            !is_batch_eligible_path(bad),
+            "fragment/invalid `#` path must NOT be batch-eligible: {bad}"
+        );
+        assert!(
+            !DiskCache::is_cacheable(false, bad),
+            "fragment/invalid `#` path must NOT be disk-cacheable: {bad}"
+        );
+    }
+}
+
+#[test]
+fn hud_priority_jumps_ahead_of_world_sprites_and_singles_never_starve_batchable() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    // 1. Automatic HUD/screen path classification.
+    assert!(is_high_priority_sprite_path("icons/hud/screen_midnight.dmi"));
+    assert!(is_high_priority_sprite_path("modular_zh/icons/hud/actions.dmi"));
+    assert!(is_high_priority_sprite_path("icons/mob/screen_gen.dmi"));
+    assert!(is_high_priority_sprite_path("screen_full.dmi"));
+    assert!(!is_high_priority_sprite_path("icons/turf/floors.dmi"));
+    assert!(!is_high_priority_sprite_path("icons/mob/human.dmi"));
+    assert!(!is_high_priority_sprite_path(
+        "data/dmrun-rsc/0004b6cbfca481fc0260efd9bf1cbccc-gags-tablet-#4C76C8#FFE243.dmi"
+    ));
+
+    // 2. Stage 1 `PendingDiskQueues`: HUD/screen requests jump ahead of queued world sprites.
+    let mgr = AssetManager::with_disk_cache_dir(64, None, 0);
+    let mut disk_q = PendingDiskQueues::new(Arc::clone(&mgr.inner), 0);
+    for i in 0..40 {
+        disk_q.push(SpriteFetchReq {
+            path: format!("icons/turf/floor_{i:02}.dmi"),
+            bypass_disk: false,
+            clear_epoch: 0,
+            high_priority: false,
+        });
+    }
+    disk_q.push(SpriteFetchReq {
+        path: "icons/hud/screen_midnight.dmi".into(),
+        bypass_disk: false,
+        clear_epoch: 0,
+        high_priority: false, // auto-promoted via path
+    });
+    disk_q.push(SpriteFetchReq {
+        path: "icons/obj/inv_gun.dmi".into(),
+        bypass_disk: false,
+        clear_epoch: 0,
+        high_priority: true, // explicit op.screen priority
+    });
+    let first_disk_batch: Vec<String> = disk_q
+        .pop_batch(MAX_SPRITE_BATCH_SIZE)
+        .into_iter()
+        .map(|r| r.path)
+        .collect();
+    assert_eq!(
+        first_disk_batch,
+        vec![
+            "icons/hud/screen_midnight.dmi".to_string(),
+            "icons/obj/inv_gun.dmi".to_string(),
+        ],
+        "Stage 1 must dispatch high-priority HUD/screen sprites in their own batch ahead of world sprites"
+    );
+    let second_disk_batch = disk_q.pop_batch(MAX_SPRITE_BATCH_SIZE);
+    assert_eq!(second_disk_batch.len(), MAX_SPRITE_BATCH_SIZE);
+    drop(disk_q);
+
+    // 3. Stage 2 `PendingHttpQueues`: HUD jumps ahead, `singles` never starve `batchable`,
+    //    and `batchable` fairly interleaves with `singles` after MAX_CONSECUTIVE_BATCH_BEFORE_SINGLE.
+    let mut http_q = PendingHttpQueues::new(Arc::clone(&mgr.inner), 0);
+    for i in 0..10 {
+        http_q.push(SpriteHttpReq {
+            path: format!("icons/anim_{i:02}.gif"),
+            clear_epoch: 0,
+            high_priority: false,
+            force_single: false,
+        });
+    }
+    for i in 0..110 {
+        http_q.push(SpriteHttpReq {
+            path: format!("icons/world_{i:03}.dmi"),
+            clear_epoch: 0,
+            high_priority: false,
+            force_single: false,
+        });
+    }
+    http_q.push(SpriteHttpReq {
+        path: "icons/hud/screen_midnight.dmi".into(),
+        clear_epoch: 0,
+        high_priority: false,
+        force_single: false,
+    });
+    http_q.push(SpriteHttpReq {
+        path: "icons/obj/inv_gun.dmi".into(),
+        clear_epoch: 0,
+        high_priority: true,
+        force_single: false,
+    });
+    http_q.push(SpriteHttpReq {
+        path: "icons/hud/hud_anim.gif".into(),
+        clear_epoch: 0,
+        high_priority: false,
+        force_single: false,
+    });
+
+    // Turn 1: high-priority HUD batchable jump ahead of ALL normal queues.
+    let (d1, use_b1) = http_q.pop_next(MAX_SPRITE_BATCH_SIZE, false).unwrap();
+    assert!(use_b1);
+    assert_eq!(
+        d1.iter().map(|(p, _, _)| p.as_str()).collect::<Vec<_>>(),
+        vec!["icons/hud/screen_midnight.dmi", "icons/obj/inv_gun.dmi"]
+    );
+    // Turn 2: high-priority HUD single jumps ahead of ALL normal queues.
+    let (d2, use_b2) = http_q.pop_next(MAX_SPRITE_BATCH_SIZE, false).unwrap();
+    assert!(!use_b2);
+    assert_eq!(d2[0].0, "icons/hud/hud_anim.gif");
+    // Turns 3..=5: 3 normal batches of 32 sheets (NOT starved by the 10 queued singles!).
+    for _ in 0..MAX_CONSECUTIVE_BATCH_BEFORE_SINGLE {
+        let (dn, use_bn) = http_q.pop_next(MAX_SPRITE_BATCH_SIZE, false).unwrap();
+        assert!(use_bn, "batchable sheets must not be starved by singles");
+        assert_eq!(dn.len(), MAX_SPRITE_BATCH_SIZE);
+    }
+    // Turn 6: fair yield to 1 normal single so singles never starve under continuous batch load.
+    let (d6, use_b6) = http_q.pop_next(MAX_SPRITE_BATCH_SIZE, false).unwrap();
+    assert!(!use_b6);
+    assert_eq!(d6[0].0, "icons/anim_00.gif");
+    // Turn 7: remaining normal batch resumes immediately.
+    let (d7, use_b7) = http_q.pop_next(MAX_SPRITE_BATCH_SIZE, false).unwrap();
+    assert!(use_b7);
+    assert_eq!(d7.len(), 110 - 3 * MAX_SPRITE_BATCH_SIZE);
+    drop(http_q);
+
+    // 4. End-to-end `/rsc-batch` partial-missing re-queue: a slow >4 MiB missing slot must NOT
+    //    block already-returned batch members or smaller missing slots on the same permit!
+    let png = tests::tiny_valid_png();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let png_srv = png.clone();
+    listener.set_nonblocking(true).unwrap();
+    let srv = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let png_c = png_srv.clone();
+                    std::thread::spawn(move || {
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        let _ = reader.read_line(&mut line);
+                        let target = line.split_whitespace().nth(1).unwrap_or("");
+                        if target.starts_with("/rsc-batch?") {
+                            let query = target.strip_prefix("/rsc-batch?").unwrap_or("");
+                            let mut body = Vec::new();
+                            for part in query.split('&') {
+                                let p = part.strip_prefix("path=").unwrap_or("");
+                                if p.contains("oversize_slow") || p.contains("missing_small") {
+                                    body.extend_from_slice(&0u32.to_le_bytes());
+                                } else {
+                                    body.extend_from_slice(&(png_c.len() as u32).to_le_bytes());
+                                    body.extend_from_slice(&png_c);
+                                }
+                            }
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.write_all(&body);
+                        } else if target.contains("oversize_slow") {
+                            std::thread::sleep(Duration::from_millis(350));
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                png_c.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.write_all(&png_c);
+                        } else {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                png_c.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.write_all(&png_c);
+                        }
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let ep = ServerEndpoint {
+        http_base: format!("http://{addr}/"),
+        ws_base: format!("ws://{addr}/"),
+        ws_port_override: None,
+        display_host: addr.to_string(),
+        secure: false,
+    };
+    let live_mgr = AssetManager::with_disk_cache_dir(64, None, 0);
+    live_mgr.attach_endpoint(rt.handle(), ep);
+
+    let t0 = Instant::now();
+    let _ = live_mgr.get_or_request("icons/oversize_slow.dmi");
+    let _ = live_mgr.get_or_request("icons/missing_small.dmi");
+    for i in 0..4 {
+        let _ = live_mgr.get_or_request(&format!("icons/fast_{i}.dmi"));
+    }
+
+    // All 4 batch members + `missing_small.dmi` must finish BEFORE the 350ms `oversize_slow.dmi`!
+    let fast_deadline = t0 + Duration::from_millis(280);
+    while !(live_mgr.is_loaded("icons/fast_0.dmi")
+        && live_mgr.is_loaded("icons/fast_3.dmi")
+        && live_mgr.is_loaded("icons/missing_small.dmi"))
+        && Instant::now() < fast_deadline
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        live_mgr.is_loaded("icons/fast_0.dmi") && live_mgr.is_loaded("icons/fast_3.dmi"),
+        "already-downloaded batch members must decode/publish without waiting on slow missing slots"
+    );
+    assert!(
+        live_mgr.is_loaded("icons/missing_small.dmi"),
+        "small missing slot must not sit serially behind slow oversize missing slot"
+    );
+
+    // And `oversize_slow.dmi` finishes cleanly on its own permit afterward.
+    let slow_deadline = t0 + Duration::from_secs(3);
+    while (!live_mgr.is_loaded("icons/oversize_slow.dmi") || live_mgr.in_flight_count() > 0)
+        && Instant::now() < slow_deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(live_mgr.is_loaded("icons/oversize_slow.dmi"));
+    assert_eq!(live_mgr.in_flight_count(), 0);
+
+    live_mgr.detach();
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+}
+
+#[test]
+fn giant_fullscreen_sheets_evict_first_without_wiping_normal_ui_floor_mob_sheets() {
+    // 1. Verify raised defaults & budgets.
+    let default_mgr = AssetManager::default();
+    assert_eq!(default_mgr.inner.read().sheets.cap().get(), 2048);
+    assert_eq!(LOW_VRAM_ASSET_RAM_BYTES, 128 * 1024 * 1024);
+    assert_eq!(DEFAULT_ASSET_RAM_BYTES, 256 * 1024 * 1024);
+
+    let mgr = AssetManager::with_disk_cache_dir(2048, None, 0);
+    let make_sheet = |path: &str, w: u32, h: u32, cell: u32| DecodedSpriteSheet {
+        path: path.into(),
+        width: w,
+        height: h,
+        rgba: vec![255u8; (w as usize) * (h as usize) * 4],
+        meta: DmiMetadata {
+            version: "4.0".into(),
+            width: cell,
+            height: cell,
+            states: Default::default(),
+            total_frames: 1,
+        },
+    };
+
+    // 2. Insert normal HUD, mob, turf, and world sheets FIRST (so they sit at the LRU tail).
+    let protected_normal = [
+        ("icons/hud/screen_midnight.dmi", 256u32, 288u32, 32u32), // 288 KiB
+        ("icons/hud/screen_ghost.dmi", 256, 320, 32),             // 320 KiB
+        ("icons/mob/human.dmi", 256, 320, 32),                    // 320 KiB
+        ("icons/turf/floors_misc.dmi", 320, 376, 32),             // 470 KiB
+        ("icons/hud/screen_gen.dmi", 1024, 650, 32),              // 2.54 MiB
+    ];
+    for (p, w, h, c) in protected_normal {
+        mgr.insert_sheet(make_sheet(p, w, h, c));
+    }
+    for i in 0..30 {
+        mgr.insert_sheet(make_sheet(&format!("icons/world/prop_{i:02}.dmi"), 512, 512, 32));
+    }
+
+    // 3. Insert REAL TianGuan13 prod giant fullscreen sheets:
+    //    `screen_full.dmi` (4800x4320 = 79.10 MiB) + `station_explosion.dmi` (6144x6144 = 144 MiB).
+    let screen_full = "icons/hud/screen_full.dmi";
+    let station_explosion = "icons/effects/station_explosion.dmi";
+    mgr.insert_sheet(make_sheet(screen_full, 4800, 4320, 480));
+    mgr.insert_sheet(make_sheet(station_explosion, 6144, 6144, 192));
+
+    // Even if BOTH giant sheets were recently touched, giant bytes alone (223.1 MiB) exceed
+    // `LOW_VRAM_ASSET_RAM_BYTES / 2` (64 MiB), so giant sheets MUST evict first!
+    mgr.touch_path(screen_full);
+    mgr.touch_path(station_explosion);
+
+    mgr.set_ram_budget_bytes(LOW_VRAM_ASSET_RAM_BYTES);
+
+    assert!(
+        !mgr.is_loaded(screen_full),
+        "79.1 MiB screen_full.dmi must evict from CPU RAM under Low VRAM budget"
+    );
+    assert!(
+        !mgr.is_loaded(station_explosion),
+        "144 MiB station_explosion.dmi must evict from CPU RAM under Low VRAM budget"
+    );
+    assert!(
+        matches!(
+            mgr.get_hit_sheet_or_request(screen_full),
+            Some(HitTestSheet::Mask(_))
+        ),
+        "evicted screen_full.dmi must retain its compact 1-bit hit mask"
+    );
+    assert!(
+        matches!(
+            mgr.get_hit_sheet_or_request(station_explosion),
+            Some(HitTestSheet::Mask(_))
+        ),
+        "evicted station_explosion.dmi must retain its compact 1-bit hit mask"
+    );
+    for (p, _, _, _) in protected_normal {
+        assert!(
+            mgr.is_loaded(p),
+            "normal UI/mob/floor sheet {p} must NOT be massacred by giant fullscreen sheets"
+        );
+    }
+    for i in 0..30 {
+        let p = format!("icons/world/prop_{i:02}.dmi");
+        assert!(
+            mgr.is_loaded(&p),
+            "ordinary world sheet {p} must NOT be wiped by giant fullscreen sheets"
+        );
+    }
+    assert!(mgr.inner.read().sheets_bytes <= LOW_VRAM_ASSET_RAM_BYTES);
+
+    // 4. Verify 1-cycle delivery grace when a 144 MiB giant arrives in a decode batch: it stays
+    //    resident for compositor upload without wiping any normal sheets!
+    {
+        let mut guard = mgr.inner.write();
+        let mut evicted = Vec::new();
+        guard.put_sheet_deferred(
+            station_explosion.into(),
+            Arc::new(make_sheet(station_explosion, 6144, 6144, 192)),
+            SheetCacheMeta::default(),
+            false,
+            &mut evicted,
+        );
+        let skip = HashSet::from([station_explosion.to_string()]);
+        guard.evict_to_ram_budget_with_skip(&mut evicted, Some(&skip));
+        assert!(
+            guard.sheets.peek(station_explosion).is_some(),
+            "newly loaded giant sheet must survive 1 cycle for Mega-Atlas subrect upload"
+        );
+        assert!(
+            evicted.is_empty(),
+            "newly loaded giant sheet must NOT trigger eviction of normal sheets (evicted={})",
+            evicted.len()
+        );
+    }
+}
+
+#[test]
+fn disk_write_queue_per_entry_invalidation_and_content_hashed_missing_state_skip() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = tests::unique_temp_dir("per_entry_disk_inv");
+    let disk = Arc::new(DiskCache::new(dir.clone(), 16 * 1024 * 1024));
+    let writer = DiskWriteQueue::new(Arc::clone(&disk));
+    let base = "https://station.example.org/";
+
+    // 1. Pause writer thread, queue writes for BOTH A and B, then remove ONLY A.
+    let epoch_before = disk.invalidation_epoch();
+    let gate = writer.pause_for_test();
+    writer.enqueue_with_version(
+        base.into(),
+        "rsc",
+        "icons/stale_a.dmi".into(),
+        false,
+        None,
+        b"stale-payload-A".to_vec(),
+        rt.handle().clone(),
+    );
+    writer.enqueue_with_version(
+        base.into(),
+        "rsc",
+        "icons/unrelated_b.dmi".into(),
+        false,
+        None,
+        b"fresh-payload-B".to_vec(),
+        rt.handle().clone(),
+    );
+    disk.remove(base, "rsc", "icons/stale_a.dmi");
+    assert_eq!(
+        disk.invalidation_epoch(),
+        epoch_before,
+        "single-path DiskCache::remove must NOT bump global invalidation_epoch"
+    );
+    drop(gate);
+    writer.flush();
+
+    assert_eq!(
+        disk.get(base, "rsc", "icons/stale_a.dmi", false),
+        None,
+        "older queued write for removed path A must be skipped"
+    );
+    assert_eq!(
+        disk.get(base, "rsc", "icons/unrelated_b.dmi", false),
+        Some(b"fresh-payload-B".to_vec()),
+        "removing path A must NEVER drop queued write for unrelated path B"
+    );
+
+    // Subsequent fresh write for A after `remove(A)` MUST persist normally.
+    writer.enqueue_with_version(
+        base.into(),
+        "rsc",
+        "icons/stale_a.dmi".into(),
+        false,
+        None,
+        b"fresh-payload-A-v2".to_vec(),
+        rt.handle().clone(),
+    );
+    writer.flush();
+    assert_eq!(
+        disk.get(base, "rsc", "icons/stale_a.dmi", false),
+        Some(b"fresh-payload-A-v2".to_vec())
+    );
+
+    // Full server invalidation (`remove_server`) MUST still bump global epoch and skip queued writes.
+    let gate2 = writer.pause_for_test();
+    writer.enqueue_with_version(
+        base.into(),
+        "rsc",
+        "icons/before_server_clear.dmi".into(),
+        false,
+        None,
+        b"stale-server-payload".to_vec(),
+        rt.handle().clone(),
+    );
+    disk.remove_server(base);
+    assert!(disk.invalidation_epoch() > epoch_before);
+    drop(gate2);
+    writer.flush();
+    assert_eq!(
+        disk.get(base, "rsc", "icons/before_server_clear.dmi", false),
+        None
+    );
+
+    // 2. `maybe_refresh_missing_state` must immediately skip content-hashed `data/dmrun-rsc/`
+    //    files (immutable by content hash and absent from `/rsc-manifest`).
+    let mgr = AssetManager::with_disk_cache_dir(64, None, 0);
+    let hashed_paths = [
+        "data/dmrun-rsc/icon-0004b6cbfca481fc0260efd9bf1cbccc.dmi",
+        "data/dmrun-rsc/0004b6cbfca481fc0260efd9bf1cbccc-gags-tablet-#4C76C8#FFE243.dmi",
+    ];
+    for path in hashed_paths {
+        let mut states = HashMap::new();
+        states.insert(
+            "existing".into(),
+            crate::scene::dmi::DmiState {
+                name: "existing".into(),
+                dirs: 1,
+                frames: 1,
+                delays: vec![1.0],
+                rewind: false,
+                loop_count: 0,
+                movement: false,
+                first_frame: 0,
+            },
+        );
+        let sheet = Arc::new(DecodedSpriteSheet {
+            path: path.into(),
+            width: 32,
+            height: 32,
+            rgba: vec![255; 32 * 32 * 4],
+            meta: DmiMetadata {
+                version: "4.0".into(),
+                width: 32,
+                height: 32,
+                states,
+                total_frames: 1,
+            },
+        });
+        let mut evicted = Vec::new();
+        mgr.inner.write().put_sheet_deferred(
+            path.into(),
+            sheet,
+            SheetCacheMeta {
+                loaded_from_disk: true,
+                cached_ver: None,
+            },
+            false,
+            &mut evicted,
+        );
+    }
+    let inv_before = mgr.invalidation_generation();
+    for path in hashed_paths {
+        assert!(
+            !mgr.maybe_refresh_missing_state(path, "missing_state_name"),
+            "content-hashed path {path} must never trigger missing-state eviction/re-fetch thrash"
+        );
+        assert!(
+            mgr.is_loaded(path),
+            "content-hashed path {path} must remain resident in RAM cache"
+        );
+        assert!(!mgr.is_in_flight(path));
+    }
+    assert_eq!(mgr.invalidation_generation(), inv_before);
+
+    let _ = fs::remove_dir_all(&dir);
 }

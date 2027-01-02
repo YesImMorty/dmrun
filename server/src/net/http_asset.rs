@@ -43,6 +43,9 @@ pub(super) fn named_hash(path: &str) -> Option<&str> {
         .find(|s| matches!(s.len(), 32 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+pub(super) const COMPLETE_BATCH_CACHE_CONTROL: &str =
+    "public, max-age=300, stale-while-revalidate=3600";
+
 fn policy(path: &str, version: &str) -> &'static str {
     let immutable = "public, max-age=31536000, immutable";
     if path
@@ -663,9 +666,36 @@ pub(super) fn respond(req: Request, body: ResponseBox, mime: &str, version: &str
     respond_representation(req, body, mime, version, false, None)
 }
 
+pub(super) fn respond_with_cache_control(
+    req: Request,
+    body: ResponseBox,
+    mime: &str,
+    version: &str,
+    cache_control: &str,
+) {
+    respond_representation(req, body, mime, version, false, Some(cache_control))
+}
+
 pub(super) fn respond_gzip(req: Request, bytes: Vec<u8>, mime: &str) {
     let version = digest(&bytes);
     respond_representation(req, Response::from_data(bytes).boxed(), mime, &version, true, None);
+}
+
+pub(super) fn respond_gzip_with_cache_control(
+    req: Request,
+    bytes: Vec<u8>,
+    mime: &str,
+    cache_control: &str,
+) {
+    let version = digest(&bytes);
+    respond_representation(
+        req,
+        Response::from_data(bytes).boxed(),
+        mime,
+        &version,
+        true,
+        Some(cache_control),
+    );
 }
 
 pub(super) fn cached_bytes(
@@ -995,6 +1025,8 @@ mod tests {
         );
         assert_eq!(policy("/status", "sample"), "no-cache");
         assert_eq!(policy("/dist/main.js", "sample"), "no-cache");
+        assert_eq!(policy("/rsc-batch", "sample"), "no-cache");
+        assert_eq!(policy("/meta-batch", "sample"), "no-cache");
         assert_eq!(
             policy("/rsc/data/dmrun-rsc/snd-0123456789abcdef0123456789abcdef-invalid.ogg", "sample"),
             "public, max-age=31536000, immutable"
@@ -1073,5 +1105,79 @@ mod tests {
             cache_policy_for("/rsc/icons/a.dmi?v=2", "/rsc/icons/a.dmi", sha, None),
             "no-cache"
         );
+        assert_eq!(
+            cache_policy_for(
+                "/rsc-batch?path=icons/a.dmi",
+                "/rsc-batch",
+                sha,
+                Some(COMPLETE_BATCH_CACHE_CONTROL),
+            ),
+            COMPLETE_BATCH_CACHE_CONTROL
+        );
+        assert_eq!(
+            cache_policy_for("/rsc-batch?path=icons/a.dmi", "/rsc-batch", sha, Some("no-cache")),
+            "no-cache"
+        );
+    }
+
+    #[test]
+    fn batch_cache_control_override_preserves_vary_and_304_revalidation() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut reqs = server.incoming_requests();
+            for cache_control in [COMPLETE_BATCH_CACHE_CONTROL, COMPLETE_BATCH_CACHE_CONTROL, "no-cache"] {
+                let req = reqs.next().unwrap();
+                let body = Response::from_data(b"\x04\0\0\0test".to_vec())
+                    .with_header(header("X-Content-Type-Options", "nosniff"))
+                    .boxed();
+                respond_with_cache_control(
+                    req,
+                    body,
+                    "application/vnd.dmrun.atlas-batch",
+                    "batchver",
+                    cache_control,
+                );
+            }
+        });
+        let get = |inm: &str| {
+            let mut socket = TcpStream::connect(addr).unwrap();
+            let cond = if inm.is_empty() {
+                String::new()
+            } else {
+                format!("If-None-Match: {inm}\r\n")
+            };
+            write!(
+                socket,
+                "GET /rsc-batch?path=a.dmi HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{cond}\r\n"
+            )
+            .unwrap();
+            let mut all = Vec::new();
+            socket.read_to_end(&mut all).unwrap();
+            let split = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            (String::from_utf8(all[..split].to_vec()).unwrap(), all[split..].to_vec())
+        };
+
+        let (headers, body) = get("");
+        assert!(headers.contains("200 OK"), "{headers}");
+        assert!(headers.contains(&format!("Cache-Control: {COMPLETE_BATCH_CACHE_CONTROL}")), "{headers}");
+        assert!(headers.contains("Vary: Accept, Accept-Encoding"), "{headers}");
+        assert!(headers.contains("ETag: \"batchver\""), "{headers}");
+        assert_eq!(body, b"\x04\0\0\0test");
+
+        let (headers, body) = get("\"batchver\"");
+        assert!(headers.contains("304 Not Modified"), "{headers}");
+        assert!(headers.contains(&format!("Cache-Control: {COMPLETE_BATCH_CACHE_CONTROL}")), "{headers}");
+        assert!(headers.contains("Vary: Accept, Accept-Encoding"), "{headers}");
+        assert!(headers.contains("ETag: \"batchver\""), "{headers}");
+        assert!(body.is_empty());
+
+        let (headers, body) = get("");
+        assert!(headers.contains("200 OK"), "{headers}");
+        assert!(headers.contains("Cache-Control: no-cache"), "{headers}");
+        assert!(headers.contains("Vary: Accept, Accept-Encoding"), "{headers}");
+        assert_eq!(body, b"\x04\0\0\0test");
+
+        worker.join().unwrap();
     }
 }

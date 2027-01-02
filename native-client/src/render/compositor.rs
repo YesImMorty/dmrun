@@ -1704,6 +1704,20 @@ struct ResolvedSheet {
     last_ram_touch_frame: u64,
 }
 
+impl ResolvedSheet {
+    /// Returns `true` for giant sliced sheets (`> GIANT_SHEET_RGBA_BYTES`, e.g. 79 MiB
+    /// `screen_full.dmi` or 144 MiB `station_explosion.dmi`) whose active cell(s) live in
+    /// Mega-Atlas so per-frame CPU-RAM touches do not pin their 79–144 MiB RGBA buffers hot.
+    #[inline]
+    fn is_giant_sliced(&self) -> bool {
+        self.sliced
+            && (self.width as usize)
+                .saturating_mul(self.height as usize)
+                .saturating_mul(4)
+                > crate::scene::assets::GIANT_SHEET_RGBA_BYTES
+    }
+}
+
 #[path = "planes.rs"]
 mod planes;
 #[path = "readback.rs"]
@@ -3277,10 +3291,11 @@ impl WgpuCompositor {
             || settings.radiance_cascades
             || (settings.fog_of_war && !view.is_some_and(|v| is_full_xray(v.sight_flags)));
         let edge_screen_ready = !self.pending_edge_screen_icons.is_empty()
-            && self
-                .pending_edge_screen_icons
-                .iter()
-                .any(|p| assets.get_or_request(p).is_some() || assets.is_failed(p));
+            && self.pending_edge_screen_icons.iter().any(|p| {
+                self.lookup_icon_cell_size(p).is_some()
+                    || assets.get_or_request_with_priority(p, true).is_some()
+                    || assets.is_failed(p)
+            });
         let need_rebuild_ops = self.incoming_view_rev == 0
             || self.incoming_view_rev != self.cached_view_rev
             || self.cached_flick_rev != cur_flick_rev
@@ -3517,7 +3532,7 @@ impl WgpuCompositor {
                 compute_root_sort_keys(&ordered_static_dep, &mut self.cached_static_departing_keys);
                 for op in &ordered_static_dep {
                     if !op.icon.is_empty() && op.source.is_none() {
-                        self.resolve_sheet_index(device, queue, assets, &op.icon);
+                        self.resolve_sheet_index(device, queue, assets, &op.icon, op.screen);
                     }
                 }
                 self.cached_static_departing_ops = ordered_static_dep;
@@ -3531,13 +3546,13 @@ impl WgpuCompositor {
                             && op.source.is_none()
                             && !self.icon_to_sheet.contains_key(&op.icon)
                         {
-                            Some(op.icon.clone())
+                            Some((op.icon.clone(), op.screen))
                         } else {
                             None
                         }
                     };
-                    if let Some(icon) = missing_icon {
-                        self.resolve_sheet_index(device, queue, assets, &icon);
+                    if let Some((icon, is_screen)) = missing_icon {
+                        self.resolve_sheet_index(device, queue, assets, &icon, is_screen);
                     }
                 }
                 self.cached_departing_assets_rev = assets_rev;
@@ -3613,10 +3628,13 @@ impl WgpuCompositor {
             } else {
                 order_grouped_ops(tmp_ops)
             };
-            // Ensure newly flattened dynamic sprites' sheets are uploaded into the Mega-Atlas.
-            for op in &ordered_dyn {
-                if !op.icon.is_empty() && op.source.is_none() {
-                    self.resolve_sheet_index(device, queue, assets, &op.icon);
+            // Ensure newly flattened dynamic sprites' sheets are uploaded into the Mega-Atlas,
+            // prioritizing HUD/screen ops ahead of world ops so inventory/UI never waits behind map loads.
+            for pass_screen in [true, false] {
+                for op in &ordered_dyn {
+                    if op.screen == pass_screen && !op.icon.is_empty() && op.source.is_none() {
+                        self.resolve_sheet_index(device, queue, assets, &op.icon, op.screen);
+                    }
                 }
             }
             // Keep `cached_static_departing_ops` completely separate and merge it directly by
@@ -4434,7 +4452,11 @@ impl WgpuCompositor {
                         };
                         let (icon_w, icon_h) = if screen_loc_uses_edge_alignment(loc_spec) {
                             if let Some(path) = scr.app.i.as_deref() {
-                                if let Some(sheet) = assets.get_or_request(path) {
+                                if let Some([w, h]) = self.lookup_icon_cell_size(path) {
+                                    (w.max(1.0) as u32, h.max(1.0) as u32)
+                                } else if let Some(sheet) =
+                                    assets.get_or_request_with_priority(path, true)
+                                {
                                     let w = if sheet.meta.width > 0 { sheet.meta.width } else { sheet.width.max(1) };
                                     let h = if sheet.meta.height > 0 { sheet.meta.height } else { sheet.height.max(1) };
                                     (w, h)
@@ -4566,7 +4588,10 @@ impl WgpuCompositor {
                         .flick_icon_for(scr.id)
                         .or(scr.app.i.as_deref());
                     if let Some(path) = icon_path {
-                        if let Some(sheet) = assets.get_or_request(path) {
+                        if let Some([w, h]) = self.lookup_icon_cell_size(path) {
+                            (w.max(1.0) as u32, h.max(1.0) as u32)
+                        } else if let Some(sheet) = assets.get_or_request_with_priority(path, true)
+                        {
                             let w = if sheet.meta.width > 0 { sheet.meta.width } else { sheet.width.max(1) };
                             let h = if sheet.meta.height > 0 { sheet.meta.height } else { sheet.height.max(1) };
                             (w, h)
@@ -4933,6 +4958,7 @@ impl WgpuCompositor {
         queue: &wgpu::Queue,
         assets: &AssetManager,
         icon: &str,
+        high_priority: bool,
     ) -> Option<usize> {
         if let Some(&idx) = self.icon_to_sheet.get(icon) {
             if !self.resolved_sheets[idx].sliced {
@@ -4948,7 +4974,7 @@ impl WgpuCompositor {
                         }
                     }
                     None => {
-                        let sheet = assets.get_or_request(icon)?;
+                        let sheet = assets.get_or_request_with_priority(icon, high_priority)?;
                         let new_region = self.mega_atlas.ensure_uploaded(
                             device,
                             queue,
@@ -4970,7 +4996,7 @@ impl WgpuCompositor {
             }
             return Some(idx);
         }
-        let sheet = assets.get_or_request(icon)?;
+        let sheet = assets.get_or_request_with_priority(icon, high_priority)?;
         let max_dim = self.mega_atlas.max_sprite_dim();
         let has_valid_dmi_cells = !sheet.meta.states.is_empty()
             && sheet.meta.width > 0
@@ -5091,12 +5117,16 @@ impl WgpuCompositor {
         elapsed_ds: Option<f64>,
         flick_ds: Option<f64>,
         moving: bool,
+        high_priority: bool,
     ) -> Option<([f32; 4], u32, u64, [f32; 2])> {
-        let Some(sheet_idx) = self.resolve_sheet_index(device, queue, assets, icon) else {
+        let Some(sheet_idx) = self.resolve_sheet_index(device, queue, assets, icon, high_priority)
+        else {
             self.record_unresolved_frame_icon(assets, icon);
             return None;
         };
-        if self.resolved_sheets[sheet_idx].last_ram_touch_frame != self.frame_id {
+        if !self.resolved_sheets[sheet_idx].is_giant_sliced()
+            && self.resolved_sheets[sheet_idx].last_ram_touch_frame != self.frame_id
+        {
             self.resolved_sheets[sheet_idx].last_ram_touch_frame = self.frame_id;
             assets.touch_path(icon);
         }
@@ -5175,7 +5205,7 @@ impl WgpuCompositor {
             let sub_reg = if let Some(hit) = self.mega_atlas.get_region(&cell_key, self.frame_id) {
                 hit
             } else {
-                let Some(sheet) = assets.get_or_request(icon) else {
+                let Some(sheet) = assets.get_or_request_with_priority(icon, high_priority) else {
                     self.mp_scratch.cell_key_scratch = cell_key;
                     self.record_unresolved_frame_icon(assets, icon);
                     return None;
@@ -5544,6 +5574,7 @@ impl WgpuCompositor {
                         None,
                         None,
                         false,
+                        abs.is_some(),
                     )
                 };
                 let Some((uv_rect, atlas_layer, atlas_gen, size)) = resolved else {
@@ -5675,12 +5706,13 @@ impl WgpuCompositor {
     ) -> (PreparedStaticKind, bool, Option<u32>) {
         use std::fmt::Write as _;
 
-        let (op_icon, op_state, op_dir, cache_slot, cache_op_idx) = {
+        let (op_icon, op_state, op_dir, op_screen, cache_slot, cache_op_idx) = {
             let op = &self.cached_static_ops[cached_op_idx];
             (
                 Arc::clone(&op.icon),
                 Arc::clone(&op.state),
                 op.dir,
+                op.screen,
                 op.cache_slot,
                 op.cache_op_idx,
             )
@@ -5818,7 +5850,9 @@ impl WgpuCompositor {
                         self.mega_atlas.get_region(cell_key_buf, self.frame_id)
                     {
                         Some(hit)
-                    } else if let Some(sheet) = assets.get_or_request(&op_icon) {
+                    } else if let Some(sheet) =
+                        assets.get_or_request_with_priority(&op_icon, op_screen)
+                    {
                         Some(self.mega_atlas.ensure_uploaded_subrect(
                             device,
                             queue,
@@ -5995,11 +6029,17 @@ impl WgpuCompositor {
                         continue;
                     }
                     let c_idx = *cached_op_idx;
-                    let icon = Arc::clone(&self.cached_static_ops[c_idx].icon);
+                    let (icon, is_screen) = {
+                        let op = &self.cached_static_ops[c_idx];
+                        (Arc::clone(&op.icon), op.screen)
+                    };
                     if icon.is_empty() {
                         continue;
                     }
-                    if self.resolve_sheet_index(device, queue, assets, &icon).is_some() {
+                    if self
+                        .resolve_sheet_index(device, queue, assets, &icon, is_screen)
+                        .is_some()
+                    {
                         let new_size = self.lookup_icon_cell_size(&icon);
                         if let PreparedStaticKind::GroupAnchor { icon_size, .. } =
                             &mut self.prepared_static_ops[prep_idx].kind
@@ -6013,8 +6053,12 @@ impl WgpuCompositor {
                 }
                 PreparedStaticKind::PendingSprite { cached_op_idx, .. } => {
                     let c_idx = *cached_op_idx;
-                    let icon = Arc::clone(&self.cached_static_ops[c_idx].icon);
-                    let Some(sheet_idx) = self.resolve_sheet_index(device, queue, assets, &icon)
+                    let (icon, is_screen) = {
+                        let op = &self.cached_static_ops[c_idx];
+                        (Arc::clone(&op.icon), op.screen)
+                    };
+                    let Some(sheet_idx) =
+                        self.resolve_sheet_index(device, queue, assets, &icon, is_screen)
                     else {
                         still_unresolved.push(prep_idx);
                         continue;
@@ -6038,16 +6082,18 @@ impl WgpuCompositor {
                         still_unresolved.push(prep_idx);
                         continue;
                     }
-                    if self.resolved_sheets[sheet_idx].last_ram_touch_frame != self.frame_id {
-                        self.resolved_sheets[sheet_idx].last_ram_touch_frame = self.frame_id;
-                        assets.touch_path(&icon);
-                    }
-                    if !self
-                        .prepared_active_icons
-                        .iter()
-                        .any(|p| p.as_ref() == icon.as_ref())
-                    {
-                        self.prepared_active_icons.push(icon);
+                    if !self.resolved_sheets[sheet_idx].is_giant_sliced() {
+                        if self.resolved_sheets[sheet_idx].last_ram_touch_frame != self.frame_id {
+                            self.resolved_sheets[sheet_idx].last_ram_touch_frame = self.frame_id;
+                            assets.touch_path(&icon);
+                        }
+                        if !self
+                            .prepared_active_icons
+                            .iter()
+                            .any(|p| p.as_ref() == icon.as_ref())
+                        {
+                            self.prepared_active_icons.push(icon);
+                        }
                     }
                     if needs_anim && !self.prepared_dmi_anim_indices.contains(&prep_idx) {
                         self.prepared_dmi_anim_indices.push(prep_idx);
@@ -6123,10 +6169,11 @@ impl WgpuCompositor {
         let ops_len = self.cached_static_ops.len();
         // Prefetch any filter `icon=` masks once before sheet uploads.
         for i in 0..ops_len {
+            let is_screen = self.cached_static_ops[i].screen;
             if let Some(filters) = &self.cached_static_ops[i].filters {
                 for f in filters.iter() {
                     if let Some(ficon) = f.icon.as_deref().filter(|s| !s.is_empty()) {
-                        let _ = assets.get_or_request(ficon);
+                        let _ = assets.get_or_request_with_priority(ficon, is_screen);
                     }
                 }
             }
@@ -6241,47 +6288,57 @@ impl WgpuCompositor {
 
             let evictions_before_pass = self.mega_atlas.evictions();
 
-            // Resolve only the genuinely missing/evicted icons (empty on ~95% of walk steps!).
+            // Resolve only the genuinely missing/evicted icons (empty on ~95% of walk steps!),
+            // processing HUD/screen ops (`op.screen == true`) FIRST so inventory & UI icons always
+            // receive high priority ahead of world sprites (even when sharing a sheet with a floor item!).
             if !need_resolve_ops.is_empty() {
-                for &i in &need_resolve_ops {
-                    let icon = Arc::clone(&self.cached_static_ops[i].icon);
-                    if let Some(&sidx) = self.icon_to_sheet.get(icon.as_ref()) {
-                        let state = checked_sheets.get(sidx).copied().unwrap_or(0);
-                        if state == 3 {
-                            // Already failed re-resolution in this pass (evicted from CPU RAM,
-                            // reload already triggered); keep ALL sharing ops as `PendingSprite`!
-                            op_sheets[i] = usize::MAX;
+                for pass_screen in [true, false] {
+                    for &i in &need_resolve_ops {
+                        let is_screen = self.cached_static_ops[i].screen;
+                        if is_screen != pass_screen {
                             continue;
                         }
-                        if state == 1
-                            && (self.resolved_sheets[sidx].sliced
-                                || self.mega_atlas.layer_generation(
-                                    self.resolved_sheets[sidx].region.layer,
-                                ) == self.resolved_sheets[sidx].region_gen)
+                        let icon = Arc::clone(&self.cached_static_ops[i].icon);
+                        if let Some(&sidx) = self.icon_to_sheet.get(icon.as_ref()) {
+                            let state = checked_sheets.get(sidx).copied().unwrap_or(0);
+                            if state == 3 {
+                                // Already failed re-resolution in this pass (evicted from CPU RAM,
+                                // reload already triggered); keep ALL sharing ops as `PendingSprite`!
+                                op_sheets[i] = usize::MAX;
+                                continue;
+                            }
+                            if state == 1
+                                && (self.resolved_sheets[sidx].sliced
+                                    || self.mega_atlas.layer_generation(
+                                        self.resolved_sheets[sidx].region.layer,
+                                    ) == self.resolved_sheets[sidx].region_gen)
+                            {
+                                op_sheets[i] = sidx;
+                                if self.resolved_sheets[sidx].sliced {
+                                    any_unbaked_sliced = true;
+                                }
+                                continue;
+                            }
+                        }
+                        if let Some(idx) =
+                            self.resolve_sheet_index(device, queue, assets, &icon, is_screen)
                         {
-                            op_sheets[i] = sidx;
-                            if self.resolved_sheets[sidx].sliced {
+                            op_sheets[i] = idx;
+                            if idx >= checked_sheets.len() {
+                                checked_sheets.resize(idx + 1, 0);
+                            }
+                            checked_sheets[idx] = 1;
+                            if self.resolved_sheets[idx].sliced {
                                 any_unbaked_sliced = true;
                             }
-                            continue;
-                        }
-                    }
-                    if let Some(idx) = self.resolve_sheet_index(device, queue, assets, &icon) {
-                        op_sheets[i] = idx;
-                        if idx >= checked_sheets.len() {
-                            checked_sheets.resize(idx + 1, 0);
-                        }
-                        checked_sheets[idx] = 1;
-                        if self.resolved_sheets[idx].sliced {
-                            any_unbaked_sliced = true;
-                        }
-                    } else {
-                        op_sheets[i] = usize::MAX;
-                        if let Some(&sidx) = self.icon_to_sheet.get(icon.as_ref()) {
-                            if sidx >= checked_sheets.len() {
-                                checked_sheets.resize(sidx + 1, 0);
+                        } else {
+                            op_sheets[i] = usize::MAX;
+                            if let Some(&sidx) = self.icon_to_sheet.get(icon.as_ref()) {
+                                if sidx >= checked_sheets.len() {
+                                    checked_sheets.resize(sidx + 1, 0);
+                                }
+                                checked_sheets[sidx] = 3;
                             }
-                            checked_sheets[sidx] = 3;
                         }
                     }
                 }
@@ -6573,9 +6630,11 @@ impl WgpuCompositor {
             break;
         }
 
-        // Keep ALL active visible sprite sheets (both sliced mega-DMIs and non-sliced
+        // Keep ALL active visible sprite sheets (normal sliced mega-DMIs and non-sliced
         // floors/walls/machines/HUD) warm in `AssetManager` CPU RAM LRU so un-interacted
-        // visible sprites never evict ahead of off-screen rooms!
+        // visible sprites never evict ahead of off-screen rooms — while skipping giant sliced
+        // sheets (> 24 MiB, e.g. 79 MiB `screen_full.dmi`) whose active cell(s) already live in
+        // Mega-Atlas so they can evict cleanly from CPU RAM without pinning 79–144 MiB hot!
         self.prepared_active_icons.clear();
         checked_sheets.clear();
         checked_sheets.resize(self.resolved_sheets.len(), 0);
@@ -6588,6 +6647,9 @@ impl WgpuCompositor {
                 continue;
             }
             checked_sheets[sidx] = 1;
+            if self.resolved_sheets[sidx].is_giant_sliced() {
+                continue;
+            }
             self.resolved_sheets[sidx].last_ram_touch_frame = self.frame_id;
             self.prepared_active_icons
                 .push(Arc::clone(&self.cached_static_ops[i].icon));
@@ -7339,8 +7401,17 @@ impl WgpuCompositor {
                                 None
                             };
                             self.resolve_sprite_cell(
-                                device, queue, assets, icon, state, *dir, time_ds, elapsed,
-                                None, moving,
+                                device,
+                                queue,
+                                assets,
+                                icon,
+                                state,
+                                *dir,
+                                time_ds,
+                                elapsed,
+                                None,
+                                moving,
+                                abs.is_some(),
                             )
                         } else {
                             let uv_rect = match dmi_anim {
@@ -7456,7 +7527,9 @@ impl WgpuCompositor {
                                     });
                                 let composed_cm = ColorRun::parse(&op.colors);
                                 let icon_size = if !op.icon.is_empty() {
-                                    self.resolve_sheet_index(device, queue, assets, &op.icon);
+                                    self.resolve_sheet_index(
+                                        device, queue, assets, &op.icon, op.screen,
+                                    );
                                     self.lookup_icon_cell_size(&op.icon)
                                 } else {
                                     None
@@ -7565,6 +7638,7 @@ impl WgpuCompositor {
                                         elapsed,
                                         op.flick_elapsed_ds,
                                         moving,
+                                        op.screen,
                                     )
                                     .or_else(|| {
                                         if op.flick_elapsed_ds.is_none() {
@@ -7589,6 +7663,7 @@ impl WgpuCompositor {
                                             fb_elapsed,
                                             None,
                                             moving,
+                                            op.screen,
                                         );
                                         if fb_res.is_some() {
                                             used_flick_fallback = true;
@@ -22524,6 +22599,144 @@ mod tests {
             0.32,
         );
         assert!(comp.unresolved_frame_icons.is_empty());
+
+        assets.detach();
+    }
+
+    #[test]
+    fn giant_sliced_hud_sheet_is_not_pinned_in_cpu_ram_and_avoids_edge_reload_loop() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let ep = crate::protocol::ServerEndpoint {
+            http_base: "http://127.0.0.1:1/".into(),
+            ws_base: "ws://127.0.0.1:1/".into(),
+            ws_port_override: None,
+            display_host: "127.0.0.1:1".into(),
+            secure: false,
+        };
+        let mut comp = WgpuCompositor::new_for_gpu(&gpu, 96, 96);
+        let assets = AssetManager::with_disk_cache_dir(64, None, 0);
+        assets.attach_endpoint(rt.handle(), ep);
+
+        // Giant sliced HUD sheet: 4096x2048 = 32 MiB RGBA (> GIANT_SHEET_RGBA_BYTES 24 MiB,
+        // width > 2046 so `sliced = true`) with a 32x32 state `hud_bg`.
+        let giant_path = "icons/hud/screen_full_test.dmi";
+        let mut giant_states = HashMap::new();
+        giant_states.insert(
+            "hud_bg".into(),
+            crate::scene::dmi::DmiState {
+                name: "hud_bg".into(),
+                dirs: 1,
+                frames: 1,
+                delays: vec![1.0],
+                rewind: false,
+                loop_count: 0,
+                movement: false,
+                first_frame: 0,
+            },
+        );
+        assets.insert_sheet(crate::scene::DecodedSpriteSheet {
+            path: giant_path.into(),
+            width: 4096,
+            height: 2048,
+            rgba: vec![200u8; 4096 * 2048 * 4],
+            meta: crate::scene::dmi::DmiMetadata {
+                version: "4.0".into(),
+                width: 32,
+                height: 32,
+                states: giant_states,
+                total_frames: 1,
+            },
+        });
+        assets.insert_sheet(make_solid_sheet(
+            "icons/turf/normal_floor.dmi",
+            384,
+            384,
+            [30, 180, 90, 255],
+        ));
+
+        let mut view = make_3x3_view(vec![make_tile_atom(
+            1,
+            1,
+            1,
+            "icons/turf/normal_floor.dmi",
+            None,
+        )]);
+        // Edge-aligned `screen_loc` ("WEST,SOUTH") exercises `rebuild_view_partition`'s edge
+        // alignment size lookup too!
+        view.screen = vec![crate::protocol::ScreenObjRow {
+            id: 700,
+            screen_loc: "WEST,SOUTH".into(),
+            name: "fullscreen_hud".into(),
+            app: Arc::new(App {
+                i: Some(giant_path.into()),
+                s: Some("hud_bg".into()),
+                p: Some(100),
+                l: Some(1.0),
+                ..Default::default()
+            }),
+        }];
+
+        let mut settings = RenderSettings::default();
+        settings.smooth_lighting = false;
+        settings.fog_of_war = false;
+        settings.radiance_cascades = false;
+        let mut cam = CameraFollow::new(true);
+
+        // Frame 1: uploads the active 32x32 cell of the giant sliced sheet to Mega-Atlas.
+        let _ = render_and_readback_rgba(
+            &gpu,
+            &mut comp,
+            &view,
+            1,
+            &mut cam,
+            &assets,
+            &settings,
+            16.0,
+            0.16,
+        );
+        assert!(
+            comp.prepared_active_icons
+                .iter()
+                .any(|p| p.as_ref() == "icons/turf/normal_floor.dmi"),
+            "normal visible sheet must stay in prepared_active_icons"
+        );
+        assert!(
+            !comp
+                .prepared_active_icons
+                .iter()
+                .any(|p| p.as_ref() == giant_path),
+            "giant sliced sheet must NOT be pinned in prepared_active_icons"
+        );
+
+        // Evict giant sheet under tight RAM budget: giant evicts, normal floor survives!
+        assets.set_ram_budget_bytes(4 * 1024 * 1024);
+        assert!(!assets.is_loaded(giant_path));
+        assert!(assets.is_loaded("icons/turf/normal_floor.dmi"));
+
+        // Frame 2 with a new `view_rev` triggers `rebuild_view_partition` (edge alignment) and
+        // rendering from Mega-Atlas: must NOT re-request the evicted giant sliced sheet!
+        let _ = render_and_readback_rgba(
+            &gpu,
+            &mut comp,
+            &view,
+            2,
+            &mut cam,
+            &assets,
+            &settings,
+            32.0,
+            0.32,
+        );
+        assert!(
+            !assets.is_in_flight(giant_path),
+            "evicted giant sliced HUD sheet whose cell is in Mega-Atlas must NOT trigger a 20 Hz reload loop!"
+        );
 
         assets.detach();
     }

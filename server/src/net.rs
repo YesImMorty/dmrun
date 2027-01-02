@@ -1257,7 +1257,8 @@ fn selects_icon_frame(url: &str) -> bool {
 const MAX_BATCH_QUERY: usize = 7000;
 const MAX_META_PATHS: usize = 256;
 const MAX_ATLAS_PATHS: usize = 48;
-const MAX_ATLAS_BYTES: u64 = tile_atlas::MAX_SOURCE as u64;
+const MAX_ATLAS_BATCH_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ATLAS_BATCH_SOURCE_BYTES: u64 = MAX_ATLAS_BATCH_BYTES as u64;
 const ATLAS_BATCH_MIME: &str = "application/vnd.dmrun.atlas-batch";
 
 fn batch_paths(query: &str, max_paths: usize) -> Result<Vec<String>, u16> {
@@ -1325,19 +1326,27 @@ fn cached_atlas_metadata(file: File, len: u64, budget: &mut u64) -> Option<Arc<[
     Some(metadata)
 }
 
-fn meta_batch(root: &Path, paths: Vec<String>) -> Vec<u8> {
+fn meta_batch(root: &Path, paths: Vec<String>) -> (Vec<u8>, bool) {
     const MAX_META_BYTES: usize = 4 * 1024 * 1024;
     let mut budget = 64 * 1024 * 1024;
     let mut result = vec![b'{'];
     let mut seen = crate::fast::HashSet::default();
+    let mut all_present = !paths.is_empty();
     for name in paths {
         if !seen.insert(name.clone()) {
             continue;
         }
-        let Some((file, len)) = batch_atlas(root, &name) else { continue };
-        let Some(meta) = cached_atlas_metadata(file, len, &mut budget) else { continue };
+        let Some((file, len)) = batch_atlas(root, &name) else {
+            all_present = false;
+            continue;
+        };
+        let Some(meta) = cached_atlas_metadata(file, len, &mut budget) else {
+            all_present = false;
+            continue;
+        };
         let key = serde_json::to_vec(&name).unwrap();
         if result.len() + key.len() + meta.len() + 3 > MAX_META_BYTES {
+            all_present = false;
             continue;
         }
         if result.len() > 1 {
@@ -1348,24 +1357,31 @@ fn meta_batch(root: &Path, paths: Vec<String>) -> Vec<u8> {
         result.extend_from_slice(&meta);
     }
     result.push(b'}');
-    result
+    (result, all_present)
 }
 
 // One little-endian byte length per path, followed by that many image bytes
 // (original PNG or negotiated lossless WebP with embedded DMId chunk).
 // Zero marks a missing, oversized or out-of-budget member.
-fn atlas_batch(root: &Path, paths: Vec<String>, prefer_webp: bool) -> Vec<u8> {
-    const MAX_ATLAS_BATCH_BYTES: usize = 8 * 1024 * 1024;
+// Returns `(wire_bytes, all_present)` where `all_present` is true only when
+// every requested path resolved to a non-empty slot.
+fn atlas_batch(root: &Path, paths: Vec<String>, prefer_webp: bool) -> (Vec<u8>, bool) {
     let mut result = Vec::new();
+    let mut all_present = !paths.is_empty();
     for name in paths {
         let start = result.len();
         result.extend([0; 4]);
-        let Some((file, len)) = batch_atlas(root, &name) else { continue };
-        if len > MAX_ATLAS_BYTES {
+        let Some((file, len)) = batch_atlas(root, &name) else {
+            all_present = false;
+            continue;
+        };
+        if len == 0 || len > MAX_ATLAS_BATCH_SOURCE_BYTES {
+            all_present = false;
             continue;
         }
         let mut raw = vec![0u8; len as usize];
         if file.take(len).read_exact(&mut raw).is_err() {
+            all_present = false;
             continue;
         }
         let is_dmi = Path::new(&name)
@@ -1378,13 +1394,17 @@ fn atlas_batch(root: &Path, paths: Vec<String>, prefer_webp: bool) -> Vec<u8> {
             None
         };
         let payload: &[u8] = optimized.as_deref().unwrap_or(&raw);
-        if result.len() + payload.len() > MAX_ATLAS_BATCH_BYTES {
+        if payload.is_empty()
+            || payload.len() > MAX_ATLAS_BATCH_BYTES
+            || result.len().saturating_add(payload.len()) > MAX_ATLAS_BATCH_BYTES
+        {
+            all_present = false;
             continue;
         }
         result.extend_from_slice(payload);
         result[start..start + 4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
     }
-    result
+    (result, all_present)
 }
 
 fn respond_batch(req: tiny_http::Request, root: &Path, metadata: bool, tile_dir: Option<&Path>) {
@@ -1399,18 +1419,28 @@ fn respond_batch(req: tiny_http::Request, root: &Path, metadata: bool, tile_dir:
         Err(status) => { let _ = req.respond(empty_cors(status)); return; }
     };
     let prefer_webp = !metadata && tile_dir.is_none() && media_opt::accepts_webp(&req);
-    let bytes = if metadata { meta_batch(root, paths) } else { atlas_batch(root, paths, prefer_webp) };
+    let (bytes, all_present) = if metadata {
+        meta_batch(root, paths)
+    } else {
+        atlas_batch(root, paths, prefer_webp)
+    };
+    // A partial batch can contain an icon that appears later in the round, so only
+    // complete batches (zero missing/skipped slots) are cacheable by shared proxies.
+    let cache_control = if all_present {
+        http_asset::COMPLETE_BATCH_CACHE_CONTROL
+    } else {
+        "no-cache"
+    };
     if !metadata {
         if let Some(wire) = tile_dir.and_then(|dir| tile_atlas::batch(dir, &bytes)) {
-            http_asset::respond_gzip(req, wire, tile_atlas::MIME);
+            http_asset::respond_gzip_with_cache_control(req, wire, tile_atlas::MIME, cache_control);
             return;
         }
     }
-    // A partial batch can contain an icon that appears later in the round.
     let version = http_asset::digest(&bytes);
     let body = tiny_http::Response::from_data(bytes)
         .with_header(http_asset::header("X-Content-Type-Options", "nosniff"));
-    http_asset::respond(req, body.boxed(), mime, &version);
+    http_asset::respond_with_cache_control(req, body.boxed(), mime, &version, cache_control);
 }
 
 fn rsc_manifest_path_hash(rel_path: &str) -> u64 {
@@ -2417,21 +2447,177 @@ mod tests {
     #[test]
     fn rsc_batch_serves_large_dmi_sheets_up_to_limit_and_skips_oversized() {
         let root = tempfile::tempdir().unwrap();
-        let smoke_bytes = vec![0x5au8; 2_100_000];
-        let huge_bytes = vec![0x3cu8; (MAX_ATLAS_BYTES as usize) + 1];
-        std::fs::write(root.path().join("96x96.dmi"), &smoke_bytes).unwrap();
+        // Mirror production >4 MiB DMI sheets (screen_full.dmi 6.60 MB, station_explosion.dmi 5.04 MB)
+        // plus an oversized >8 MiB file that must still be skipped with len = 0.
+        let screen_full_bytes = vec![0x5au8; 6_754_272];
+        let explosion_bytes = vec![0x4bu8; 5_161_668];
+        let huge_bytes = vec![0x3cu8; MAX_ATLAS_BATCH_BYTES + 1];
+        std::fs::write(root.path().join("screen_full.dmi"), &screen_full_bytes).unwrap();
+        std::fs::write(root.path().join("station_explosion.dmi"), &explosion_bytes).unwrap();
         std::fs::write(root.path().join("huge.dmi"), &huge_bytes).unwrap();
 
-        let single = atlas_batch(root.path(), vec!["96x96.dmi".into()], false);
-        assert_eq!(single.len(), 4 + smoke_bytes.len());
-        assert_eq!(&single[..4], &(smoke_bytes.len() as u32).to_le_bytes());
-        assert_eq!(&single[4..], smoke_bytes.as_slice());
+        let (single, all_present) = atlas_batch(root.path(), vec!["screen_full.dmi".into()], false);
+        assert!(all_present);
+        assert_eq!(single.len(), 4 + screen_full_bytes.len());
+        assert_eq!(&single[..4], &(screen_full_bytes.len() as u32).to_le_bytes());
+        assert_eq!(&single[4..], screen_full_bytes.as_slice());
 
-        let mixed = atlas_batch(root.path(), vec!["96x96.dmi".into(), "huge.dmi".into()], false);
-        assert_eq!(mixed.len(), 4 + smoke_bytes.len() + 4);
-        assert_eq!(&mixed[..4], &(smoke_bytes.len() as u32).to_le_bytes());
-        assert_eq!(&mixed[4..4 + smoke_bytes.len()], smoke_bytes.as_slice());
-        assert_eq!(&mixed[4 + smoke_bytes.len()..], &[0, 0, 0, 0]);
+        let (single_exp, exp_present) =
+            atlas_batch(root.path(), vec!["station_explosion.dmi".into()], false);
+        assert!(exp_present);
+        assert_eq!(single_exp.len(), 4 + explosion_bytes.len());
+        assert_eq!(&single_exp[..4], &(explosion_bytes.len() as u32).to_le_bytes());
+
+        // Oversized (>8 MiB) member is skipped with len = 0 and marks the batch partial.
+        let (mixed, mixed_present) = atlas_batch(
+            root.path(),
+            vec!["screen_full.dmi".into(), "huge.dmi".into()],
+            false,
+        );
+        assert!(!mixed_present);
+        assert_eq!(mixed.len(), 4 + screen_full_bytes.len() + 4);
+        assert_eq!(&mixed[..4], &(screen_full_bytes.len() as u32).to_le_bytes());
+        assert_eq!(&mixed[4..4 + screen_full_bytes.len()], screen_full_bytes.as_slice());
+        assert_eq!(&mixed[4 + screen_full_bytes.len()..], &[0, 0, 0, 0]);
+
+        // Two >4 MiB raw files whose combined wire size exceeds 8 MiB: first fits, second skips cleanly.
+        let (over_budget, over_budget_present) = atlas_batch(
+            root.path(),
+            vec!["screen_full.dmi".into(), "station_explosion.dmi".into()],
+            false,
+        );
+        assert!(!over_budget_present);
+        assert_eq!(over_budget.len(), 4 + screen_full_bytes.len() + 4);
+        assert_eq!(&over_budget[4 + screen_full_bytes.len()..], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn rsc_batch_caches_complete_batches_and_never_caches_partial_batches() {
+        let root = tempfile::tempdir().unwrap();
+        let icons = root.path().join("icons");
+        std::fs::create_dir_all(&icons).unwrap();
+        let png = lodepng::encode32(&[lodepng::RGBA::new(255, 0, 0, 255)], 1, 1).unwrap();
+        let large_dmi = vec![0x7au8; 5 * 1024 * 1024];
+        let oversized_dmi = vec![0x11u8; MAX_ATLAS_BATCH_BYTES + 1];
+        std::fs::write(icons.join("present.dmi"), &png).unwrap();
+        std::fs::write(icons.join("large.dmi"), &large_dmi).unwrap();
+        std::fs::write(icons.join("oversized.dmi"), &oversized_dmi).unwrap();
+
+        let listener = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = listener.server_addr().to_ip().unwrap();
+        let root_path = root.path().to_path_buf();
+        let worker = thread::spawn(move || {
+            for req in listener.incoming_requests().take(6) {
+                let is_meta = req.url().starts_with("/meta-batch");
+                respond_batch(req, &root_path, is_meta, None);
+            }
+        });
+        let call = |url: &str, inm: Option<&str>| {
+            let mut req = ureq::get(&format!("http://{addr}{url}"))
+                .set("Accept", "application/vnd.dmrun.atlas-batch, image/webp");
+            if let Some(etag) = inm {
+                req = req.set("If-None-Match", etag);
+            }
+            let resp = match req.call() {
+                Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+                Err(e) => panic!("{e}"),
+            };
+            let status = resp.status();
+            let cache_control = resp.header("Cache-Control").map(str::to_owned);
+            let vary = resp.header("Vary").map(str::to_owned);
+            let etag = resp.header("ETag").map(str::to_owned);
+            let mut body = Vec::new();
+            resp.into_reader().read_to_end(&mut body).unwrap();
+            (status, cache_control, vary, etag, body)
+        };
+
+        // 1. Complete /rsc-batch (including a >4 MiB DMI) gets proxy-cacheable Cache-Control + Vary.
+        let (status, cc, vary, etag, body) =
+            call("/rsc-batch?path=icons/present.dmi&path=icons/large.dmi", None);
+        assert_eq!(status, 200);
+        assert_eq!(cc.as_deref(), Some(http_asset::COMPLETE_BATCH_CACHE_CONTROL));
+        assert_eq!(vary.as_deref(), Some("Accept, Accept-Encoding"));
+        let etag = etag.expect("ETag header");
+        assert_eq!(body.len(), 4 + png.len() + 4 + large_dmi.len());
+
+        // 2. Conditional GET with matching ETag returns 304 Not Modified and preserves headers.
+        let (status, cc, vary, etag2, body) =
+            call("/rsc-batch?path=icons/present.dmi&path=icons/large.dmi", Some(&etag));
+        assert_eq!(status, 304);
+        assert_eq!(cc.as_deref(), Some(http_asset::COMPLETE_BATCH_CACHE_CONTROL));
+        assert_eq!(vary.as_deref(), Some("Accept, Accept-Encoding"));
+        assert_eq!(etag2.as_deref(), Some(etag.as_str()));
+        assert!(body.is_empty());
+
+        // 3. Partial /rsc-batch (missing path -> len = 0) MUST stay no-cache.
+        let (status, cc, vary, _, body) =
+            call("/rsc-batch?path=icons/present.dmi&path=icons/missing.dmi", None);
+        assert_eq!(status, 200);
+        assert_eq!(cc.as_deref(), Some("no-cache"));
+        assert_eq!(vary.as_deref(), Some("Accept, Accept-Encoding"));
+        assert_eq!(&body[4 + png.len()..], &[0, 0, 0, 0]);
+
+        // 4. Partial /rsc-batch (oversized >8 MiB member -> len = 0) MUST stay no-cache.
+        let (status, cc, vary, _, body) =
+            call("/rsc-batch?path=icons/present.dmi&path=icons/oversized.dmi", None);
+        assert_eq!(status, 200);
+        assert_eq!(cc.as_deref(), Some("no-cache"));
+        assert_eq!(vary.as_deref(), Some("Accept, Accept-Encoding"));
+        assert_eq!(&body[4 + png.len()..], &[0, 0, 0, 0]);
+
+        // 5. Complete /meta-batch is proxy-cacheable, partial /meta-batch stays no-cache.
+        let (status, cc, _, _, _) = call("/meta-batch?path=icons/present.dmi", None);
+        assert_eq!(status, 200);
+        assert_eq!(cc.as_deref(), Some(http_asset::COMPLETE_BATCH_CACHE_CONTROL));
+
+        let (status, cc, _, _, _) =
+            call("/meta-batch?path=icons/present.dmi&path=icons/missing.dmi", None);
+        assert_eq!(status, 200);
+        assert_eq!(cc.as_deref(), Some("no-cache"));
+
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn rsc_batch_resolves_gags_percent_encoded_hash_filenames() {
+        let root = tempfile::tempdir().unwrap();
+        let gags_dir = root.path().join("data").join("dmrun-rsc");
+        std::fs::create_dir_all(&gags_dir).unwrap();
+        let filename = "0004b6cb-gags-tablet-#4C76C8#FFE243.dmi";
+        let rel = format!("data/dmrun-rsc/{filename}");
+        let payload = b"synthetic-gags-dmi-payload".to_vec();
+        std::fs::write(gags_dir.join(filename), &payload).unwrap();
+
+        let query_plain_slash =
+            "path=data/dmrun-rsc/0004b6cb-gags-tablet-%234C76C8%23FFE243.dmi";
+        let query_encoded_slash =
+            "path=data%2Fdmrun-rsc%2F0004b6cb-gags-tablet-%234C76C8%23FFE243.dmi";
+        assert_eq!(batch_paths(query_plain_slash, MAX_ATLAS_PATHS), Ok(vec![rel.clone()]));
+        assert_eq!(batch_paths(query_encoded_slash, MAX_ATLAS_PATHS), Ok(vec![rel]));
+
+        let listener = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = listener.server_addr().to_ip().unwrap();
+        let root_path = root.path().to_path_buf();
+        let worker = thread::spawn(move || {
+            for req in listener.incoming_requests().take(2) {
+                respond_batch(req, &root_path, false, None);
+            }
+        });
+        for query in [query_plain_slash, query_encoded_slash] {
+            let resp = ureq::get(&format!("http://{addr}/rsc-batch?{query}")).call().unwrap();
+            assert_eq!(resp.status(), 200);
+            assert_eq!(
+                resp.header("Cache-Control"),
+                Some(http_asset::COMPLETE_BATCH_CACHE_CONTROL)
+            );
+            assert_eq!(resp.header("Vary"), Some("Accept, Accept-Encoding"));
+            let mut body = Vec::new();
+            resp.into_reader().read_to_end(&mut body).unwrap();
+            assert_eq!(body.len(), 4 + payload.len());
+            assert_eq!(&body[..4], &(payload.len() as u32).to_le_bytes());
+            assert_eq!(&body[4..], payload.as_slice());
+        }
+        worker.join().unwrap();
     }
 
     #[test]
@@ -2485,7 +2671,9 @@ state = \"walking\"
             "o": 6, "d": 1, "f": 3, "loop": 2, "rewind": true, "movement": false, "delays": [1.0, 2.0, 0.5]
         }));
         assert_eq!(meta["states"]["walking"]["movement"], true);
-        let batch: serde_json::Value = serde_json::from_slice(&meta_batch(dir.path(), vec!["animation.dmi".into()])).unwrap();
+        let (batch_bytes, all_present) = meta_batch(dir.path(), vec!["animation.dmi".into()]);
+        assert!(all_present);
+        let batch: serde_json::Value = serde_json::from_slice(&batch_bytes).unwrap();
         assert_eq!(batch, serde_json::json!({"animation.dmi": meta}));
     }
 
