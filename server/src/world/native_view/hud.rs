@@ -14,22 +14,70 @@ pub(super) fn collect(vm: &mut Vm, client: ObjId, mirror: &mut mirror::Mirror, e
     (members, omitted)
 }
 
+/// What `client.screen` held when it was last gone over.
+#[derive(Default)]
+pub(super) struct ScreenCache {
+    pub entries: Vec<Entry>,
+    pub omitted: u32,
+    pub sig: u64,
+    /// The client already has every entry as its record says.
+    pub settled: bool,
+    listed: Vec<ObjId>,
+    members: crate::fast::HashSet<ObjId>,
+    valid: bool,
+    epoch: u32,
+    pass: u32,
+    stale_rev: u64,
+    collected_at: u64,
+}
+
+pub(super) type Entry = (ObjId, mirror::ScreenLoc, bool);
+
+impl ScreenCache {
+    /// Goes over `client.screen` again if the list or a record in it changed.
+    pub(super) fn refresh(&mut self, vm: &mut Vm, client: ObjId, mirror: &mut mirror::Mirror) {
+        if !self.holds(vm, client, mirror) {
+            self.listed.clear();
+            self.listed.extend(screen_list(vm, client).iter().flat_map(|list| list.borrow().items.iter().filter_map(Value::as_ref).collect::<Vec<_>>()));
+            (self.entries, self.omitted, self.sig) = collect_entries(vm, client, mirror);
+            self.members.clear();
+            self.members.extend(self.listed.iter().copied());
+            (self.valid, self.settled, self.epoch, self.collected_at) = (true, false, mirror.epoch, vm.tick_count);
+        }
+        (self.pass, self.stale_rev) = (mirror.pass(), mirror.stale_rev);
+    }
+
+    fn holds(&self, vm: &Vm, client: ObjId, mirror: &mirror::Mirror) -> bool {
+        // Records nobody asks for are dropped, so they are asked for now and then.
+        if !self.valid || self.epoch != mirror.epoch || vm.tick_count.saturating_sub(self.collected_at) > mirror::IDLE_TICKS / 2 { return false; }
+        let same = match screen_list(vm, client) {
+            Some(list) => list.borrow().items.iter().filter_map(Value::as_ref).eq(self.listed.iter().copied()),
+            None => self.listed.is_empty(),
+        };
+        same && (self.stale_rev == mirror.stale_rev
+            || mirror.dirty_ids_since(self.pass).is_some_and(|mut dirty| !dirty.any(|id| self.members.contains(&id))))
+    }
+
+    pub(super) fn has(&self, id: ObjId) -> bool {
+        self.members.contains(&id)
+    }
+}
+
 /// Collects deduplicated `client.screen` entries along with a hash signature of
 /// `(id, screen_loc, has_visuals)` so unchanged views avoid rebuilding `extras`.
-pub(super) fn collect_entries(
+fn collect_entries(
     vm: &mut Vm,
     client: ObjId,
     mirror: &mut mirror::Mirror,
-) -> (Vec<(ObjId, mirror::ScreenLoc, bool)>, u32, u64) {
-    let Some(Value::List(list)) = vm.obj(client).and_then(|c| c.vars.get_sym(sym::SCREEN)) else {
+) -> (Vec<Entry>, u32, u64) {
+    let Some(list) = screen_list(vm, client) else {
         return (Vec::new(), 0, 0);
     };
-    let list = list.clone();
     let screen = list.borrow();
     if screen.items.is_empty() {
         return (Vec::new(), 0, 0);
     }
-    let mut entries: Vec<(ObjId, mirror::ScreenLoc, bool)> = Vec::with_capacity(screen.items.len());
+    let mut entries: Vec<Entry> = Vec::with_capacity(screen.items.len());
     let mut seen: Option<crate::fast::HashSet<ObjId>> = None;
     let mut omitted = 0u32;
     let mut h = foldhash::fast::FixedState::default().build_hasher();
@@ -57,6 +105,13 @@ pub(super) fn collect_entries(
     }
     entries.len().hash(&mut h);
     (entries, omitted, h.finish())
+}
+
+fn screen_list(vm: &Vm, client: ObjId) -> Option<crate::value::ListRef> {
+    match vm.obj(client)?.vars.get_sym(sym::SCREEN) {
+        Some(Value::List(list)) => Some(list.clone()),
+        _ => None,
+    }
 }
 
 const T_SCREEN: u16 = 118;

@@ -198,10 +198,10 @@ pub struct ExtState {
     pub sf: crate::savefile::Savefiles,
     pub sql: crate::rustg_sql::Pools,
     /// animate() timelines by object, for the client to play.
-    pub animations: HashMap<ObjId, Vec<AnimTrack>>,
+    pub animations: HashMap<ObjId, Timeline<AnimTrack>>,
     /// Native clients play an atom's animations and those of its filters as one list.
     /// Kept only for atoms whose filters were animated.
-    pub chains: HashMap<ObjId, Vec<AnimChain>>,
+    pub chains: HashMap<ObjId, Timeline<AnimChain>>,
     pub last_chain: u16,
     /// Visual events are delivered after the next view, so newly visible
     /// objects can be animated as well as objects in the previous view.
@@ -279,6 +279,59 @@ impl FilterKey {
         self.kind == other.kind
             && self.name == other.name
             && (!self.name.is_empty() || self.number == other.number)
+    }
+}
+
+/// The animations of one atom. Any write drops the fingerprint made from them.
+#[derive(Clone, Debug)]
+pub struct Timeline<T> {
+    list: Vec<T>,
+    fingerprint: std::cell::Cell<Option<u64>>,
+}
+
+impl<T> Timeline<T> {
+    pub(crate) fn fingerprint(&self, make: impl FnOnce(&[T]) -> u64) -> u64 {
+        self.fingerprint.get().unwrap_or_else(|| {
+            let made = make(&self.list);
+            self.fingerprint.set(Some(made));
+            made
+        })
+    }
+}
+
+impl<T> Default for Timeline<T> {
+    fn default() -> Self {
+        Vec::new().into()
+    }
+}
+
+impl<T> From<Vec<T>> for Timeline<T> {
+    fn from(list: Vec<T>) -> Self {
+        Self { list, fingerprint: std::cell::Cell::new(None) }
+    }
+}
+
+impl<'a, T> IntoIterator for &'a Timeline<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.list.iter()
+    }
+}
+
+impl<T> std::ops::Deref for Timeline<T> {
+    type Target = Vec<T>;
+
+    fn deref(&self) -> &Vec<T> {
+        &self.list
+    }
+}
+
+impl<T> std::ops::DerefMut for Timeline<T> {
+    fn deref_mut(&mut self) -> &mut Vec<T> {
+        self.fingerprint.set(None);
+        &mut self.list
     }
 }
 

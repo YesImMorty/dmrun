@@ -3629,7 +3629,7 @@ mod tests {
                 easing: 0,
                 vars: vec![("size", json!(1.5_f32), json!(0.1_f32))],
             }],
-        }]);
+        }].into());
 
         // Attach two actor animation tracks: one default non-parallel linear, one parallel cubic easing.
         vm.time = 10.0;
@@ -3658,7 +3658,7 @@ mod tests {
                     vars: vec![("a", json!(255.0_f32), json!(100.0_f32))],
                 }],
             },
-        ]);
+        ].into());
 
         let raw = vm.appearance_json_str(&Value::Ref(actor), None, 0).unwrap();
         // Default fields `"parallel":false` and `"e":0` must be omitted; `"l"` must remain present.

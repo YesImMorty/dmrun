@@ -120,6 +120,7 @@ pub struct NativeView {
     screen_wire_rev: u64,
     images: images::Membership,
     images_cache: images::ImagesCache,
+    screen_cache: hud::ScreenCache,
     /// Cached `(image_idx, image_id, key)` for images with active animations on this client.
     animated_images_cache: Vec<(usize, ObjId, u64)>,
     /// Cached visible areas keyed by `known.turf_area_rev()` + `window`.
@@ -2046,8 +2047,10 @@ impl Vm {
         }
         view.known.settle(self, mirror, mob, sight, &view.hosts);
         laps.mark("atoms");
-        let (screen_entries, omitted, screen_sig) = hud::collect_entries(self, client, mirror);
-        unsupported |= omitted;
+        let mut screen_cache = std::mem::take(&mut view.screen_cache);
+        screen_cache.refresh(self, client, mirror);
+        let (screen_entries, screen_sig) = (&screen_cache.entries, screen_cache.sig);
+        unsupported |= screen_cache.omitted;
         laps.mark("hud");
         let image_owners_sig = if images_cache.images.is_empty() {
             0
@@ -2066,7 +2069,7 @@ impl Vm {
             h.finish()
         };
         let scene_empty = visual_cache.scene.is_empty()
-            && screen_entries.iter().all(|&(id, ..)| mirror.known(id).is_some_and(|r| !r.has_visuals));
+            && screen_entries.iter().all(|&(.., has_visuals)| !has_visuals);
         let mut visual_hit = visual_cache.initialized
             && visual_cache.mirror_epoch == mirror.epoch
             && visual_cache.mirror_sweep_rev == mirror.sweep_rev
@@ -2135,10 +2138,15 @@ impl Vm {
         }
         if visual_hit {
             if visual_cache.scene.truncated { unsupported |= TRUNCATED_LAYERS; }
-            for &(id, ..) in &screen_entries {
-                if view.known.get(id).is_none_or(|atom| mirror.known(id).is_none_or(|r| r.stamp != atom.stamp)) {
-                    view.known.note(id);
+            if !screen_cache.settled {
+                let mut settled = true;
+                for &(id, ..) in screen_entries {
+                    if view.known.get(id).is_none_or(|atom| mirror.known(id).is_none_or(|r| r.stamp != atom.stamp)) {
+                        view.known.note(id);
+                        settled = false;
+                    }
                 }
+                screen_cache.settled = settled;
             }
             if !dirty_visual_extras.is_empty() {
                 dirty_visual_extras.sort_unstable_by_key(|id| id.0);
@@ -2159,7 +2167,7 @@ impl Vm {
                 Default::default(),
             );
             let mut screen_order = Vec::with_capacity(screen_entries.len());
-            for (id, screen_loc, _) in &screen_entries {
+            for (id, screen_loc, _) in screen_entries {
                 extras.insert(*id, known::Extra { screen_loc: Some(screen_loc.clone()), at: (0, 0, 0) });
                 screen_order.push(*id);
             }
@@ -2213,6 +2221,7 @@ impl Vm {
         }
         laps.mark("visual");
         let changed = view.known.take_changed(mob);
+        if screen_cache.settled && changed.iter().any(|&id| screen_cache.has(id)) { screen_cache.settled = false; }
         let turf_area_rev = view.known.turf_area_rev();
         let areas_hit = view.cached_areas_valid
             && view.cached_areas_rev == turf_area_rev
@@ -2623,7 +2632,7 @@ impl Vm {
         };
         if has_any_anims {
             if let Some(chains) = animation::chains(self, client) {
-                let source = mirror::hash_of((mirror.tracks(self, client), client_key, pixel.map(f32::to_bits)));
+                let source = mirror::hash_of((animation::fingerprint_of(self, client), client_key, pixel.map(f32::to_bits)));
                 let subject = animation::Subject { id: client, target: CLIENT_TARGET, serial: 0, source };
                 if let Some(source) = animations.keep_if_unchanged(&subject, chains) {
                     let mut app = client_app();
@@ -2652,7 +2661,7 @@ impl Vm {
         if has_any_anims {
             for id in view.known.animated.iter().copied().chain(area_entries.iter().map(|&(id, _)| id)) {
                 let Some(chains) = animation::chains(self, id) else { continue };
-                let source = mirror.tracks(self, id);
+                let source = animation::fingerprint_of(self, id);
                 let Some(record) = mirror.known(id) else { continue };
                 let extra = view.known.extra(id);
                 let screen_loc = extra.and_then(|extra| extra.screen_loc.as_ref());
@@ -2750,7 +2759,7 @@ impl Vm {
         if has_any_anims && images_cache.has_animated {
             for &(idx, id, key) in &view.animated_images_cache {
                 let (Some(handle), Some(chains)) = (view.images.handle(id), animation::chains(self, id)) else { continue };
-                let subject = animation::Subject { id, target: (13, handle), serial: 0, source: mirror::hash_of((mirror.tracks(self, id), key)) };
+                let subject = animation::Subject { id, target: (13, handle), serial: 0, source: mirror::hash_of((animation::fingerprint_of(self, id), key)) };
                 if let Some(source) = animations.keep_if_unchanged(&subject, chains) {
                     palette_dirty = true;
                     let Some(record) = mirror.known(id) else { continue };
@@ -2914,6 +2923,7 @@ impl Vm {
             view.screen_wire_rev = view.wire.alloc_rev();
         }
         view.images_cache = images_cache;
+        view.screen_cache = screen_cache;
         view.visual_cache = visual_cache;
         let palette_retired = std::mem::take(&mut view.palette.retired_this_view);
         if !frames.is_empty() || palette_retired {

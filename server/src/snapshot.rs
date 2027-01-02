@@ -2811,7 +2811,7 @@ fn restore_heap_into_vm(
                 steps,
             });
         }
-        vm.ext.animations.insert(ObjId(*id), out_tracks);
+        vm.ext.animations.insert(ObjId(*id), out_tracks.into());
     }
 
     vm.ext.flicks.clear();

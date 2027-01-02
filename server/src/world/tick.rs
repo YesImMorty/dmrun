@@ -438,7 +438,7 @@ impl Vm {
         if !self.ext.animations.is_empty() {
             let now = frame_time;
             self.ext.animations.retain(|_, tracks| {
-                tracks.retain(|t| t.loops <= 0 || t.start + t.duration() * t.loops as f32 > now);
+                if !tracks.iter().all(|t| t.running(now)) { tracks.retain(|t| t.running(now)); }
                 !tracks.is_empty()
             });
         }

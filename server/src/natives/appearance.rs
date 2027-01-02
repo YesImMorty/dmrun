@@ -218,8 +218,12 @@ struct FilterAttachment {
     peers: smallvec::SmallVec<[ObjId; 2]>,
 }
 
+const FILTER_SWEEP_MIN: usize = 4096;
+
 thread_local! {
     static FILTER_HANDLES: std::cell::RefCell<crate::fast::HashMap<u32, FilterAttachment>> = Default::default();
+    /// Twice what the last sweep left, so a world with many live filters does not sweep on every new one.
+    static FILTER_SWEEP_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(FILTER_SWEEP_MIN) };
 }
 
 static NEXT_FILTER_HANDLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
@@ -231,8 +235,9 @@ fn register_filter_handle(list: &ListRef, peers: smallvec::SmallVec<[ObjId; 2]>)
         tag = NEXT_FILTER_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     FILTER_HANDLES.with_borrow_mut(|map| {
-        if map.len() >= 4096 {
+        if map.len() >= FILTER_SWEEP_AT.get() {
             map.retain(|_, v| v.list.strong_count() > 0);
+            FILTER_SWEEP_AT.set((map.len() * 2).max(FILTER_SWEEP_MIN));
         }
         map.insert(tag, FilterAttachment { list: std::rc::Rc::downgrade(list), peers });
     });
@@ -1652,6 +1657,22 @@ impl Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_filters_past_the_sweep_size_are_not_swept_on_every_new_one() {
+        let lists: Vec<Value> = (0..FILTER_SWEEP_MIN * 2).map(|_| Value::list(Vec::new())).collect();
+        let register = |value: &Value| match value {
+            Value::List(list) => register_filter_handle(list, Default::default()),
+            _ => unreachable!(),
+        };
+        let tags: Vec<u32> = lists.iter().map(register).collect();
+        assert!(FILTER_SWEEP_AT.get() >= FILTER_SWEEP_MIN * 2);
+        FILTER_HANDLES.with_borrow(|map| assert!(tags.iter().all(|tag| map.contains_key(tag))));
+        drop(lists);
+        let kept: Vec<Value> = (0..FILTER_SWEEP_MIN * 2).map(|_| Value::list(Vec::new())).collect();
+        kept.iter().for_each(|value| { register(value); });
+        FILTER_HANDLES.with_borrow(|map| assert!(tags.iter().all(|tag| !map.contains_key(tag))));
+    }
 
     #[test]
     fn animate_client_updates_pixel_vars_records_track_and_cancels_cleanly() {

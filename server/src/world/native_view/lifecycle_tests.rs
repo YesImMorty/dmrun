@@ -111,7 +111,7 @@ fn animations_follow_native_bindings_and_resume_at_original_phase() {
         }],
     };
     for id in [obj, turf, area, hud, image] {
-        vm.ext.animations.insert(id, vec![sequence.clone()]);
+        vm.ext.animations.insert(id, vec![sequence.clone()].into());
     }
     let mut parallel = sequence.clone();
     parallel.start += 2.;
@@ -248,7 +248,7 @@ fn messages_about_a_movable_carry_its_serial_whichever_way_it_faces() {
     for dir in [2., 4., 8., 1.] {
         for (id, kind, reference, serial) in expected {
             vm.set_var(&Value::Ref(id), "dir", Value::Num(dir)).unwrap();
-            vm.ext.animations.insert(id, vec![pulse(vm.time)]);
+            vm.ext.animations.insert(id, vec![pulse(vm.time)].into());
             vm.set_var(&Value::Ref(id), "name", Value::str("moving")).unwrap();
             let started = packets(&view(&mut vm, client, &rx));
             assert_eq!(started.iter().map(|p| (p.atom_kind, p.atom_id, p.serial)).collect::<Vec<_>>(), [(kind, reference, serial)]);
@@ -282,7 +282,7 @@ fn an_animated_movable_that_leaves_is_only_removed() {
     let far = *vm.grid.get(&(25, 1, 1)).unwrap();
     let token = create(&mut vm, "/obj/token");
     vm.relocate(token, Some(near));
-    vm.ext.animations.insert(token, vec![pulse(vm.time)]);
+    vm.ext.animations.insert(token, vec![pulse(vm.time)].into());
     assert_eq!(packets(&view(&mut vm, client, &rx)).len(), 1);
     let reference = wire(&vm, client, token);
     vm.relocate(token, Some(far));
@@ -444,6 +444,47 @@ fn visual_graph_keeps_atom_identity_and_private_image_membership() {
         .iter()
         .any(|(t, b)| *t == 53 && b[8..13] == [0, 255, 255, 0, 0]));
     assert!(removed.contains(&(216, vec![1, 0, 1, 1, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0])));
+}
+
+#[test]
+fn an_unchanged_screen_is_not_gone_over_again_and_every_change_still_arrives() {
+    let (_root, mut vm) = room();
+    let (client, rx) = connect(&mut vm, "owner");
+    let huds: Vec<ObjId> = (0..3).map(|_| create(&mut vm, "/obj/indicator")).collect();
+    let show = |vm: &mut Vm, ids: &[ObjId]| {
+        let list = Value::list(ids.iter().copied().map(Value::Ref).collect());
+        vm.set_var(&Value::Ref(client), "screen", list).unwrap();
+    };
+    let settled = |vm: &Vm| vm.clients[&client].native.as_ref().unwrap().screen_cache.settled;
+    show(&mut vm, &huds[..2]);
+    assert!(!view(&mut vm, client, &rx).is_empty());
+    for _ in 0..3 { assert!(view(&mut vm, client, &rx).is_empty()); }
+    assert!(settled(&vm));
+
+    vm.set_var(&Value::Ref(huds[1]), "name", Value::str("renamed")).unwrap();
+    assert!(view(&mut vm, client, &rx).iter().any(|(t, b)| *t == 38 && b.windows(7).any(|w| w == b"renamed")));
+    vm.set_var(&Value::Ref(huds[0]), "screen_loc", Value::str("3,1")).unwrap();
+    assert!(!view(&mut vm, client, &rx).is_empty());
+
+    let Some(Value::List(list)) = vm.obj(client).and_then(|c| c.vars.get_sym(sym::SCREEN)).cloned() else { panic!() };
+    list.borrow_mut().items.push(Value::Ref(huds[2]));
+    assert!(view(&mut vm, client, &rx).iter().any(|(t, _)| *t == 118));
+    list.borrow_mut().items.swap(0, 2);
+    assert!(view(&mut vm, client, &rx).iter().any(|(t, _)| *t == 118));
+    for _ in 0..3 { assert!(view(&mut vm, client, &rx).is_empty()); }
+    assert!(settled(&vm));
+
+    // An item that also lies on a tile in view is changed and taken from there.
+    let turf = *vm.grid.get(&(2, 1, 1)).unwrap();
+    vm.relocate(huds[2], Some(turf));
+    view(&mut vm, client, &rx);
+    vm.relocate(huds[2], None);
+    view(&mut vm, client, &rx);
+    assert!(view(&mut vm, client, &rx).is_empty());
+    vm.delete(huds[1]);
+    assert!(view(&mut vm, client, &rx).iter().any(|(t, _)| *t == 118));
+    show(&mut vm, &[]);
+    assert!(view(&mut vm, client, &rx).iter().any(|(t, _)| *t == 118));
 }
 
 #[test]
@@ -3337,7 +3378,7 @@ fn step_offsets_and_animations_keep_raw_pixel_offsets_without_folding_or_snappin
         start,
         loops: 1,
         steps: vec![AnimStep { time: 10., easing: 1, vars: vec![("x", json!(5), json!(20))] }],
-    }]);
+    }].into());
     let frames = view(&mut vm, client, &rx);
     assert_eq!(sec(&frames, sid, 5), Some(streams::tests::bytes("1400fdff00000000")));
     assert_eq!(sec(&frames, sid, 7), None, "unchanged step_x/step_y must not resend");
@@ -3362,7 +3403,7 @@ fn step_offsets_and_animations_keep_raw_pixel_offsets_without_folding_or_snappin
         start: vm.time,
         loops: 1,
         steps: vec![AnimStep { time: 10., easing: 1, vars: vec![("a", json!(255), json!(100))] }],
-    }]);
+    }].into());
     let frames = view(&mut vm, client, &rx);
     let base_faded_app = u32::from_le_bytes(sec(&frames, fid, 4).unwrap().try_into().unwrap());
     let anim = packets(&frames).into_iter().find(|p| (p.atom_kind, p.atom_id) == (2, fid)).unwrap();

@@ -70,6 +70,14 @@ pub(super) fn chains(vm: &Vm, id: ObjId) -> Option<Chains<'_>> {
     vm.ext.animations.get(&id).map(|tracks| Chains::Plain(tracks))
 }
 
+/// The fingerprint of what `chains` returns, zero without animations.
+pub(super) fn fingerprint_of(vm: &Vm, id: ObjId) -> u64 {
+    if let Some(list) = vm.ext.chains.get(&id) {
+        return list.fingerprint(|list| fingerprint(Chains::Combined(list)));
+    }
+    vm.ext.animations.get(&id).map_or(0, |tracks| tracks.fingerprint(|list| fingerprint(Chains::Plain(list))))
+}
+
 fn hash_json_value(v: &serde_json::Value, h: &mut impl std::hash::Hasher) {
     use serde_json::Value;
     match v {
@@ -296,6 +304,21 @@ mod tests {
             parallel: false,
             steps: vec![AnimStep { time: 5.0, easing: 1, vars }],
         }]
+    }
+
+    #[test]
+    fn a_timeline_makes_its_fingerprint_again_after_any_write() {
+        let mut timeline: crate::natives::Timeline<AnimTrack> = plain_track(vec![("a", json!(0), json!(255))]).into();
+        let of = |t: &crate::natives::Timeline<AnimTrack>| t.fingerprint(|list| fingerprint(Chains::Plain(list)));
+        let first = of(&timeline);
+        assert_eq!(timeline.fingerprint(|_| unreachable!()), first);
+        timeline[0].loops = 7;
+        let looped = of(&timeline);
+        assert_ne!(looped, first);
+        let again = timeline[0].clone();
+        timeline.push(again);
+        assert_eq!(of(&timeline), fingerprint(Chains::Plain(&timeline.to_vec())));
+        assert_ne!(of(&timeline), looped);
     }
 
     #[test]

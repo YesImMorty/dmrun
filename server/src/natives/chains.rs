@@ -1,4 +1,4 @@
-use super::state::{AnimChain, AnimStep, AnimTrack, FilterKey};
+use super::state::{AnimChain, AnimStep, AnimTrack, FilterKey, Timeline};
 use crate::interp::*;
 use crate::value::ObjId;
 
@@ -28,7 +28,8 @@ impl Vm {
         let chains = self.ext.chains.entry(atom).or_insert_with(|| {
             animations.get(&atom).into_iter().flatten()
                 .map(|track| AnimChain { id: next_id(), filter: None, tag: None, superseded: false, track: track.clone() })
-                .collect()
+                .collect::<Vec<_>>()
+                .into()
         });
         let Some(Sequence { loops, flags, delay, tag }) = sequence else {
             if let Some(last) = chains.iter_mut().rev().find(|c| filter_matches(&c.filter, &filter)) {
@@ -78,10 +79,10 @@ fn filter_matches(a: &Option<FilterKey>, b: &Option<FilterKey>) -> bool {
 }
 
 /// Forgets finished chains. The loops they had replaced must not run on without them.
-pub(crate) fn sweep_chains(chains: &mut Vec<AnimChain>, now: f32) {
-    let before = chains.len();
+pub(crate) fn sweep_chains(chains: &mut Timeline<AnimChain>, now: f32) {
+    if chains.iter().all(|c| c.track.running(now)) { return; }
     chains.retain(|c| c.track.running(now));
-    if chains.len() != before { end_superseded(chains, now); }
+    end_superseded(chains, now);
 }
 
 fn end_superseded(chains: &mut Vec<AnimChain>, now: f32) {

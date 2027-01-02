@@ -13,7 +13,7 @@ pub(in crate::world) const SELF: u8 = 8;
 pub(in crate::world) const ALL: u8 = TURF | OBJ | MOB;
 
 /// Ticks an atom nobody looked at is remembered for.
-const IDLE_TICKS: u64 = 1200;
+pub(super) const IDLE_TICKS: u64 = 1200;
 /// Sentinel for `Record::polled_slot` when the atom is not in `Mirror::polled_atoms`.
 const NO_POLL: u32 = u32::MAX;
 /// Recent pass dirty history depth so `NativePace`-skipped clients keep incremental cache hits.
@@ -47,7 +47,6 @@ pub(crate) struct Mirror {
     /// individually on `open()` without wiping untouched tiles.
     polled_atoms: Vec<ObjId>,
     animated: HashSet<ObjId>,
-    tracks: std::cell::RefCell<HashMap<ObjId, u64>>,
     mouse: HashMap<NodeIndex, (bool, u8)>,
     /// Cached `Vm::native_client_caps` keyed by `(hot_types, hot_procs, hot_proc_chains)` lengths.
     /// Cleared on `Mirror::clear()` (including `invalidate_proc_settings`).
@@ -178,7 +177,6 @@ impl Mirror {
             self.pass_dirty_ids.clear();
         }
         self.pass = self.pass.wrapping_add(1).max(1);
-        self.tracks.get_mut().clear();
         for id in changed.ids { self.forget(vm, id); }
         for id in changed.tiles { self.touch(vm, id); }
         self.follow_animations(vm);
@@ -268,10 +266,6 @@ impl Mirror {
     /// A record this pass has already asked `record` for.
     pub(super) fn known(&self, id: ObjId) -> Option<&Record> {
         self.records.get(id)
-    }
-
-    pub(super) fn tracks(&self, vm: &Vm, id: ObjId) -> u64 {
-        *self.tracks.borrow_mut().entry(id).or_insert_with(|| animation::chains(vm, id).map_or(0, animation::fingerprint))
     }
 
     pub(super) fn mouse_tracking(&mut self, vm: &Vm, ty: NodeIndex) -> (bool, u8) {

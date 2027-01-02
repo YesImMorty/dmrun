@@ -11233,7 +11233,7 @@ fn multiz_openspace_particles_generator_and_child_animate_stay_flat_and_invalida
                     easing: 1,
                     vars: vec![("alpha", serde_json::json!(255.0), serde_json::json!(120.0))],
                 }],
-            }],
+            }].into()
         );
 
         let beacon2 = vm.instantiate(vm.find_type("/obj/beacon").unwrap()).unwrap();
@@ -11345,7 +11345,7 @@ fn multiz_openspace_particles_generator_and_child_animate_stay_flat_and_invalida
                     easing: 1,
                     vars: vec![("alpha", serde_json::json!(255.0), serde_json::json!(80.0))],
                 }],
-            }],
+            }].into()
         );
         vm.tick_count = 7;
         vm.time = 7.0;
