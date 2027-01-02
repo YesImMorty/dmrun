@@ -947,3 +947,43 @@ test('setView skips view.atoms scans when vacuum is supplied or no positional vo
   player.setView({ cx: 12, cy: 10, rx: 2, ry: 2, atoms: trackedAtoms, vacuum: '', sightTurfOpaque: '0000000' });
   assert.ok(voiceGain.events.length > eventsBefore, 're-routes after 100ms throttle window elapses');
 });
+
+test('SOUND_UPDATE preserves pitched frequency on omitted or zero frequency for both pending and playing voices', async t => {
+  fakeAudio(t);
+  const player = new SoundPlayer(f => f);
+
+  // 1. Same-tick volume-only and explicit frequency: 0 SOUND_UPDATE while still pending decode.
+  player.play({
+    file: 'sound/runtime/instruments/piano/c4.ogg',
+    channel: 20,
+    volume: 80,
+    frequency: 1.122462,
+    repeat: 1,
+    x: 2,
+  });
+  player.play({ file: '', channel: 20, volume: 65, status: 16 });
+  player.play({ file: '', channel: 20, volume: 55, frequency: 0, status: 16 });
+  await until(() => player.query().length === 1);
+
+  const ctx = Context.last;
+  const source = ctx.sources[0];
+  assert.equal(source.playbackRate.value, 1.122462);
+  assert.equal(source.loop, true);
+  assert.equal(source.output.gain.value, 0.55);
+
+  // 2. While actively playing, omitted, 0, negative, or NaN frequency preserves pitch while updating volume.
+  for (const badFreq of [undefined, 0, -1, Number.NaN]) {
+    const update = { file: '', channel: 20, volume: 40, status: 16 };
+    if (badFreq !== undefined) update.frequency = badFreq;
+    player.play(update);
+    assert.equal(source.playbackRate.value, 1.122462);
+    assert.equal(source.loop, true);
+    assert.equal(source.output.gain.value, 0.4);
+  }
+
+  // 3. Explicit positive frequency updates playback rate normally (including 1.0 and 1.5).
+  player.play({ file: '', channel: 20, frequency: 1.5, status: 16 });
+  assert.equal(source.playbackRate.value, 1.5);
+  player.play({ file: '', channel: 20, frequency: 1.0, status: 16 });
+  assert.equal(source.playbackRate.value, 1.0);
+});

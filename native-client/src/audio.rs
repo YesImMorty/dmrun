@@ -976,6 +976,9 @@ impl SpatialDspProcessor {
     }
 }
 
+#[cfg(feature = "audio")]
+const NO_SEEK_BITS: u64 = u64::MAX;
+
 /// Shared real-time spatial DSP control updated in-place by `SOUND_UPDATE` packets
 /// and polled lock-free on the audio thread via an atomic generation counter.
 #[derive(Debug)]
@@ -991,7 +994,7 @@ impl LiveSpatialControl {
         Self {
             generation: AtomicU64::new(1),
             #[cfg(feature = "audio")]
-            seek_bits: AtomicU64::new(0),
+            seek_bits: AtomicU64::new(NO_SEEK_BITS),
             params: parking_lot::RwLock::new(initial),
         }
     }
@@ -1311,8 +1314,8 @@ impl<S: rodio::Source<Item = f32>> SpatialRodioSource<S> {
         if current_gen != self.last_gen {
             self.last_gen = current_gen;
             self.dsp.set_params(self.control.params());
-            let seek = self.control.seek_bits.swap(0, Ordering::Relaxed);
-            if seek != 0 {
+            let seek = self.control.seek_bits.swap(NO_SEEK_BITS, Ordering::Relaxed);
+            if seek != NO_SEEK_BITS {
                 let _ =
                     rodio::Source::try_seek(self, Duration::from_secs_f64(f64::from_bits(seek)));
             }
@@ -3056,7 +3059,10 @@ impl AudioHost {
                 bus: ch.bus,
                 dsp_control: Arc::clone(&ch.dsp_control),
             };
-            pending.dsp_control.seek_bits.store(0, Ordering::Relaxed);
+            pending
+                .dsp_control
+                .seek_bits
+                .store(NO_SEEK_BITS, Ordering::Relaxed);
             if let Some(entry) = self.sound_cache.get(&key).cloned() {
                 self.dispatch_cached_entry(&pending, entry, mixer);
             } else if (ch.repeating || ch.paused)
@@ -3630,35 +3636,91 @@ impl AudioHost {
             } else {
                 Vec::new()
             };
+            let is_deser = cue.present_fields.is_deserialized();
+            let has_volume = !is_deser || cue.present_fields.has_volume();
+            let has_pan = if is_deser {
+                cue.present_fields.has_pan()
+            } else {
+                cue.pan != 0.0
+            };
+            let has_repeat = if is_deser {
+                cue.present_fields.has_repeat()
+            } else {
+                cue.repeat != 0
+            };
+            let has_pos = if is_deser {
+                cue.present_fields.has_pos()
+            } else {
+                cue.x != 0.0 || cue.y != 0.0 || cue.z != 0.0
+            };
+            let has_falloff = if is_deser {
+                cue.present_fields.has_falloff()
+            } else {
+                cue.falloff > 0.0
+            };
+            let has_environment = if is_deser {
+                cue.present_fields.has_environment() && cue.environment >= 0
+            } else {
+                cue.environment != 0
+            };
+            let safe_offset = finite_nonneg_offset(cue.offset);
+            let has_offset = if is_deser {
+                cue.present_fields.has_offset()
+            } else {
+                safe_offset > 0.0
+            };
+            let has_positive_freq = cue.frequency.is_finite() && cue.frequency > 0.0;
+            let mut last_updated_acoustics = None;
+
             for ch_id in target_ids {
                 if let Some(ch) = self.channels.get_mut(&ch_id) {
                     ch.sync_position(now);
                     let mut merged_cue = ch.cue.clone();
-                    merged_cue.volume = cue.volume;
-                    merged_cue.pan = cue.pan;
-                    merged_cue.frequency = cue.frequency;
+                    if has_volume {
+                        merged_cue.volume = cue.volume;
+                    }
+                    if has_pan {
+                        merged_cue.pan = cue.pan;
+                    }
+                    // BYOND SOUND_UPDATE: omitted, 0, negative, or non-finite frequency
+                    // preserves the channel's existing playback frequency/pitch.
+                    if has_positive_freq {
+                        merged_cue.frequency = cue.frequency;
+                    }
                     merged_cue.status = cue.status;
-                    merged_cue.repeat = cue.repeat;
-                    merged_cue.x = cue.x;
-                    merged_cue.y = cue.y;
-                    merged_cue.z = cue.z;
-                    merged_cue.falloff = cue.falloff;
+                    if has_repeat {
+                        merged_cue.repeat = cue.repeat;
+                    }
+                    if has_pos {
+                        merged_cue.x = cue.x;
+                        merged_cue.y = cue.y;
+                        merged_cue.z = cue.z;
+                    }
+                    if has_falloff {
+                        merged_cue.falloff = cue.falloff;
+                    }
+                    if has_environment {
+                        merged_cue.environment = cue.environment;
+                    }
                     if let Some(f) = cue.file.as_deref().filter(|s| !s.is_empty()) {
                         merged_cue.file = Some(f.to_string());
                     }
                     let updated_acoustics =
                         compute_cue_acoustics(self.acoustic_grid.as_ref(), &merged_cue, mixer);
+                    last_updated_acoustics = Some(updated_acoustics);
+
+                    let rate = playback_rate_of(merged_cue.frequency, ch.sample_rate);
+                    let merged_volume = merged_cue.volume;
+                    let merged_repeating = merged_cue.repeat != 0;
 
                     ch.cue = merged_cue;
-                    ch.base_volume = cue.volume;
+                    ch.base_volume = merged_volume;
                     ch.acoustics = updated_acoustics;
                     ch.muted = muted;
                     ch.paused = paused;
-                    ch.repeating = cue.repeat != 0;
-                    let rate = playback_rate_of(cue.frequency, ch.sample_rate);
+                    ch.repeating = merged_repeating;
                     ch.playback_rate = rate;
-                    let safe_offset = finite_nonneg_offset(cue.offset);
-                    if safe_offset > 0.0 {
+                    if has_offset {
                         ch.position_secs = safe_offset;
                         ch.cue.offset = safe_offset as f32;
                         ch.mark = now;
@@ -3680,7 +3742,7 @@ impl AudioHost {
                     let bus_gain = if muted {
                         0.0
                     } else {
-                        (mixer.effective_gain(ch.bus, cue.volume) * focus_gain).clamp(0.0, 1.0)
+                        (mixer.effective_gain(ch.bus, ch.base_volume) * focus_gain).clamp(0.0, 1.0)
                     };
                     ch.effective_gain = (bus_gain * updated_acoustics.gain).clamp(0.0, 1.0);
                     ch.pan = updated_acoustics.pan;
@@ -3697,7 +3759,7 @@ impl AudioHost {
                     }
                 }
             }
-            return acoustics;
+            return last_updated_acoustics.unwrap_or(acoustics);
         }
 
         // BYOND `wait=true` on an explicit active channel serializes behind the playing cue
@@ -4396,6 +4458,245 @@ mod tests {
         // offset=6.0 media secs at rate=2.0 -> 3.0 secs at current frequency; len=20/2=10.0!
         assert!((queried[0].offset - 3.0).abs() < 0.05);
         assert!((queried[0].len - 10.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn volume_only_sound_update_preserves_pitch_loop_pan_and_spatial_state() {
+        let mut host = AudioHost::with_disk_cache_dir(None, 0);
+        let mut grid = AcousticGrid::new(10, 10, 7, 7);
+        grid.set_opaque(12, 10, true); // wall between listener (10,10) and source (14,10)
+        host.set_acoustic_grid(grid);
+        let mixer = AudioMixerConfig::default();
+
+        host.register_known_duration("sound/runtime/instruments/piano/c4.ogg", 10.0, 44_100);
+        let start: SoundCue = serde_json::from_str(
+            r#"{
+                "t": "sound",
+                "file": "sound/runtime/instruments/piano/c4.ogg",
+                "channel": 100,
+                "volume": 80,
+                "frequency": 1.122462,
+                "repeat": 1,
+                "pan": 25,
+                "x": 4,
+                "y": 0,
+                "z": 1,
+                "falloff": 3,
+                "environment": 2
+            }"#,
+        )
+        .expect("start SoundCue deserializes");
+        let p0 = host.handle_spatial_cue(&start, &mixer);
+        assert_eq!(p0.walls_occluded, 1);
+
+        // Same-tick SS13 process_decay() volume-only SOUND_UPDATE omits frequency, repeat, pan, x/y/z, falloff.
+        let decay_raw = r#"{"t":"sound","file":"","channel":100,"volume":48,"status":16}"#;
+        let decay: SoundCue = serde_json::from_str(decay_raw).expect("decay SoundCue deserializes");
+        // Serializing back (e.g. for POV replays) must not synthesize omitted zero fields.
+        let reserialized = serde_json::to_value(&decay).unwrap();
+        assert!(reserialized.get("frequency").is_none());
+        assert!(reserialized.get("pan").is_none());
+        assert!(reserialized.get("repeat").is_none());
+        assert!(reserialized.get("x").is_none());
+        assert!(reserialized.get("falloff").is_none());
+
+        let p1 = host.handle_spatial_cue(&decay, &mixer);
+        assert_eq!(p1.walls_occluded, 1);
+
+        let ch = host.channels.get(&100).expect("channel 100 active");
+        assert!((ch.base_volume - 48.0).abs() < 1e-4);
+        assert!((ch.cue.volume - 48.0).abs() < 1e-4);
+        assert!((ch.cue.frequency - 1.122462).abs() < 1e-6);
+        assert!((ch.playback_rate - 1.122462).abs() < 1e-5);
+        assert!(ch.repeating);
+        assert_eq!(ch.cue.repeat, 1);
+        assert!((ch.cue.pan - 25.0).abs() < 1e-4);
+        assert!((ch.pan - 0.25).abs() < 1e-4);
+        assert!((ch.cue.x - 4.0).abs() < 1e-4);
+        assert!((ch.cue.y - 0.0).abs() < 1e-4);
+        assert!((ch.cue.z - 1.0).abs() < 1e-4);
+        assert!((ch.cue.falloff - 3.0).abs() < 1e-4);
+        assert_eq!(ch.cue.environment, 2);
+        assert_eq!(ch.dsp_control.params().walls_occluded, 1);
+
+        let q = host.query_active_channels();
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].repeat, 1);
+        assert!((q[0].len - (10.0 / 1.122462)).abs() < 0.05);
+
+        // Pause-only SOUND_UPDATE omitting volume preserves volume + pitch + spatial state.
+        let pause_only: SoundCue =
+            serde_json::from_str(r#"{"file":"","channel":100,"status":18}"#).unwrap();
+        host.handle_spatial_cue(&pause_only, &mixer);
+        let ch = host.channels.get(&100).unwrap();
+        assert!(ch.paused);
+        assert!((ch.base_volume - 48.0).abs() < 1e-4);
+        assert!((ch.playback_rate - 1.122462).abs() < 1e-5);
+        assert!(ch.repeating);
+
+        // BYOND bridge volume-only update carries default `environment: -1`, which must preserve `environment: 2`.
+        let byond_decay: SoundCue = serde_json::from_str(
+            r#"{"file":"","channel":100,"volume":32,"environment":-1,"status":16}"#,
+        )
+        .unwrap();
+        host.handle_spatial_cue(&byond_decay, &mixer);
+        let ch = host.channels.get(&100).unwrap();
+        assert!(!ch.paused);
+        assert!((ch.base_volume - 32.0).abs() < 1e-4);
+        assert_eq!(ch.cue.environment, 2);
+        assert!((ch.playback_rate - 1.122462).abs() < 1e-5);
+
+        // Explicit JSON updates still mutate spatial coordinates, falloff, pan, and repeat.
+        let move_and_stop_loop: SoundCue = serde_json::from_str(
+            r#"{"file":"","channel":100,"status":16,"x":-2,"falloff":2,"pan":0,"repeat":0}"#,
+        )
+        .unwrap();
+        host.handle_spatial_cue(&move_and_stop_loop, &mixer);
+        let ch = host.channels.get(&100).unwrap();
+        assert!(!ch.repeating);
+        assert_eq!(ch.cue.repeat, 0);
+        assert!((ch.cue.pan - 0.0).abs() < 1e-4);
+        assert!((ch.cue.x - (-2.0)).abs() < 1e-4);
+        assert!((ch.cue.y - 0.0).abs() < 1e-4);
+        assert!((ch.cue.z - 0.0).abs() < 1e-4);
+        assert!((ch.cue.falloff - 2.0).abs() < 1e-4);
+        assert_eq!(ch.dsp_control.params().walls_occluded, 0);
+        assert!((ch.playback_rate - 1.122462).abs() < 1e-5);
+    }
+
+    #[test]
+    fn volume_only_sound_update_while_pending_fetch_preserves_pitch_and_spatial_state() {
+        let mut host = AudioHost::with_disk_cache_dir(None, 0);
+        let mixer = AudioMixerConfig::default();
+
+        let path = "sound/runtime/instruments/piano/c4.mid";
+        let start: SoundCue = serde_json::from_str(&format!(
+            r#"{{
+                "t": "sound",
+                "file": "{path}",
+                "channel": 101,
+                "volume": 75,
+                "frequency": 1.259921,
+                "repeat": 1,
+                "pan": -30,
+                "x": 3,
+                "falloff": 2
+            }}"#
+        ))
+        .unwrap();
+        host.handle_cue(&start, &mixer);
+
+        // Simulate in-flight HTTP fetch waiting in `pending_cues`.
+        host.pending_cues.insert(
+            path.into(),
+            vec![PendingSoundCue {
+                chan_id: 101,
+                seq: host.channel_seq[&101],
+                cue: start.clone(),
+                bus: AudioBus::Sfx,
+                dsp_control: Arc::clone(&host.channels[&101].dsp_control),
+            }],
+        );
+
+        // Same-tick decay update arrives BEFORE the fetch completes.
+        let decay: SoundCue =
+            serde_json::from_str(r#"{"file":"","channel":101,"volume":60,"status":16}"#).unwrap();
+        host.handle_cue(&decay, &mixer);
+
+        // Fetch completes and poll_playback copies `ch.cue` onto `pending.cue` and dispatches.
+        let entry = prepare_fetched_entry(path, build_minimal_harmonica_midi()).unwrap();
+        host.fetch_tx
+            .send(FetchedSound {
+                key: path.into(),
+                from_disk: false,
+                cached_ver: None,
+                payload: Ok(entry),
+            })
+            .unwrap();
+        host.poll_playback(&mixer);
+
+        assert_eq!(host.fetched_cues_played(), 1);
+        let ch = host.channels.get(&101).expect("channel 101 active");
+        assert!((ch.base_volume - 60.0).abs() < 1e-4);
+        assert!((ch.cue.frequency - 1.259921).abs() < 1e-6);
+        assert!((ch.playback_rate - 1.259921).abs() < 1e-5);
+        assert!(ch.repeating);
+        assert!((ch.cue.pan - (-30.0)).abs() < 1e-4);
+        assert!((ch.cue.x - 3.0).abs() < 1e-4);
+        assert!((ch.cue.falloff - 2.0).abs() < 1e-4);
+
+        let dur = ch.duration_secs.expect("MIDI duration registered");
+        let q = host.query_active_channels();
+        assert_eq!(q.len(), 1);
+        assert!((q[0].len - (dur / 1.259921)).abs() < 0.02);
+    }
+
+    #[test]
+    fn sound_update_frequency_zero_preserves_pitch_while_positive_updates_rate() {
+        let mut host = AudioHost::with_disk_cache_dir(None, 0);
+        let mixer = AudioMixerConfig::default();
+        host.register_known_duration("sound/runtime/instruments/piano/c4.ogg", 12.0, 44_100);
+
+        let start: SoundCue = serde_json::from_str(
+            r#"{"file":"sound/runtime/instruments/piano/c4.ogg","channel":102,"volume":80,"frequency":1.122462}"#,
+        )
+        .unwrap();
+        host.handle_cue(&start, &mixer);
+        assert!((host.channels[&102].playback_rate - 1.122462).abs() < 1e-5);
+
+        #[cfg(feature = "audio")]
+        {
+            let (sink, _queue) = rodio::Sink::new_idle();
+            sink.set_speed(host.channels[&102].playback_rate);
+            host.sinks.insert(102, sink);
+        }
+
+        // Explicit frequency: 0.0 in JSON must preserve existing pitch.
+        let zero_freq: SoundCue = serde_json::from_str(
+            r#"{"file":"","channel":102,"volume":55,"frequency":0.0,"status":16}"#,
+        )
+        .unwrap();
+        host.handle_cue(&zero_freq, &mixer);
+        assert!((host.channels[&102].cue.frequency - 1.122462).abs() < 1e-6);
+        assert!((host.channels[&102].playback_rate - 1.122462).abs() < 1e-5);
+        assert!((host.channels[&102].base_volume - 55.0).abs() < 1e-4);
+        #[cfg(feature = "audio")]
+        assert!((host.sinks[&102].speed() - 1.122462).abs() < 1e-5);
+
+        // Negative and non-finite frequencies also preserve existing pitch.
+        for bad_freq in [-1.5_f32, f32::NAN, f32::INFINITY] {
+            host.handle_cue(
+                &SoundCue {
+                    channel: 102,
+                    volume: 50.0,
+                    frequency: bad_freq,
+                    status: SOUND_UPDATE,
+                    ..Default::default()
+                },
+                &mixer,
+            );
+            assert!((host.channels[&102].cue.frequency - 1.122462).abs() < 1e-6);
+            assert!((host.channels[&102].playback_rate - 1.122462).abs() < 1e-5);
+        }
+
+        // Explicit positive frequencies (1.0, 1.5, 22050.0 Hz) update playback rate normally.
+        for (freq, expected_rate, expected_len) in [
+            (1.0_f32, 1.0_f32, 12.0_f64),
+            (1.5_f32, 1.5_f32, 8.0_f64),
+            (22_050.0_f32, 0.5_f32, 24.0_f64),
+        ] {
+            let upd: SoundCue = serde_json::from_str(&format!(
+                r#"{{"file":"","channel":102,"frequency":{freq},"status":16}}"#
+            ))
+            .unwrap();
+            host.handle_cue(&upd, &mixer);
+            assert!((host.channels[&102].cue.frequency - freq).abs() < 1e-4);
+            assert!((host.channels[&102].playback_rate - expected_rate).abs() < 1e-5);
+            #[cfg(feature = "audio")]
+            assert!((host.sinks[&102].speed() - expected_rate).abs() < 1e-5);
+            let q = host.query_active_channels();
+            assert!((q[0].len - expected_len).abs() < 0.05);
+        }
     }
 
     #[test]

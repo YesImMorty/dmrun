@@ -378,11 +378,11 @@ where
     Ok(de_opt_u32(deserializer)?.unwrap_or(0))
 }
 
-fn de_u8_clamped<'de, D>(deserializer: D) -> Result<u8, D::Error>
+fn de_opt_u8_clamped<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    Ok(de_opt_i32(deserializer)?.unwrap_or(0).clamp(0, 255) as u8)
+    Ok(de_opt_i32(deserializer)?.map(|v| v.clamp(0, 255) as u8))
 }
 
 fn de_i32<'de, D>(deserializer: D) -> Result<i32, D::Error>
@@ -392,43 +392,26 @@ where
     Ok(de_opt_i32(deserializer)?.unwrap_or(0))
 }
 
-fn de_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Ok(de_opt_bool(deserializer)?.unwrap_or(false))
-}
-
-fn de_f32_or_zero<'de, D>(deserializer: D) -> Result<f32, D::Error>
+fn de_opt_f32<'de, D>(deserializer: D) -> Result<Option<f32>, D::Error>
 where
     D: Deserializer<'de>,
 {
     let val = Option::<Value>::deserialize(deserializer)?;
-    let Some(v) = val else { return Ok(0.0) };
+    let Some(v) = val else { return Ok(None) };
     match v {
-        Value::Null => Ok(0.0),
-        Value::Number(n) => Ok(n.as_f64().unwrap_or(0.0) as f32),
+        Value::Null => Ok(None),
+        Value::Number(n) => Ok(Some(n.as_f64().unwrap_or(0.0) as f32)),
         other => Err(serde::de::Error::custom(format!(
             "expected number for f32, got {other}"
         ))),
     }
 }
 
-fn de_f32_volume<'de, D>(deserializer: D) -> Result<f32, D::Error>
+fn de_f32_or_zero<'de, D>(deserializer: D) -> Result<f32, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let val = Option::<Value>::deserialize(deserializer)?;
-    let Some(v) = val else {
-        return Ok(default_volume());
-    };
-    match v {
-        Value::Null => Ok(default_volume()),
-        Value::Number(n) => Ok(n.as_f64().unwrap_or(100.0) as f32),
-        other => Err(serde::de::Error::custom(format!(
-            "expected number for volume, got {other}"
-        ))),
-    }
+    Ok(de_opt_f32(deserializer)?.unwrap_or(0.0))
 }
 
 /// 2D BYOND affine matrix `[a, b, c, d, e, f]` where `x' = a*x + b*y + c`, `y' = d*x + e*y + f`.
@@ -913,41 +896,367 @@ pub enum OrderRun {
     Range { start: usize, len: usize },
 }
 
+/// Bitmask recording which optional fields were explicitly present when a `SoundCue`
+/// was deserialized from wire JSON.
+///
+/// Transparent to `PartialEq` so direct Rust struct literals (`..Default::default()`)
+/// compare equal to deserialized cues with identical field values, and respected by
+/// `SoundCue`'s `Serialize` implementation so recorded POV replays preserve partial
+/// `SOUND_UPDATE` omission semantics.
+#[doc(hidden)]
+#[derive(Clone, Copy, Default)]
+pub struct SoundCueFields(u16);
+
+impl SoundCueFields {
+    const DESERIALIZED: u16 = 1 << 0;
+    const CHANNEL: u16 = 1 << 1;
+    const VOLUME: u16 = 1 << 2;
+    const REPEAT: u16 = 1 << 3;
+    const WAIT: u16 = 1 << 4;
+    const FREQUENCY: u16 = 1 << 5;
+    const PAN: u16 = 1 << 6;
+    const PRIORITY: u16 = 1 << 7;
+    const STATUS: u16 = 1 << 8;
+    const X: u16 = 1 << 9;
+    const Y: u16 = 1 << 10;
+    const Z: u16 = 1 << 11;
+    const FALLOFF: u16 = 1 << 12;
+    const OFFSET: u16 = 1 << 13;
+    const ENVIRONMENT: u16 = 1 << 14;
+
+    #[inline]
+    pub const fn is_deserialized(self) -> bool {
+        (self.0 & Self::DESERIALIZED) != 0
+    }
+
+    #[inline]
+    pub const fn has_channel(self) -> bool {
+        (self.0 & Self::CHANNEL) != 0
+    }
+
+    #[inline]
+    pub const fn has_volume(self) -> bool {
+        (self.0 & Self::VOLUME) != 0
+    }
+
+    #[inline]
+    pub const fn has_repeat(self) -> bool {
+        (self.0 & Self::REPEAT) != 0
+    }
+
+    #[inline]
+    pub const fn has_wait(self) -> bool {
+        (self.0 & Self::WAIT) != 0
+    }
+
+    #[inline]
+    pub const fn has_frequency(self) -> bool {
+        (self.0 & Self::FREQUENCY) != 0
+    }
+
+    #[inline]
+    pub const fn has_pan(self) -> bool {
+        (self.0 & Self::PAN) != 0
+    }
+
+    #[inline]
+    pub const fn has_priority(self) -> bool {
+        (self.0 & Self::PRIORITY) != 0
+    }
+
+    #[inline]
+    pub const fn has_status(self) -> bool {
+        (self.0 & Self::STATUS) != 0
+    }
+
+    #[inline]
+    pub const fn has_x(self) -> bool {
+        (self.0 & Self::X) != 0
+    }
+
+    #[inline]
+    pub const fn has_y(self) -> bool {
+        (self.0 & Self::Y) != 0
+    }
+
+    #[inline]
+    pub const fn has_z(self) -> bool {
+        (self.0 & Self::Z) != 0
+    }
+
+    #[inline]
+    pub const fn has_pos(self) -> bool {
+        (self.0 & (Self::X | Self::Y | Self::Z)) != 0
+    }
+
+    #[inline]
+    pub const fn has_falloff(self) -> bool {
+        (self.0 & Self::FALLOFF) != 0
+    }
+
+    #[inline]
+    pub const fn has_offset(self) -> bool {
+        (self.0 & Self::OFFSET) != 0
+    }
+
+    #[inline]
+    pub const fn has_environment(self) -> bool {
+        (self.0 & Self::ENVIRONMENT) != 0
+    }
+}
+
+impl PartialEq for SoundCueFields {
+    #[inline]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for SoundCueFields {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SoundCueFields({:#06x})", self.0)
+    }
+}
+
 /// Sound cue delivered by `{ t: "sound", ... }`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SoundCue {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
-    #[serde(default)]
     pub file: Option<String>,
-    #[serde(default, deserialize_with = "de_i32")]
     pub channel: i32,
-    #[serde(default = "default_volume", deserialize_with = "de_f32_volume")]
     pub volume: f32,
-    #[serde(default, deserialize_with = "de_i32")]
     pub repeat: i32,
-    #[serde(default, deserialize_with = "de_bool")]
     pub wait: bool,
-    #[serde(default, deserialize_with = "de_f32_or_zero")]
     pub frequency: f32,
-    #[serde(default, deserialize_with = "de_f32_or_zero")]
     pub pan: f32,
-    #[serde(default, deserialize_with = "de_u8_clamped")]
     pub priority: u8,
-    #[serde(default, deserialize_with = "de_u32")]
     pub status: u32,
-    #[serde(default, deserialize_with = "de_f32_or_zero")]
     pub x: f32,
-    #[serde(default, deserialize_with = "de_f32_or_zero")]
     pub y: f32,
-    #[serde(default, deserialize_with = "de_f32_or_zero")]
     pub z: f32,
-    #[serde(default, deserialize_with = "de_f32_or_zero")]
     pub falloff: f32,
-    #[serde(default, deserialize_with = "de_f32_or_zero")]
     pub offset: f32,
-    #[serde(default, deserialize_with = "de_i32")]
     pub environment: i32,
+    /// Presence bitmask populated during JSON deserialization so partial `SOUND_UPDATE`
+    /// cues preserve omitted channel parameters instead of clobbering them with defaults.
+    #[doc(hidden)]
+    pub present_fields: SoundCueFields,
+}
+
+#[derive(Deserialize)]
+struct RawSoundCue {
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    file: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_i32")]
+    channel: Option<i32>,
+    #[serde(default, deserialize_with = "de_opt_f32")]
+    volume: Option<f32>,
+    #[serde(default, deserialize_with = "de_opt_i32")]
+    repeat: Option<i32>,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    wait: Option<bool>,
+    #[serde(default, deserialize_with = "de_opt_f32")]
+    frequency: Option<f32>,
+    #[serde(default, deserialize_with = "de_opt_f32")]
+    pan: Option<f32>,
+    #[serde(default, deserialize_with = "de_opt_u8_clamped")]
+    priority: Option<u8>,
+    #[serde(default, deserialize_with = "de_opt_u32")]
+    status: Option<u32>,
+    #[serde(default, deserialize_with = "de_opt_f32")]
+    x: Option<f32>,
+    #[serde(default, deserialize_with = "de_opt_f32")]
+    y: Option<f32>,
+    #[serde(default, deserialize_with = "de_opt_f32")]
+    z: Option<f32>,
+    #[serde(default, deserialize_with = "de_opt_f32")]
+    falloff: Option<f32>,
+    #[serde(default, deserialize_with = "de_opt_f32")]
+    offset: Option<f32>,
+    #[serde(default, deserialize_with = "de_opt_i32")]
+    environment: Option<i32>,
+}
+
+impl<'de> Deserialize<'de> for SoundCue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RawSoundCue::deserialize(deserializer)?;
+        let mut mask = SoundCueFields::DESERIALIZED;
+        if raw.channel.is_some() {
+            mask |= SoundCueFields::CHANNEL;
+        }
+        if raw.volume.is_some() {
+            mask |= SoundCueFields::VOLUME;
+        }
+        if raw.repeat.is_some() {
+            mask |= SoundCueFields::REPEAT;
+        }
+        if raw.wait.is_some() {
+            mask |= SoundCueFields::WAIT;
+        }
+        if raw.frequency.is_some() {
+            mask |= SoundCueFields::FREQUENCY;
+        }
+        if raw.pan.is_some() {
+            mask |= SoundCueFields::PAN;
+        }
+        if raw.priority.is_some() {
+            mask |= SoundCueFields::PRIORITY;
+        }
+        if raw.status.is_some() {
+            mask |= SoundCueFields::STATUS;
+        }
+        if raw.x.is_some() {
+            mask |= SoundCueFields::X;
+        }
+        if raw.y.is_some() {
+            mask |= SoundCueFields::Y;
+        }
+        if raw.z.is_some() {
+            mask |= SoundCueFields::Z;
+        }
+        if raw.falloff.is_some() {
+            mask |= SoundCueFields::FALLOFF;
+        }
+        if raw.offset.is_some() {
+            mask |= SoundCueFields::OFFSET;
+        }
+        if raw.environment.is_some() {
+            mask |= SoundCueFields::ENVIRONMENT;
+        }
+        Ok(Self {
+            category: raw.category,
+            file: raw.file,
+            channel: raw.channel.unwrap_or(0),
+            volume: raw.volume.unwrap_or_else(default_volume),
+            repeat: raw.repeat.unwrap_or(0),
+            wait: raw.wait.unwrap_or(false),
+            frequency: raw.frequency.unwrap_or(0.0),
+            pan: raw.pan.unwrap_or(0.0),
+            priority: raw.priority.unwrap_or(0),
+            status: raw.status.unwrap_or(0),
+            x: raw.x.unwrap_or(0.0),
+            y: raw.y.unwrap_or(0.0),
+            z: raw.z.unwrap_or(0.0),
+            falloff: raw.falloff.unwrap_or(0.0),
+            offset: raw.offset.unwrap_or(0.0),
+            environment: raw.environment.unwrap_or(0),
+            present_fields: SoundCueFields(mask),
+        })
+    }
+}
+
+impl Serialize for SoundCue {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        let deser = self.present_fields.is_deserialized();
+        if let Some(ref cat) = self.category {
+            map.serialize_entry("category", cat)?;
+        }
+        if let Some(ref file) = self.file {
+            map.serialize_entry("file", file)?;
+        }
+        if if deser {
+            self.present_fields.has_channel()
+        } else {
+            self.channel != 0
+        } {
+            map.serialize_entry("channel", &self.channel)?;
+        }
+        if !deser || self.present_fields.has_volume() {
+            map.serialize_entry("volume", &self.volume)?;
+        }
+        if if deser {
+            self.present_fields.has_repeat()
+        } else {
+            self.repeat != 0
+        } {
+            map.serialize_entry("repeat", &self.repeat)?;
+        }
+        if if deser {
+            self.present_fields.has_wait()
+        } else {
+            self.wait
+        } {
+            map.serialize_entry("wait", &self.wait)?;
+        }
+        if if deser {
+            self.present_fields.has_frequency()
+        } else {
+            self.frequency != 0.0
+        } {
+            map.serialize_entry("frequency", &self.frequency)?;
+        }
+        if if deser {
+            self.present_fields.has_pan()
+        } else {
+            self.pan != 0.0
+        } {
+            map.serialize_entry("pan", &self.pan)?;
+        }
+        if if deser {
+            self.present_fields.has_priority()
+        } else {
+            self.priority != 0
+        } {
+            map.serialize_entry("priority", &self.priority)?;
+        }
+        if if deser {
+            self.present_fields.has_status()
+        } else {
+            self.status != 0
+        } {
+            map.serialize_entry("status", &self.status)?;
+        }
+        if if deser {
+            self.present_fields.has_x()
+        } else {
+            self.x != 0.0
+        } {
+            map.serialize_entry("x", &self.x)?;
+        }
+        if if deser {
+            self.present_fields.has_y()
+        } else {
+            self.y != 0.0
+        } {
+            map.serialize_entry("y", &self.y)?;
+        }
+        if if deser {
+            self.present_fields.has_z()
+        } else {
+            self.z != 0.0
+        } {
+            map.serialize_entry("z", &self.z)?;
+        }
+        if if deser {
+            self.present_fields.has_falloff()
+        } else {
+            self.falloff != 0.0
+        } {
+            map.serialize_entry("falloff", &self.falloff)?;
+        }
+        if if deser {
+            self.present_fields.has_offset()
+        } else {
+            self.offset != 0.0
+        } {
+            map.serialize_entry("offset", &self.offset)?;
+        }
+        if if deser {
+            self.present_fields.has_environment()
+        } else {
+            self.environment != 0
+        } {
+            map.serialize_entry("environment", &self.environment)?;
+        }
+        map.end()
+    }
 }
 
 fn default_volume() -> f32 {
@@ -1921,6 +2230,24 @@ mod tests {
         assert!(cue.wait);
         assert_eq!(cue.status, 4);
         assert_eq!(cue.environment, -1);
+        assert!(cue.present_fields.is_deserialized());
+        assert!(cue.present_fields.has_repeat());
+        assert!(!cue.present_fields.has_frequency());
+        assert!(!cue.present_fields.has_pan());
+        assert!(!cue.present_fields.has_pos());
+        assert!(!cue.present_fields.has_falloff());
+
+        // Partial SOUND_UPDATE JSON preserves omitted field flags across serialize roundtrip
+        let partial: SoundCue =
+            serde_json::from_str(r#"{"file":"","channel":100,"volume":45,"status":16}"#).unwrap();
+        assert!(partial.present_fields.has_volume());
+        assert!(!partial.present_fields.has_frequency());
+        assert!(!partial.present_fields.has_repeat());
+        let roundtrip: SoundCue =
+            serde_json::from_str(&serde_json::to_string(&partial).unwrap()).unwrap();
+        assert_eq!(roundtrip, partial);
+        assert!(!roundtrip.present_fields.has_frequency());
+        assert!(!roundtrip.present_fields.has_pos());
     }
 
     #[test]

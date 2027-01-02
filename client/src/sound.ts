@@ -1079,14 +1079,24 @@ export class SoundPlayer {
     if (pulse) this.options.onAcousticPulse(pulse);
   }
 
+  private mergeUpdateCue(prev: SoundCue, cue: SoundCue, file: string, channel?: number): SoundCue {
+    const merged: SoundCue = { ...prev, ...cue, file };
+    if (channel !== undefined) merged.channel = channel;
+    const freq = cue.frequency;
+    if (!(typeof freq === 'number' && Number.isFinite(freq) && freq > 0)) {
+      if (prev.frequency !== undefined) merged.frequency = prev.frequency;
+      else delete merged.frequency;
+    }
+    return merged;
+  }
+
   private updatePending(pending: PendingStart, cue: SoundCue) {
-    const { channel, file } = pending.cue;
-    pending.cue = { ...pending.cue, ...cue, channel, file };
+    pending.cue = this.mergeUpdateCue(pending.cue, cue, pending.cue.file, pending.cue.channel);
   }
 
   private updatePlaying(p: Playing, cue: SoundCue, status: number) {
     const seek = typeof cue.offset === 'number' ? cue.offset : undefined;
-    p.cue = { ...p.cue, ...cue, file: cue.file || p.cue.file };
+    p.cue = this.mergeUpdateCue(p.cue, cue, cue.file || p.cue.file, p.cue.channel);
     if (cue.offset === undefined) delete p.cue.offset;
     this.apply(p, status, false, seek);
   }
