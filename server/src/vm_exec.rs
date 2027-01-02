@@ -322,21 +322,20 @@ fn native_op_name(op: NativeOp) -> &'static str {
     }
 }
 
+/// Fields whose *reads* require special handling in `get_var_sym` on atoms,
+/// clients, or plain datums. Write-only special fields (`step_x`/`step_y`,
+/// `bound_*`, `client`/`mob`/`key`/`ckey`) are plain reads on atoms/clients/plain
+/// datums (and `PIXLOC` datums are already excluded from plain-read fast paths),
+/// so they qualify for `FIELD_IC_PLAIN_READ`, `Load*FieldNumIC`, and JIT reads.
 #[inline]
-pub(crate) fn is_special_field_sym(sym: Sym) -> bool {
+pub(crate) fn is_special_read_field_sym(sym: Sym) -> bool {
     matches!(
         sym,
         sym::TYPE
             | sym::PARENT_TYPE
             | sym::LOC
             | sym::LOCS
-            | sym::STEP_X
-            | sym::STEP_Y
             | sym::BOUNDS
-            | sym::BOUND_X
-            | sym::BOUND_Y
-            | sym::BOUND_WIDTH
-            | sym::BOUND_HEIGHT
             | sym::CONTENTS
             | sym::VARS
             | sym::X
@@ -357,16 +356,30 @@ pub(crate) fn is_special_field_sym(sym: Sym) -> bool {
             | sym::TRANSFORM
             | sym::MAPTEXT_WIDTH
             | sym::MAPTEXT_HEIGHT
-            | sym::CLIENT
-            | sym::MOB
-            | sym::KEY
-            | sym::CKEY
             | sym::CALLER
             | sym::SIZE
             | sym::LEN
             | sym::VIEW
             | sym::INACTIVITY
     )
+}
+
+#[inline]
+pub(crate) fn is_special_field_sym(sym: Sym) -> bool {
+    is_special_read_field_sym(sym)
+        || matches!(
+            sym,
+            sym::STEP_X
+                | sym::STEP_Y
+                | sym::BOUND_X
+                | sym::BOUND_Y
+                | sym::BOUND_WIDTH
+                | sym::BOUND_HEIGHT
+                | sym::CLIENT
+                | sym::MOB
+                | sym::KEY
+                | sym::CKEY
+        )
 }
 
 pub(crate) const PLAIN_DATUM_DISALLOWED_FLAGS: u16 = tflags::IMAGE
@@ -4692,6 +4705,7 @@ impl Vm {
             return false;
         };
         obj.kind.is_atom()
+            || obj.kind == Kind::Client
             || (obj.kind == Kind::Datum
                 && (self.type_flags.get(obj.ty.index()).copied().unwrap_or(0)
                     & (tflags::PIXLOC | tflags::SAVEFILE | tflags::VECTOR | tflags::DM_FILTER))
@@ -4699,12 +4713,13 @@ impl Vm {
     }
 
     /// Ultra-fast unboxed `f32` plain-field read using the FieldIC monomorphic head.
-    /// Returns `Some(n)` iff receiver is a live plain atom/datum whose field value is `Value::Num(n)`.
+    /// Returns `Some(n)` iff receiver is a live plain atom/client/datum whose field value is `Value::Num(n)`.
     #[inline(always)]
     pub(crate) fn vm_read_num_field_ic(&self, cp: &CProc, ic_idx: u32, base: &Value) -> Option<f32> {
         let Value::Ref(id) = base else { return None };
         let obj = self.obj(*id)?;
         if !obj.kind.is_atom()
+            && obj.kind != Kind::Client
             && !(obj.kind == Kind::Datum
                 && (self.type_flags.get(obj.ty.index()).copied().unwrap_or(0)
                     & (tflags::PIXLOC | tflags::SAVEFILE | tflags::VECTOR | tflags::DM_FILTER))
@@ -4783,6 +4798,7 @@ impl Vm {
         // so we avoid indexing `self.type_flags` for all atoms.
         if (flags & FIELD_IC_PLAIN_READ) != 0
             && (obj.kind.is_atom()
+                || obj.kind == Kind::Client
                 || (obj.kind == Kind::Datum
                     && (self.type_flags.get(ty.index()).copied().unwrap_or(0)
                         & (tflags::PIXLOC | tflags::SAVEFILE | tflags::VECTOR | tflags::DM_FILTER))
@@ -4856,6 +4872,24 @@ impl Vm {
                     return Ok(if v.is_gc() { self.live(v.clone()) } else { v.clone() });
                 }
             }
+        }
+        if name == sym::TRANSFORM && obj.kind.is_atom() {
+            let m = match obj.vars.get_sym(sym::TRANSFORM) {
+                Some(Value::Ref(mid)) => {
+                    let mid = *mid;
+                    if self.obj(mid).is_some_and(|mo| self.has_type_flag(mo.ty, tflags::MATRIX)) {
+                        self.mat_of(mid)
+                    } else {
+                        crate::natives::matrix::IDENTITY
+                    }
+                }
+                Some(v @ Value::List(_)) => {
+                    let v = v.clone();
+                    self.as_matrix(&v).unwrap_or(crate::natives::matrix::IDENTITY)
+                }
+                _ => crate::natives::matrix::IDENTITY,
+            };
+            return self.new_matrix(m);
         }
         self.get_var_sym(base, name)
     }

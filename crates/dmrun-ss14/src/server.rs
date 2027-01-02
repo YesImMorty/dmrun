@@ -974,6 +974,10 @@ pub struct Ss14Server {
     global_browse_cache: BrowseCache,
     appearances: AppearanceInterner,
     state_compressor: zstd::bulk::Compressor<'static>,
+    scratch_peer_ids: Vec<PeerId>,
+    scratch_state_raw: Vec<u8>,
+    scratch_state_comp: Vec<u8>,
+    scratch_state_wire: Vec<u8>,
     verbs: Vec<VerbInfo>,
     verb_index: HashMap<String, i32>,
     initial_verb_count: usize,
@@ -1212,6 +1216,10 @@ impl Ss14Server {
             global_browse_cache: BrowseCache::new(DEFAULT_MAX_GLOBAL_BROWSE_CACHE_BYTES),
             appearances: AppearanceInterner::new(),
             state_compressor,
+            scratch_peer_ids: Vec::with_capacity(64),
+            scratch_state_raw: Vec::with_capacity(4096),
+            scratch_state_comp: Vec::with_capacity(4096),
+            scratch_state_wire: Vec::with_capacity(4096),
             verbs,
             verb_index,
             initial_verb_count,
@@ -1369,31 +1377,34 @@ impl Ss14Server {
     }
 
     /// Sweep all unreferenced appearances (refcount == 0, never `id = 0`) and
-    /// broadcast `RemoveAppearancesEvent` to all `InGame` peers.
+    /// send `RemoveAppearancesEvent` only to `InGame` peers that actually received
+    /// one or more of the swept IDs.
     pub fn sweep_unused_appearances(&mut self) -> Result<usize> {
-        let removed = self.appearances.sweep_unused();
-        let count = removed.len();
-        if count == 0 {
-            return Ok(0);
+        let (count, mut per_client) = self.appearances.sweep_unused_for_clients();
+        if count == 0 || per_client.is_empty() {
+            return Ok(count);
         }
-        let ev = RemoveAppearancesEvent {
-            appearances: removed,
-        };
-        let payload = ev.encode_payload(self.schema, &self.mapped_strings);
         let tick = self.current_tick;
-        let targets: Vec<PeerId> = self
-            .peers
-            .values()
-            .filter(|p| p.is_in_game())
-            .map(|p| p.peer_id)
+        let mut targets: Vec<PeerId> = per_client
+            .keys()
+            .map(|&id| PeerId(id))
+            .filter(|pid| self.peers.get(pid).is_some_and(Ss14Peer::is_in_game))
             .collect();
+        targets.sort_unstable();
         for peer_id in targets {
+            let Some(removed) = per_client.remove(&peer_id.0) else {
+                continue;
+            };
             let wire_res = {
                 let Some(peer) = self.peers.get_mut(&peer_id) else {
                     continue;
                 };
                 let seq = peer.next_event_seq();
-                MsgEntity::system_message(tick, seq, payload.clone()).encode(self.schema)
+                let ev = RemoveAppearancesEvent {
+                    appearances: removed,
+                };
+                ev.into_msg_entity(tick, seq, self.schema, &self.mapped_strings)
+                    .encode(self.schema)
             };
             if let Err(err) = wire_res.and_then(|wire| self.send_reliable(peer_id, &wire)) {
                 eprintln!(
@@ -1629,16 +1640,14 @@ impl Ss14Server {
         events
     }
 
-    /// Flush `MsgState` (plus `NewAppearancesEvent`, screen overlay, and client image
-    /// events when changed) for a single `InGame` peer on the current tick.
+    /// Queue `MsgState` (plus `NewAppearancesEvent`, screen overlay, and client image
+    /// events when changed) for a single `InGame` peer on the current tick WITHOUT
+    /// immediately flushing UDP datagrams.
     ///
-    /// Always emits a `MsgState` for every `InGame` peer — using a zero-allocation
-    /// stack-buffer fast path for idle delta heartbeats so `Robust.Client`'s
-    /// `ClientGameStateManager` fills its jitter buffer and continuously advances
-    /// `CurTick` even on static maps. All sub-messages for a tick are queued onto the
-    /// Lidgren peer and flushed together in one batched UDP send. Returns `true` if a
-    /// `MsgState` was transmitted.
-    pub fn flush_peer_state(&mut self, peer_id: PeerId) -> Result<bool> {
+    /// Call [`Self::flush_peer_now`] or [`Self::flush_all_peers`] afterwards (or use
+    /// [`Self::flush_peer_state`]) so queued state, animations, and flicks coalesce
+    /// into minimal MTU-packed UDP datagrams. Returns `true` if a `MsgState` was queued.
+    pub fn queue_peer_state(&mut self, peer_id: PeerId) -> Result<bool> {
         let Some(peer) = self.peers.get(&peer_id) else {
             return Ok(false);
         };
@@ -1651,17 +1660,12 @@ impl Ss14Server {
             .peer(peer_id)
             .map(|p| p.rtt().as_millis().min(i16::MAX as u128) as i16)
             .unwrap_or(0);
-        if let Some(peer) = self.peers.get_mut(&peer_id) {
-            peer.scene.set_ping_ms(ping_ms);
-        }
-        let peer = self.peers.get(&peer_id).unwrap();
+        let peer = self.peers.get_mut(&peer_id).unwrap();
+        peer.scene.set_ping_ms(ping_ms);
         let force_full = peer.force_full_state || !peer.scene.has_sent_initial();
         if !force_full && !peer.scene.has_pending_changes() {
-            let (from_seq, to_seq, last_input) = {
-                let peer = self.peers.get_mut(&peer_id).unwrap();
-                let (from_seq, to_seq) = peer.scene.advance_empty_tick(tick);
-                (from_seq, to_seq, peer.last_processed_input)
-            };
+            let (from_seq, to_seq) = peer.scene.advance_empty_tick(tick);
+            let last_input = peer.last_processed_input;
             let mut stack_buf = [0u8; 32];
             let len = MsgState::encode_empty_delta_into(
                 from_seq,
@@ -1670,41 +1674,47 @@ impl Ss14Server {
                 self.schema,
                 &mut stack_buf,
             )?;
-            self.send_reliable(peer_id, &stack_buf[..len])?;
+            self.queue_reliable(peer_id, &stack_buf[..len])?;
             self.perf.ticks_flushed = self.perf.ticks_flushed.saturating_add(1);
             self.perf.empty_heartbeat_ticks = self.perf.empty_heartbeat_ticks.saturating_add(1);
             return Ok(true);
         }
 
-        // Incremental dirty appearance lookup on delta ticks vs full scene scan on force_full.
-        let required_ids = {
-            let peer = self.peers.get_mut(&peer_id).unwrap();
-            if force_full {
-                peer.scene.clear_dirty_appearance_ids();
-                peer.scene.referenced_appearance_ids(true)
-            } else {
-                peer.scene.take_dirty_appearance_ids()
-            }
-        };
-
         // 1. Queue NewAppearancesEvent with source_tick = 0 (GameTick.Zero) so
         //    ClientAppearanceSystem processes it immediately before ApplyGameState!
-        if !required_ids.is_empty() {
-            if let Some(new_apps) = self
-                .appearances
-                .drain_new_for_client(peer_id.0, required_ids)?
-            {
-                let seq = self.peers.get_mut(&peer_id).unwrap().next_event_seq();
-                let wire = new_apps
-                    .into_msg_entity(0, seq, self.schema, &self.mapped_strings)
-                    .encode(self.schema)?;
-                self.queue_reliable(peer_id, &wire)?;
+        //    On delta ticks, drain `dirty_appearance_ids` directly with zero intermediate Vec.
+        let new_apps = if force_full {
+            let required_ids = {
+                let peer = self.peers.get_mut(&peer_id).unwrap();
+                peer.scene.clear_dirty_appearance_ids();
+                peer.scene.referenced_appearance_ids(true)
+            };
+            if required_ids.is_empty() {
+                None
+            } else {
+                self.appearances
+                    .drain_new_for_client(peer_id.0, required_ids)?
             }
+        } else {
+            let peer = self.peers.get_mut(&peer_id).unwrap();
+            if peer.scene.dirty_appearance_ids().is_empty() {
+                None
+            } else {
+                self.appearances
+                    .drain_new_for_client(peer_id.0, peer.scene.drain_dirty_appearance_ids())?
+            }
+        };
+        if let Some(new_apps) = new_apps {
+            let seq = self.peers.get_mut(&peer_id).unwrap().next_event_seq();
+            let wire = new_apps
+                .into_msg_entity(0, seq, self.schema, &self.mapped_strings)
+                .encode(self.schema)?;
+            self.queue_reliable(peer_id, &wire)?;
         }
 
         // 2. Build full or incremental GameState + screen & client image overlay events
         let remove_tick = tick.saturating_sub(1);
-        let (diff, remove_wires, add_wires) = {
+        let diff = {
             let peer = self.peers.get_mut(&peer_id).unwrap();
             let diff = peer.scene.build_tick_diff(
                 tick,
@@ -1713,64 +1723,58 @@ impl Ss14Server {
                 self.schema,
             );
             peer.force_full_state = false;
-
-            let mut rem_wires =
-                Vec::with_capacity(diff.screen_removes.len() + diff.client_image_removes.len());
-            for rem in &diff.screen_removes {
-                let seq = peer.next_event_seq();
-                rem_wires.push(
-                    rem.into_msg_entity(remove_tick, seq, self.schema, &self.mapped_strings)
-                        .encode(self.schema)?,
-                );
-            }
-            for rem in &diff.client_image_removes {
-                let seq = peer.next_event_seq();
-                rem_wires.push(
-                    rem.into_msg_entity(remove_tick, seq, self.schema, &self.mapped_strings)
-                        .encode(self.schema)?,
-                );
-            }
-
-            let mut add_wires =
-                Vec::with_capacity(diff.screen_adds.len() + diff.client_image_adds.len());
-            for add in &diff.screen_adds {
-                let seq = peer.next_event_seq();
-                add_wires.push(
-                    add.into_msg_entity(tick, seq, self.schema, &self.mapped_strings)
-                        .encode(self.schema)?,
-                );
-            }
-            for add in &diff.client_image_adds {
-                let seq = peer.next_event_seq();
-                add_wires.push(
-                    add.into_msg_entity(tick, seq, self.schema, &self.mapped_strings)
-                        .encode(self.schema)?,
-                );
-            }
-            (diff, rem_wires, add_wires)
+            diff
         };
 
         // 3. Queue screen & client image removals BEFORE deleting their entities in MsgState
-        for wire in remove_wires {
+        for rem in &diff.screen_removes {
+            let seq = self.peers.get_mut(&peer_id).unwrap().next_event_seq();
+            let wire = rem
+                .into_msg_entity(remove_tick, seq, self.schema, &self.mapped_strings)
+                .encode(self.schema)?;
+            self.queue_reliable(peer_id, &wire)?;
+        }
+        for rem in &diff.client_image_removes {
+            let seq = self.peers.get_mut(&peer_id).unwrap().next_event_seq();
+            let wire = rem
+                .into_msg_entity(remove_tick, seq, self.schema, &self.mapped_strings)
+                .encode(self.schema)?;
             self.queue_reliable(peer_id, &wire)?;
         }
 
         // 4. Queue MsgState (ReliableOrdered ch 0 guarantees strict ordering after NewAppearancesEvent
         //    and prevents silent delta baseline gaps on UDP packet loss), reusing server Compressor
-        let state_wire = MsgState::new(diff.game_state).encode_with_compressor(
+        //    and scratch buffers for zero-allocation-after-warmup encoding.
+        MsgState::new(diff.game_state).encode_with_compressor_into(
             self.schema,
             &self.mapped_strings,
             &mut self.state_compressor,
+            &mut self.scratch_state_raw,
+            &mut self.scratch_state_comp,
+            &mut self.scratch_state_wire,
         )?;
-        self.queue_reliable(peer_id, &state_wire)?;
+        self.lidgren.queue_bytes(
+            peer_id,
+            NetDeliveryMethod::ReliableOrdered,
+            0,
+            &self.scratch_state_wire,
+        )?;
 
         // 5. Queue screen & client image additions AFTER spawning their entities in MsgState
-        for wire in add_wires {
+        for add in &diff.screen_adds {
+            let seq = self.peers.get_mut(&peer_id).unwrap().next_event_seq();
+            let wire = add
+                .into_msg_entity(tick, seq, self.schema, &self.mapped_strings)
+                .encode(self.schema)?;
             self.queue_reliable(peer_id, &wire)?;
         }
-
-        // 6. Flush all queued tick frames into minimal MTU-packed UDP datagrams in one call!
-        self.lidgren.flush_peer_now(peer_id);
+        for add in &diff.client_image_adds {
+            let seq = self.peers.get_mut(&peer_id).unwrap().next_event_seq();
+            let wire = add
+                .into_msg_entity(tick, seq, self.schema, &self.mapped_strings)
+                .encode(self.schema)?;
+            self.queue_reliable(peer_id, &wire)?;
+        }
 
         self.perf.ticks_flushed = self.perf.ticks_flushed.saturating_add(1);
         if force_full {
@@ -1782,24 +1786,82 @@ impl Ss14Server {
         Ok(true)
     }
 
+    /// Flush `MsgState` (plus `NewAppearancesEvent`, screen overlay, and client image
+    /// events when changed) for a single `InGame` peer on the current tick.
+    ///
+    /// Always emits a `MsgState` for every `InGame` peer — using a zero-allocation
+    /// stack-buffer fast path for idle delta heartbeats so `Robust.Client`'s
+    /// `ClientGameStateManager` fills its jitter buffer and continuously advances
+    /// `CurTick` even on static maps. All sub-messages for a tick are queued onto the
+    /// Lidgren peer and flushed together in one batched UDP send. Returns `true` if a
+    /// `MsgState` was transmitted.
+    pub fn flush_peer_state(&mut self, peer_id: PeerId) -> Result<bool> {
+        let queued = self.queue_peer_state(peer_id)?;
+        if queued {
+            self.lidgren.flush_peer_now(peer_id);
+        }
+        Ok(queued)
+    }
+
+    /// Advance the server tick counter and queue a `MsgState` (full, delta, or empty
+    /// heartbeat) for every `InGame` peer WITHOUT immediately flushing UDP datagrams.
+    ///
+    /// Call [`Self::flush_all_peers`] (or [`Self::flush_peer_now`]) after queueing any
+    /// post-state animations/flicks to pack the entire tick into minimal UDP datagrams.
+    pub fn queue_all_states(&mut self) -> Result<usize> {
+        let mut peer_ids = std::mem::take(&mut self.scratch_peer_ids);
+        peer_ids.clear();
+        peer_ids.extend(
+            self.peers
+                .values()
+                .filter(|p| p.is_in_game())
+                .map(|p| p.peer_id),
+        );
+        if peer_ids.is_empty() {
+            self.scratch_peer_ids = peer_ids;
+            return Ok(0);
+        }
+        self.current_tick = self.current_tick.wrapping_add(1).max(1);
+        let mut queued = 0usize;
+        for &peer_id in &peer_ids {
+            match self.queue_peer_state(peer_id) {
+                Ok(true) => queued += 1,
+                Ok(false) => {}
+                Err(err) => {
+                    eprintln!(
+                        "[dmrun-ss14] peer {} state flush failed, disconnecting: {err:#}",
+                        peer_id.0
+                    );
+                    self.disconnect_peer_internal(peer_id, "State transmission error", true);
+                }
+            }
+        }
+        peer_ids.clear();
+        self.scratch_peer_ids = peer_ids;
+        Ok(queued)
+    }
+
     /// Advance the server tick counter and emit a `MsgState` (full, delta, or empty
     /// heartbeat) for every `InGame` peer. Returns the number of peers flushed.
     ///
     /// Per-peer encode/send errors are isolated: a failing peer is logged and disconnected
     /// without aborting state flushes for remaining peers.
     pub fn flush_all_states(&mut self) -> Result<usize> {
-        let peer_ids: Vec<PeerId> = self
-            .peers
-            .values()
-            .filter(|p| p.is_in_game())
-            .map(|p| p.peer_id)
-            .collect();
+        let mut peer_ids = std::mem::take(&mut self.scratch_peer_ids);
+        peer_ids.clear();
+        peer_ids.extend(
+            self.peers
+                .values()
+                .filter(|p| p.is_in_game())
+                .map(|p| p.peer_id),
+        );
         if peer_ids.is_empty() {
+            self.scratch_peer_ids = peer_ids;
             return Ok(0);
         }
         self.current_tick = self.current_tick.wrapping_add(1).max(1);
         let mut sent = 0usize;
-        for peer_id in peer_ids {
+        for &peer_id in &peer_ids {
             match self.flush_peer_state(peer_id) {
                 Ok(true) => sent += 1,
                 Ok(false) => {}
@@ -1812,30 +1874,57 @@ impl Ss14Server {
                 }
             }
         }
+        peer_ids.clear();
+        self.scratch_peer_ids = peer_ids;
         Ok(sent)
     }
 
+    /// Flush all queued outbound Lidgren frames for `peer_id` into minimal MTU-packed
+    /// UDP datagrams (also piggybacking any pending ACKs). Returns `(datagrams_sent, bytes_sent)`.
+    #[inline]
+    pub fn flush_peer_now(&mut self, peer_id: PeerId) -> (u64, u64) {
+        self.lidgren.flush_peer_now(peer_id)
+    }
+
+    /// Flush all queued outbound Lidgren frames across all connected peers into minimal
+    /// MTU-packed UDP datagrams. Returns total `(datagrams_sent, bytes_sent)`.
+    #[inline]
+    pub fn flush_all_peers(&mut self) -> (u64, u64) {
+        self.lidgren.flush_all_peers()
+    }
+
     // ------------------------------------------------------------------------
-    // Outbound OpenDream Gameplay / UI Message Senders
+    // Outbound OpenDream Gameplay / UI Message Senders (Immediate & Batched)
     // ------------------------------------------------------------------------
 
-    pub fn send_output(&mut self, peer_id: PeerId, msg: &MsgOutput) -> Result<()> {
+    /// Queue `MsgOutput` onto `peer_id` on `ReliableOrdered` channel 0 without flushing UDP.
+    /// Call [`Self::flush_peer_now`] after queueing a batch to MTU-pack into minimal datagrams.
+    pub fn queue_output(&mut self, peer_id: PeerId, msg: &MsgOutput) -> Result<()> {
         let wire = msg.encode(self.schema)?;
-        self.send_reliable(peer_id, &wire)
+        self.queue_reliable(peer_id, &wire)
+    }
+
+    pub fn send_output(&mut self, peer_id: PeerId, msg: &MsgOutput) -> Result<()> {
+        self.queue_output(peer_id, msg)?;
+        self.lidgren.flush_peer_now(peer_id);
+        Ok(())
+    }
+
+    /// Queue `MsgBrowse` onto `peer_id` on `ReliableOrdered` channel 0 without flushing UDP.
+    pub fn queue_browse(&mut self, peer_id: PeerId, msg: &MsgBrowse) -> Result<()> {
+        let wire = msg.encode(self.schema)?;
+        self.queue_reliable(peer_id, &wire)
     }
 
     pub fn send_browse(&mut self, peer_id: PeerId, msg: &MsgBrowse) -> Result<()> {
-        let wire = msg.encode(self.schema)?;
-        self.send_reliable(peer_id, &wire)
+        self.queue_browse(peer_id, msg)?;
+        self.lidgren.flush_peer_now(peer_id);
+        Ok(())
     }
 
-    /// Cache a `browse_rsc` file with a precomputed BLAKE2b-256 `hash` for `peer_id`
-    /// and notify `OpenDreamClient` via `MsgBrowseResource` ONLY if `(filename, hash)`
-    /// differs from what was already sent to this peer.
-    ///
-    /// Returns `Ok(true)` if `MsgBrowseResource` was transmitted, or `Ok(false)` if
-    /// deduplicated as a 0-byte no-op.
-    pub fn send_browse_resource_shared(
+    /// Batched variant of [`Self::send_browse_resource_shared`] that queues `MsgBrowseResource`
+    /// without immediately flushing UDP. Returns `Ok(true)` if queued, `Ok(false)` if deduplicated.
+    pub fn queue_browse_resource_shared(
         &mut self,
         peer_id: PeerId,
         filename: String,
@@ -1879,9 +1968,53 @@ impl Ss14Server {
             data_hash: hash,
         }
         .encode(self.schema)?;
-        self.send_reliable(peer_id, &wire)?;
+        self.queue_reliable(peer_id, &wire)?;
         self.perf.browse_rsc_sent = self.perf.browse_rsc_sent.saturating_add(1);
         Ok(true)
+    }
+
+    /// Cache a `browse_rsc` file with a precomputed BLAKE2b-256 `hash` for `peer_id`
+    /// and notify `OpenDreamClient` via `MsgBrowseResource` ONLY if `(filename, hash)`
+    /// differs from what was already sent to this peer.
+    ///
+    /// Returns `Ok(true)` if `MsgBrowseResource` was transmitted, or `Ok(false)` if
+    /// deduplicated as a 0-byte no-op.
+    pub fn send_browse_resource_shared(
+        &mut self,
+        peer_id: PeerId,
+        filename: String,
+        data: Arc<[u8]>,
+        hash: [u8; 32],
+    ) -> Result<bool> {
+        let queued = self.queue_browse_resource_shared(peer_id, filename, data, hash)?;
+        if queued {
+            self.lidgren.flush_peer_now(peer_id);
+        }
+        Ok(queued)
+    }
+
+    /// Batched variant of [`Self::send_browse_resource`] without immediately flushing UDP.
+    pub fn queue_browse_resource(
+        &mut self,
+        peer_id: PeerId,
+        filename: String,
+        data: Arc<[u8]>,
+    ) -> Result<()> {
+        let cached_hash = self
+            .peers
+            .get(&peer_id)
+            .and_then(|p| p.browse_cache.get(&filename))
+            .filter(|(cached, _)| Arc::ptr_eq(cached, &data))
+            .map(|(_, h)| h)
+            .or_else(|| {
+                self.global_browse_cache
+                    .get(&filename)
+                    .filter(|(cached, _)| Arc::ptr_eq(cached, &data))
+                    .map(|(_, h)| h)
+            });
+        let data_hash = cached_hash.unwrap_or_else(|| blake2b_256_bytes(&data));
+        let _ = self.queue_browse_resource_shared(peer_id, filename, data, data_hash)?;
+        Ok(())
     }
 
     /// Cache a `browse_rsc` file for `peer_id` and notify `OpenDreamClient` via `MsgBrowseResource`,
@@ -1932,9 +2065,16 @@ impl Ss14Server {
         let _ = self.global_browse_cache.insert(filename, data, hash);
     }
 
-    pub fn send_sound(&mut self, peer_id: PeerId, msg: &MsgSound) -> Result<()> {
+    /// Queue `MsgSound` onto `peer_id` on `ReliableOrdered` channel 0 without flushing UDP.
+    pub fn queue_sound(&mut self, peer_id: PeerId, msg: &MsgSound) -> Result<()> {
         let wire = msg.encode(self.schema)?;
-        self.send_reliable(peer_id, &wire)
+        self.queue_reliable(peer_id, &wire)
+    }
+
+    pub fn send_sound(&mut self, peer_id: PeerId, msg: &MsgSound) -> Result<()> {
+        self.queue_sound(peer_id, msg)?;
+        self.lidgren.flush_peer_now(peer_id);
+        Ok(())
     }
 
     pub fn send_sound_query(&mut self, peer_id: PeerId, prompt_id: i32) -> Result<()> {
@@ -1942,19 +2082,45 @@ impl Ss14Server {
         self.send_reliable(peer_id, &wire)
     }
 
-    pub fn send_stat_panels(&mut self, peer_id: PeerId, msg: &MsgUpdateStatPanels) -> Result<()> {
+    /// Queue `MsgUpdateStatPanels` onto `peer_id` without flushing UDP.
+    pub fn queue_stat_panels(&mut self, peer_id: PeerId, msg: &MsgUpdateStatPanels) -> Result<()> {
         let wire = msg.encode(self.schema)?;
-        self.send_reliable(peer_id, &wire)
+        self.queue_reliable(peer_id, &wire)
+    }
+
+    pub fn send_stat_panels(&mut self, peer_id: PeerId, msg: &MsgUpdateStatPanels) -> Result<()> {
+        self.queue_stat_panels(peer_id, msg)?;
+        self.lidgren.flush_peer_now(peer_id);
+        Ok(())
+    }
+
+    /// Queue `MsgSelectStatPanel` onto `peer_id` without flushing UDP.
+    pub fn queue_select_stat_panel(&mut self, peer_id: PeerId, panel: String) -> Result<()> {
+        let wire = MsgSelectStatPanel { stat_panel: panel }.encode(self.schema)?;
+        self.queue_reliable(peer_id, &wire)
     }
 
     pub fn send_select_stat_panel(&mut self, peer_id: PeerId, panel: String) -> Result<()> {
-        let wire = MsgSelectStatPanel { stat_panel: panel }.encode(self.schema)?;
-        self.send_reliable(peer_id, &wire)
+        self.queue_select_stat_panel(peer_id, panel)?;
+        self.lidgren.flush_peer_now(peer_id);
+        Ok(())
+    }
+
+    /// Queue `MsgWinSet` onto `peer_id` without flushing UDP.
+    pub fn queue_winset(
+        &mut self,
+        peer_id: PeerId,
+        control_id: String,
+        params: String,
+    ) -> Result<()> {
+        let wire = MsgWinSet { control_id, params }.encode(self.schema)?;
+        self.queue_reliable(peer_id, &wire)
     }
 
     pub fn send_winset(&mut self, peer_id: PeerId, control_id: String, params: String) -> Result<()> {
-        let wire = MsgWinSet { control_id, params }.encode(self.schema)?;
-        self.send_reliable(peer_id, &wire)
+        self.queue_winset(peer_id, control_id, params)?;
+        self.lidgren.flush_peer_now(peer_id);
+        Ok(())
     }
 
     pub fn send_winget(
@@ -1973,7 +2139,8 @@ impl Ss14Server {
         self.send_reliable(peer_id, &wire)
     }
 
-    pub fn send_winclone(
+    /// Queue `MsgWinClone` onto `peer_id` without flushing UDP.
+    pub fn queue_winclone(
         &mut self,
         peer_id: PeerId,
         control_id: String,
@@ -1984,7 +2151,18 @@ impl Ss14Server {
             clone_id,
         }
         .encode(self.schema)?;
-        self.send_reliable(peer_id, &wire)
+        self.queue_reliable(peer_id, &wire)
+    }
+
+    pub fn send_winclone(
+        &mut self,
+        peer_id: PeerId,
+        control_id: String,
+        clone_id: String,
+    ) -> Result<()> {
+        self.queue_winclone(peer_id, control_id, clone_id)?;
+        self.lidgren.flush_peer_now(peer_id);
+        Ok(())
     }
 
     pub fn send_winexists(
@@ -2072,7 +2250,8 @@ impl Ss14Server {
         self.send_reliable(peer_id, &wire)
     }
 
-    pub fn send_flick(&mut self, peer_id: PeerId, event: &FlickEvent) -> Result<()> {
+    /// Queue a `FlickEvent` onto `peer_id` on `ReliableOrdered` channel 0 without flushing UDP.
+    pub fn queue_flick(&mut self, peer_id: PeerId, event: &FlickEvent) -> Result<()> {
         let Some(peer) = self.peers.get_mut(&peer_id) else {
             return Ok(());
         };
@@ -2082,14 +2261,39 @@ impl Ss14Server {
         let seq = peer.next_event_seq();
         let payload = event.encode_payload(self.schema, &self.mapped_strings);
         let wire = MsgEntity::system_message(self.current_tick, seq, payload).encode(self.schema)?;
-        self.send_reliable(peer_id, &wire)
+        self.queue_reliable(peer_id, &wire)
     }
 
-    /// Send an `AnimationEvent` to `peer_id`, ensuring `event.target_appearance_id` (and any
-    /// recursively referenced overlay/underlay appearance IDs) is transmitted via
-    /// `NewAppearancesEvent` strictly beforehand on `ReliableOrdered` channel 0, coalescing
-    /// both frames into a single UDP flush when possible.
-    pub fn send_animation(&mut self, peer_id: PeerId, event: &AnimationEvent) -> Result<()> {
+    /// Queue a batch of `FlickEvent`s onto `peer_id` without flushing UDP.
+    /// Returns the number of events queued (`0` if peer is unknown or not `InGame`).
+    pub fn queue_flicks(&mut self, peer_id: PeerId, events: &[FlickEvent]) -> Result<usize> {
+        if events.is_empty() || !self.peers.get(&peer_id).is_some_and(Ss14Peer::is_in_game) {
+            return Ok(0);
+        }
+        let tick = self.current_tick;
+        for ev in events {
+            let seq = self.peers.get_mut(&peer_id).unwrap().next_event_seq();
+            let payload = ev.encode_payload(self.schema, &self.mapped_strings);
+            let wire = MsgEntity::system_message(tick, seq, payload).encode(self.schema)?;
+            self.queue_reliable(peer_id, &wire)?;
+        }
+        Ok(events.len())
+    }
+
+    pub fn send_flick(&mut self, peer_id: PeerId, event: &FlickEvent) -> Result<()> {
+        if !self.peers.get(&peer_id).is_some_and(Ss14Peer::is_in_game) {
+            return Ok(());
+        }
+        self.queue_flick(peer_id, event)?;
+        self.lidgren.flush_peer_now(peer_id);
+        Ok(())
+    }
+
+    /// Queue an `AnimationEvent` onto `peer_id` WITHOUT flushing UDP, ensuring
+    /// `event.target_appearance_id` (and any recursively referenced overlay/underlay IDs)
+    /// is queued via `NewAppearancesEvent` (`source_tick = 0`) strictly beforehand on
+    /// `ReliableOrdered` channel 0.
+    pub fn queue_animation(&mut self, peer_id: PeerId, event: &AnimationEvent) -> Result<()> {
         let Some(peer) = self.peers.get(&peer_id) else {
             return Ok(());
         };
@@ -2097,33 +2301,65 @@ impl Ss14Server {
             return Ok(());
         }
         let tick = self.current_tick;
-        let new_apps = self
+        if let Some(new_apps) = self
             .appearances
-            .drain_new_for_client(peer_id.0, [event.target_appearance_id])?;
-
-        if let Some(new_apps) = new_apps {
-            let (apps_seq, anim_seq) = {
-                let peer = self.peers.get_mut(&peer_id).unwrap();
-                let s1 = peer.next_event_seq();
-                let s2 = peer.next_event_seq();
-                (s1, s2)
-            };
+            .drain_new_for_client(peer_id.0, [event.target_appearance_id])?
+        {
+            let apps_seq = self.peers.get_mut(&peer_id).unwrap().next_event_seq();
             let apps_wire = new_apps
                 .into_msg_entity(0, apps_seq, self.schema, &self.mapped_strings)
                 .encode(self.schema)?;
-            let anim_payload = event.encode_payload(self.schema, &self.mapped_strings);
+            self.queue_reliable(peer_id, &apps_wire)?;
+        }
+        let anim_seq = self.peers.get_mut(&peer_id).unwrap().next_event_seq();
+        let anim_payload = event.encode_payload(self.schema, &self.mapped_strings);
+        let anim_wire =
+            MsgEntity::system_message(tick, anim_seq, anim_payload).encode(self.schema)?;
+        self.queue_reliable(peer_id, &anim_wire)
+    }
+
+    /// Queue a batch of `AnimationEvent`s onto `peer_id` WITHOUT flushing UDP, coalescing
+    /// ALL unsent `target_appearance_id`s (and recursive overlay/underlay children) into
+    /// at most ONE Deflate-compressed `NewAppearancesEvent` (`source_tick = 0`) queued
+    /// strictly before all `AnimationEvent`s on `ReliableOrdered` channel 0.
+    ///
+    /// Returns the number of `AnimationEvent`s queued (`0` if peer is unknown/not `InGame`).
+    pub fn queue_animations(&mut self, peer_id: PeerId, events: &[AnimationEvent]) -> Result<usize> {
+        if events.is_empty() || !self.peers.get(&peer_id).is_some_and(Ss14Peer::is_in_game) {
+            return Ok(0);
+        }
+        let tick = self.current_tick;
+        if let Some(new_apps) = self
+            .appearances
+            .drain_new_for_client(peer_id.0, events.iter().map(|e| e.target_appearance_id))?
+        {
+            let apps_seq = self.peers.get_mut(&peer_id).unwrap().next_event_seq();
+            let apps_wire = new_apps
+                .into_msg_entity(0, apps_seq, self.schema, &self.mapped_strings)
+                .encode(self.schema)?;
+            self.queue_reliable(peer_id, &apps_wire)?;
+        }
+        for ev in events {
+            let anim_seq = self.peers.get_mut(&peer_id).unwrap().next_event_seq();
+            let anim_payload = ev.encode_payload(self.schema, &self.mapped_strings);
             let anim_wire =
                 MsgEntity::system_message(tick, anim_seq, anim_payload).encode(self.schema)?;
-            self.queue_reliable(peer_id, &apps_wire)?;
             self.queue_reliable(peer_id, &anim_wire)?;
-            self.lidgren.flush_peer_now(peer_id);
+        }
+        Ok(events.len())
+    }
+
+    /// Send an `AnimationEvent` to `peer_id`, ensuring `event.target_appearance_id` (and any
+    /// recursively referenced overlay/underlay appearance IDs) is transmitted via
+    /// `NewAppearancesEvent` strictly beforehand on `ReliableOrdered` channel 0, coalescing
+    /// both frames into a single UDP flush when possible.
+    pub fn send_animation(&mut self, peer_id: PeerId, event: &AnimationEvent) -> Result<()> {
+        if !self.peers.get(&peer_id).is_some_and(Ss14Peer::is_in_game) {
             return Ok(());
         }
-
-        let seq = self.peers.get_mut(&peer_id).unwrap().next_event_seq();
-        let payload = event.encode_payload(self.schema, &self.mapped_strings);
-        let wire = MsgEntity::system_message(tick, seq, payload).encode(self.schema)?;
-        self.send_reliable(peer_id, &wire)
+        self.queue_animation(peer_id, event)?;
+        self.lidgren.flush_peer_now(peer_id);
+        Ok(())
     }
 
     /// Update a peer's `MsgUpdateClientInfo` (e.g. when `client.view` or `show_popup_menus` changes).

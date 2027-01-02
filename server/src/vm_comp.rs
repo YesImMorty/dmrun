@@ -480,7 +480,7 @@ impl<'a> CompProc<'a> {
             flags |= FIELD_IC_NOT_CONST;
         }
         if !self.vm.static_member_names.contains(&sym) {
-            if !crate::vm_exec::is_special_field_sym(sym) {
+            if !crate::vm_exec::is_special_read_field_sym(sym) {
                 flags |= FIELD_IC_PLAIN_READ;
             }
             if crate::vm_exec::is_plain_writable_field_sym(sym) && sym != self.vm.sym_anchored {
@@ -3106,7 +3106,7 @@ impl<'a> CompProc<'a> {
                 let instance = !bctx.ambiguous.contains(&sym) && !self.any_local_syms.contains(&sym)
                     && self.owner_ty != self.vm.tree.root().index()
                     && !self.vm.global_decl_names.contains(&sym) && !self.vm.static_member_names.contains(&sym)
-                    && !crate::vm_exec::is_special_field_sym(sym);
+                    && !crate::vm_exec::is_special_read_field_sym(sym);
                 bctx.emit(if instance { Op::LoadInstanceVar(si) } else { Op::LoadIdent(si) });
             }
             Term::GlobalIdent(name) => {

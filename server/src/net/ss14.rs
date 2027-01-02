@@ -51,7 +51,9 @@ use serde_json::{json, Value as Json};
 use uuid::Uuid;
 
 use crate::interp::Vm;
-use crate::net::{CachedFile, Login, NetEvent, WsOut, WsPayload, CLOSE};
+use crate::net::{
+    CachedFile, Login, NetEvent, Ss14AppData, Ss14ViewPacket, WsOut, WsPayload, CLOSE,
+};
 
 /// Maximum single file size preloaded into the static HTTP ACZ manifest (16 MiB).
 const MAX_STATIC_RSC_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -2638,6 +2640,7 @@ mod byond_sound_status {
 #[cfg(test)]
 thread_local! {
     static TEST_CONVERT_APPEARANCE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_UID_APPEARANCE_CACHE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_PARSE_PARTICLES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_BROWSE_HASH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_RSC_CACHE_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -2652,6 +2655,16 @@ fn reset_convert_appearance_calls() {
 #[cfg(test)]
 fn get_convert_appearance_calls() -> usize {
     TEST_CONVERT_APPEARANCE_CALLS.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn reset_uid_appearance_cache_hits() {
+    TEST_UID_APPEARANCE_CACHE_HITS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn get_uid_appearance_cache_hits() -> usize {
+    TEST_UID_APPEARANCE_CACHE_HITS.with(|c| c.get())
 }
 
 #[cfg(test)]
@@ -2781,7 +2794,7 @@ fn send_deduped_browse_resource(
         let raw_hash = blake2b_256_bytes(&data);
         if let Some(entry) = browse_cache.get(&filename) {
             if entry.raw_source == Some((data.len(), raw_hash)) {
-                return server.send_browse_resource_shared(
+                return server.queue_browse_resource_shared(
                     peer_id,
                     filename,
                     Arc::clone(&entry.wire_data),
@@ -2812,7 +2825,7 @@ fn send_deduped_browse_resource(
                     raw_source: Some((data.len(), raw_hash)),
                 },
             );
-            return server.send_browse_resource_shared(peer_id, filename, wire_data, wire_hash);
+            return server.queue_browse_resource_shared(peer_id, filename, wire_data, wire_hash);
         }
     }
 
@@ -2852,7 +2865,7 @@ fn send_deduped_browse_resource(
         );
         (data, hash)
     };
-    server.send_browse_resource_shared(peer_id, filename, shared_data, hash)
+    server.queue_browse_resource_shared(peer_id, filename, shared_data, hash)
 }
 
 /// Clickable `vis_contents` child entity spawned in nullspace for an `"o"`/`"u"` layer
@@ -2958,6 +2971,148 @@ fn appearance_json_is_static_cacheable(obj: &Json, depth: u8) -> bool {
     true
 }
 
+/// Zero-alloc scanner for top-level `"step":[sx,sy]` in a DMRun appearance JSON object.
+/// Scans only brace depth 1 (respecting string escapes) so nested overlay/underlay `"step"`
+/// fields are never mistaken for the root atom's step offset.
+fn parse_top_level_step_xy_fast(raw: &str) -> Option<(f32, f32)> {
+    let bytes = raw.as_bytes();
+    if bytes.first() != Some(&b'{') {
+        return None;
+    }
+    let mut i = 1usize;
+    let mut depth = 1i32;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                if depth == 1 && bytes[i..].starts_with(b"\"step\":") {
+                    let mut j = i + 7;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if bytes.get(j) != Some(&b'[') {
+                        return None;
+                    }
+                    j += 1;
+                    let end = bytes[j..].iter().position(|&c| c == b']')? + j;
+                    let inner = &raw[j..end];
+                    let (xs, ys) = inner.split_once(',')?;
+                    let sx = xs.trim().parse::<f32>().ok()?;
+                    let sy = ys.trim().parse::<f32>().ok()?;
+                    if sx.is_finite() && sy.is_finite() {
+                        return Some((sx, sy));
+                    }
+                    return None;
+                }
+                in_str = true;
+                i += 1;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth -= 1;
+                if depth <= 0 {
+                    break;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    Some((0.0, 0.0))
+}
+
+/// Pre-package a serialized DMRun appearance JSON slice once on a Phase 2 worker WITHOUT
+/// retaining a `serde_json::Value` DOM tree inside `CachedAppearance` (preventing Phase 3
+/// drop spikes and RSS bloat). `dmrun-ss14` hits `uid_entries`, `raw_entries`, or its
+/// per-tick `tick_parsed_json` cache in O(1), avoiding repeated JSON parsing across peers.
+pub(crate) fn build_ss14_app_data(uid: u64, raw: &str) -> Option<Ss14AppData> {
+    if raw.is_empty() {
+        return None;
+    }
+    let mut raw_hash = FNV1A_OFFSET_BASIS;
+    fnv_write_bytes(&mut raw_hash, raw.as_bytes());
+    let has_step_key = raw.contains("\"step\":");
+    let has_img_key = raw.contains("\"img\":");
+    let (step_xy, has_img_flag, img_json_loc) = if !has_img_key {
+        let step_xy = if has_step_key {
+            match parse_top_level_step_xy_fast(raw) {
+                Some(xy) => xy,
+                None => {
+                    let json = serde_json::from_str::<Json>(raw).ok()?;
+                    extract_step_xy(&json)
+                }
+            }
+        } else {
+            (0.0, 0.0)
+        };
+        (step_xy, false, None)
+    } else {
+        let json = serde_json::from_str::<Json>(raw).ok()?;
+        let step_xy = if has_step_key {
+            extract_step_xy(&json)
+        } else {
+            (0.0, 0.0)
+        };
+        let has_img_flag = json_truthy(json.get("img"));
+        let img_json_loc = if has_img_flag {
+            json.get("loc")
+                .and_then(Json::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n != 0)
+        } else {
+            None
+        };
+        (step_xy, has_img_flag, img_json_loc)
+    };
+    Some(Ss14AppData {
+        uid,
+        raw_json: Arc::from(raw),
+        raw_hash,
+        step_xy,
+        has_img_flag,
+        img_json_loc,
+    })
+}
+
+pub(crate) fn build_ss14_app_data_from_value(uid: u64, json: Json) -> Ss14AppData {
+    let step_xy = extract_step_xy(&json);
+    let has_img_flag = json_truthy(json.get("img"));
+    let img_json_loc = if has_img_flag {
+        json.get("loc")
+            .and_then(Json::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n != 0)
+    } else {
+        None
+    };
+    let raw = json.to_string();
+    let mut raw_hash = FNV1A_OFFSET_BASIS;
+    fnv_write_bytes(&mut raw_hash, raw.as_bytes());
+    Ss14AppData {
+        uid,
+        raw_json: Arc::from(raw),
+        raw_hash,
+        step_xy,
+        has_img_flag,
+        img_json_loc,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SharedAppearanceCacheEntry {
     name: String,
@@ -2971,16 +3126,126 @@ struct SharedAppearanceCacheEntry {
     held_ids: Vec<u32>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UidAppearanceCacheEntry {
+    app_uid: u64,
+    name: String,
+    glide_bits: u32,
+    flags: u8,
+    image_loc_plane: Option<i32>,
+    image_mouse: Option<u8>,
+    icon_size: (i32, i32),
+    app_id: u32,
+    held_ids: Vec<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RawAppearanceCacheEntry {
+    name: String,
+    glide_bits: u32,
+    flags: u8,
+    image_loc_plane: Option<i32>,
+    image_mouse: Option<u8>,
+    icon_size: (i32, i32),
+    raw_json: Arc<str>,
+    app_id: u32,
+    held_ids: Vec<u32>,
+}
+
 /// Bounded cross-peer static appearance conversion cache.
 /// Holds ZERO appearance refcounts of its own; on lookup, acquires every held ID via
 /// `server.acquire_appearance(id)` (rolling back & evicting if any ID was GC-swept) so
 /// 50–100 peers viewing shared turfs/mobs convert each appearance ONCE with zero refcount leaks.
+///
+/// Maintains O(1) `uid_entries` (keyed by `CachedAppearance::uid`) and `raw_entries`
+/// (keyed by raw appearance JSON bytes `Arc<str>`) so structured `WsPayload::Ss14View`
+/// hits never parse JSON or compare `serde_json::Value` trees.
 #[derive(Default)]
 struct SharedAppearanceCache {
     entries: HashMap<u64, SharedAppearanceCacheEntry>,
+    uid_entries: HashMap<u64, UidAppearanceCacheEntry>,
+    raw_entries: HashMap<u64, RawAppearanceCacheEntry>,
+    /// Short-lived per-tick parsed JSON cache (cleared every 50 ms tick on `dmrun-ss14`)
+    /// so non-static mobs (with `"vi"` `vis_contents` or `animate()`) seen by 25+ peers
+    /// in the same tick are parsed ONCE without retaining DOM trees in `CachedAppearance`.
+    tick_parsed: HashMap<u64, (Arc<Json>, bool)>,
 }
 
+const MAX_TICK_PARSED_JSON_ENTRIES: usize = 512;
+
 impl SharedAppearanceCache {
+    #[inline]
+    fn clear_tick_parsed(&mut self) {
+        if !self.tick_parsed.is_empty() {
+            self.tick_parsed.clear();
+        }
+    }
+
+    fn get_or_parse_tick_json(&mut self, uid: u64, raw_json: &str) -> (Arc<Json>, bool) {
+        if let Some((json, cacheable)) = self.tick_parsed.get(&uid) {
+            return (Arc::clone(json), *cacheable);
+        }
+        let parsed = Arc::new(serde_json::from_str::<Json>(raw_json).unwrap_or(Json::Null));
+        let cacheable = appearance_json_is_static_cacheable(&parsed, 0);
+        if self.tick_parsed.len() >= MAX_TICK_PARSED_JSON_ENTRIES {
+            self.tick_parsed.clear();
+        }
+        self.tick_parsed.insert(uid, (Arc::clone(&parsed), cacheable));
+        (parsed, cacheable)
+    }
+    #[inline]
+    fn hash_common_fields(
+        h: &mut u64,
+        name: &str,
+        glide_bits: u32,
+        flags: u8,
+        image_loc_plane: Option<i32>,
+        image_mouse: Option<u8>,
+        icon_size: (i32, i32),
+    ) {
+        fnv_write_bytes(h, &(name.len() as u64).to_le_bytes());
+        fnv_write_bytes(h, name.as_bytes());
+        fnv_write_bytes(h, &glide_bits.to_le_bytes());
+        fnv_write_bytes(h, &[flags]);
+        match image_loc_plane {
+            Some(p) => {
+                fnv_write_bytes(h, &[1]);
+                fnv_write_bytes(h, &p.to_le_bytes());
+            }
+            None => fnv_write_bytes(h, &[0]),
+        }
+        match image_mouse {
+            Some(m) => fnv_write_bytes(h, &[1, m]),
+            None => fnv_write_bytes(h, &[0]),
+        }
+        fnv_write_bytes(h, &icon_size.0.to_le_bytes());
+        fnv_write_bytes(h, &icon_size.1.to_le_bytes());
+    }
+
+    #[inline]
+    fn compute_key_hash_with_app_hash(
+        name: &str,
+        glide_bits: u32,
+        flags: u8,
+        image_loc_plane: Option<i32>,
+        image_mouse: Option<u8>,
+        icon_size: (i32, i32),
+        app_json_hash: u64,
+    ) -> u64 {
+        let mut h = FNV1A_OFFSET_BASIS;
+        Self::hash_common_fields(
+            &mut h,
+            name,
+            glide_bits,
+            flags,
+            image_loc_plane,
+            image_mouse,
+            icon_size,
+        );
+        fnv_write_bytes(&mut h, &app_json_hash.to_le_bytes());
+        h
+    }
+
     fn compute_key_hash(
         name: &str,
         glide_bits: u32,
@@ -2990,26 +3255,231 @@ impl SharedAppearanceCache {
         icon_size: (i32, i32),
         app_json: &Json,
     ) -> u64 {
+        Self::compute_key_hash_with_app_hash(
+            name,
+            glide_bits,
+            flags,
+            image_loc_plane,
+            image_mouse,
+            icon_size,
+            hash_json_value_deterministic(app_json),
+        )
+    }
+
+    #[inline]
+    fn compute_uid_key_hash(
+        app_uid: u64,
+        name: &str,
+        glide_bits: u32,
+        flags: u8,
+        image_loc_plane: Option<i32>,
+        image_mouse: Option<u8>,
+        icon_size: (i32, i32),
+    ) -> u64 {
         let mut h = FNV1A_OFFSET_BASIS;
-        fnv_write_bytes(&mut h, &(name.len() as u64).to_le_bytes());
-        fnv_write_bytes(&mut h, name.as_bytes());
-        fnv_write_bytes(&mut h, &glide_bits.to_le_bytes());
-        fnv_write_bytes(&mut h, &[flags]);
-        match image_loc_plane {
-            Some(p) => {
-                fnv_write_bytes(&mut h, &[1]);
-                fnv_write_bytes(&mut h, &p.to_le_bytes());
-            }
-            None => fnv_write_bytes(&mut h, &[0]),
-        }
-        match image_mouse {
-            Some(m) => fnv_write_bytes(&mut h, &[1, m]),
-            None => fnv_write_bytes(&mut h, &[0]),
-        }
-        fnv_write_bytes(&mut h, &icon_size.0.to_le_bytes());
-        fnv_write_bytes(&mut h, &icon_size.1.to_le_bytes());
-        hash_json_deterministic(&mut h, app_json);
+        fnv_write_bytes(&mut h, &app_uid.to_le_bytes());
+        Self::hash_common_fields(
+            &mut h,
+            name,
+            glide_bits,
+            flags,
+            image_loc_plane,
+            image_mouse,
+            icon_size,
+        );
         h
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_acquire_by_uid(
+        &mut self,
+        server: &mut Ss14Server,
+        app_uid: u64,
+        name: &str,
+        glide_bits: u32,
+        flags: u8,
+        image_loc_plane: Option<i32>,
+        image_mouse: Option<u8>,
+        icon_size: (i32, i32),
+    ) -> Option<(u32, Vec<u32>)> {
+        let key_hash = Self::compute_uid_key_hash(
+            app_uid,
+            name,
+            glide_bits,
+            flags,
+            image_loc_plane,
+            image_mouse,
+            icon_size,
+        );
+        let hit_ids = {
+            let entry = self.uid_entries.get(&key_hash)?;
+            if entry.app_uid != app_uid
+                || entry.name != name
+                || entry.glide_bits != glide_bits
+                || entry.flags != flags
+                || entry.image_loc_plane != image_loc_plane
+                || entry.image_mouse != image_mouse
+                || entry.icon_size != icon_size
+            {
+                return None;
+            }
+            (entry.app_id, entry.held_ids.clone())
+        };
+        let (app_id, held_ids) = hit_ids;
+        let mut acquired = 0usize;
+        for &id in &held_ids {
+            if server.acquire_appearance(id) {
+                acquired += 1;
+            } else {
+                for &prev in &held_ids[..acquired] {
+                    server.release_appearance(prev);
+                }
+                self.uid_entries.remove(&key_hash);
+                return None;
+            }
+        }
+        #[cfg(test)]
+        TEST_UID_APPEARANCE_CACHE_HITS.with(|c| c.set(c.get().saturating_add(1)));
+        Some((app_id, held_ids))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_uid(
+        &mut self,
+        app_uid: u64,
+        name: &str,
+        glide_bits: u32,
+        flags: u8,
+        image_loc_plane: Option<i32>,
+        image_mouse: Option<u8>,
+        icon_size: (i32, i32),
+        app_id: u32,
+        held_ids: &[u32],
+    ) {
+        let key_hash = Self::compute_uid_key_hash(
+            app_uid,
+            name,
+            glide_bits,
+            flags,
+            image_loc_plane,
+            image_mouse,
+            icon_size,
+        );
+        if self.uid_entries.len() >= MAX_SHARED_APPEARANCE_CACHE_ENTRIES
+            && !self.uid_entries.contains_key(&key_hash)
+        {
+            self.uid_entries.clear();
+        }
+        self.uid_entries.insert(
+            key_hash,
+            UidAppearanceCacheEntry {
+                app_uid,
+                name: name.to_string(),
+                glide_bits,
+                flags,
+                image_loc_plane,
+                image_mouse,
+                icon_size,
+                app_id,
+                held_ids: held_ids.to_vec(),
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_acquire_by_raw(
+        &mut self,
+        server: &mut Ss14Server,
+        raw_hash: u64,
+        raw_json: &str,
+        name: &str,
+        glide_bits: u32,
+        flags: u8,
+        image_loc_plane: Option<i32>,
+        image_mouse: Option<u8>,
+        icon_size: (i32, i32),
+    ) -> Option<(u32, Vec<u32>)> {
+        let key_hash = Self::compute_key_hash_with_app_hash(
+            name,
+            glide_bits,
+            flags,
+            image_loc_plane,
+            image_mouse,
+            icon_size,
+            raw_hash,
+        );
+        let hit_ids = {
+            let entry = self.raw_entries.get(&key_hash)?;
+            if entry.name != name
+                || entry.glide_bits != glide_bits
+                || entry.flags != flags
+                || entry.image_loc_plane != image_loc_plane
+                || entry.image_mouse != image_mouse
+                || entry.icon_size != icon_size
+                || &*entry.raw_json != raw_json
+            {
+                return None;
+            }
+            (entry.app_id, entry.held_ids.clone())
+        };
+        let (app_id, held_ids) = hit_ids;
+        let mut acquired = 0usize;
+        for &id in &held_ids {
+            if server.acquire_appearance(id) {
+                acquired += 1;
+            } else {
+                for &prev in &held_ids[..acquired] {
+                    server.release_appearance(prev);
+                }
+                self.raw_entries.remove(&key_hash);
+                return None;
+            }
+        }
+        Some((app_id, held_ids))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_raw(
+        &mut self,
+        raw_hash: u64,
+        raw_json: &Arc<str>,
+        name: &str,
+        glide_bits: u32,
+        flags: u8,
+        image_loc_plane: Option<i32>,
+        image_mouse: Option<u8>,
+        icon_size: (i32, i32),
+        app_id: u32,
+        held_ids: &[u32],
+    ) {
+        let key_hash = Self::compute_key_hash_with_app_hash(
+            name,
+            glide_bits,
+            flags,
+            image_loc_plane,
+            image_mouse,
+            icon_size,
+            raw_hash,
+        );
+        if self.raw_entries.len() >= MAX_SHARED_APPEARANCE_CACHE_ENTRIES
+            && !self.raw_entries.contains_key(&key_hash)
+        {
+            self.raw_entries.clear();
+        }
+        self.raw_entries.insert(
+            key_hash,
+            RawAppearanceCacheEntry {
+                name: name.to_string(),
+                glide_bits,
+                flags,
+                image_loc_plane,
+                image_mouse,
+                icon_size,
+                raw_json: Arc::clone(raw_json),
+                app_id,
+                held_ids: held_ids.to_vec(),
+            },
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3472,6 +3942,13 @@ fn fnv_write_bytes(h: &mut u64, bytes: &[u8]) {
         *h ^= u64::from(b);
         *h = h.wrapping_mul(FNV1A_PRIME);
     }
+}
+
+#[inline]
+fn hash_json_value_deterministic(v: &Json) -> u64 {
+    let mut h = FNV1A_OFFSET_BASIS;
+    hash_json_deterministic(&mut h, v);
+    h
 }
 
 fn hash_json_deterministic(h: &mut u64, v: &Json) {
@@ -5202,6 +5679,11 @@ fn run_bridge_loop(
     let mut audio_worker = AudioTranscodeWorker::spawn();
     let mut next_tick = Instant::now() + tick_interval;
     let mut last_gc = Instant::now();
+    let mut last_burst_flush = Instant::now();
+    let mut peer_ids: Vec<PeerId> = Vec::new();
+    let mut disconnected_peers: Vec<(PeerId, &'static str)> = Vec::new();
+    let mut peers_pending_flush: HashSet<PeerId> = HashSet::new();
+    let mut batch: Vec<WsPayload> = Vec::with_capacity(64);
     let rsc_ctx = ResourceLookupCtx {
         rsc_root: &rsc_root,
         dme_dir: &dme_dir,
@@ -5237,10 +5719,11 @@ fn run_bridge_loop(
         }
 
         // 2. Drain outbound DMRun payloads for every active SS14 client
-        let peer_ids: Vec<PeerId> = sessions.keys().copied().collect();
-        let mut disconnected_peers: Vec<(PeerId, &'static str)> = Vec::new();
-        for peer_id in peer_ids {
-            let mut batch: Vec<WsPayload> = Vec::new();
+        peer_ids.clear();
+        peer_ids.extend(sessions.keys().copied());
+        disconnected_peers.clear();
+        for &peer_id in &peer_ids {
+            batch.clear();
             let mut closed = false;
             if let Some(session) = sessions.get_mut(&peer_id) {
                 for _ in 0..256 {
@@ -5256,8 +5739,8 @@ fn run_bridge_loop(
             }
             if !batch.is_empty() {
                 did_work = true;
-                for payload in batch {
-                    let should_close = handle_dmrun_outbound_payload(
+                for payload in batch.drain(..) {
+                    let should_close = handle_dmrun_outbound_payload_queued(
                         peer_id,
                         payload,
                         &mut server,
@@ -5277,13 +5760,17 @@ fn run_bridge_loop(
                         break;
                     }
                 }
+                if !closed {
+                    peers_pending_flush.insert(peer_id);
+                }
             }
             if closed {
+                peers_pending_flush.remove(&peer_id);
                 disconnected_peers.push((peer_id, "Disconnected by server"));
             }
         }
 
-        for (peer_id, reason) in disconnected_peers {
+        for (peer_id, reason) in disconnected_peers.drain(..) {
             cleanup_session(peer_id, &mut server, &mut sessions, &net_tx, false);
             server.disconnect_peer(peer_id, reason);
         }
@@ -5304,19 +5791,32 @@ fn run_bridge_loop(
                     emit_command_text_to_dmrun(session.conn, cmd, &net_tx);
                 }
             }
-            match server.flush_all_states() {
-                Ok(n) if n > 0 => did_work = true,
+            let mut queued_any = false;
+            match server.queue_all_states() {
+                Ok(n) if n > 0 => {
+                    did_work = true;
+                    queued_any = true;
+                }
                 Ok(_) => {}
-                Err(e) => eprintln!("[ss14] flush_all_states error: {e:#}"),
+                Err(e) => eprintln!("[ss14] queue_all_states error: {e:#}"),
             }
             // Emit queued BYOND `animate()` & `flick()` events strictly AFTER `MsgState`
-            // so all newly spawned target entities/screen objects exist on the client first.
-            if flush_all_pending_animations(&mut server, &mut sessions) > 0 {
+            // so all newly spawned target entities/screen objects exist on the client first,
+            // packing state + coalesced appearances + animations + flicks into one MTU flush.
+            if queue_all_pending_animations(&mut server, &mut sessions) > 0 {
                 did_work = true;
+                queued_any = true;
             }
-            if flush_all_pending_flicks(&mut server, &mut sessions) > 0 {
+            if queue_all_pending_flicks(&mut server, &mut sessions) > 0 {
                 did_work = true;
+                queued_any = true;
             }
+            if queued_any || !peers_pending_flush.is_empty() {
+                server.flush_all_peers();
+                peers_pending_flush.clear();
+                last_burst_flush = now;
+            }
+            shared_app_cache.clear_tick_parsed();
             // 4. Periodic appearance refcount GC sweep strictly INSIDE the tick block
             //    after `flush_all_states()`, `flush_all_pending_animations()`, and `flush_all_pending_flicks()`
             //    so newly interned appearances are never raced against un-flushed state!
@@ -5326,6 +5826,13 @@ fn run_bridge_loop(
                     eprintln!("[ss14] sweep_unused_appearances error: {e:#}");
                 }
             }
+        } else if !peers_pending_flush.is_empty()
+            && (!did_work || now.saturating_duration_since(last_burst_flush) >= Duration::from_millis(2))
+        {
+            for pid in peers_pending_flush.drain() {
+                server.flush_peer_now(pid);
+            }
+            last_burst_flush = now;
         }
 
         if !did_work {
@@ -5348,7 +5855,7 @@ fn run_bridge_loop(
     server.shutdown();
 }
 
-fn flush_peer_animations(
+fn queue_peer_animations(
     peer_id: PeerId,
     server: &mut Ss14Server,
     sessions: &mut HashMap<PeerId, ClientSession>,
@@ -5360,22 +5867,44 @@ fn flush_peer_animations(
         return 0;
     }
     let queued = std::mem::take(&mut session.pending_animations);
-    let mut sent = 0usize;
+    let mut live: Vec<AnimationEvent> = Vec::with_capacity(queued.len());
+    let mut release_ids: Vec<u32> = Vec::with_capacity(queued.len());
     for ev in queued {
+        release_ids.push(ev.target_appearance_id);
         // Skip animations targeting an entity that was already evicted before flush.
         let target_alive = ev.turf_id.is_some()
             || (ev.entity == 3 && session.last_eye_rendered_as_entity3)
             || session.net_entity_to_obj.contains_key(&ev.entity);
-        if target_alive && server.send_animation(peer_id, &ev).is_ok() {
-            sent += 1;
+        if target_alive {
+            live.push(ev);
         }
-        // Release the queue pin acquired when pushing onto `pending_animations`.
-        server.release_appearance(ev.target_appearance_id);
+    }
+    let sent = if !live.is_empty() {
+        server.queue_animations(peer_id, &live).unwrap_or(0)
+    } else {
+        0
+    };
+    // Release the queue pins acquired when pushing onto `pending_animations`.
+    for app_id in release_ids {
+        server.release_appearance(app_id);
     }
     sent
 }
 
-fn flush_all_pending_animations(
+#[cfg(test)]
+fn flush_peer_animations(
+    peer_id: PeerId,
+    server: &mut Ss14Server,
+    sessions: &mut HashMap<PeerId, ClientSession>,
+) -> usize {
+    let sent = queue_peer_animations(peer_id, server, sessions);
+    if sent > 0 {
+        server.flush_peer_now(peer_id);
+    }
+    sent
+}
+
+fn queue_all_pending_animations(
     server: &mut Ss14Server,
     sessions: &mut HashMap<PeerId, ClientSession>,
 ) -> usize {
@@ -5386,12 +5915,12 @@ fn flush_all_pending_animations(
         .collect();
     let mut total = 0usize;
     for peer_id in peer_ids {
-        total += flush_peer_animations(peer_id, server, sessions);
+        total += queue_peer_animations(peer_id, server, sessions);
     }
     total
 }
 
-fn flush_peer_flicks(
+fn queue_peer_flicks(
     peer_id: PeerId,
     server: &mut Ss14Server,
     sessions: &mut HashMap<PeerId, ClientSession>,
@@ -5403,29 +5932,25 @@ fn flush_peer_flicks(
         return 0;
     }
     let queued = std::mem::take(&mut session.pending_flicks);
-    let mut sent = 0usize;
+    let mut live: Vec<FlickEvent> = Vec::with_capacity(queued.len());
     for flick in queued {
         let Some(client_ref) = session.resolve_dm_id_to_client_ref(flick.dm_id) else {
             continue;
         };
-        if server
-            .send_flick(
-                peer_id,
-                &FlickEvent {
-                    client_ref,
-                    icon_id: flick.icon_id,
-                    icon_state: flick.icon_state,
-                },
-            )
-            .is_ok()
-        {
-            sent += 1;
-        }
+        live.push(FlickEvent {
+            client_ref,
+            icon_id: flick.icon_id,
+            icon_state: flick.icon_state,
+        });
     }
-    sent
+    if !live.is_empty() {
+        server.queue_flicks(peer_id, &live).unwrap_or(0)
+    } else {
+        0
+    }
 }
 
-fn flush_all_pending_flicks(
+fn queue_all_pending_flicks(
     server: &mut Ss14Server,
     sessions: &mut HashMap<PeerId, ClientSession>,
 ) -> usize {
@@ -5436,7 +5961,19 @@ fn flush_all_pending_flicks(
         .collect();
     let mut total = 0usize;
     for peer_id in peer_ids {
-        total += flush_peer_flicks(peer_id, server, sessions);
+        total += queue_peer_flicks(peer_id, server, sessions);
+    }
+    total
+}
+
+#[cfg(test)]
+fn flush_all_pending_flicks(
+    server: &mut Ss14Server,
+    sessions: &mut HashMap<PeerId, ClientSession>,
+) -> usize {
+    let total = queue_all_pending_flicks(server, sessions);
+    if total > 0 {
+        server.flush_all_peers();
     }
     total
 }
@@ -6278,15 +6815,18 @@ fn is_ignored_dmrun_json(raw: &str) -> bool {
     let s = raw.trim_start();
     s.starts_with("{\"t\":\"clock\"")
         || s.starts_with("{\"t\":\"stats\"")
+        || s.starts_with("{\"t\":\"server_stats\"")
         || s.starts_with("{\"t\":\"preload\"")
         || s.starts_with("{\"t\":\"map_format\"")
         || s.starts_with("{\"t\": \"clock\"")
         || s.starts_with("{\"t\": \"stats\"")
+        || s.starts_with("{\"t\": \"server_stats\"")
         || s.starts_with("{\"t\": \"preload\"")
         || s.starts_with("{\"t\": \"map_format\"")
 }
 
 /// Returns `true` if this peer should be disconnected.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn handle_dmrun_outbound_payload(
     peer_id: PeerId,
@@ -6303,7 +6843,58 @@ fn handle_dmrun_outbound_payload(
     browse_rsc_cache: &mut BrowseRscCache,
     audio_worker: Option<&mut AudioTranscodeWorker>,
 ) -> bool {
+    let should_close = handle_dmrun_outbound_payload_queued(
+        peer_id,
+        payload,
+        server,
+        sessions,
+        rsc_ctx,
+        dmf_controls,
+        verb_catalog,
+        net_tx,
+        missing_resources,
+        dyn_icon_cache,
+        shared_app_cache,
+        browse_rsc_cache,
+        audio_worker,
+    );
+    if !should_close {
+        server.flush_peer_now(peer_id);
+    }
+    should_close
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_dmrun_outbound_payload_queued(
+    peer_id: PeerId,
+    payload: WsPayload,
+    server: &mut Ss14Server,
+    sessions: &mut HashMap<PeerId, ClientSession>,
+    rsc_ctx: &ResourceLookupCtx<'_>,
+    dmf_controls: Option<&HashSet<String>>,
+    verb_catalog: &WorldVerbCatalog,
+    net_tx: &Sender<NetEvent>,
+    missing_resources: &mut HashSet<String>,
+    dyn_icon_cache: &mut DynamicIconCache,
+    shared_app_cache: &mut SharedAppearanceCache,
+    browse_rsc_cache: &mut BrowseRscCache,
+    audio_worker: Option<&mut AudioTranscodeWorker>,
+) -> bool {
     match payload {
+        WsPayload::Ss14View(pkt) => {
+            apply_ss14_view_packet(
+                peer_id,
+                &pkt,
+                server,
+                sessions,
+                rsc_ctx,
+                verb_catalog,
+                missing_resources,
+                dyn_icon_cache,
+                shared_app_cache,
+            );
+            false
+        }
         WsPayload::Ss14BrowseResource { filename, data } => {
             if let Err(e) =
                 send_deduped_browse_resource(server, peer_id, filename, data, browse_rsc_cache)
@@ -6322,7 +6913,33 @@ fn handle_dmrun_outbound_payload(
             let Ok(msg) = serde_json::from_str::<Json>(&raw) else {
                 return false;
             };
-            handle_dmrun_json(
+            handle_dmrun_json_queued(
+                peer_id,
+                &msg,
+                server,
+                sessions,
+                rsc_ctx,
+                dmf_controls,
+                verb_catalog,
+                net_tx,
+                missing_resources,
+                dyn_icon_cache,
+                shared_app_cache,
+                browse_rsc_cache,
+                audio_worker,
+            )
+        }
+        WsPayload::SharedJson(raw) => {
+            if &*raw == CLOSE {
+                return true;
+            }
+            if is_ignored_dmrun_json(&raw) {
+                return false;
+            }
+            let Ok(msg) = serde_json::from_str::<Json>(&raw) else {
+                return false;
+            };
+            handle_dmrun_json_queued(
                 peer_id,
                 &msg,
                 server,
@@ -6385,8 +7002,46 @@ fn compute_spatial_sound_volume(
     (vol * atten).clamp(0.0, 100.0)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn handle_dmrun_json(
+    peer_id: PeerId,
+    msg: &Json,
+    server: &mut Ss14Server,
+    sessions: &mut HashMap<PeerId, ClientSession>,
+    rsc_ctx: &ResourceLookupCtx<'_>,
+    dmf_controls: Option<&HashSet<String>>,
+    verb_catalog: &WorldVerbCatalog,
+    net_tx: &Sender<NetEvent>,
+    missing_resources: &mut HashSet<String>,
+    dyn_icon_cache: &mut DynamicIconCache,
+    shared_app_cache: &mut SharedAppearanceCache,
+    browse_rsc_cache: &mut BrowseRscCache,
+    audio_worker: Option<&mut AudioTranscodeWorker>,
+) -> bool {
+    let should_close = handle_dmrun_json_queued(
+        peer_id,
+        msg,
+        server,
+        sessions,
+        rsc_ctx,
+        dmf_controls,
+        verb_catalog,
+        net_tx,
+        missing_resources,
+        dyn_icon_cache,
+        shared_app_cache,
+        browse_rsc_cache,
+        audio_worker,
+    );
+    if !should_close {
+        server.flush_peer_now(peer_id);
+    }
+    should_close
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_dmrun_json_queued(
     peer_id: PeerId,
     msg: &Json,
     server: &mut Ss14Server,
@@ -6435,7 +7090,7 @@ fn handle_dmrun_json(
         }
         "msg" => {
             let text = msg.get("text").and_then(Json::as_str).unwrap_or("");
-            let _ = server.send_output(
+            let _ = server.queue_output(
                 peer_id,
                 &MsgOutput {
                     value: text.to_string(),
@@ -6450,7 +7105,7 @@ fn handle_dmrun_json(
                 .and_then(Json::as_str)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
-            let _ = server.send_output(
+            let _ = server.queue_output(
                 peer_id,
                 &MsgOutput {
                     value: text.to_string(),
@@ -6493,7 +7148,7 @@ fn handle_dmrun_json(
                     }
                 }
             }
-            let _ = server.send_browse(
+            let _ = server.queue_browse(
                 peer_id,
                 &MsgBrowse {
                     window: parsed.window,
@@ -6609,7 +7264,7 @@ fn handle_dmrun_json(
                         entry.res_id,
                         entry.format,
                     );
-                    let _ = server.send_sound(peer_id, &sound);
+                    let _ = server.queue_sound(peer_id, &sound);
                 }
             } else if file.is_empty() {
                 if channel == 0 {
@@ -6629,7 +7284,7 @@ fn handle_dmrun_json(
                         .unwrap_or_default();
                     active_chs.sort_unstable();
                     for ch in active_chs {
-                        let _ = server.send_sound(peer_id, &MsgSound::stop_channel(ch));
+                        let _ = server.queue_sound(peer_id, &MsgSound::stop_channel(ch));
                     }
                 } else {
                     if let Some(session) = sessions.get_mut(&peer_id) {
@@ -6637,7 +7292,7 @@ fn handle_dmrun_json(
                         session.active_sound_channels.remove(&channel);
                     }
                     if (1..=MAX_OPENDREAM_SOUND_CHANNEL).contains(&channel) {
-                        let _ = server.send_sound(peer_id, &MsgSound::stop_channel(channel));
+                        let _ = server.queue_sound(peer_id, &MsgSound::stop_channel(channel));
                     }
                 }
             } else {
@@ -6703,7 +7358,7 @@ fn handle_dmrun_json(
                             res_id,
                             fmt,
                         );
-                        let _ = server.send_sound(peer_id, &sound);
+                        let _ = server.queue_sound(peer_id, &sound);
                         if (1..=MAX_OPENDREAM_SOUND_CHANNEL).contains(&wire_channel) {
                             if let Some(session) = sessions.get_mut(&peer_id) {
                                 session.active_sound_channels.insert(
@@ -6746,7 +7401,7 @@ fn handle_dmrun_json(
                 sanitize_winset_with_allowlist(control_id, params, None, dmf_controls, None)
             };
             if let Some((clean_ctrl, clean_params)) = cleaned {
-                let _ = server.send_winset(peer_id, clean_ctrl, clean_params);
+                let _ = server.queue_winset(peer_id, clean_ctrl, clean_params);
             }
         }
         "winclone" => {
@@ -6777,7 +7432,7 @@ fn handle_dmrun_json(
                     }
                 }
             }
-            let _ = server.send_winclone(peer_id, control_id, clone_id);
+            let _ = server.queue_winclone(peer_id, control_id, clone_id);
         }
         "winget" => {
             let dm_id = msg.get("id").and_then(Json::as_u64).unwrap_or(0);
@@ -7054,10 +7709,10 @@ fn handle_dmrun_json(
                     panels.push((title, lines));
                 }
             }
-            let _ = server.send_stat_panels(peer_id, &MsgUpdateStatPanels { panels });
+            let _ = server.queue_stat_panels(peer_id, &MsgUpdateStatPanels { panels });
             if let Some(active) = msg.get("active").and_then(Json::as_str) {
                 if !active.is_empty() {
-                    let _ = server.send_select_stat_panel(peer_id, active.to_string());
+                    let _ = server.queue_select_stat_panel(peer_id, active.to_string());
                 }
             }
         }
@@ -7654,6 +8309,39 @@ fn release_stale_vis_children(
     }
 }
 
+enum AppInput<'a> {
+    Json(&'a Json),
+    Cached(&'a Ss14AppData),
+}
+
+struct ViewAtomInput<'a> {
+    id: u32,
+    x: i32,
+    y: i32,
+    rank: u8,
+    name: &'a str,
+    app: AppInput<'a>,
+    glide: f32,
+    is_image: bool,
+    image_loc_id: Option<u32>,
+    image_anchor_x: f32,
+    image_anchor_y: f32,
+    image_mouse: Option<u8>,
+    image_loc_plane: Option<i32>,
+}
+
+struct ViewScreenInput<'a> {
+    id: u32,
+    screen_loc: &'a str,
+    name: &'a str,
+    app: AppInput<'a>,
+}
+
+enum ViewPayloadInput<'a> {
+    Json { msg: &'a Json, is_delta: bool },
+    Packet(&'a Ss14ViewPacket),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_view_message(
     peer_id: PeerId,
@@ -7667,40 +8355,134 @@ fn apply_view_message(
     dyn_icon_cache: &mut DynamicIconCache,
     shared_app_cache: &mut SharedAppearanceCache,
 ) {
+    apply_view_core(
+        peer_id,
+        ViewPayloadInput::Json { msg, is_delta },
+        server,
+        sessions,
+        rsc_ctx,
+        verb_catalog,
+        missing_resources,
+        dyn_icon_cache,
+        shared_app_cache,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_ss14_view_packet(
+    peer_id: PeerId,
+    pkt: &Ss14ViewPacket,
+    server: &mut Ss14Server,
+    sessions: &mut HashMap<PeerId, ClientSession>,
+    rsc_ctx: &ResourceLookupCtx<'_>,
+    verb_catalog: &WorldVerbCatalog,
+    missing_resources: &mut HashSet<String>,
+    dyn_icon_cache: &mut DynamicIconCache,
+    shared_app_cache: &mut SharedAppearanceCache,
+) {
+    apply_view_core(
+        peer_id,
+        ViewPayloadInput::Packet(pkt),
+        server,
+        sessions,
+        rsc_ctx,
+        verb_catalog,
+        missing_resources,
+        dyn_icon_cache,
+        shared_app_cache,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_view_core(
+    peer_id: PeerId,
+    input: ViewPayloadInput<'_>,
+    server: &mut Ss14Server,
+    sessions: &mut HashMap<PeerId, ClientSession>,
+    rsc_ctx: &ResourceLookupCtx<'_>,
+    verb_catalog: &WorldVerbCatalog,
+    missing_resources: &mut HashSet<String>,
+    dyn_icon_cache: &mut DynamicIconCache,
+    shared_app_cache: &mut SharedAppearanceCache,
+) {
     let Some(session) = sessions.get_mut(&peer_id) else {
         return;
     };
 
-    let cx = msg.get("cx").and_then(Json::as_i64).unwrap_or(1) as i32;
-    let cy = msg.get("cy").and_then(Json::as_i64).unwrap_or(1) as i32;
-    let cz = msg.get("cz").and_then(Json::as_i64).unwrap_or(1).max(1) as i32;
-    let rx = msg.get("rx").and_then(Json::as_i64).unwrap_or(7) as i32;
-    let ry = msg.get("ry").and_then(Json::as_i64).unwrap_or(7) as i32;
-    let tick_lag = msg.get("tl").and_then(Json::as_f64).unwrap_or(0.5) as f32;
-    let world_time = json_num_f32(msg.get("wt"));
-    let eye_id = msg.get("eyeId").and_then(Json::as_u64).unwrap_or(0) as u32;
-    let sight_flags = json_num_i32(msg.get("sightFlags")).unwrap_or(0);
-
-    let (eye_step_x, eye_step_y) = msg
-        .get("eyeStep")
-        .and_then(Json::as_array)
-        .map(|a| {
+    let (
+        is_delta,
+        cx,
+        cy,
+        cz,
+        rx,
+        ry,
+        tick_lag,
+        world_time,
+        eye_id,
+        sight_flags,
+        (eye_step_x, eye_step_y),
+        (eye_px, eye_py),
+    ) = match input {
+        ViewPayloadInput::Json { msg, is_delta } => {
+            let cx = msg.get("cx").and_then(Json::as_i64).unwrap_or(1) as i32;
+            let cy = msg.get("cy").and_then(Json::as_i64).unwrap_or(1) as i32;
+            let cz = msg.get("cz").and_then(Json::as_i64).unwrap_or(1).max(1) as i32;
+            let rx = msg.get("rx").and_then(Json::as_i64).unwrap_or(7) as i32;
+            let ry = msg.get("ry").and_then(Json::as_i64).unwrap_or(7) as i32;
+            let tick_lag = msg.get("tl").and_then(Json::as_f64).unwrap_or(0.5) as f32;
+            let world_time = json_num_f32(msg.get("wt"));
+            let eye_id = msg.get("eyeId").and_then(Json::as_u64).unwrap_or(0) as u32;
+            let sight_flags = json_num_i32(msg.get("sightFlags")).unwrap_or(0);
+            let eye_step = msg
+                .get("eyeStep")
+                .and_then(Json::as_array)
+                .map(|a| {
+                    (
+                        a.first().and_then(Json::as_f64).unwrap_or(0.0) as f32,
+                        a.get(1).and_then(Json::as_f64).unwrap_or(0.0) as f32,
+                    )
+                })
+                .unwrap_or((0.0, 0.0));
+            let eye_pixel = msg
+                .get("eyePixel")
+                .and_then(Json::as_array)
+                .map(|a| {
+                    (
+                        a.first().and_then(Json::as_f64).unwrap_or(0.0) as f32,
+                        a.get(1).and_then(Json::as_f64).unwrap_or(0.0) as f32,
+                    )
+                })
+                .unwrap_or((0.0, 0.0));
             (
-                a.first().and_then(Json::as_f64).unwrap_or(0.0) as f32,
-                a.get(1).and_then(Json::as_f64).unwrap_or(0.0) as f32,
+                is_delta,
+                cx,
+                cy,
+                cz,
+                rx,
+                ry,
+                tick_lag,
+                world_time,
+                eye_id,
+                sight_flags,
+                eye_step,
+                eye_pixel,
             )
-        })
-        .unwrap_or((0.0, 0.0));
-    let (eye_px, eye_py) = msg
-        .get("eyePixel")
-        .and_then(Json::as_array)
-        .map(|a| {
-            (
-                a.first().and_then(Json::as_f64).unwrap_or(0.0) as f32,
-                a.get(1).and_then(Json::as_f64).unwrap_or(0.0) as f32,
-            )
-        })
-        .unwrap_or((0.0, 0.0));
+        }
+        ViewPayloadInput::Packet(pkt) => (
+            pkt.is_delta,
+            pkt.cx,
+            pkt.cy,
+            pkt.cz.max(1),
+            pkt.rx,
+            pkt.ry,
+            pkt.tick_lag,
+            pkt.world_time,
+            pkt.eye_id,
+            pkt.sight_flags,
+            (pkt.eye_step[0], pkt.eye_step[1]),
+            (pkt.eye_pixel[0], pkt.eye_pixel[1]),
+        ),
+    };
 
     let has_eye_pixel_offset = eye_px.abs() > f32::EPSILON || eye_py.abs() > f32::EPSILON;
     let cur_eye_on_ent3 = eye_id != 0 && !has_eye_pixel_offset;
@@ -7771,7 +8553,7 @@ fn apply_view_message(
         next_net_entity: &mut i32,
         owner_id: u32,
         name: &str,
-        app_json: &Json,
+        app_input: AppInput<'_>,
         glide_20hz: f32,
         icon_size: (i32, i32),
         is_screen: bool,
@@ -7788,12 +8570,12 @@ fn apply_view_message(
         let step_xy = if is_screen {
             (0.0, 0.0)
         } else {
-            extract_step_xy(app_json)
+            match app_input {
+                AppInput::Cached(d) => d.step_xy,
+                AppInput::Json(j) => extract_step_xy(j),
+            }
         };
 
-        // Fast cross-peer static appearance reuse path (turfs, mobs, HUD buttons without
-        // animations, particles, dynamic icons, or clickable `"vi"` vis_contents children).
-        let cacheable = appearance_json_is_static_cacheable(app_json, 0);
         let cache_flags = (u8::from(is_screen)) | (u8::from(is_image) << 1);
         let glide_bits = if glide_20hz > 0.0 {
             glide_20hz.to_bits()
@@ -7803,44 +8585,120 @@ fn apply_view_message(
         let eff_image_mouse = if is_image { image_mouse } else { None };
         let eff_image_plane = if is_image { image_loc_plane } else { None };
 
-        let cache_hash = if cacheable {
-            let h = SharedAppearanceCache::compute_key_hash(
-                name,
-                glide_bits,
-                cache_flags,
-                eff_image_plane,
-                eff_image_mouse,
-                icon_size,
-                app_json,
-            );
-            if let Some((app_id, held_ids)) = shared_app_cache.try_acquire(
-                server,
-                h,
-                name,
-                glide_bits,
-                cache_flags,
-                eff_image_plane,
-                eff_image_mouse,
-                icon_size,
-                app_json,
-            ) {
-                return CachedAppearance {
-                    app_id,
-                    held_ids,
-                    anim_held_ids: Vec::new(),
-                    particle_held_ids: Vec::new(),
-                    vis_children: Vec::new(),
-                    step_xy,
-                    anim_sig: None,
-                    particles_sig: None,
-                    particles: None,
-                };
+        // Fast zero-JSON-parse O(1) lookup by `CachedAppearance::uid`, then by raw JSON bytes.
+        let mut owned_parsed_json: Option<Arc<Json>> = None;
+        let cache_key: Option<(Option<u64>, Option<&Ss14AppData>)> = match app_input {
+            AppInput::Cached(d) => {
+                if let Some((app_id, held_ids)) = shared_app_cache.try_acquire_by_uid(
+                    server,
+                    d.uid,
+                    name,
+                    glide_bits,
+                    cache_flags,
+                    eff_image_plane,
+                    eff_image_mouse,
+                    icon_size,
+                ) {
+                    return CachedAppearance {
+                        app_id,
+                        held_ids,
+                        anim_held_ids: Vec::new(),
+                        particle_held_ids: Vec::new(),
+                        vis_children: Vec::new(),
+                        step_xy,
+                        anim_sig: None,
+                        particles_sig: None,
+                        particles: None,
+                    };
+                }
+                if let Some((app_id, held_ids)) = shared_app_cache.try_acquire_by_raw(
+                    server,
+                    d.raw_hash,
+                    &d.raw_json,
+                    name,
+                    glide_bits,
+                    cache_flags,
+                    eff_image_plane,
+                    eff_image_mouse,
+                    icon_size,
+                ) {
+                    shared_app_cache.insert_uid(
+                        d.uid,
+                        name,
+                        glide_bits,
+                        cache_flags,
+                        eff_image_plane,
+                        eff_image_mouse,
+                        icon_size,
+                        app_id,
+                        &held_ids,
+                    );
+                    return CachedAppearance {
+                        app_id,
+                        held_ids,
+                        anim_held_ids: Vec::new(),
+                        particle_held_ids: Vec::new(),
+                        vis_children: Vec::new(),
+                        step_xy,
+                        anim_sig: None,
+                        particles_sig: None,
+                        particles: None,
+                    };
+                }
+                let (parsed, cacheable) = shared_app_cache.get_or_parse_tick_json(d.uid, &d.raw_json);
+                owned_parsed_json = Some(parsed);
+                if cacheable {
+                    Some((None, Some(d)))
+                } else {
+                    None
+                }
             }
-            Some(h)
-        } else {
-            None
+            AppInput::Json(app_json) => {
+                if appearance_json_is_static_cacheable(app_json, 0) {
+                    let h = SharedAppearanceCache::compute_key_hash(
+                        name,
+                        glide_bits,
+                        cache_flags,
+                        eff_image_plane,
+                        eff_image_mouse,
+                        icon_size,
+                        app_json,
+                    );
+                    if let Some((app_id, held_ids)) = shared_app_cache.try_acquire(
+                        server,
+                        h,
+                        name,
+                        glide_bits,
+                        cache_flags,
+                        eff_image_plane,
+                        eff_image_mouse,
+                        icon_size,
+                        app_json,
+                    ) {
+                        return CachedAppearance {
+                            app_id,
+                            held_ids,
+                            anim_held_ids: Vec::new(),
+                            particle_held_ids: Vec::new(),
+                            vis_children: Vec::new(),
+                            step_xy,
+                            anim_sig: None,
+                            particles_sig: None,
+                            particles: None,
+                        };
+                    }
+                    Some((Some(h), None))
+                } else {
+                    None
+                }
+            }
         };
 
+        let app_json: &Json = match (&owned_parsed_json, app_input) {
+            (Some(j), _) => j.as_ref(),
+            (None, AppInput::Json(j)) => j,
+            (None, AppInput::Cached(_)) => unreachable!("Cached miss always parses locally"),
+        };
         let mut held_ids: Vec<u32> = Vec::with_capacity(4);
         let mut vis_collector = VisChildCollector {
             owner_id,
@@ -7897,20 +8755,47 @@ fn apply_view_message(
         let app_id = server.intern_appearance(final_app);
         held_ids.push(app_id);
 
-        if let Some(h) = cache_hash {
+        if let Some((json_hash_opt, cached_opt)) = cache_key {
             if vis_children.is_empty() && anim_sig.is_none() {
-                shared_app_cache.insert(
-                    h,
-                    name,
-                    glide_bits,
-                    cache_flags,
-                    eff_image_plane,
-                    eff_image_mouse,
-                    icon_size,
-                    app_json,
-                    app_id,
-                    &held_ids,
-                );
+                if let Some(h) = json_hash_opt {
+                    shared_app_cache.insert(
+                        h,
+                        name,
+                        glide_bits,
+                        cache_flags,
+                        eff_image_plane,
+                        eff_image_mouse,
+                        icon_size,
+                        app_json,
+                        app_id,
+                        &held_ids,
+                    );
+                }
+                if let Some(d) = cached_opt {
+                    shared_app_cache.insert_raw(
+                        d.raw_hash,
+                        &d.raw_json,
+                        name,
+                        glide_bits,
+                        cache_flags,
+                        eff_image_plane,
+                        eff_image_mouse,
+                        icon_size,
+                        app_id,
+                        &held_ids,
+                    );
+                    shared_app_cache.insert_uid(
+                        d.uid,
+                        name,
+                        glide_bits,
+                        cache_flags,
+                        eff_image_plane,
+                        eff_image_mouse,
+                        icon_size,
+                        app_id,
+                        &held_ids,
+                    );
+                }
             }
         }
 
@@ -7963,139 +8848,180 @@ fn apply_view_message(
             session.active_turf_coords.clear();
         }
 
-        if let Some(arr) = msg.get("atoms").and_then(Json::as_array) {
-            for row_val in arr {
-                let Some(raw) = borrow_atom_row(row_val) else {
-                    continue;
+        let mut ingest_full_atom = |raw: ViewAtomInput<'_>| {
+            let (prev_anim_sig, prev_particles_sig, can_reuse_particles, was_movable) =
+                match old_atoms.get(&raw.id) {
+                    Some(old_r) => (
+                        old_r.cached.anim_sig,
+                        old_r.cached.particles_sig,
+                        old_r.cached.particles.is_some(),
+                        old_r.is_movable()
+                            && !(old_r.id == prev_eye_dm_id && prev_eye_on_ent3),
+                    ),
+                    None => (None, None, false, false),
                 };
-                let (prev_anim_sig, prev_particles_sig, can_reuse_particles, was_movable) =
-                    match old_atoms.get(&raw.id) {
-                        Some(old_r) => (
-                            old_r.cached.anim_sig,
-                            old_r.cached.particles_sig,
-                            old_r.cached.particles.is_some(),
-                            old_r.is_movable()
-                                && !(old_r.id == prev_eye_dm_id && prev_eye_on_ent3),
-                        ),
-                        None => (None, None, false, false),
-                    };
-                let glide_20hz = (raw.glide * glide_scale_20hz).max(0.0);
-                let mut cached = build_cached_appearance(
-                    server,
-                    rsc_ctx,
-                    verb_catalog,
-                    missing_resources,
-                    dyn_icon_cache,
-                    shared_app_cache,
-                    &mut session.entity_key_to_net,
-                    &mut session.net_entity_to_obj,
-                    &mut session.next_net_entity,
-                    raw.id,
-                    raw.name,
-                    raw.app,
-                    glide_20hz,
-                    icon_size,
-                    false,
-                    raw.is_image,
-                    raw.image_loc_plane,
-                    raw.image_mouse,
-                    world_time,
-                    prev_anim_sig,
-                    prev_particles_sig,
-                    can_reuse_particles,
-                    &mut row_anim_events,
+            let glide_20hz = (raw.glide * glide_scale_20hz).max(0.0);
+            let mut cached = build_cached_appearance(
+                server,
+                rsc_ctx,
+                verb_catalog,
+                missing_resources,
+                dyn_icon_cache,
+                shared_app_cache,
+                &mut session.entity_key_to_net,
+                &mut session.net_entity_to_obj,
+                &mut session.next_net_entity,
+                raw.id,
+                raw.name,
+                raw.app,
+                glide_20hz,
+                icon_size,
+                false,
+                raw.is_image,
+                raw.image_loc_plane,
+                raw.image_mouse,
+                world_time,
+                prev_anim_sig,
+                prev_particles_sig,
+                can_reuse_particles,
+                &mut row_anim_events,
+            );
+            if cached.anim_sig.is_some() && cached.anim_sig == prev_anim_sig {
+                if let Some(old_row) = old_atoms.get_mut(&raw.id) {
+                    cached.anim_held_ids = std::mem::take(&mut old_row.cached.anim_held_ids);
+                }
+            }
+            if can_reuse_particles
+                && cached.particles_sig.is_some()
+                && cached.particles_sig == prev_particles_sig
+            {
+                if let Some(old_row) = old_atoms.get_mut(&raw.id) {
+                    cached.particles = std::mem::take(&mut old_row.cached.particles);
+                    cached.particle_held_ids =
+                        std::mem::take(&mut old_row.cached.particle_held_ids);
+                    old_row.cached.particles_sig = None;
+                }
+            }
+            let particles_changed = cached.particles_sig != prev_particles_sig;
+            let has_particles = cached.particles.is_some();
+            let app_id = cached.app_id;
+            if !cached.vis_children.is_empty() {
+                dirty_vis_children.extend(cached.vis_children.iter().cloned());
+            }
+            let row = RawAtomRow {
+                id: raw.id,
+                x: raw.x,
+                y: raw.y,
+                rank: raw.rank,
+                name: raw.name.to_string(),
+                is_image: raw.is_image,
+                image_loc_id: raw.image_loc_id,
+                image_anchor_x: raw.image_anchor_x,
+                image_anchor_y: raw.image_anchor_y,
+                standalone_app_id: None,
+                cached,
+            };
+            let is_turf = row.is_turf();
+            let is_image = row.is_image;
+            let is_eye_ent = raw.id == eye_id && cur_eye_on_ent3 && !is_image;
+
+            if let Some(mut dup) = session.atoms.insert(raw.id, row) {
+                let keep_vis = session.atoms[&raw.id].cached.vis_children.clone();
+                release_stale_vis_children(
+                    session,
+                    &dup.cached.vis_children,
+                    &keep_vis,
+                    &mut removed_vis_nets,
                 );
-                if cached.anim_sig.is_some() && cached.anim_sig == prev_anim_sig {
-                    if let Some(old_row) = old_atoms.get_mut(&raw.id) {
-                        cached.anim_held_ids = std::mem::take(&mut old_row.cached.anim_held_ids);
-                    }
-                }
-                if can_reuse_particles
-                    && cached.particles_sig.is_some()
-                    && cached.particles_sig == prev_particles_sig
+                dup.drain_all_held_into(&mut session.scratch_release_ids);
+            }
+
+            if is_turf {
+                session.active_turfs.insert((raw.x, raw.y), (raw.id, app_id));
+                session.turf_coords_to_obj.insert((raw.x, raw.y, cz), raw.id);
+                if z_changed
+                    || old_active_turfs.get(&(raw.x, raw.y)).map(|&(_, a)| a) != Some(app_id)
                 {
-                    if let Some(old_row) = old_atoms.get_mut(&raw.id) {
-                        cached.particles = std::mem::take(&mut old_row.cached.particles);
-                        cached.particle_held_ids =
-                            std::mem::take(&mut old_row.cached.particle_held_ids);
-                        old_row.cached.particles_sig = None;
+                    session.scratch_dirty_turfs.insert((raw.x, raw.y));
+                }
+                if !row_anim_events.is_empty() {
+                    for mut ev in row_anim_events.drain(..) {
+                        ev.entity = 0;
+                        ev.turf_id = Some(app_id);
+                        queue_pending_animation(server, session, ev);
                     }
                 }
-                let particles_changed = cached.particles_sig != prev_particles_sig;
-                let has_particles = cached.particles.is_some();
-                let app_id = cached.app_id;
-                if !cached.vis_children.is_empty() {
-                    dirty_vis_children.extend(cached.vis_children.iter().cloned());
+            } else if is_image {
+                session.scratch_dirty_client_images.push(raw.id);
+                for ev in row_anim_events.drain(..) {
+                    deferred_image_anims.push((raw.id, ev));
                 }
-                let row = RawAtomRow {
-                    id: raw.id,
-                    x: raw.x,
-                    y: raw.y,
-                    rank: raw.rank,
-                    name: raw.name.to_string(),
-                    is_image: raw.is_image,
-                    image_loc_id: raw.image_loc_id,
-                    image_anchor_x: raw.image_anchor_x,
-                    image_anchor_y: raw.image_anchor_y,
-                    standalone_app_id: None,
-                    cached,
-                };
-                let is_turf = row.is_turf();
-                let is_image = row.is_image;
-                let is_eye_ent = raw.id == eye_id && cur_eye_on_ent3 && !is_image;
-
-                if let Some(mut dup) = session.atoms.insert(raw.id, row) {
-                    let keep_vis = session.atoms[&raw.id].cached.vis_children.clone();
-                    release_stale_vis_children(
-                        session,
-                        &dup.cached.vis_children,
-                        &keep_vis,
-                        &mut removed_vis_nets,
-                    );
-                    dup.drain_all_held_into(&mut session.scratch_release_ids);
-                }
-
-                if is_turf {
-                    session.active_turfs.insert((raw.x, raw.y), (raw.id, app_id));
-                    session.turf_coords_to_obj.insert((raw.x, raw.y, cz), raw.id);
-                    if z_changed
-                        || old_active_turfs.get(&(raw.x, raw.y)).map(|&(_, a)| a) != Some(app_id)
-                    {
-                        session.scratch_dirty_turfs.insert((raw.x, raw.y));
+            } else {
+                let target_net = if is_eye_ent {
+                    if particles_changed || has_particles {
+                        eye_particles_dirty = true;
                     }
-                    if !row_anim_events.is_empty() {
-                        for mut ev in row_anim_events.drain(..) {
-                            ev.entity = 0;
-                            ev.turf_id = Some(app_id);
-                            queue_pending_animation(server, session, ev);
-                        }
-                    }
-                } else if is_image {
-                    session.scratch_dirty_client_images.push(raw.id);
-                    for ev in row_anim_events.drain(..) {
-                        deferred_image_anims.push((raw.id, ev));
-                    }
+                    3
                 } else {
-                    let target_net = if is_eye_ent {
-                        if particles_changed || has_particles {
-                            eye_particles_dirty = true;
-                        }
-                        3
-                    } else {
-                        let particles_dirty =
-                            particles_changed || (!was_movable && has_particles);
-                        session
-                            .scratch_dirty_movables
-                            .push((raw.id, particles_dirty));
-                        session.alloc_net_entity(SceneEntityKey::Atom(raw.id), raw.id)
-                    };
-                    if !row_anim_events.is_empty() {
-                        for mut ev in row_anim_events.drain(..) {
-                            ev.entity = target_net;
-                            ev.turf_id = None;
-                            queue_pending_animation(server, session, ev);
-                        }
+                    let particles_dirty =
+                        particles_changed || (!was_movable && has_particles);
+                    session
+                        .scratch_dirty_movables
+                        .push((raw.id, particles_dirty));
+                    session.alloc_net_entity(SceneEntityKey::Atom(raw.id), raw.id)
+                };
+                if !row_anim_events.is_empty() {
+                    for mut ev in row_anim_events.drain(..) {
+                        ev.entity = target_net;
+                        ev.turf_id = None;
+                        queue_pending_animation(server, session, ev);
                     }
+                }
+            }
+        };
+
+        match input {
+            ViewPayloadInput::Json { msg, .. } => {
+                if let Some(arr) = msg.get("atoms").and_then(Json::as_array) {
+                    for row_val in arr {
+                        let Some(raw) = borrow_atom_row(row_val) else {
+                            continue;
+                        };
+                        ingest_full_atom(ViewAtomInput {
+                            id: raw.id,
+                            x: raw.x,
+                            y: raw.y,
+                            rank: raw.rank,
+                            name: raw.name,
+                            app: AppInput::Json(raw.app),
+                            glide: raw.glide,
+                            is_image: raw.is_image,
+                            image_loc_id: raw.image_loc_id,
+                            image_anchor_x: raw.image_anchor_x,
+                            image_anchor_y: raw.image_anchor_y,
+                            image_mouse: raw.image_mouse,
+                            image_loc_plane: raw.image_loc_plane,
+                        });
+                    }
+                }
+            }
+            ViewPayloadInput::Packet(pkt) => {
+                for raw in &pkt.atoms {
+                    ingest_full_atom(ViewAtomInput {
+                        id: raw.id,
+                        x: raw.x,
+                        y: raw.y,
+                        rank: raw.rank,
+                        name: &raw.name,
+                        app: AppInput::Cached(&raw.app),
+                        glide: raw.glide,
+                        is_image: raw.is_image,
+                        image_loc_id: raw.image_loc_id,
+                        image_anchor_x: raw.image_anchor_x,
+                        image_anchor_y: raw.image_anchor_y,
+                        image_mouse: raw.image_mouse,
+                        image_loc_plane: raw.image_loc_plane,
+                    });
                 }
             }
         }
@@ -8158,77 +9084,100 @@ fn apply_view_message(
             }
         }
 
-        if let Some(arr) = msg.get("screen").and_then(Json::as_array) {
-            for row_val in arr {
-                let Some(raw) = borrow_screen_row(row_val) else {
-                    continue;
-                };
-                let prev_anim_sig = old_screen.get(&raw.id).and_then(|r| r.cached.anim_sig);
-                let mut cached = build_cached_appearance(
-                    server,
-                    rsc_ctx,
-                    verb_catalog,
-                    missing_resources,
-                    dyn_icon_cache,
-                    shared_app_cache,
-                    &mut session.entity_key_to_net,
-                    &mut session.net_entity_to_obj,
-                    &mut session.next_net_entity,
-                    raw.id,
-                    raw.name,
-                    raw.app,
-                    0.0,
-                    icon_size,
-                    true,
-                    false,
-                    None,
-                    None,
-                    world_time,
-                    prev_anim_sig,
-                    None,
-                    false,
-                    &mut row_anim_events,
+        let mut ingest_full_screen = |raw: ViewScreenInput<'_>| {
+            let prev_anim_sig = old_screen.get(&raw.id).and_then(|r| r.cached.anim_sig);
+            let mut cached = build_cached_appearance(
+                server,
+                rsc_ctx,
+                verb_catalog,
+                missing_resources,
+                dyn_icon_cache,
+                shared_app_cache,
+                &mut session.entity_key_to_net,
+                &mut session.net_entity_to_obj,
+                &mut session.next_net_entity,
+                raw.id,
+                raw.name,
+                raw.app,
+                0.0,
+                icon_size,
+                true,
+                false,
+                None,
+                None,
+                world_time,
+                prev_anim_sig,
+                None,
+                false,
+                &mut row_anim_events,
+            );
+            if cached.anim_sig.is_some() && cached.anim_sig == prev_anim_sig {
+                if let Some(old_row) = old_screen.get_mut(&raw.id) {
+                    cached.anim_held_ids = std::mem::take(&mut old_row.cached.anim_held_ids);
+                }
+            }
+            if !cached.vis_children.is_empty() {
+                dirty_vis_children.extend(cached.vis_children.iter().cloned());
+            }
+            let parsed_screen_loc = parse_screen_loc_with_icon_size(raw.screen_loc, icon_size);
+            let depends_on_view_dims = parsed_screen_loc
+                .as_ref()
+                .is_some_and(screen_loc_depends_on_view_dims);
+            let has_loc = parsed_screen_loc.is_some();
+            let row = RawScreenRow {
+                id: raw.id,
+                name: raw.name.to_string(),
+                parsed_screen_loc,
+                depends_on_view_dims,
+                cached,
+            };
+            if let Some(mut dup) = session.screen.insert(raw.id, row) {
+                let keep_vis = session.screen[&raw.id].cached.vis_children.clone();
+                release_stale_vis_children(
+                    session,
+                    &dup.cached.vis_children,
+                    &keep_vis,
+                    &mut removed_vis_nets,
                 );
-                if cached.anim_sig.is_some() && cached.anim_sig == prev_anim_sig {
-                    if let Some(old_row) = old_screen.get_mut(&raw.id) {
-                        cached.anim_held_ids = std::mem::take(&mut old_row.cached.anim_held_ids);
+                dup.cached.drain_held_into(&mut session.scratch_release_ids);
+            }
+            session.scratch_dirty_screens.push(raw.id);
+            if has_loc && !row_anim_events.is_empty() {
+                let net_id = session.alloc_net_entity(SceneEntityKey::Screen(raw.id), raw.id);
+                for mut ev in row_anim_events.drain(..) {
+                    ev.entity = net_id;
+                    ev.turf_id = None;
+                    queue_pending_animation(server, session, ev);
+                }
+            } else {
+                row_anim_events.clear();
+            }
+        };
+
+        match input {
+            ViewPayloadInput::Json { msg, .. } => {
+                if let Some(arr) = msg.get("screen").and_then(Json::as_array) {
+                    for row_val in arr {
+                        let Some(raw) = borrow_screen_row(row_val) else {
+                            continue;
+                        };
+                        ingest_full_screen(ViewScreenInput {
+                            id: raw.id,
+                            screen_loc: raw.screen_loc,
+                            name: raw.name,
+                            app: AppInput::Json(raw.app),
+                        });
                     }
                 }
-                if !cached.vis_children.is_empty() {
-                    dirty_vis_children.extend(cached.vis_children.iter().cloned());
-                }
-                let parsed_screen_loc = parse_screen_loc_with_icon_size(raw.screen_loc, icon_size);
-                let depends_on_view_dims = parsed_screen_loc
-                    .as_ref()
-                    .is_some_and(screen_loc_depends_on_view_dims);
-                let has_loc = parsed_screen_loc.is_some();
-                let row = RawScreenRow {
-                    id: raw.id,
-                    name: raw.name.to_string(),
-                    parsed_screen_loc,
-                    depends_on_view_dims,
-                    cached,
-                };
-                if let Some(mut dup) = session.screen.insert(raw.id, row) {
-                    let keep_vis = session.screen[&raw.id].cached.vis_children.clone();
-                    release_stale_vis_children(
-                        session,
-                        &dup.cached.vis_children,
-                        &keep_vis,
-                        &mut removed_vis_nets,
-                    );
-                    dup.cached.drain_held_into(&mut session.scratch_release_ids);
-                }
-                session.scratch_dirty_screens.push(raw.id);
-                if has_loc && !row_anim_events.is_empty() {
-                    let net_id = session.alloc_net_entity(SceneEntityKey::Screen(raw.id), raw.id);
-                    for mut ev in row_anim_events.drain(..) {
-                        ev.entity = net_id;
-                        ev.turf_id = None;
-                        queue_pending_animation(server, session, ev);
-                    }
-                } else {
-                    row_anim_events.clear();
+            }
+            ViewPayloadInput::Packet(pkt) => {
+                for raw in &pkt.screen {
+                    ingest_full_screen(ViewScreenInput {
+                        id: raw.id,
+                        screen_loc: &raw.screen_loc,
+                        name: &raw.name,
+                        app: AppInput::Cached(&raw.app),
+                    });
                 }
             }
         }
@@ -8261,186 +9210,24 @@ fn apply_view_message(
             }
         }
     } else {
-        // Incremental `view_delta`: ONLY convert/intern rows present in `msg["atoms"]`
-        // and `msg["screen"]`, and ONLY push diffs for added/mutated/evicted entities.
-        let has_atom_order = if let Some(order_arr) = msg.get("atom_order").and_then(Json::as_array)
-        {
-            session.scratch_keep_ids.clear();
-            session.scratch_keep_ids.reserve(order_arr.len());
-            for v in order_arr {
-                if let Some(id) = v.as_u64().and_then(|n| u32::try_from(n).ok()) {
-                    session.scratch_keep_ids.insert(id);
+        // Incremental `view_delta` / `Ss14ViewPacket`: ONLY convert/intern changed rows
+        // and apply direct evictions & pose-only transform updates.
+        let mut evict_atom_id = |session: &mut ClientSession, id: u32| {
+            if let Some(mut old_row) = session.atoms.remove(&id) {
+                if !old_row.cached.vis_children.is_empty() {
+                    release_stale_vis_children(
+                        session,
+                        &old_row.cached.vis_children,
+                        &[],
+                        &mut removed_vis_nets,
+                    );
                 }
-            }
-            let mut evicted_ids: Vec<u32> = Vec::new();
-            for &id in session.atoms.keys() {
-                if !session.scratch_keep_ids.contains(&id) {
-                    evicted_ids.push(id);
-                }
-            }
-            for id in evicted_ids {
-                if let Some(mut old_row) = session.atoms.remove(&id) {
-                    if !old_row.cached.vis_children.is_empty() {
-                        release_stale_vis_children(
-                            session,
-                            &old_row.cached.vis_children,
-                            &[],
-                            &mut removed_vis_nets,
-                        );
-                    }
-                    old_row.drain_all_held_into(&mut session.scratch_release_ids);
-                    if old_row.is_turf() {
-                        if session
-                            .active_turfs
-                            .get(&(old_row.x, old_row.y))
-                            .is_some_and(|&(tid, _)| tid == old_row.id)
-                        {
-                            session.active_turfs.remove(&(old_row.x, old_row.y));
-                            session
-                                .turf_coords_to_obj
-                                .remove(&(old_row.x, old_row.y, prev_cz));
-                            session.scratch_dirty_turfs.insert((old_row.x, old_row.y));
-                            turfs_topology_changed = true;
-                        }
-                    } else if old_row.is_image {
-                        session.active_client_images.remove(&old_row.id);
-                        if let Some(net_id) = session
-                            .entity_key_to_net
-                            .remove(&SceneEntityKey::ClientImage(old_row.id))
-                        {
-                            session.net_entity_to_obj.remove(&net_id);
-                            removed_client_image_nets.push(net_id);
-                        }
-                        if let Some(net_id) = session.active_standalone_images.remove(&old_row.id) {
-                            session
-                                .entity_key_to_net
-                                .remove(&SceneEntityKey::StandaloneImage(old_row.id));
-                            session.net_entity_to_obj.remove(&net_id);
-                            removed_atom_nets.push(net_id);
-                        }
-                    } else {
-                        if old_row.id == eye_id && cur_eye_on_ent3 {
-                            eye_particles_dirty = true;
-                        }
-                        if let Some(net_id) = session
-                            .entity_key_to_net
-                            .remove(&SceneEntityKey::Atom(old_row.id))
-                        {
-                            session.net_entity_to_obj.remove(&net_id);
-                            removed_atom_nets.push(net_id);
-                            movables_topology_changed = true;
-                        }
-                    }
-                }
-            }
-            true
-        } else {
-            false
-        };
-
-        if let Some(arr) = msg.get("atoms").and_then(Json::as_array) {
-            for row_val in arr {
-                let Some(raw) = borrow_atom_row(row_val) else {
-                    continue;
-                };
-                if has_atom_order && !session.scratch_keep_ids.contains(&raw.id) {
-                    continue;
-                }
-                let (prev_anim_sig, prev_particles_sig, can_reuse_particles, was_movable) =
-                    match session.atoms.get(&raw.id) {
-                        Some(old_r) => (
-                            old_r.cached.anim_sig,
-                            old_r.cached.particles_sig,
-                            old_r.cached.particles.is_some(),
-                            old_r.is_movable()
-                                && !(old_r.id == prev_eye_dm_id && prev_eye_on_ent3),
-                        ),
-                        None => (None, None, false, false),
-                    };
-                let glide_20hz = (raw.glide * glide_scale_20hz).max(0.0);
-                let cached = build_cached_appearance(
-                    server,
-                    rsc_ctx,
-                    verb_catalog,
-                    missing_resources,
-                    dyn_icon_cache,
-                    shared_app_cache,
-                    &mut session.entity_key_to_net,
-                    &mut session.net_entity_to_obj,
-                    &mut session.next_net_entity,
-                    raw.id,
-                    raw.name,
-                    raw.app,
-                    glide_20hz,
-                    icon_size,
-                    false,
-                    raw.is_image,
-                    raw.image_loc_plane,
-                    raw.image_mouse,
-                    world_time,
-                    prev_anim_sig,
-                    prev_particles_sig,
-                    can_reuse_particles,
-                    &mut row_anim_events,
-                );
-                let preserve_anim_held =
-                    cached.anim_sig.is_some() && cached.anim_sig == prev_anim_sig;
-                let preserve_particles = can_reuse_particles
-                    && cached.particles_sig.is_some()
-                    && cached.particles_sig == prev_particles_sig;
-                let particles_changed = cached.particles_sig != prev_particles_sig;
-                let has_particles = cached.particles.is_some() || preserve_particles;
-                let app_id = cached.app_id;
-                if !cached.vis_children.is_empty() {
-                    dirty_vis_children.extend(cached.vis_children.iter().cloned());
-                }
-                let new_row = RawAtomRow {
-                    id: raw.id,
-                    x: raw.x,
-                    y: raw.y,
-                    rank: raw.rank,
-                    name: raw.name.to_string(),
-                    is_image: raw.is_image,
-                    image_loc_id: raw.image_loc_id,
-                    image_anchor_x: raw.image_anchor_x,
-                    image_anchor_y: raw.image_anchor_y,
-                    standalone_app_id: None,
-                    cached,
-                };
-                let is_turf = new_row.is_turf();
-                let is_image = new_row.is_image;
-                let is_eye_ent = raw.id == eye_id && cur_eye_on_ent3 && !is_image;
-
-                if let Some(mut old_row) = session.atoms.insert(raw.id, new_row) {
-                    if !old_row.cached.vis_children.is_empty() {
-                        let keep_vis = session.atoms[&raw.id].cached.vis_children.clone();
-                        release_stale_vis_children(
-                            session,
-                            &old_row.cached.vis_children,
-                            &keep_vis,
-                            &mut removed_vis_nets,
-                        );
-                    }
-                    if preserve_anim_held {
-                        if let Some(cur) = session.atoms.get_mut(&raw.id) {
-                            cur.cached.anim_held_ids =
-                                std::mem::take(&mut old_row.cached.anim_held_ids);
-                        }
-                    }
-                    if preserve_particles {
-                        if let Some(cur) = session.atoms.get_mut(&raw.id) {
-                            cur.cached.particles = std::mem::take(&mut old_row.cached.particles);
-                            cur.cached.particle_held_ids =
-                                std::mem::take(&mut old_row.cached.particle_held_ids);
-                        }
-                    }
-                    old_row.drain_all_held_into(&mut session.scratch_release_ids);
-                    if old_row.is_turf()
-                        && (!is_turf || old_row.x != raw.x || old_row.y != raw.y)
-                        && session
-                            .active_turfs
-                            .get(&(old_row.x, old_row.y))
-                            .is_some_and(|&(tid, _)| tid == old_row.id)
+                old_row.drain_all_held_into(&mut session.scratch_release_ids);
+                if old_row.is_turf() {
+                    if session
+                        .active_turfs
+                        .get(&(old_row.x, old_row.y))
+                        .is_some_and(|&(tid, _)| tid == old_row.id)
                     {
                         session.active_turfs.remove(&(old_row.x, old_row.y));
                         session
@@ -8449,207 +9236,499 @@ fn apply_view_message(
                         session.scratch_dirty_turfs.insert((old_row.x, old_row.y));
                         turfs_topology_changed = true;
                     }
-                    if old_row.is_image && !is_image {
-                        session.active_client_images.remove(&old_row.id);
-                        if let Some(net_id) = session
+                } else if old_row.is_image {
+                    session.active_client_images.remove(&old_row.id);
+                    if let Some(net_id) = session
+                        .entity_key_to_net
+                        .remove(&SceneEntityKey::ClientImage(old_row.id))
+                    {
+                        session.net_entity_to_obj.remove(&net_id);
+                        removed_client_image_nets.push(net_id);
+                    }
+                    if let Some(net_id) = session.active_standalone_images.remove(&old_row.id) {
+                        session
                             .entity_key_to_net
-                            .remove(&SceneEntityKey::ClientImage(old_row.id))
-                        {
-                            session.net_entity_to_obj.remove(&net_id);
-                            removed_client_image_nets.push(net_id);
-                        }
-                        if let Some(net_id) = session.active_standalone_images.remove(&old_row.id) {
-                            session
-                                .entity_key_to_net
-                                .remove(&SceneEntityKey::StandaloneImage(old_row.id));
-                            session.net_entity_to_obj.remove(&net_id);
-                            removed_atom_nets.push(net_id);
-                        }
-                    }
-                    if old_row.is_movable() && (is_turf || is_image || is_eye_ent) {
-                        if let Some(net_id) = session
-                            .entity_key_to_net
-                            .remove(&SceneEntityKey::Atom(old_row.id))
-                        {
-                            session.net_entity_to_obj.remove(&net_id);
-                            removed_atom_nets.push(net_id);
-                            movables_topology_changed = true;
-                        }
-                    }
-                }
-
-                if is_turf {
-                    let prev_tid = session.active_turfs.get(&(raw.x, raw.y)).map(|&(t, _)| t);
-                    if prev_tid != Some(raw.id) {
-                        turfs_topology_changed = true;
-                    }
-                    session.active_turfs.insert((raw.x, raw.y), (raw.id, app_id));
-                    session.turf_coords_to_obj.insert((raw.x, raw.y, cz), raw.id);
-                    session.scratch_dirty_turfs.insert((raw.x, raw.y));
-                    if !row_anim_events.is_empty() {
-                        for mut ev in row_anim_events.drain(..) {
-                            ev.entity = 0;
-                            ev.turf_id = Some(app_id);
-                            queue_pending_animation(server, session, ev);
-                        }
-                    }
-                } else if is_image {
-                    session.scratch_dirty_client_images.push(raw.id);
-                    for ev in row_anim_events.drain(..) {
-                        deferred_image_anims.push((raw.id, ev));
+                            .remove(&SceneEntityKey::StandaloneImage(old_row.id));
+                        session.net_entity_to_obj.remove(&net_id);
+                        removed_atom_nets.push(net_id);
                     }
                 } else {
-                    let target_net = if is_eye_ent {
-                        if particles_changed {
-                            eye_particles_dirty = true;
-                        }
-                        3
-                    } else {
-                        if !was_movable {
-                            movables_topology_changed = true;
-                        }
-                        let particles_dirty =
-                            particles_changed || (!was_movable && has_particles);
-                        session
-                            .scratch_dirty_movables
-                            .push((raw.id, particles_dirty));
-                        session.alloc_net_entity(SceneEntityKey::Atom(raw.id), raw.id)
-                    };
-                    if !row_anim_events.is_empty() {
-                        for mut ev in row_anim_events.drain(..) {
-                            ev.entity = target_net;
-                            ev.turf_id = None;
-                            queue_pending_animation(server, session, ev);
+                    if old_row.id == eye_id && cur_eye_on_ent3 {
+                        eye_particles_dirty = true;
+                    }
+                    if let Some(net_id) = session
+                        .entity_key_to_net
+                        .remove(&SceneEntityKey::Atom(old_row.id))
+                    {
+                        session.net_entity_to_obj.remove(&net_id);
+                        removed_atom_nets.push(net_id);
+                        movables_topology_changed = true;
+                    }
+                }
+            }
+        };
+
+        let has_atom_order = match input {
+            ViewPayloadInput::Json { msg, .. } => {
+                if let Some(order_arr) = msg.get("atom_order").and_then(Json::as_array) {
+                    session.scratch_keep_ids.clear();
+                    session.scratch_keep_ids.reserve(order_arr.len());
+                    for v in order_arr {
+                        if let Some(id) = v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                            session.scratch_keep_ids.insert(id);
                         }
                     }
+                    let mut evicted_ids: Vec<u32> = Vec::new();
+                    for &id in session.atoms.keys() {
+                        if !session.scratch_keep_ids.contains(&id) {
+                            evicted_ids.push(id);
+                        }
+                    }
+                    for id in evicted_ids {
+                        evict_atom_id(session, id);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            ViewPayloadInput::Packet(pkt) => {
+                for &id in &pkt.removed_atoms {
+                    evict_atom_id(session, id);
+                }
+                for pose in &pkt.pose_deltas {
+                    let dirty_movable = if let Some(row) = session.atoms.get_mut(&pose.id) {
+                        if row.is_movable() {
+                            let was_movable_ent =
+                                !(row.id == prev_eye_dm_id && prev_eye_on_ent3);
+                            let has_particles = row.cached.particles.is_some();
+                            row.x = pose.x;
+                            row.y = pose.y;
+                            row.cached.step_xy = (pose.step_x, pose.step_y);
+                            let is_eye_ent = row.id == eye_id && cur_eye_on_ent3;
+                            if !is_eye_ent {
+                                if !was_movable_ent {
+                                    movables_topology_changed = true;
+                                }
+                                let particles_dirty = !was_movable_ent && has_particles;
+                                Some((row.id, particles_dirty))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((row_id, particles_dirty)) = dirty_movable {
+                        session
+                            .scratch_dirty_movables
+                            .push((row_id, particles_dirty));
+                        session.alloc_net_entity(SceneEntityKey::Atom(row_id), row_id);
+                    }
+                }
+                false
+            }
+        };
+
+        let mut ingest_delta_atom = |session: &mut ClientSession, raw: ViewAtomInput<'_>| {
+            let (prev_anim_sig, prev_particles_sig, can_reuse_particles, was_movable) =
+                match session.atoms.get(&raw.id) {
+                    Some(old_r) => (
+                        old_r.cached.anim_sig,
+                        old_r.cached.particles_sig,
+                        old_r.cached.particles.is_some(),
+                        old_r.is_movable()
+                            && !(old_r.id == prev_eye_dm_id && prev_eye_on_ent3),
+                    ),
+                    None => (None, None, false, false),
+                };
+            let glide_20hz = (raw.glide * glide_scale_20hz).max(0.0);
+            let cached = build_cached_appearance(
+                server,
+                rsc_ctx,
+                verb_catalog,
+                missing_resources,
+                dyn_icon_cache,
+                shared_app_cache,
+                &mut session.entity_key_to_net,
+                &mut session.net_entity_to_obj,
+                &mut session.next_net_entity,
+                raw.id,
+                raw.name,
+                raw.app,
+                glide_20hz,
+                icon_size,
+                false,
+                raw.is_image,
+                raw.image_loc_plane,
+                raw.image_mouse,
+                world_time,
+                prev_anim_sig,
+                prev_particles_sig,
+                can_reuse_particles,
+                &mut row_anim_events,
+            );
+            let preserve_anim_held =
+                cached.anim_sig.is_some() && cached.anim_sig == prev_anim_sig;
+            let preserve_particles = can_reuse_particles
+                && cached.particles_sig.is_some()
+                && cached.particles_sig == prev_particles_sig;
+            let particles_changed = cached.particles_sig != prev_particles_sig;
+            let has_particles = cached.particles.is_some() || preserve_particles;
+            let app_id = cached.app_id;
+            if !cached.vis_children.is_empty() {
+                dirty_vis_children.extend(cached.vis_children.iter().cloned());
+            }
+            let new_row = RawAtomRow {
+                id: raw.id,
+                x: raw.x,
+                y: raw.y,
+                rank: raw.rank,
+                name: raw.name.to_string(),
+                is_image: raw.is_image,
+                image_loc_id: raw.image_loc_id,
+                image_anchor_x: raw.image_anchor_x,
+                image_anchor_y: raw.image_anchor_y,
+                standalone_app_id: None,
+                cached,
+            };
+            let is_turf = new_row.is_turf();
+            let is_image = new_row.is_image;
+            let is_eye_ent = raw.id == eye_id && cur_eye_on_ent3 && !is_image;
+
+            if let Some(mut old_row) = session.atoms.insert(raw.id, new_row) {
+                if !old_row.cached.vis_children.is_empty() {
+                    let keep_vis = session.atoms[&raw.id].cached.vis_children.clone();
+                    release_stale_vis_children(
+                        session,
+                        &old_row.cached.vis_children,
+                        &keep_vis,
+                        &mut removed_vis_nets,
+                    );
+                }
+                if preserve_anim_held {
+                    if let Some(cur) = session.atoms.get_mut(&raw.id) {
+                        cur.cached.anim_held_ids =
+                            std::mem::take(&mut old_row.cached.anim_held_ids);
+                    }
+                }
+                if preserve_particles {
+                    if let Some(cur) = session.atoms.get_mut(&raw.id) {
+                        cur.cached.particles = std::mem::take(&mut old_row.cached.particles);
+                        cur.cached.particle_held_ids =
+                            std::mem::take(&mut old_row.cached.particle_held_ids);
+                    }
+                }
+                old_row.drain_all_held_into(&mut session.scratch_release_ids);
+                if old_row.is_turf()
+                    && (!is_turf || old_row.x != raw.x || old_row.y != raw.y)
+                    && session
+                        .active_turfs
+                        .get(&(old_row.x, old_row.y))
+                        .is_some_and(|&(tid, _)| tid == old_row.id)
+                {
+                    session.active_turfs.remove(&(old_row.x, old_row.y));
+                    session
+                        .turf_coords_to_obj
+                        .remove(&(old_row.x, old_row.y, prev_cz));
+                    session.scratch_dirty_turfs.insert((old_row.x, old_row.y));
+                    turfs_topology_changed = true;
+                }
+                if old_row.is_image && !is_image {
+                    session.active_client_images.remove(&old_row.id);
+                    if let Some(net_id) = session
+                        .entity_key_to_net
+                        .remove(&SceneEntityKey::ClientImage(old_row.id))
+                    {
+                        session.net_entity_to_obj.remove(&net_id);
+                        removed_client_image_nets.push(net_id);
+                    }
+                    if let Some(net_id) = session.active_standalone_images.remove(&old_row.id) {
+                        session
+                            .entity_key_to_net
+                            .remove(&SceneEntityKey::StandaloneImage(old_row.id));
+                        session.net_entity_to_obj.remove(&net_id);
+                        removed_atom_nets.push(net_id);
+                    }
+                }
+                if old_row.is_movable() && (is_turf || is_image || is_eye_ent) {
+                    if let Some(net_id) = session
+                        .entity_key_to_net
+                        .remove(&SceneEntityKey::Atom(old_row.id))
+                    {
+                        session.net_entity_to_obj.remove(&net_id);
+                        removed_atom_nets.push(net_id);
+                        movables_topology_changed = true;
+                    }
+                }
+            }
+
+            if is_turf {
+                let prev_tid = session.active_turfs.get(&(raw.x, raw.y)).map(|&(t, _)| t);
+                if prev_tid != Some(raw.id) {
+                    turfs_topology_changed = true;
+                }
+                session.active_turfs.insert((raw.x, raw.y), (raw.id, app_id));
+                session.turf_coords_to_obj.insert((raw.x, raw.y, cz), raw.id);
+                session.scratch_dirty_turfs.insert((raw.x, raw.y));
+                if !row_anim_events.is_empty() {
+                    for mut ev in row_anim_events.drain(..) {
+                        ev.entity = 0;
+                        ev.turf_id = Some(app_id);
+                        queue_pending_animation(server, session, ev);
+                    }
+                }
+            } else if is_image {
+                session.scratch_dirty_client_images.push(raw.id);
+                for ev in row_anim_events.drain(..) {
+                    deferred_image_anims.push((raw.id, ev));
+                }
+            } else {
+                let target_net = if is_eye_ent {
+                    if particles_changed {
+                        eye_particles_dirty = true;
+                    }
+                    3
+                } else {
+                    if !was_movable {
+                        movables_topology_changed = true;
+                    }
+                    let particles_dirty =
+                        particles_changed || (!was_movable && has_particles);
+                    session
+                        .scratch_dirty_movables
+                        .push((raw.id, particles_dirty));
+                    session.alloc_net_entity(SceneEntityKey::Atom(raw.id), raw.id)
+                };
+                if !row_anim_events.is_empty() {
+                    for mut ev in row_anim_events.drain(..) {
+                        ev.entity = target_net;
+                        ev.turf_id = None;
+                        queue_pending_animation(server, session, ev);
+                    }
+                }
+            }
+        };
+
+        match input {
+            ViewPayloadInput::Json { msg, .. } => {
+                if let Some(arr) = msg.get("atoms").and_then(Json::as_array) {
+                    for row_val in arr {
+                        let Some(raw) = borrow_atom_row(row_val) else {
+                            continue;
+                        };
+                        if has_atom_order && !session.scratch_keep_ids.contains(&raw.id) {
+                            continue;
+                        }
+                        ingest_delta_atom(
+                            session,
+                            ViewAtomInput {
+                            id: raw.id,
+                            x: raw.x,
+                            y: raw.y,
+                            rank: raw.rank,
+                            name: raw.name,
+                            app: AppInput::Json(raw.app),
+                            glide: raw.glide,
+                            is_image: raw.is_image,
+                            image_loc_id: raw.image_loc_id,
+                            image_anchor_x: raw.image_anchor_x,
+                            image_anchor_y: raw.image_anchor_y,
+                            image_mouse: raw.image_mouse,
+                            image_loc_plane: raw.image_loc_plane,
+                        });
+                    }
+                }
+            }
+            ViewPayloadInput::Packet(pkt) => {
+                for raw in &pkt.atoms {
+                    ingest_delta_atom(
+                        session,
+                        ViewAtomInput {
+                        id: raw.id,
+                        x: raw.x,
+                        y: raw.y,
+                        rank: raw.rank,
+                        name: &raw.name,
+                        app: AppInput::Cached(&raw.app),
+                        glide: raw.glide,
+                        is_image: raw.is_image,
+                        image_loc_id: raw.image_loc_id,
+                        image_anchor_x: raw.image_anchor_x,
+                        image_anchor_y: raw.image_anchor_y,
+                        image_mouse: raw.image_mouse,
+                        image_loc_plane: raw.image_loc_plane,
+                    });
                 }
             }
         }
 
-        // Handle screen_order eviction & incremental screen updates
-        let has_screen_order =
-            if let Some(order_arr) = msg.get("screen_order").and_then(Json::as_array) {
-                session.scratch_keep_ids.clear();
-                session.scratch_keep_ids.reserve(order_arr.len());
-                for v in order_arr {
-                    if let Some(id) = v.as_u64().and_then(|n| u32::try_from(n).ok()) {
-                        session.scratch_keep_ids.insert(id);
-                    }
+        // Handle screen_order / removed_screen eviction & incremental screen updates
+        let mut evict_screen_id = |session: &mut ClientSession, id: u32| {
+            if let Some(mut old_row) = session.screen.remove(&id) {
+                if !old_row.cached.vis_children.is_empty() {
+                    release_stale_vis_children(
+                        session,
+                        &old_row.cached.vis_children,
+                        &[],
+                        &mut removed_vis_nets,
+                    );
                 }
-                let mut evicted_ids: Vec<u32> = Vec::new();
-                for &id in session.screen.keys() {
-                    if !session.scratch_keep_ids.contains(&id) {
-                        evicted_ids.push(id);
-                    }
+                old_row
+                    .cached
+                    .drain_held_into(&mut session.scratch_release_ids);
+                if let Some(net_id) = session
+                    .entity_key_to_net
+                    .remove(&SceneEntityKey::Screen(old_row.id))
+                {
+                    session.net_entity_to_obj.remove(&net_id);
+                    removed_screen_nets.push(net_id);
                 }
-                for id in evicted_ids {
-                    if let Some(mut old_row) = session.screen.remove(&id) {
-                        if !old_row.cached.vis_children.is_empty() {
-                            release_stale_vis_children(
-                                session,
-                                &old_row.cached.vis_children,
-                                &[],
-                                &mut removed_vis_nets,
-                            );
-                        }
-                        old_row
-                            .cached
-                            .drain_held_into(&mut session.scratch_release_ids);
-                        if let Some(net_id) = session
-                            .entity_key_to_net
-                            .remove(&SceneEntityKey::Screen(old_row.id))
-                        {
-                            session.net_entity_to_obj.remove(&net_id);
-                            removed_screen_nets.push(net_id);
-                        }
-                    }
-                }
-                true
-            } else {
-                false
-            };
+            }
+        };
 
-        if let Some(arr) = msg.get("screen").and_then(Json::as_array) {
-            for row_val in arr {
-                let Some(raw) = borrow_screen_row(row_val) else {
-                    continue;
-                };
-                if has_screen_order && !session.scratch_keep_ids.contains(&raw.id) {
-                    continue;
-                }
-                let prev_anim_sig = session.screen.get(&raw.id).and_then(|r| r.cached.anim_sig);
-                let cached = build_cached_appearance(
-                    server,
-                    rsc_ctx,
-                    verb_catalog,
-                    missing_resources,
-                    dyn_icon_cache,
-                    shared_app_cache,
-                    &mut session.entity_key_to_net,
-                    &mut session.net_entity_to_obj,
-                    &mut session.next_net_entity,
-                    raw.id,
-                    raw.name,
-                    raw.app,
-                    0.0,
-                    icon_size,
-                    true,
-                    false,
-                    None,
-                    None,
-                    world_time,
-                    prev_anim_sig,
-                    None,
-                    false,
-                    &mut row_anim_events,
-                );
-                let preserve_anim_held =
-                    cached.anim_sig.is_some() && cached.anim_sig == prev_anim_sig;
-                if !cached.vis_children.is_empty() {
-                    dirty_vis_children.extend(cached.vis_children.iter().cloned());
-                }
-                let parsed_screen_loc = parse_screen_loc_with_icon_size(raw.screen_loc, icon_size);
-                let depends_on_view_dims = parsed_screen_loc
-                    .as_ref()
-                    .is_some_and(screen_loc_depends_on_view_dims);
-                let has_loc = parsed_screen_loc.is_some();
-                let new_row = RawScreenRow {
-                    id: raw.id,
-                    name: raw.name.to_string(),
-                    parsed_screen_loc,
-                    depends_on_view_dims,
-                    cached,
-                };
-                if let Some(mut old_row) = session.screen.insert(raw.id, new_row) {
-                    if !old_row.cached.vis_children.is_empty() {
-                        let keep_vis = session.screen[&raw.id].cached.vis_children.clone();
-                        release_stale_vis_children(
-                            session,
-                            &old_row.cached.vis_children,
-                            &keep_vis,
-                            &mut removed_vis_nets,
-                        );
-                    }
-                    if preserve_anim_held {
-                        if let Some(cur) = session.screen.get_mut(&raw.id) {
-                            cur.cached.anim_held_ids =
-                                std::mem::take(&mut old_row.cached.anim_held_ids);
+        let has_screen_order = match input {
+            ViewPayloadInput::Json { msg, .. } => {
+                if let Some(order_arr) = msg.get("screen_order").and_then(Json::as_array) {
+                    session.scratch_keep_ids.clear();
+                    session.scratch_keep_ids.reserve(order_arr.len());
+                    for v in order_arr {
+                        if let Some(id) = v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                            session.scratch_keep_ids.insert(id);
                         }
                     }
-                    old_row
-                        .cached
-                        .drain_held_into(&mut session.scratch_release_ids);
-                }
-                session.scratch_dirty_screens.push(raw.id);
-                if has_loc && !row_anim_events.is_empty() {
-                    let net_id = session.alloc_net_entity(SceneEntityKey::Screen(raw.id), raw.id);
-                    for mut ev in row_anim_events.drain(..) {
-                        ev.entity = net_id;
-                        ev.turf_id = None;
-                        queue_pending_animation(server, session, ev);
+                    let mut evicted_ids: Vec<u32> = Vec::new();
+                    for &id in session.screen.keys() {
+                        if !session.scratch_keep_ids.contains(&id) {
+                            evicted_ids.push(id);
+                        }
                     }
+                    for id in evicted_ids {
+                        evict_screen_id(session, id);
+                    }
+                    true
                 } else {
-                    row_anim_events.clear();
+                    false
+                }
+            }
+            ViewPayloadInput::Packet(pkt) => {
+                for &id in &pkt.removed_screen {
+                    evict_screen_id(session, id);
+                }
+                false
+            }
+        };
+
+        let mut ingest_delta_screen = |session: &mut ClientSession, raw: ViewScreenInput<'_>| {
+            let prev_anim_sig = session.screen.get(&raw.id).and_then(|r| r.cached.anim_sig);
+            let cached = build_cached_appearance(
+                server,
+                rsc_ctx,
+                verb_catalog,
+                missing_resources,
+                dyn_icon_cache,
+                shared_app_cache,
+                &mut session.entity_key_to_net,
+                &mut session.net_entity_to_obj,
+                &mut session.next_net_entity,
+                raw.id,
+                raw.name,
+                raw.app,
+                0.0,
+                icon_size,
+                true,
+                false,
+                None,
+                None,
+                world_time,
+                prev_anim_sig,
+                None,
+                false,
+                &mut row_anim_events,
+            );
+            let preserve_anim_held =
+                cached.anim_sig.is_some() && cached.anim_sig == prev_anim_sig;
+            if !cached.vis_children.is_empty() {
+                dirty_vis_children.extend(cached.vis_children.iter().cloned());
+            }
+            let parsed_screen_loc = parse_screen_loc_with_icon_size(raw.screen_loc, icon_size);
+            let depends_on_view_dims = parsed_screen_loc
+                .as_ref()
+                .is_some_and(screen_loc_depends_on_view_dims);
+            let has_loc = parsed_screen_loc.is_some();
+            let new_row = RawScreenRow {
+                id: raw.id,
+                name: raw.name.to_string(),
+                parsed_screen_loc,
+                depends_on_view_dims,
+                cached,
+            };
+            if let Some(mut old_row) = session.screen.insert(raw.id, new_row) {
+                if !old_row.cached.vis_children.is_empty() {
+                    let keep_vis = session.screen[&raw.id].cached.vis_children.clone();
+                    release_stale_vis_children(
+                        session,
+                        &old_row.cached.vis_children,
+                        &keep_vis,
+                        &mut removed_vis_nets,
+                    );
+                }
+                if preserve_anim_held {
+                    if let Some(cur) = session.screen.get_mut(&raw.id) {
+                        cur.cached.anim_held_ids =
+                            std::mem::take(&mut old_row.cached.anim_held_ids);
+                    }
+                }
+                old_row
+                    .cached
+                    .drain_held_into(&mut session.scratch_release_ids);
+            }
+            session.scratch_dirty_screens.push(raw.id);
+            if has_loc && !row_anim_events.is_empty() {
+                let net_id = session.alloc_net_entity(SceneEntityKey::Screen(raw.id), raw.id);
+                for mut ev in row_anim_events.drain(..) {
+                    ev.entity = net_id;
+                    ev.turf_id = None;
+                    queue_pending_animation(server, session, ev);
+                }
+            } else {
+                row_anim_events.clear();
+            }
+        };
+
+        match input {
+            ViewPayloadInput::Json { msg, .. } => {
+                if let Some(arr) = msg.get("screen").and_then(Json::as_array) {
+                    for row_val in arr {
+                        let Some(raw) = borrow_screen_row(row_val) else {
+                            continue;
+                        };
+                        if has_screen_order && !session.scratch_keep_ids.contains(&raw.id) {
+                            continue;
+                        }
+                        ingest_delta_screen(
+                            session,
+                            ViewScreenInput {
+                            id: raw.id,
+                            screen_loc: raw.screen_loc,
+                            name: raw.name,
+                            app: AppInput::Json(raw.app),
+                        });
+                    }
+                }
+            }
+            ViewPayloadInput::Packet(pkt) => {
+                for raw in &pkt.screen {
+                    ingest_delta_screen(
+                        session,
+                        ViewScreenInput {
+                        id: raw.id,
+                        screen_loc: &raw.screen_loc,
+                        name: &raw.name,
+                        app: AppInput::Cached(&raw.app),
+                    });
                 }
             }
         }
@@ -14649,5 +15728,411 @@ world
 
         // Non-PNG payloads return None cleanly
         assert!(downscale_oversized_browse_png(b"not a png", 100, 100).is_none());
+    }
+
+    #[test]
+    fn ss14_view_packet_matches_json_view_and_hits_uid_cache_and_pose_deltas() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("Content.Client.zip");
+        write_synthetic_client_pack(&pack);
+        let cfg = Ss14ServerConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &pack);
+        let mut server = Ss14Server::start(cfg).unwrap();
+
+        let rsc = empty_rsc_cache();
+        let web_icons = empty_web_icons();
+        let rsc_ctx = test_rsc_ctx(dir.path(), &rsc, &web_icons);
+        let catalog = WorldVerbCatalog::default();
+        let mut missing = HashSet::new();
+        let mut dyn_cache = DynamicIconCache::default();
+        let mut shared_app_cache = SharedAppearanceCache::default();
+        let mut browse_cache = BrowseRscCache::default();
+        let (net_tx, _net_rx) = channel();
+
+        let pid_json = PeerId(40_001);
+        let pid_pkt1 = PeerId(40_002);
+        let pid_pkt2 = PeerId(40_003);
+        let mut sessions = HashMap::new();
+        for (i, pid) in [pid_json, pid_pkt1, pid_pkt2].into_iter().enumerate() {
+            let (_tx, rx) = channel();
+            sessions.insert(pid, ClientSession::new(200 + i as u64, rx, (32, 32), (15, 15)));
+        }
+
+        let turf_app_json = json!({"i": "room.dmi", "s": "floor"});
+        let mob_app_json = json!({"i": "room.dmi", "s": "human", "d": 4, "step": [4, 2], "x": 6, "y": 2});
+        let img_attached_json = json!({"i": "room.dmi", "s": "badge"});
+        let img_standalone_json = json!({"i": "room.dmi", "s": "beacon"});
+        let hud_app_json = json!({"i": "hud.dmi", "s": "slot", "p": 20});
+
+        let turf_app = Arc::new(build_ss14_app_data_from_value(9001, turf_app_json.clone()));
+        let mob_app = Arc::new(build_ss14_app_data_from_value(9002, mob_app_json.clone()));
+        let img_att_app = Arc::new(build_ss14_app_data_from_value(9003, img_attached_json.clone()));
+        let img_sta_app = Arc::new(build_ss14_app_data_from_value(9004, img_standalone_json.clone()));
+        let hud_app = Arc::new(build_ss14_app_data_from_value(9005, hud_app_json.clone()));
+
+        let json_frame1 = json!({
+            "t": "view",
+            "cx": 5, "cy": 5, "cz": 1, "rx": 7, "ry": 7, "tl": 0.5, "wt": 10.0,
+            "eyeId": 0, "sightFlags": 0,
+            "atoms": [
+                [10, 5, 5, 0, "Floor A", turf_app_json],
+                [11, 6, 5, 0, "Floor B", turf_app_json],
+                [200, 5, 5, 1, "Crew", mob_app_json, 8.0],
+                [300, 5, 5, 2, "", img_attached_json, 0.0, 200, 0.0, 0.0],
+                [301, 6, 6, 2, "", img_standalone_json, 0.0, 9999, 6.0, 6.0]
+            ],
+            "screen": [
+                [500, "1,1", "Slot", hud_app_json]
+            ]
+        });
+
+        let make_pkt_frame1 = || {
+            Box::new(crate::net::Ss14ViewPacket {
+                is_delta: false,
+                cx: 5,
+                cy: 5,
+                cz: 1,
+                rx: 7,
+                ry: 7,
+                tick_lag: 0.5,
+                world_time: Some(10.0),
+                eye_id: 0,
+                eye_step: [0.0, 0.0],
+                eye_pixel: [0.0, 0.0],
+                sight_flags: 0,
+                removed_atoms: Vec::new(),
+                removed_screen: Vec::new(),
+                pose_deltas: Vec::new(),
+                atoms: vec![
+                    Arc::new(crate::net::Ss14AtomRowData {
+                        id: 10, x: 5, y: 5, rank: 0, name: "Floor A".into(),
+                        app: Arc::clone(&turf_app), glide: 0.0, is_image: false,
+                        image_loc_id: None, image_anchor_x: 0.0, image_anchor_y: 0.0,
+                        image_mouse: None, image_loc_plane: None,
+                    }),
+                    Arc::new(crate::net::Ss14AtomRowData {
+                        id: 11, x: 6, y: 5, rank: 0, name: "Floor B".into(),
+                        app: Arc::clone(&turf_app), glide: 0.0, is_image: false,
+                        image_loc_id: None, image_anchor_x: 0.0, image_anchor_y: 0.0,
+                        image_mouse: None, image_loc_plane: None,
+                    }),
+                    Arc::new(crate::net::Ss14AtomRowData {
+                        id: 200, x: 5, y: 5, rank: 1, name: "Crew".into(),
+                        app: Arc::clone(&mob_app), glide: 8.0, is_image: false,
+                        image_loc_id: None, image_anchor_x: 0.0, image_anchor_y: 0.0,
+                        image_mouse: None, image_loc_plane: None,
+                    }),
+                    Arc::new(crate::net::Ss14AtomRowData {
+                        id: 300, x: 5, y: 5, rank: 2, name: "".into(),
+                        app: Arc::clone(&img_att_app), glide: 0.0, is_image: true,
+                        image_loc_id: Some(200), image_anchor_x: 0.0, image_anchor_y: 0.0,
+                        image_mouse: None, image_loc_plane: None,
+                    }),
+                    Arc::new(crate::net::Ss14AtomRowData {
+                        id: 301, x: 6, y: 6, rank: 2, name: "".into(),
+                        app: Arc::clone(&img_sta_app), glide: 0.0, is_image: true,
+                        image_loc_id: Some(9999), image_anchor_x: 6.0, image_anchor_y: 6.0,
+                        image_mouse: None, image_loc_plane: None,
+                    }),
+                ],
+                screen: vec![Arc::new(crate::net::Ss14ScreenRowData {
+                    id: 500, screen_loc: "1,1".into(), name: "Slot".into(), app: Arc::clone(&hud_app),
+                })],
+            })
+        };
+
+        apply_view_message(
+            pid_json, &json_frame1, false, &mut server, &mut sessions,
+            &rsc_ctx, &catalog, &mut missing, &mut dyn_cache, &mut shared_app_cache,
+        );
+        handle_dmrun_outbound_payload(
+            pid_pkt1,
+            crate::net::WsPayload::Ss14View(make_pkt_frame1()),
+            &mut server, &mut sessions, &rsc_ctx, None, &catalog, &net_tx,
+            &mut missing, &mut dyn_cache, &mut shared_app_cache, &mut browse_cache, None,
+        );
+
+        // Second packet peer must hit the O(1) app_uid cache for EVERY row with ZERO appearance conversions!
+        reset_convert_appearance_calls();
+        reset_uid_appearance_cache_hits();
+        handle_dmrun_outbound_payload(
+            pid_pkt2,
+            crate::net::WsPayload::Ss14View(make_pkt_frame1()),
+            &mut server, &mut sessions, &rsc_ctx, None, &catalog, &net_tx,
+            &mut missing, &mut dyn_cache, &mut shared_app_cache, &mut browse_cache, None,
+        );
+        assert_eq!(get_convert_appearance_calls(), 0, "second SS14 peer must convert 0 appearances");
+        assert!(get_uid_appearance_cache_hits() >= 5, "second SS14 peer must hit O(1) uid appearance cache");
+
+        // Compare pid_json vs pid_pkt1 field-for-field!
+        {
+            let sj = &sessions[&pid_json];
+            let sp = &sessions[&pid_pkt1];
+            assert_eq!(sj.active_turfs, sp.active_turfs);
+            assert_eq!(sj.atoms.len(), sp.atoms.len());
+            for (&id, rj) in &sj.atoms {
+                let rp = &sp.atoms[&id];
+                assert_eq!((rj.x, rj.y, rj.rank, &rj.name, rj.is_image, rj.image_loc_id),
+                           (rp.x, rp.y, rp.rank, &rp.name, rp.is_image, rp.image_loc_id));
+                assert_eq!(rj.cached.app_id, rp.cached.app_id, "atom {id} app_id mismatch");
+                assert_eq!(rj.cached.step_xy, rp.cached.step_xy, "atom {id} step_xy mismatch");
+            }
+            assert_eq!(sj.screen.len(), sp.screen.len());
+            assert_eq!(sj.screen[&500].cached.app_id, sp.screen[&500].cached.app_id);
+            assert_eq!(sj.screen[&500].parsed_screen_loc, sp.screen[&500].parsed_screen_loc);
+            assert_eq!(sj.active_client_images.len(), sp.active_client_images.len());
+            assert_eq!(sj.active_standalone_images.len(), sp.active_standalone_images.len());
+        }
+
+        // Frame 2 (Delta): pose-only move of mob 200 (same dir=4 & glide=8.0), evict turf 11 and screen 500!
+        let mob_moved_json = json!({"i": "room.dmi", "s": "human", "d": 4, "step": [8, -4], "x": 10, "y": -4});
+        let json_frame2 = json!({
+            "t": "view_delta",
+            "cx": 5, "cy": 5, "cz": 1, "rx": 7, "ry": 7, "tl": 0.5, "wt": 11.0,
+            "eyeId": 0, "sightFlags": 0,
+            "atoms": [
+                [200, 6, 5, 1, "Crew", mob_moved_json, 8.0]
+            ],
+            "atom_order": [10, 200, 300, 301],
+            "screen": [],
+            "screen_order": []
+        });
+        apply_view_message(
+            pid_json, &json_frame2, true, &mut server, &mut sessions,
+            &rsc_ctx, &catalog, &mut missing, &mut dyn_cache, &mut shared_app_cache,
+        );
+
+        let pkt_frame2 = Box::new(crate::net::Ss14ViewPacket {
+            is_delta: true,
+            cx: 5,
+            cy: 5,
+            cz: 1,
+            rx: 7,
+            ry: 7,
+            tick_lag: 0.5,
+            world_time: Some(11.0),
+            eye_id: 0,
+            eye_step: [0.0, 0.0],
+            eye_pixel: [0.0, 0.0],
+            sight_flags: 0,
+            removed_atoms: vec![11],
+            removed_screen: vec![500],
+            pose_deltas: vec![crate::net::Ss14PoseUpdate {
+                id: 200, x: 6, y: 5, step_x: 8.0, step_y: -4.0,
+            }],
+            atoms: Vec::new(),
+            screen: Vec::new(),
+        });
+        reset_convert_appearance_calls();
+        handle_dmrun_outbound_payload(
+            pid_pkt1,
+            crate::net::WsPayload::Ss14View(pkt_frame2),
+            &mut server, &mut sessions, &rsc_ctx, None, &catalog, &net_tx,
+            &mut missing, &mut dyn_cache, &mut shared_app_cache, &mut browse_cache, None,
+        );
+        assert_eq!(get_convert_appearance_calls(), 0, "pose-only delta must convert 0 appearances");
+
+        {
+            let sj = &sessions[&pid_json];
+            let sp = &sessions[&pid_pkt1];
+            assert!(!sp.atoms.contains_key(&11) && !sj.atoms.contains_key(&11));
+            assert!(!sp.active_turfs.contains_key(&(6, 5)) && !sj.active_turfs.contains_key(&(6, 5)));
+            assert!(sp.screen.is_empty() && sj.screen.is_empty());
+            assert_eq!(sp.atoms[&200].x, 6);
+            assert_eq!(sp.atoms[&200].y, 5);
+            assert_eq!(sp.atoms[&200].cached.step_xy, (8.0, -4.0));
+            assert_eq!(sp.atoms[&200].cached.app_id, sj.atoms[&200].cached.app_id);
+        }
+
+        for pid in [pid_json, pid_pkt1, pid_pkt2] {
+            cleanup_session(pid, &mut server, &mut sessions, &net_tx, false);
+        }
+        let _ = server.sweep_unused_appearances().unwrap();
+        assert_eq!(server.appearances().len(), 1, "zero leaked appearance refcounts");
+        server.shutdown();
+    }
+
+    #[test]
+    fn ws_out_ss14_drops_ignored_telemetry_and_shares_broadcast_arc() {
+        let (tx1, rx1) = channel();
+        let (tx2, rx2) = channel();
+        let (tx_b, rx_b) = channel();
+        let ss14_1 = crate::net::WsOut::from_ss14(tx1, true);
+        let ss14_2 = crate::net::WsOut::from_ss14(tx2, true);
+        let browser = crate::net::WsOut::from_channel(tx_b);
+
+        for t in ["clock", "stats", "server_stats", "preload", "map_format"] {
+            let msg = format!("{{\"t\":\"{t}\",\"v\":1}}");
+            assert!(ss14_1.send(msg.clone()).is_ok());
+            assert!(browser.send(msg.clone()).is_ok());
+            let shared: Arc<str> = Arc::from(msg);
+            ss14_1.broadcast_event(&shared);
+            ss14_2.broadcast_event(&shared);
+        }
+        assert!(rx1.try_recv().is_err(), "SS14 WsOut must drop ignored telemetry before enqueueing");
+        assert!(rx2.try_recv().is_err(), "SS14 WsOut must drop ignored telemetry broadcasts");
+        assert_eq!(rx_b.try_iter().count(), 5, "browser WsOut must still receive all telemetry");
+
+        // Non-ignored broadcast shares a single Arc<str> across all SS14 peers
+        let chat: Arc<str> = Arc::from("{\"t\":\"out\",\"html\":\"hello\"}");
+        ss14_1.broadcast_event(&chat);
+        ss14_2.broadcast_event(&chat);
+        match (rx1.try_recv().unwrap(), rx2.try_recv().unwrap()) {
+            (crate::net::WsPayload::SharedJson(a), crate::net::WsPayload::SharedJson(b)) => {
+                assert!(Arc::ptr_eq(&a, &chat));
+                assert!(Arc::ptr_eq(&a, &b));
+            }
+            other => panic!("expected SharedJson on both SS14 peers, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn vm_ss14_pipeline_emits_zero_json_view_and_pose_deltas_single_and_parallel() {
+        let src = r#"
+/world
+	maxx = 20
+	maxy = 20
+	maxz = 1
+	view = "7x7"
+	turf = /turf/floor
+	mob = /mob/player
+/turf/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+/mob/player
+	icon = 't.dmi'
+	icon_state = "mob"
+/obj/cart
+	icon = 't.dmi'
+	icon_state = "cart"
+	dir = 4
+/obj/hud_btn
+	icon = 't.dmi'
+	icon_state = "btn"
+	screen_loc = "1,1"
+"#;
+        for (threads, client_count) in [(1usize, 1usize), (4usize, 5usize)] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join(format!("ss14_pipe_{threads}.dme"));
+            std::fs::write(&dme, src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = crate::interp::Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+            vm.headless = true;
+            vm.boot(&[]).unwrap();
+
+            let cart = vm.create(vm.find_type("/obj/cart").unwrap(), Vec::new(), crate::value::Value::Null).unwrap();
+            vm.relocate(cart, Some(*vm.grid.get(&(11, 10, 1)).unwrap()));
+            let hud_ty = vm.find_type("/obj/hud_btn").unwrap();
+
+            let mut rxs = Vec::with_capacity(client_count);
+            for i in 0..client_count {
+                let (tx, rx) = channel();
+                let c = vm.connect(
+                    &crate::net::Login {
+                        key: format!("Ss14User{i}"),
+                        locale: "en".into(),
+                        address: "127.0.0.1".into(),
+                        token: String::new(),
+                        cid: format!("c_{i}"),
+                        view_delta: true,
+                    },
+                    crate::net::WsOut::from_ss14(tx, true),
+                );
+                let m = vm.client_mob(c).unwrap();
+                vm.relocate(m, Some(*vm.grid.get(&(10, 10, 1)).unwrap()));
+                let hud = vm.instantiate(hud_ty).unwrap();
+                let scr = vm.get_var(&crate::value::Value::Ref(c), "screen").unwrap();
+                vm.call_value_method(scr, "Add", vec![crate::value::Value::Ref(hud)]).unwrap();
+                rxs.push(rx);
+            }
+            for rx in &rxs {
+                for _ in rx.try_iter() {}
+            }
+
+            let drain_ss14_views = |rx: &std::sync::mpsc::Receiver<crate::net::WsPayload>| {
+                let mut views = Vec::new();
+                for p in rx.try_iter() {
+                    match p {
+                        crate::net::WsPayload::Ss14View(pkt) => views.push(pkt),
+                        crate::net::WsPayload::Json(s) if s.contains("\"map_format\"") => {
+                            panic!("map_format must NOT be sent to SS14 clients: {s}");
+                        }
+                        crate::net::WsPayload::Json(s) if s.contains("\"t\":\"view") => {
+                            panic!("SS14 clients must receive WsPayload::Ss14View, not JSON view: {s}");
+                        }
+                        _ => {}
+                    }
+                }
+                views
+            };
+
+            // Tick 1: initial full Ss14ViewPacket
+            vm.tick_count = 1;
+            vm.send_views();
+            for rx in &rxs {
+                let views = drain_ss14_views(rx);
+                assert_eq!(views.len(), 1, "threads={threads}: expected 1 initial Ss14ViewPacket");
+                assert!(!views[0].is_delta);
+                assert!(views[0].atoms.iter().any(|a| a.id == cart.0));
+                assert_eq!(views[0].screen.len(), 1);
+            }
+
+            // Tick 2: stationary -> fast-skip, 0 packets
+            vm.tick_count = 2;
+            vm.send_views();
+            for rx in &rxs {
+                assert!(drain_ss14_views(rx).is_empty(), "threads={threads}: stationary tick must skip");
+            }
+
+            // Tick 3: move cart 1 tile East with same dir=4 & glide=0 -> Ss14PoseUpdate (NOT full atom row!)
+            vm.relocate(cart, Some(*vm.grid.get(&(12, 10, 1)).unwrap()));
+            vm.tick_count = 3;
+            vm.send_views();
+            for rx in &rxs {
+                let views = drain_ss14_views(rx);
+                assert_eq!(views.len(), 1, "threads={threads}: expected pose delta packet");
+                assert!(views[0].is_delta);
+                assert!(
+                    views[0].pose_deltas.iter().any(|p| p.id == cart.0 && p.x == 12 && p.y == 10),
+                    "threads={threads}: pure tile move with unchanged dir must emit Ss14PoseUpdate"
+                );
+                assert!(
+                    !views[0].atoms.iter().any(|a| a.id == cart.0),
+                    "threads={threads}: pose-only move must NOT resend full atom row"
+                );
+            }
+
+            // Tick 4: change cart dir (4 -> 1 North) AND move -> must emit full atom row (NOT pose_delta!)
+            vm.set_var(&crate::value::Value::Ref(cart), "dir", crate::value::Value::Num(1.0)).unwrap();
+            vm.relocate(cart, Some(*vm.grid.get(&(12, 11, 1)).unwrap()));
+            vm.tick_count = 4;
+            vm.send_views();
+            for rx in &rxs {
+                let views = drain_ss14_views(rx);
+                assert_eq!(views.len(), 1);
+                assert!(views[0].is_delta);
+                assert!(
+                    !views[0].pose_deltas.iter().any(|p| p.id == cart.0),
+                    "threads={threads}: dir change must NOT use appearance-free pose_delta"
+                );
+                assert!(
+                    views[0].atoms.iter().any(|a| a.id == cart.0 && a.x == 12 && a.y == 11),
+                    "threads={threads}: dir change must resend full atom row"
+                );
+            }
+
+            // Tick 5: move cart out of viewport -> removed_atoms contains cart.0
+            vm.relocate(cart, Some(*vm.grid.get(&(1, 1, 1)).unwrap()));
+            vm.tick_count = 5;
+            vm.send_views();
+            for rx in &rxs {
+                let views = drain_ss14_views(rx);
+                assert_eq!(views.len(), 1);
+                assert!(views[0].is_delta);
+                assert!(
+                    views[0].removed_atoms.contains(&cart.0),
+                    "threads={threads}: departed cart must appear in removed_atoms"
+                );
+            }
+        }
     }
 }

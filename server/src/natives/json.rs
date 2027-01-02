@@ -3,14 +3,21 @@ use std::rc::Rc;
 
 use crate::fast::HashSet;
 use crate::interp::*;
-use crate::text::{fmt_num, strip_markers};
+use crate::text::{fmt_num, IMPROPER, LEGACY_ESCAPE, PROPER};
 use crate::value::*;
 
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
 pub(super) fn encode(vm: &Vm, value: &Value, pretty: bool) -> String {
+    let cap = match value {
+        Value::Text(t) => t.as_str().len().saturating_add(32),
+        Value::List(_) => 256,
+        _ => 32,
+    };
     let mut encoder = Encoder {
         vm,
         pretty,
-        out: String::new(),
+        out: String::with_capacity(cap),
         active: HashSet::default(),
     };
     encoder.value(value, 0);
@@ -25,30 +32,127 @@ struct Encoder<'a> {
 }
 
 impl Encoder<'_> {
+    #[inline]
+    fn push_u16_escape(&mut self, unit: u16) {
+        let buf = [
+            b'\\',
+            b'u',
+            HEX_LOWER[((unit >> 12) & 0xf) as usize],
+            HEX_LOWER[((unit >> 8) & 0xf) as usize],
+            HEX_LOWER[((unit >> 4) & 0xf) as usize],
+            HEX_LOWER[(unit & 0xf) as usize],
+        ];
+        // SAFETY: `buf` is pure ASCII.
+        self.out.push_str(unsafe { std::str::from_utf8_unchecked(&buf) });
+    }
+
     fn string(&mut self, value: &str) {
         self.out.push('"');
-        for c in strip_markers(value).chars() {
-            match c {
-                '"' => self.out.push_str("\\\""),
-                '\\' => self.out.push_str("\\\\"),
-                '\n' => self.out.push_str("\\n"),
-                '\r' => self.out.push_str("\\r"),
-                '\t' => self.out.push_str("\\t"),
-                '\u{8}' => self.out.push_str("\\b"),
-                '\u{c}' => self.out.push_str("\\f"),
-                ' '..='~' => self.out.push(c),
+        let bytes = value.as_bytes();
+        let len = bytes.len();
+        let mut i = 0;
+        let mut run_start = 0;
+        while i < len {
+            let b = bytes[i];
+            if (0x20..=0x7E).contains(&b) && b != b'"' && b != b'\\' {
+                i += 1;
+                continue;
+            }
+            if run_start < i {
+                self.out.push_str(&value[run_start..i]);
+            }
+            match b {
+                b'"' => {
+                    self.out.push_str("\\\"");
+                    i += 1;
+                }
+                b'\\' => {
+                    self.out.push_str("\\\\");
+                    i += 1;
+                }
+                b'\n' => {
+                    self.out.push_str("\\n");
+                    i += 1;
+                }
+                b'\r' => {
+                    self.out.push_str("\\r");
+                    i += 1;
+                }
+                b'\t' => {
+                    self.out.push_str("\\t");
+                    i += 1;
+                }
+                0x08 => {
+                    self.out.push_str("\\b");
+                    i += 1;
+                }
+                0x0c => {
+                    self.out.push_str("\\f");
+                    i += 1;
+                }
+                0x00 => {
+                    // Inline `strip_markers`: `LEGACY_ESCAPE` ('\0') skips a following 0..=45 byte.
+                    debug_assert_eq!(LEGACY_ESCAPE as u8, 0);
+                    i += 1;
+                    if matches!(bytes.get(i), Some(0..=45)) {
+                        i += 1;
+                    }
+                }
+                0x01..=0x1F | 0x7F => {
+                    self.push_u16_escape(u16::from(b));
+                    i += 1;
+                }
                 _ => {
-                    for unit in c.encode_utf16(&mut [0; 2]) {
-                        write!(&mut self.out, "\\u{unit:04x}").unwrap();
+                    let c = value[i..].chars().next().unwrap();
+                    i += c.len_utf8();
+                    if c == IMPROPER || c == PROPER {
+                        run_start = i;
+                        continue;
+                    }
+                    let mut utf16 = [0u16; 2];
+                    for &unit in &*c.encode_utf16(&mut utf16) {
+                        self.push_u16_escape(unit);
                     }
                 }
             }
+            run_start = i;
+        }
+        if run_start < len {
+            self.out.push_str(&value[run_start..]);
         }
         self.out.push('"');
     }
 
+    #[inline]
+    fn push_int(&mut self, mut n: i64) {
+        if n == 0 {
+            self.out.push('0');
+            return;
+        }
+        let neg = n < 0;
+        let mut mag = if neg { n.wrapping_neg() as u64 } else { n as u64 };
+        let mut buf = [0u8; 21];
+        let mut pos = buf.len();
+        while mag > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (mag % 10) as u8;
+            mag /= 10;
+        }
+        if neg {
+            pos -= 1;
+            buf[pos] = b'-';
+        }
+        let _ = &mut n;
+        // SAFETY: `buf[pos..]` contains only '-' and ASCII digits.
+        self.out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[pos..]) });
+    }
+
     fn number(&mut self, value: f32) {
         if value.is_finite() {
+            if value.fract() == 0.0 && value.abs() <= 16_777_216.0 {
+                self.push_int(value as i64);
+                return;
+            }
             self.out.push_str(&fmt_num(value));
             return;
         }
@@ -94,10 +198,12 @@ impl Encoder<'_> {
             borrow = list.borrow();
             contents = &borrow;
         }
-        let associative = contents.alist || contents
-            .items
-            .iter()
-            .any(|key| contents.assoc.contains_key(&key.key()));
+        let associative = contents.alist
+            || (!contents.assoc.is_empty()
+                && contents
+                    .items
+                    .iter()
+                    .any(|key| contents.assoc.get_value(key).is_some()));
         let ordered;
         let items: &[Value] = if contents.alist {
             ordered = contents.iter_order();
@@ -112,9 +218,16 @@ impl Encoder<'_> {
             }
             self.line(depth + 1);
             if associative {
-                let associated = contents.assoc.get(&item.key());
+                let associated = contents.assoc.get_value(item);
                 match item {
-                    Value::Num(n) => self.out.push_str(&fmt_num(*n)),
+                    Value::Num(n) => {
+                        if n.is_finite() && n.fract() == 0.0 && n.abs() <= 16_777_216.0 {
+                            self.push_int(*n as i64);
+                        } else {
+                            self.out.push_str(&fmt_num(*n));
+                        }
+                    }
+                    Value::Text(t) => self.string(t.as_str()),
                     _ => self.string(&self.vm.flat(item)),
                 }
                 self.out.push_str(if self.pretty { ": " } else { ":" });
@@ -138,6 +251,7 @@ impl Encoder<'_> {
         match value {
             Value::Null => self.out.push_str("null"),
             Value::Num(n) => self.number(*n),
+            Value::Text(t) => self.string(t.as_str()),
             Value::List(list) => self.list(list, depth),
             value if self.vm.is_matrix(value) => {
                 self.out.push('[');
@@ -445,6 +559,7 @@ fn special(token: &str) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use crate::interp::*;
+    use crate::value::Value;
 
     #[test]
     fn alist_is_an_object_even_when_empty_or_without_values() {
@@ -520,5 +635,40 @@ var/VALUELESS_ALIST
                 "vm={vm_enabled}"
             );
         }
+    }
+
+    #[test]
+    fn json_encode_fast_paths_handle_escapes_unicode_markers_and_ints() {
+        let src = r#"
+var/OUT = ""
+/world/New()
+	var/list/L = list(
+		"ascii" = "hello \"world\" \\ / \t\n",
+		"cjk" = "你好",
+		"emoji" = "😀",
+		"ints" = list(0, -1, 42, 16777216, -16777216, 1.5),
+		"plain" = list("a", "b", "c")
+	)
+	OUT = json_encode(L)
+"#;
+        let expected = r#"{"ascii":"hello \"world\" \\ / \t\n","cjk":"\u4f60\u597d","emoji":"\ud83d\ude00","ints":[0,-1,42,16777216,-16777216,1.5],"plain":["a","b","c"]}"#;
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("json_fastpath.dme");
+        std::fs::write(&dme, src).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        let sym = vm.intern("OUT");
+        let out = vm.get_global_sym(sym).unwrap().unwrap();
+        assert_eq!(&*vm.flat(&out), expected);
+
+        // Verify marker stripping (\0 + byte, IMPROPER, PROPER) and control escapes (\x01, \x7f).
+        let marked = Value::str(&format!(
+            "A{}B{}C\0\x05\x01\x7f",
+            crate::text::IMPROPER,
+            crate::text::PROPER
+        ));
+        let encoded = super::encode(&vm, &marked, false);
+        assert_eq!(encoded, r#""ABC\u0001\u007f""#);
     }
 }

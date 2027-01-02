@@ -3,7 +3,7 @@ use std::time::Instant;
 use crate::value::{ObjId, Value};
 
 pub struct RegexState {
-    pub(crate) re: std::rc::Rc<fancy_regex::Regex>,
+    pub(crate) re: std::rc::Rc<super::regex::CompiledRegex>,
     pub(crate) global: bool,
 }
 
@@ -174,7 +174,7 @@ pub struct ExtState {
     pub(super) world_bans: super::world_bans::WorldBans,
     pub regexes: HashMap<ObjId, RegexState>,
     // Compilation flags select a bucket. Match state and the global cursor belong to the datum.
-    pub(crate) regex_programs: [HashMap<String, std::rc::Rc<fancy_regex::Regex>>; 8],
+    pub(crate) regex_programs: [HashMap<String, std::rc::Rc<super::regex::CompiledRegex>>; 8],
     pub ac: HashMap<String, (aho_corasick::AhoCorasick, Vec<String>)>,
     pub timers: HashMap<String, Instant>,
     /// Resource aliases for each active browser session.

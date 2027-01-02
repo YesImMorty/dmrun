@@ -1,0 +1,1268 @@
+# MIT License — Copyright (c) 2026 DMRun Contributors
+#
+# Patch 0010: Rendering hot-path optimizations and premultiplied RT clear fix
+#
+# - ClientAppearanceSystem / ClientImagesSystem: O(1) early-outs when filter/flick/client-image maps are empty.
+# - ClientDreamParticlesSystem / ParticlesManager: dense particle compaction, hoisted static lambdas, optional delegate skipping.
+# - DreamIcon: cached parsed DMI state/frames/cycle ticks, static 1-frame completion, cached local AABB, direct _dmi access.
+# - DreamViewOverlay: flat 6-slot ShaderInstance[] blend tables, identity transform fast-paths, pooled _nonMasterDrawn array,
+#   and fix ProcessKeepTogether clearing render targets with premultiplied transparent black (`new Color()`) instead of
+#   `Color.Transparent` `(1,1,1,0)` which added a solid white 288x288 silhouette wash over underlying sprites.
+# - MapTextRenderer: recycled GPU FBO pool, reusable scratch buffers, and premultiplied transparent black (`new Color()`) clear.
+
+diff --git a/OpenDreamClient/Rendering/ClientAppearanceSystem.cs b/OpenDreamClient/Rendering/ClientAppearanceSystem.cs
+index 3996bfa..3c4327e 100644
+--- a/OpenDreamClient/Rendering/ClientAppearanceSystem.cs
++++ b/OpenDreamClient/Rendering/ClientAppearanceSystem.cs
+@@ -312,12 +312,18 @@ internal sealed partial class ClientAppearanceSystem : SharedAppearanceSystem {
+     }
+ 
+     public void ResetFilterUsageFlags() {
++        if (_filterShaders.Count == 0)
++            return;
++
+         foreach (var entry in _filterShaders.Values) {
+             entry.Used = false;
+         }
+     }
+ 
+     public void CleanUpUnusedFilters() {
++        if (_filterShaders.Count == 0)
++            return;
++
+         _unusedFiltersToRemove.Clear();
+         foreach (var (key, entry) in _filterShaders) {
+             if (!entry.Used)
+@@ -564,10 +570,10 @@ internal sealed partial class ClientAppearanceSystem : SharedAppearanceSystem {
+     }
+ 
+     public Flick? GetTurfFlick(int x, int y, int z) {
+-        return _turfFlicks.GetValueOrDefault((x, y, z));
++        return _turfFlicks.Count == 0 ? null : _turfFlicks.GetValueOrDefault((x, y, z));
+     }
+ 
+     public Flick? GetMovableFlick(EntityUid entity) {
+-        return _movableFlicks.GetValueOrDefault(entity);
++        return _movableFlicks.Count == 0 ? null : _movableFlicks.GetValueOrDefault(entity);
+     }
+ }
+diff --git a/OpenDreamClient/Rendering/ClientDreamParticlesSystem.cs b/OpenDreamClient/Rendering/ClientDreamParticlesSystem.cs
+index fc29e07..d5c1ca2 100644
+--- a/OpenDreamClient/Rendering/ClientDreamParticlesSystem.cs
++++ b/OpenDreamClient/Rendering/ClientDreamParticlesSystem.cs
+@@ -12,6 +12,8 @@ namespace OpenDreamClient.Rendering;
+ public sealed partial class ClientDreamParticlesSystem : SharedDreamParticlesSystem {
+     private const int MaxParticleCount = 10000;
+     private const float DegToRad = MathF.PI / 180f;
++    private static readonly Func<Texture?> WhiteTextureFunc = static () => Texture.White;
++    private static readonly Func<float> DefaultParticleLifespan = static () => 0.1f;
+ 
+     [Dependency] private ParticlesManager _particlesManager = default!;
+     [Dependency] private IGameTiming _gameTiming = default!;
+@@ -70,7 +72,7 @@ public sealed partial class ClientDreamParticlesSystem : SharedDreamParticlesSys
+ 
+         Func<Texture?> textureFunc;
+         if (data.TextureList is not { Length: > 0 }) {
+-            textureFunc = () => Texture.White;
++            textureFunc = WhiteTextureFunc;
+         } else {
+             var icons = new List<DreamIcon>(data.TextureList.Length);
+             foreach (var appearance in data.TextureList) {
+@@ -83,7 +85,7 @@ public sealed partial class ClientDreamParticlesSystem : SharedDreamParticlesSys
+             }
+ 
+             if (icons.Count == 0) {
+-                textureFunc = () => Texture.White;
++                textureFunc = WhiteTextureFunc;
+             } else {
+                 _particleIcons[uid] = icons;
+                 textureFunc = () => _random.Pick(icons).GetRawFrameTexture();
+@@ -111,20 +113,22 @@ public sealed partial class ClientDreamParticlesSystem : SharedDreamParticlesSys
+             UpperDrawBound = upperBound,
+             Gravity = data.Gravity,
+             BaseTransform = baseTransform,
+-            Lifespan = () => (data.Lifespan?.Generate(_random) ?? 1f) * perTick,
+-            Fadein = () => (data.FadeIn?.Generate(_random) ?? 0f) * perTick,
+-            Fadeout = () => (data.FadeOut?.Generate(_random) ?? 0f) * perTick,
++            Lifespan = data.Lifespan != null ? () => data.Lifespan.Generate(_random) * perTick : DefaultParticleLifespan,
++            Fadein = data.FadeIn != null ? () => data.FadeIn.Generate(_random) * perTick : null,
++            Fadeout = data.FadeOut != null ? () => data.FadeOut.Generate(_random) * perTick : null,
+             Color = gradient is { Length: > 0 }
+                 ? progress => SampleGradient(gradient, progress)
+-                : _ => Color.White,
+-            Acceleration = (_, _) => data.Drift?.GenerateVector3(_random) ?? Vector3.Zero,
+-            SpawnPosition = () => data.SpawnPosition?.GenerateVector3(_random) ?? Vector3.Zero,
+-            SpawnVelocity = () => data.SpawnVelocity?.GenerateVector3(_random) ?? Vector3.Zero,
+-            SpawnScale = () => data.Scale?.GenerateVector2(_random) ?? Vector2.One,
+-            SpawnGrowth = () => data.Growth?.GenerateVector2(_random) ?? Vector2.Zero,
+-            SpawnRotation = () => (data.Rotation?.Generate(_random) ?? 0f) * DegToRad,
+-            SpawnSpin = () => (data.Spin?.Generate(_random) ?? 0f) * DegToRad,
+-            SpawnFriction = () => data.Friction?.GenerateVector3(_random) ?? Vector3.Zero,
++                : null,
++            Acceleration = data.Drift != null
++                ? (_, _) => data.Drift.GenerateVector3(_random)
++                : null,
++            SpawnPosition = data.SpawnPosition != null ? () => data.SpawnPosition.GenerateVector3(_random) : null,
++            SpawnVelocity = data.SpawnVelocity != null ? () => data.SpawnVelocity.GenerateVector3(_random) : null,
++            SpawnScale = data.Scale != null ? () => data.Scale.GenerateVector2(_random) : null,
++            SpawnGrowth = data.Growth != null ? () => data.Growth.GenerateVector2(_random) : null,
++            SpawnRotation = data.Rotation != null ? () => data.Rotation.Generate(_random) * DegToRad : null,
++            SpawnSpin = data.Spin != null ? () => data.Spin.Generate(_random) * DegToRad : null,
++            SpawnFriction = data.Friction != null ? () => data.Friction.GenerateVector3(_random) : null,
+         };
+ 
+         return result;
+diff --git a/OpenDreamClient/Rendering/ClientImagesSystem.cs b/OpenDreamClient/Rendering/ClientImagesSystem.cs
+index 91aee8c..238e90d 100644
+--- a/OpenDreamClient/Rendering/ClientImagesSystem.cs
++++ b/OpenDreamClient/Rendering/ClientImagesSystem.cs
+@@ -35,18 +35,22 @@ internal sealed partial class ClientImagesSystem : SharedClientImagesSystem {
+     }
+ 
+     public bool TryGetClientImages(EntityUid entity, Vector3? tileCoords, [NotNullWhen(true)] out List<NetEntity>? result) {
+-        if (entity == EntityUid.Invalid && tileCoords is not null) {
+-            if (!_turfClientImages.TryGetValue(tileCoords.Value, out result))
++        if (entity == EntityUid.Invalid) {
++            if (tileCoords is null || _turfClientImages.Count == 0 || !_turfClientImages.TryGetValue(tileCoords.Value, out result)) {
++                result = null;
++                return false;
++            }
++        } else {
++            if (_amClientImages.Count == 0) {
++                result = null;
+                 return false;
+-        } else if (entity != EntityUid.Invalid) {
++            }
++
+             var netEntity = _entityManager.GetNetEntity(entity);
+             if (netEntity == NetEntity.Invalid || !_amClientImages.TryGetValue(netEntity, out result)) {
+                 result = null;
+                 return false;
+             }
+-        } else {
+-            result = null;
+-            return false;
+         }
+ 
+         return result.Count > 0;
+diff --git a/OpenDreamClient/Rendering/DreamIcon.cs b/OpenDreamClient/Rendering/DreamIcon.cs
+index dd0e962..732bce3 100644
+--- a/OpenDreamClient/Rendering/DreamIcon.cs
++++ b/OpenDreamClient/Rendering/DreamIcon.cs
+@@ -35,6 +35,8 @@ internal sealed class DreamIcon : IDisposable {
+             _dmi?.OnUpdateCallbacks.Remove(_onDmiUpdated);
+             _dmi = value;
+             _dmi?.OnUpdateCallbacks.Add(_onDmiUpdated);
++            InvalidateCachedState();
++            _cachedAABBValid = false;
+             CheckSizeChange();
+         }
+     }
+@@ -88,6 +90,14 @@ internal sealed class DreamIcon : IDisposable {
+     private List<AppearanceAnimation>? _appearanceAnimations;
+     private int _appearanceAnimationsLoops;
+     private Box2? _cachedAABB;
++    private bool _cachedAABBValid;
++    private int _cachedAABBIconSize;
++    private bool _cachedStateValid;
++    private DMIParser.ParsedDMIState? _cachedParsedState;
++    private DMIParser.ParsedDMIFrame[]? _cachedParsedFrames;
++    private Texture[]? _cachedAtlasFrames;
++    private long _cachedForwardTicks;
++    private long _cachedCycleTicks;
+     private bool _textureDirty = true;
+     private bool _animationComplete;
+     private bool _disposed;
+@@ -114,6 +124,9 @@ internal sealed class DreamIcon : IDisposable {
+         LastRenderedTexture = null;
+         DisposeAnimatedAppearance();
+         UnsubscribeFilterDmis();
++        InvalidateCachedState();
++        _cachedAABBValid = false;
++        _cachedAABB = null;
+         DMI = null; // triggers the removal of _onDmiUpdated
+         SizeChanged = null;
+         DisposeIcons(Overlays);
+@@ -155,11 +168,12 @@ internal sealed class DreamIcon : IDisposable {
+     /// </summary>
+     public Texture? GetRawFrameTexture() {
+         var appearance = Appearance;
+-        if (appearance == null || DMI == null)
++        if (appearance == null || _dmi == null)
+             return null;
+ 
+         var animationFrame = GetAnimationFrame();
+-        var frames = DMI.GetState(_iconState)?.GetFrames(_direction);
++        EnsureCachedState();
++        var frames = _cachedAtlasFrames;
+         return frames != null && (uint)animationFrame < (uint)frames.Length ? frames[animationFrame] : null;
+     }
+ 
+@@ -169,7 +183,7 @@ internal sealed class DreamIcon : IDisposable {
+         var filters = iconMetaData.SkipFilters ? null : appearance?.Filters;
+ 
+         if (textureOverride == null) {
+-            if (appearance == null || DMI == null)
++            if (appearance == null || _dmi == null)
+                 return null;
+ 
+             DMIResource dmi;
+@@ -181,7 +195,7 @@ internal sealed class DreamIcon : IDisposable {
+                 if (animationFrame == -1) {
+                     // Flick finished: fall back to the underlying icon DMI and state
+                     flick = null;
+-                    dmi = DMI;
++                    dmi = _dmi;
+                     iconState = _iconState;
+                     animationFrame = GetAnimationFrame();
+                 } else {
+@@ -189,7 +203,7 @@ internal sealed class DreamIcon : IDisposable {
+                     iconState = flick.IconState;
+                 }
+             } else {
+-                dmi = DMI;
++                dmi = _dmi;
+                 iconState = _iconState;
+                 animationFrame = GetAnimationFrame();
+             }
+@@ -207,7 +221,13 @@ internal sealed class DreamIcon : IDisposable {
+             if (canUseCache)
+                 _textureDirty = false;
+ 
+-            var frames = dmi.GetState(iconState)?.GetFrames(_direction);
++            Texture[]? frames;
++            if (flick == null) {
++                EnsureCachedState();
++                frames = _cachedAtlasFrames;
++            } else {
++                frames = dmi.GetState(iconState)?.GetFrames(_direction);
++            }
+             frame = frames != null && (uint)animationFrame < (uint)frames.Length ? frames[animationFrame] : null;
+         } else {
+             frame = textureOverride;
+@@ -306,6 +326,8 @@ internal sealed class DreamIcon : IDisposable {
+             }
+ 
+             _iconState = appearance.IconState ?? parentIconState;
++            InvalidateCachedState();
++            _animationComplete = false;
+             Appearance = appearance;
+         });
+     }
+@@ -382,13 +404,102 @@ internal sealed class DreamIcon : IDisposable {
+             _direction = appearance.Direction;
+ 
+         _iconState = appearance.IconState ?? _parentIconState;
++        InvalidateCachedState();
++        _animationComplete = false;
++    }
++
++    private void InvalidateCachedState() {
++        _cachedStateValid = false;
++        _cachedParsedState = null;
++        _cachedParsedFrames = null;
++        _cachedAtlasFrames = null;
++        _cachedForwardTicks = 0;
++        _cachedCycleTicks = 0;
++    }
++
++    private void EnsureCachedState() {
++        if (_cachedStateValid)
++            return;
++
++        _cachedStateValid = true;
++        var dmi = _dmi;
++        if (dmi == null) {
++            _cachedParsedState = null;
++            _cachedParsedFrames = null;
++            _cachedAtlasFrames = null;
++            _cachedForwardTicks = 0;
++            _cachedCycleTicks = 0;
++            return;
++        }
++
++        var parsedState = dmi.Description.GetStateOrDefault(_iconState);
++        var parsedFrames = parsedState?.GetFrames(_direction);
++        _cachedParsedState = parsedState;
++        _cachedParsedFrames = parsedFrames;
++        _cachedAtlasFrames = dmi.GetState(_iconState)?.GetFrames(_direction);
++
++        long forwardTicks = 0;
++        long cycleTicks = 0;
++        if (parsedFrames is { Length: > 1 }) {
++            for (int i = 0; i < parsedFrames.Length; i++)
++                forwardTicks += Math.Max(0L, parsedFrames[i].Delay.Ticks);
++
++            if (parsedState!.Rewind) {
++                long backInteriorTicks = 0;
++                for (int i = parsedFrames.Length - 2; i >= 1; i--)
++                    backInteriorTicks += Math.Max(0L, parsedFrames[i].Delay.Ticks);
++                cycleTicks = forwardTicks + backInteriorTicks;
++            }
++        }
++
++        _cachedForwardTicks = forwardTicks;
++        _cachedCycleTicks = cycleTicks;
++    }
++
++    private bool HasActiveAnimations() {
++        if (_appearanceAnimations is { Count: > 0 })
++            return true;
++
++        for (int i = 0; i < Underlays.Count; i++) {
++            if (Underlays[i].HasActiveAnimations())
++                return true;
++        }
++
++        for (int i = 0; i < Overlays.Count; i++) {
++            if (Overlays[i].HasActiveAnimations())
++                return true;
++        }
++
++        return false;
+     }
+ 
+     public void GetWorldAABB(Vector2 worldPos, ref Box2? aabb) {
++        int iconSize = _interfaceManager.IconSize;
++        if (!HasActiveAnimations()) {
++            if (!_cachedAABBValid || _cachedAABBIconSize != iconSize) {
++                Box2? localAabb = null;
++                ComputeWorldAABB(Vector2.Zero, iconSize, ref localAabb);
++                _cachedAABB = localAabb;
++                _cachedAABBIconSize = iconSize;
++                _cachedAABBValid = true;
++            }
++
++            if (_cachedAABB is { } cached) {
++                var translated = cached.Translated(worldPos);
++                aabb = aabb?.Union(translated) ?? translated;
++            }
++            return;
++        }
++
++        ComputeWorldAABB(worldPos, iconSize, ref aabb);
++    }
++
++    private void ComputeWorldAABB(Vector2 worldPos, int iconSize, ref Box2? aabb) {
+         var appearance = Appearance;
+-        if (DMI != null && appearance != null) {
+-            var size = DMI.IconSize / (float)_interfaceManager.IconSize;
+-            var pixelOffset = appearance.TotalPixelOffset / (float)_interfaceManager.IconSize;
++        if (_dmi != null && appearance != null) {
++            var invIconSize = 1f / iconSize;
++            var size = (Vector2)_dmi.IconSize * invIconSize;
++            var pixelOffset = (Vector2)appearance.TotalPixelOffset * invIconSize;
+ 
+             worldPos += pixelOffset;
+ 
+@@ -396,21 +507,27 @@ internal sealed class DreamIcon : IDisposable {
+             aabb = aabb?.Union(thisAABB) ?? thisAABB;
+         }
+ 
+-        foreach (DreamIcon underlay in Underlays) {
+-            underlay.GetWorldAABB(worldPos, ref aabb);
++        for (int i = 0; i < Underlays.Count; i++) {
++            Underlays[i].ComputeWorldAABB(worldPos, iconSize, ref aabb);
+         }
+ 
+-        foreach (DreamIcon overlay in Overlays) {
+-            overlay.GetWorldAABB(worldPos, ref aabb);
++        for (int i = 0; i < Overlays.Count; i++) {
++            Overlays[i].ComputeWorldAABB(worldPos, iconSize, ref aabb);
+         }
+     }
+ 
+     public int GetAnimationFrame() {
+-        if (DMI == null || _appearance == null || _animationComplete)
++        if (_dmi == null || _appearance == null || _animationComplete)
+             return _animationFrame;
+ 
++        EnsureCachedState();
+         var oldFrame = _animationFrame;
+-        var frame = CalculateAnimationFrame(_iconState, _direction, out var completed);
++        var frame = CalculateAnimationFrameFromParsed(
++            _cachedParsedState,
++            _cachedParsedFrames,
++            _cachedForwardTicks,
++            _cachedCycleTicks,
++            out var completed);
+         _animationFrame = frame;
+         if (completed)
+             _animationComplete = true;
+@@ -426,24 +543,42 @@ internal sealed class DreamIcon : IDisposable {
+     /// Used by VIS_INHERIT_* so vis_contents children never corrupt their parent's animation frame.
+     /// </summary>
+     public int GetAnimationFrameReadOnly(string? iconState, AtomDirection dir) {
+-        if (DMI == null || _appearance == null)
+-            return 0;
+-
+-        return CalculateAnimationFrame(iconState, dir, out _);
+-    }
+-
+-    private int CalculateAnimationFrame(string? iconState, AtomDirection dir, out bool completed) {
+-        completed = false;
+-        if (DMI == null)
++        if (_dmi == null || _appearance == null)
+             return 0;
+ 
+-        DMIParser.ParsedDMIState? dmiState = DMI.Description.GetStateOrDefault(iconState);
++        DMIParser.ParsedDMIState? dmiState = _dmi.Description.GetStateOrDefault(iconState);
+         if (dmiState == null)
+             return 0;
+ 
+         DMIParser.ParsedDMIFrame[] frames = dmiState.GetFrames(dir);
+-        if (frames.Length <= 1) {
+-            completed = !dmiState.Loop;
++        if (frames.Length <= 1)
++            return 0;
++
++        long forwardTicks = 0;
++        for (int i = 0; i < frames.Length; i++)
++            forwardTicks += Math.Max(0L, frames[i].Delay.Ticks);
++
++        long cycleTicks = 0;
++        if (dmiState.Rewind) {
++            long backInteriorTicks = 0;
++            for (int i = frames.Length - 2; i >= 1; i--)
++                backInteriorTicks += Math.Max(0L, frames[i].Delay.Ticks);
++            cycleTicks = forwardTicks + backInteriorTicks;
++        }
++
++        return CalculateAnimationFrameFromParsed(dmiState, frames, forwardTicks, cycleTicks, out _);
++    }
++
++    private int CalculateAnimationFrameFromParsed(
++        DMIParser.ParsedDMIState? dmiState,
++        DMIParser.ParsedDMIFrame[]? frames,
++        long forwardTicks,
++        long cycleTicks,
++        out bool completed) {
++        completed = false;
++        if (dmiState == null || frames == null || frames.Length <= 1) {
++            // Static 0/1-frame states never advance frames regardless of Loop; mark complete to avoid per-frame re-evaluation.
++            completed = true;
+             return 0;
+         }
+ 
+@@ -452,12 +587,10 @@ internal sealed class DreamIcon : IDisposable {
+         if (noLoop && elapsedTicks < 0)
+             elapsedTicks = 0;
+ 
+-        long forwardTicks = 0;
+-        for (int i = 0; i < frames.Length; i++)
+-            forwardTicks += Math.Max(0L, frames[i].Delay.Ticks);
+-
+-        if (forwardTicks <= 0)
++        if (forwardTicks <= 0) {
++            completed = true;
+             return 0;
++        }
+ 
+         if (!dmiState.Rewind) {
+             if (noLoop) {
+@@ -496,13 +629,10 @@ internal sealed class DreamIcon : IDisposable {
+         }
+ 
+         // Rewind (ping-pong): 0, 1, ..., N-1, N-2, ..., 1 (then stops on 0 if noLoop, or wraps back to 0 if looping)
+-        long backInteriorTicks = 0;
+-        for (int i = frames.Length - 2; i >= 1; i--)
+-            backInteriorTicks += Math.Max(0L, frames[i].Delay.Ticks);
+-
+-        long cycleTicks = forwardTicks + backInteriorTicks;
+-        if (cycleTicks <= 0)
++        if (cycleTicks <= 0) {
++            completed = true;
+             return 0;
++        }
+ 
+         long pingPongRem;
+         if (noLoop) {
+@@ -791,6 +921,8 @@ internal sealed class DreamIcon : IDisposable {
+             DMI = null;
+             DisposeIcons(Overlays);
+             DisposeIcons(Underlays);
++            _cachedAABBValid = false;
++            CheckSizeChange();
+             return;
+         }
+ 
+@@ -858,6 +990,9 @@ internal sealed class DreamIcon : IDisposable {
+                 Underlays.Add(underlay);
+             }
+         }
++
++        _cachedAABBValid = false;
++        CheckSizeChange();
+     }
+ 
+     private Vector2i CalculateRequiredFilterRenderSpace(DreamFilter[]? filters, Vector2i baseSize, DreamViewOverlay viewOverlay) {
+@@ -983,11 +1118,16 @@ internal sealed class DreamIcon : IDisposable {
+     }
+ 
+     private void CheckSizeChange() {
++        int iconSize = _interfaceManager.IconSize;
+         Box2? aabb = null;
+-        GetWorldAABB(Vector2.Zero, ref aabb);
++        ComputeWorldAABB(Vector2.Zero, iconSize, ref aabb);
++
++        var prev = _cachedAABB;
++        _cachedAABB = aabb;
++        _cachedAABBIconSize = iconSize;
++        _cachedAABBValid = !HasActiveAnimations();
+ 
+-        if (aabb != _cachedAABB) {
+-            _cachedAABB = aabb;
++        if (aabb != prev) {
+             SizeChanged?.Invoke();
+         }
+     }
+@@ -1000,6 +1140,8 @@ internal sealed class DreamIcon : IDisposable {
+     private void DirtyTexture() {
+         _textureDirty = true;
+         CachedTexture = null;
++        InvalidateCachedState();
++        _cachedAABBValid = false;
+         _animationFrame = 0;
+         _animationComplete = false;
+         LastRenderedTexture = null;
+diff --git a/OpenDreamClient/Rendering/DreamViewOverlay.cs b/OpenDreamClient/Rendering/DreamViewOverlay.cs
+index a6475e9..283d21d 100644
+--- a/OpenDreamClient/Rendering/DreamViewOverlay.cs
++++ b/OpenDreamClient/Rendering/DreamViewOverlay.cs
+@@ -103,13 +103,15 @@ internal sealed partial class DreamViewOverlay : Overlay {
+     private readonly List<RendererMetaData> _mouseMapSprites = new();
+     private readonly HashSet<EntityUid> _visContentsActive = new();
+ 
+-    // Non-identity color-matrix blend shader prototypes
+-    private readonly Dictionary<BlendMode, ShaderInstance> _blendModeInstances;
+-    private readonly Dictionary<BlendMode, ShaderInstance> _planeMasterBlendModeInstances;
++    private const int BlendModeSlotCount = 6;
+ 
+-    // Fast-path identity blend shaders (skip sRGB conversion & 4x4 matrix multiply)
+-    private readonly Dictionary<BlendMode, ShaderInstance> _fastStraightBlendInstances;
+-    private readonly Dictionary<BlendMode, ShaderInstance> _fastPremultipliedBlendInstances;
++    // Non-identity color-matrix blend shader prototypes indexed by (int)BlendMode
++    private readonly ShaderInstance[] _blendModeInstances;
++    private readonly ShaderInstance[] _planeMasterBlendModeInstances;
++
++    // Fast-path identity blend shaders (skip sRGB conversion & 4x4 matrix multiply), indexed by (int)BlendMode
++    private readonly ShaderInstance[] _fastStraightBlendInstances;
++    private readonly ShaderInstance[] _fastPremultipliedBlendInstances;
+     private readonly ShaderInstance _copyNoneShader;
+     private readonly ShaderInstance _unpremultiplyIdentityColorShader;
+     private readonly ShaderInstance _premultipliedFastShader;
+@@ -127,6 +129,7 @@ internal sealed partial class DreamViewOverlay : Overlay {
+     private readonly List<int> _planeTopoReady = new();
+     private readonly List<RendererMetaData> _nonMasterRenderTargets = new();
+     private readonly HashSet<string> _nonMasterProducedTargets = new();
++    private bool[] _nonMasterDrawn = [];
+ 
+     private IRenderTexture? _mouseMapRenderTarget;
+     private IRenderTexture? _baseRenderTarget;
+@@ -188,17 +191,17 @@ internal sealed partial class DreamViewOverlay : Overlay {
+         _unpremultiplyIdentityColorShader.SetParameter("offsetVector", ColorMatrix.Identity.GetOffsetVector());
+         _unpremultiplyIdentityColorShader.SetParameter("unpremultiply", true);
+ 
+-        _blendModeInstances = new(6) {
+-            { BlendMode.Default, _protoManager.Index<ShaderPrototype>(OdShaderId.BlendOverlay).InstanceUnique() },
+-            { BlendMode.Overlay, _protoManager.Index<ShaderPrototype>(OdShaderId.BlendOverlay).InstanceUnique() },
+-            { BlendMode.Add, _protoManager.Index<ShaderPrototype>(OdShaderId.BlendAdd).InstanceUnique() },
+-            { BlendMode.Subtract, _protoManager.Index<ShaderPrototype>(OdShaderId.BlendSubtract).InstanceUnique() },
+-            { BlendMode.Multiply, _protoManager.Index<ShaderPrototype>(OdShaderId.BlendMultiply).InstanceUnique() },
+-            { BlendMode.InsertOverlay, _protoManager.Index<ShaderPrototype>(OdShaderId.BlendInsetOverlay).InstanceUnique() }
+-        };
+-
+-        _planeMasterBlendModeInstances = new(6);
+-        foreach (var (blendMode, shader) in _blendModeInstances) {
++        _blendModeInstances = new ShaderInstance[BlendModeSlotCount];
++        _blendModeInstances[(int)BlendMode.Default] = _protoManager.Index<ShaderPrototype>(OdShaderId.BlendOverlay).InstanceUnique();
++        _blendModeInstances[(int)BlendMode.Overlay] = _protoManager.Index<ShaderPrototype>(OdShaderId.BlendOverlay).InstanceUnique();
++        _blendModeInstances[(int)BlendMode.Add] = _protoManager.Index<ShaderPrototype>(OdShaderId.BlendAdd).InstanceUnique();
++        _blendModeInstances[(int)BlendMode.Subtract] = _protoManager.Index<ShaderPrototype>(OdShaderId.BlendSubtract).InstanceUnique();
++        _blendModeInstances[(int)BlendMode.Multiply] = _protoManager.Index<ShaderPrototype>(OdShaderId.BlendMultiply).InstanceUnique();
++        _blendModeInstances[(int)BlendMode.InsertOverlay] = _protoManager.Index<ShaderPrototype>(OdShaderId.BlendInsetOverlay).InstanceUnique();
++
++        _planeMasterBlendModeInstances = new ShaderInstance[BlendModeSlotCount];
++        for (int i = 0; i < BlendModeSlotCount; i++) {
++            var shader = _blendModeInstances[i];
+             shader.SetParameter("colorMatrix", ColorMatrix.Identity.GetMatrix4());
+             shader.SetParameter("offsetVector", ColorMatrix.Identity.GetOffsetVector());
+             shader.SetParameter("isPlaneMaster", false);
+@@ -207,7 +210,7 @@ internal sealed partial class DreamViewOverlay : Overlay {
+             planeMasterShader.SetParameter("colorMatrix", ColorMatrix.Identity.GetMatrix4());
+             planeMasterShader.SetParameter("offsetVector", ColorMatrix.Identity.GetOffsetVector());
+             planeMasterShader.SetParameter("isPlaneMaster", true);
+-            _planeMasterBlendModeInstances.Add(blendMode, planeMasterShader);
++            _planeMasterBlendModeInstances[i] = planeMasterShader;
+         }
+ 
+         var overlayFast = _protoManager.Index<ShaderPrototype>(OdShaderId.BlendOverlayFast).InstanceUnique();
+@@ -215,27 +218,25 @@ internal sealed partial class DreamViewOverlay : Overlay {
+         var subFast = _protoManager.Index<ShaderPrototype>(OdShaderId.BlendSubtractFast).InstanceUnique();
+         var mulStraightFast = _protoManager.Index<ShaderPrototype>(OdShaderId.BlendMultiplyStraightFast).InstanceUnique();
+ 
+-        _fastStraightBlendInstances = new(6) {
+-            { BlendMode.Default, overlayFast },
+-            { BlendMode.Overlay, overlayFast },
+-            { BlendMode.Add, addFast },
+-            { BlendMode.Subtract, subFast },
+-            { BlendMode.Multiply, mulStraightFast },
+-            { BlendMode.InsertOverlay, overlayFast }
+-        };
++        _fastStraightBlendInstances = new ShaderInstance[BlendModeSlotCount];
++        _fastStraightBlendInstances[(int)BlendMode.Default] = overlayFast;
++        _fastStraightBlendInstances[(int)BlendMode.Overlay] = overlayFast;
++        _fastStraightBlendInstances[(int)BlendMode.Add] = addFast;
++        _fastStraightBlendInstances[(int)BlendMode.Subtract] = subFast;
++        _fastStraightBlendInstances[(int)BlendMode.Multiply] = mulStraightFast;
++        _fastStraightBlendInstances[(int)BlendMode.InsertOverlay] = overlayFast;
+ 
+         var addPmFast = _protoManager.Index<ShaderPrototype>(OdShaderId.BlendAddPmFast).InstanceUnique();
+         var subPmFast = _protoManager.Index<ShaderPrototype>(OdShaderId.BlendSubtractPmFast).InstanceUnique();
+         var mulPmFast = _protoManager.Index<ShaderPrototype>(OdShaderId.BlendMultiplyFast).InstanceUnique();
+ 
+-        _fastPremultipliedBlendInstances = new(6) {
+-            { BlendMode.Default, _premultipliedFastShader },
+-            { BlendMode.Overlay, _premultipliedFastShader },
+-            { BlendMode.Add, addPmFast },
+-            { BlendMode.Subtract, subPmFast },
+-            { BlendMode.Multiply, mulPmFast },
+-            { BlendMode.InsertOverlay, _premultipliedFastShader }
+-        };
++        _fastPremultipliedBlendInstances = new ShaderInstance[BlendModeSlotCount];
++        _fastPremultipliedBlendInstances[(int)BlendMode.Default] = _premultipliedFastShader;
++        _fastPremultipliedBlendInstances[(int)BlendMode.Overlay] = _premultipliedFastShader;
++        _fastPremultipliedBlendInstances[(int)BlendMode.Add] = addPmFast;
++        _fastPremultipliedBlendInstances[(int)BlendMode.Subtract] = subPmFast;
++        _fastPremultipliedBlendInstances[(int)BlendMode.Multiply] = mulPmFast;
++        _fastPremultipliedBlendInstances[(int)BlendMode.InsertOverlay] = _premultipliedFastShader;
+ 
+         _mapTextRenderer = new(_clyde, _resourceCache, _tagManager);
+     }
+@@ -258,10 +259,10 @@ internal sealed partial class DreamViewOverlay : Overlay {
+         _copyNoneShader.Dispose();
+         _unpremultiplyIdentityColorShader.Dispose();
+ 
+-        DisposeUniqueShaders(_blendModeInstances.Values);
+-        DisposeUniqueShaders(_planeMasterBlendModeInstances.Values);
+-        DisposeUniqueShaders(_fastStraightBlendInstances.Values);
+-        DisposeUniqueShaders(_fastPremultipliedBlendInstances.Values);
++        DisposeUniqueShaders(_blendModeInstances);
++        DisposeUniqueShaders(_planeMasterBlendModeInstances);
++        DisposeUniqueShaders(_fastStraightBlendInstances);
++        DisposeUniqueShaders(_fastPremultipliedBlendInstances);
+         if (!_premultipliedFastShader.Disposed)
+             _premultipliedFastShader.Dispose();
+ 
+@@ -628,6 +629,10 @@ internal sealed partial class DreamViewOverlay : Overlay {
+ 
+             if ((appearance.AppearanceFlags & AppearanceFlags.ResetTransform) != 0 || keepTogether) // RESET_TRANSFORM
+                 current.TransformToApply = iconAppearanceTransformMatrix;
++            else if (iconAppearanceTransformMatrix.IsIdentity)
++                current.TransformToApply = parentIcon.TransformToApply;
++            else if (parentIcon.TransformToApply.IsIdentity)
++                current.TransformToApply = iconAppearanceTransformMatrix;
+             else
+                 current.TransformToApply = iconAppearanceTransformMatrix * parentIcon.TransformToApply;
+ 
+@@ -905,23 +910,24 @@ internal sealed partial class DreamViewOverlay : Overlay {
+         bool useOverlayMode = false,
+         bool? isPremultipliedOverride = null) {
+         BlendMode blendMode = useOverlayMode ? BlendMode.Overlay : iconMetaData.BlendMode;
++        int blendIndex = (uint)blendMode < BlendModeSlotCount ? (int)blendMode : (int)BlendMode.Default;
+         bool isPremultiplied = isPremultipliedOverride ?? iconMetaData.IsPremultipliedTexture;
+ 
+-        ColorMatrix colorMatrix = ignoreColor ? ColorMatrix.Identity : iconMetaData.ColorMatrixToApply;
+-        if (colorMatrix.Equals(ColorMatrix.Identity)) {
+-            // Fast path: skip sRGB conversion and 4x4 color matrix multiply completely
++        if (ignoreColor || iconMetaData.ColorMatrixToApply.Equals(ColorMatrix.Identity)) {
++            // Fast path: skip copying ColorMatrix, sRGB conversion, and 4x4 color matrix multiply completely
+             return isPremultiplied
+-                ? _fastPremultipliedBlendInstances[blendMode]
+-                : _fastStraightBlendInstances[blendMode];
++                ? _fastPremultipliedBlendInstances[blendIndex]
++                : _fastStraightBlendInstances[blendIndex];
+         }
+ 
++        ref readonly var colorMatrix = ref iconMetaData.ColorMatrixToApply;
+         var key = new BlendColorShaderKey(blendMode, in colorMatrix, isPremultiplied);
+         if (_blendColorShaderCache.TryGetValue(key, out var entry)) {
+             entry.Used = true;
+             return entry.Instance;
+         }
+ 
+-        var blendAndColor = _blendModeInstances[blendMode].Duplicate();
++        var blendAndColor = _blendModeInstances[blendIndex].Duplicate();
+         blendAndColor.SetParameter("colorMatrix", colorMatrix.GetMatrix4());
+         blendAndColor.SetParameter("offsetVector", colorMatrix.GetOffsetVector());
+         blendAndColor.SetParameter("isPlaneMaster", isPremultiplied);
+@@ -1087,7 +1093,12 @@ internal sealed partial class DreamViewOverlay : Overlay {
+             return;
+         }
+ 
+-        var drawn = new bool[count];
++        if (_nonMasterDrawn.Length < count)
++            _nonMasterDrawn = new bool[count];
++        else
++            Array.Clear(_nonMasterDrawn, 0, count);
++
++        var drawn = _nonMasterDrawn;
+         int remaining = count;
+         while (remaining > 0) {
+             bool progress = false;
+@@ -1526,11 +1537,12 @@ internal sealed partial class DreamViewOverlay : Overlay {
+         IRenderTexture tempTexture = _renderTargetPool.Rent(size);
+         var centerOffset = -iconMetaData.Position + ((Vector2)tempTexture.Size / IconSize - Vector2.One) * 0.5f;
+ 
++        // Clear with premultiplied transparent black (0,0,0,0); Color.Transparent is (1,1,1,0) which adds white under premultiplied blending
+         handle.RenderInRenderTarget(tempTexture, () => {
+             foreach (RendererMetaData ktItem in ktItems) {
+                 DrawIcon(handle, tempTexture.Size, ktItem, centerOffset);
+             }
+-        }, Color.Transparent);
++        }, new Color());
+ 
+         ReturnMetaDataList(ktItems);
+ 
+@@ -1540,7 +1552,7 @@ internal sealed partial class DreamViewOverlay : Overlay {
+             handle.UseShader(_copyNoneShader);
+             handle.SetTransform(CreateRenderTargetFlipMatrix(tempTexture.Size, Vector2.Zero));
+             handle.DrawTextureRect(tempTexture.Texture, new Box2(Vector2.Zero, tempTexture.Size));
+-        }, Color.Transparent);
++        }, new Color());
+ 
+         _renderTargetPool.ReturnAtEndOfFrame(tempTexture);
+ 
+diff --git a/OpenDreamClient/Rendering/MapTextRenderer.cs b/OpenDreamClient/Rendering/MapTextRenderer.cs
+index 3dcc215..b9891c6 100644
+--- a/OpenDreamClient/Rendering/MapTextRenderer.cs
++++ b/OpenDreamClient/Rendering/MapTextRenderer.cs
+@@ -17,6 +17,7 @@ namespace OpenDreamClient.Rendering;
+ public sealed class MapTextRenderer(IClyde clyde, IResourceCache resourceCache, MarkupTagManager tagManager) : IDisposable {
+     private const float Scale = 1f;
+     private const int MaxCacheEntries = 256;
++    private const int MaxRecycledRenderTargets = 16;
+ 
+     private readonly struct CacheEntry((string Text, Vector2i Size) key, IRenderTexture renderTarget) {
+         public readonly (string Text, Vector2i Size) Key = key;
+@@ -29,6 +30,12 @@ public sealed class MapTextRenderer(IClyde clyde, IResourceCache resourceCache,
+     private readonly Color _defaultColor = Color.White;
+     private readonly Dictionary<(string Text, Vector2i Size), LinkedListNode<CacheEntry>> _cache = new();
+     private readonly LinkedList<CacheEntry> _lruList = new();
++    private readonly List<IRenderTexture> _recycledRenderTargets = new();
++    private FormattedMessage _scratchMessage = new();
++    private readonly MarkupDrawingContext _drawContext = new();
++    private readonly MarkupDrawingContext _wrapContext = new();
++    private readonly List<int> _lineBreaks = new();
++    private readonly List<int> _lineHeights = new();
+     private bool _disposed;
+ 
+     public Texture GetOrRender(DrawingHandleWorld handle, string maptext, Vector2i size) {
+@@ -42,20 +49,61 @@ public sealed class MapTextRenderer(IClyde clyde, IResourceCache resourceCache,
+             return existingNode.Value.RenderTarget.Texture;
+         }
+ 
++        IRenderTexture? renderTarget = null;
++        LinkedListNode<CacheEntry>? reuseNode = null;
++
+         if (_cache.Count >= MaxCacheEntries && _lruList.Last is { } lruNode) {
+             _lruList.RemoveLast();
+             _cache.Remove(lruNode.Value.Key);
+-            lruNode.Value.RenderTarget.Dispose();
++            reuseNode = lruNode;
++
++            var evicted = lruNode.Value.RenderTarget;
++            if (evicted.Size == size) {
++                // Fast path: directly recycle the evicted GPU render target when dimensions match
++                renderTarget = evicted;
++            } else {
++                RecycleOrDisposeRenderTarget(evicted);
++            }
+         }
+ 
+-        var renderTarget = clyde.CreateRenderTarget(size, new(RenderTargetColorFormat.Rgba8Srgb), name: "MapText Cache");
++        renderTarget ??= TakeRecycledRenderTarget(size)
++                         ?? clyde.CreateRenderTarget(size, new(RenderTargetColorFormat.Rgba8Srgb), name: "MapText Cache");
++
+         RenderToTarget(handle, renderTarget, maptext);
+ 
+-        var node = _lruList.AddFirst(new CacheEntry(key, renderTarget));
+-        _cache.Add(key, node);
++        if (reuseNode != null) {
++            reuseNode.Value = new CacheEntry(key, renderTarget);
++            _lruList.AddFirst(reuseNode);
++            _cache.Add(key, reuseNode);
++        } else {
++            var node = _lruList.AddFirst(new CacheEntry(key, renderTarget));
++            _cache.Add(key, node);
++        }
++
+         return renderTarget.Texture;
+     }
+ 
++    private IRenderTexture? TakeRecycledRenderTarget(Vector2i size) {
++        for (int i = _recycledRenderTargets.Count - 1; i >= 0; i--) {
++            if (_recycledRenderTargets[i].Size == size) {
++                var rt = _recycledRenderTargets[i];
++                _recycledRenderTargets.RemoveAt(i);
++                return rt;
++            }
++        }
++
++        return null;
++    }
++
++    private void RecycleOrDisposeRenderTarget(IRenderTexture rt) {
++        if (_recycledRenderTargets.Count >= MaxRecycledRenderTargets) {
++            rt.Dispose();
++            return;
++        }
++
++        _recycledRenderTargets.Add(rt);
++    }
++
+     public void Dispose() {
+         if (_disposed)
+             return;
+@@ -63,7 +111,10 @@ public sealed class MapTextRenderer(IClyde clyde, IResourceCache resourceCache,
+         _disposed = true;
+         foreach (var entry in _lruList)
+             entry.RenderTarget.Dispose();
++        foreach (var rt in _recycledRenderTargets)
++            rt.Dispose();
+ 
++        _recycledRenderTargets.Clear();
+         _lruList.Clear();
+         _cache.Clear();
+     }
+@@ -72,12 +123,23 @@ public sealed class MapTextRenderer(IClyde clyde, IResourceCache resourceCache,
+         handle.RenderInRenderTarget(texture, () => {
+             handle.SetTransform(DreamViewOverlay.CreateRenderTargetFlipMatrix(texture.Size, Vector2.Zero));
+ 
+-            var message = new FormattedMessage();
+-            HtmlParser.Parse(StringFormatDecoder.RemoveFormatting(maptext), message);
++            var message = _scratchMessage;
++            message.Clear();
++            try {
++                HtmlParser.Parse(StringFormatDecoder.RemoveFormatting(maptext), message);
++            } catch {
++                // Ensure any half-pushed tag stack is discarded if parsing throws
++                _scratchMessage = new FormattedMessage();
++                throw;
++            }
+ 
+-            var (height, lineBreaks, lineHeights) = ProcessWordWrap(message, texture.Size.X);
++            var height = ProcessWordWrap(message, texture.Size.X, _lineBreaks, _lineHeights);
++            var lineBreaks = _lineBreaks;
++            var lineHeights = _lineHeights;
+             var defaultLineHeight = _defaultFont.GetLineHeight(Scale);
+-            var context = new MarkupDrawingContext();
++            var context = _drawContext;
++            context.Color.Clear();
++            context.Font.Clear();
+             context.Color.Push(_defaultColor);
+             context.Font.Push(_defaultFont);
+ 
+@@ -120,7 +182,11 @@ public sealed class MapTextRenderer(IClyde clyde, IResourceCache resourceCache,
+                     globalBreakCounter += rune.Utf16SequenceLength;
+                 }
+             }
+-        }, Color.Transparent);
++
++            message.Clear();
++            context.Color.Clear();
++            context.Font.Clear();
++        }, new Color());
+     }
+ 
+     private string ProcessNode(MarkupNode node, MarkupDrawingContext context) {
+@@ -141,16 +207,18 @@ public sealed class MapTextRenderer(IClyde clyde, IResourceCache resourceCache,
+         return tag.TextAfter(node);
+     }
+ 
+-    private (int Height, List<int> LineBreaks, List<int> LineHeights) ProcessWordWrap(FormattedMessage message, float maxSizeX) {
+-        var lineBreaks = new List<int>();
+-        var lineHeights = new List<int>();
++    private int ProcessWordWrap(FormattedMessage message, float maxSizeX, List<int> lineBreaks, List<int> lineHeights) {
++        lineBreaks.Clear();
++        lineHeights.Clear();
+         var defaultLineHeight = _defaultFont.GetLineHeight(Scale);
+         var currentLineHeight = defaultLineHeight;
+         var height = 0;
+ 
+         int? breakLine;
+         var wordWrap = new WordWrap(maxSizeX);
+-        var context = new MarkupDrawingContext();
++        var context = _wrapContext;
++        context.Font.Clear();
++        context.Color.Clear();
+         context.Font.Push(_defaultFont);
+         context.Color.Push(_defaultColor);
+ 
+@@ -174,7 +242,9 @@ public sealed class MapTextRenderer(IClyde clyde, IResourceCache resourceCache,
+                 if (ProcessMetric(metrics, fontLineHeight, out breakLine)) {
+                     lineHeights.Add(currentLineHeight);
+                     height += currentLineHeight;
+-                    return (height, lineBreaks, lineHeights);
++                    context.Font.Clear();
++                    context.Color.Clear();
++                    return height;
+                 }
+             }
+         }
+@@ -184,7 +254,9 @@ public sealed class MapTextRenderer(IClyde clyde, IResourceCache resourceCache,
+ 
+         lineHeights.Add(currentLineHeight);
+         height += currentLineHeight;
+-        return (height, lineBreaks, lineHeights);
++        context.Font.Clear();
++        context.Color.Clear();
++        return height;
+ 
+         bool ProcessRune(Rune rune, int nextFontLineHeight, out int? outBreakLine) {
+             wordWrap.NextRune(rune, out breakLine, out var breakNewLine, out var skip);
+diff --git a/OpenDreamClient/Rendering/Particles/ParticlesManager.cs b/OpenDreamClient/Rendering/Particles/ParticlesManager.cs
+index 249c59d..4c073f3 100644
+--- a/OpenDreamClient/Rendering/Particles/ParticlesManager.cs
++++ b/OpenDreamClient/Rendering/Particles/ParticlesManager.cs
+@@ -34,6 +34,11 @@ public sealed class ParticlesManager {
+     }
+ 
+     public bool TryGetParticleSystem(EntityUid entity, [NotNullWhen(true)] out ParticleSystem? system) {
++        if (_particleSystems.Count == 0) {
++            system = null;
++            return false;
++        }
++
+         return _particleSystems.TryGetValue(entity, out system);
+     }
+ }
+@@ -44,6 +49,12 @@ public sealed class ParticleSystem {
+         public int Compare(Particle x, Particle y) => x.Position.Z.CompareTo(y.Position.Z);
+     }
+ 
++    private static readonly Func<float> DefaultLifespan = static () => float.PositiveInfinity;
++    private static readonly Func<float> DefaultZeroFloat = static () => 0f;
++    private static readonly Func<Vector3> DefaultZeroVec3 = static () => Vector3.Zero;
++    private static readonly Func<Vector2> DefaultOneVec2 = static () => Vector2.One;
++    private static readonly Func<Vector2> DefaultZeroVec2 = static () => Vector2.Zero;
++
+     public Vector2i RenderSize => _particleSystemSize;
+ 
+     private Vector2i _particleSystemSize;
+@@ -54,24 +65,27 @@ public sealed class ParticleSystem {
+     private Vector3 _upperBound;
+     private Vector3 _gravity;
+     private Matrix3x2 _baseTransform;
++    private bool _baseTransformIsIdentity = true;
+ 
+-    private Func<float> _lifespan = default!;
+-    private Func<float> _fadeout = default!;
+-    private Func<float> _fadein = default!;
++    private Func<float> _lifespan = DefaultLifespan;
++    private Func<float> _fadeout = DefaultZeroFloat;
++    private Func<float> _fadein = DefaultZeroFloat;
+     private Func<Texture?> _icon = default!;
+-    private Func<Vector3> _spawnPosition = default!;
+-    private Func<Vector3> _spawnVelocity = default!;
+-    private Func<Vector2> _spawnScale = default!;
+-    private Func<Vector2> _spawnGrowth = default!;
+-    private Func<float> _spawnRotation = default!;
+-    private Func<float> _spawnSpin = default!;
+-    private Func<Vector3> _spawnFriction = default!;
+-
+-    private Func<float, Color> _color = default!;
++    private Func<Vector3> _spawnPosition = DefaultZeroVec3;
++    private Func<Vector3> _spawnVelocity = DefaultZeroVec3;
++    private Func<Vector2> _spawnScale = DefaultOneVec2;
++    private Func<Vector2> _spawnGrowth = DefaultZeroVec2;
++    private Func<float> _spawnRotation = DefaultZeroFloat;
++    private Func<float> _spawnSpin = DefaultZeroFloat;
++    private Func<Vector3> _spawnFriction = DefaultZeroVec3;
++
++    private Func<float, Color>? _color;
+     private Func<float, Matrix3x2>? _transform;
+-    private Func<float, Vector3, Vector3> _acceleration = default!;
++    private Func<float, Vector3, Vector3>? _acceleration;
+ 
++    // Dense active-particle array: indices [0 .. _activeCount) are live particles.
+     private Particle[] _particles = [];
++    private int _activeCount;
+ 
+     public ParticleSystem(ParticleSystemArgs args) {
+         ApplyArgs(args, isInitial: true);
+@@ -87,9 +101,12 @@ public sealed class ParticleSystem {
+         if (isInitial || _particleCount != args.ParticleCount) {
+             _particleCount = args.ParticleCount;
+             var newParticles = new Particle[_particleCount];
+-            if (!isInitial && _particles.Length > 0) {
+-                var copyCount = Math.Min(_particles.Length, newParticles.Length);
++            if (!isInitial && _activeCount > 0) {
++                var copyCount = Math.Min(_activeCount, newParticles.Length);
+                 Array.Copy(_particles, newParticles, copyCount);
++                _activeCount = copyCount;
++            } else {
++                _activeCount = 0;
+             }
+             _particles = newParticles;
+         }
+@@ -105,19 +122,20 @@ public sealed class ParticleSystem {
+         _gravity = args.Gravity;
+         _icon = args.Icon;
+         _baseTransform = args.BaseTransform ?? Matrix3x2.Identity;
+-        _lifespan = args.Lifespan ?? (() => float.PositiveInfinity);
+-        _fadeout = args.Fadeout ?? (() => 0f);
+-        _fadein = args.Fadein ?? (() => 0f);
+-        _spawnPosition = args.SpawnPosition ?? (() => Vector3.Zero);
+-        _spawnVelocity = args.SpawnVelocity ?? (() => Vector3.Zero);
+-        _spawnScale = args.SpawnScale ?? (() => Vector2.One);
+-        _spawnGrowth = args.SpawnGrowth ?? (() => Vector2.Zero);
+-        _spawnRotation = args.SpawnRotation ?? (() => 0f);
+-        _spawnSpin = args.SpawnSpin ?? (() => 0f);
+-        _spawnFriction = args.SpawnFriction ?? (() => Vector3.Zero);
+-        _color = args.Color ?? (_ => Color.White);
++        _baseTransformIsIdentity = _baseTransform.IsIdentity;
++        _lifespan = args.Lifespan ?? DefaultLifespan;
++        _fadeout = args.Fadeout ?? DefaultZeroFloat;
++        _fadein = args.Fadein ?? DefaultZeroFloat;
++        _spawnPosition = args.SpawnPosition ?? DefaultZeroVec3;
++        _spawnVelocity = args.SpawnVelocity ?? DefaultZeroVec3;
++        _spawnScale = args.SpawnScale ?? DefaultOneVec2;
++        _spawnGrowth = args.SpawnGrowth ?? DefaultZeroVec2;
++        _spawnRotation = args.SpawnRotation ?? DefaultZeroFloat;
++        _spawnSpin = args.SpawnSpin ?? DefaultZeroFloat;
++        _spawnFriction = args.SpawnFriction ?? DefaultZeroVec3;
++        _color = args.Color;
+         _transform = args.Transform;
+-        _acceleration = args.Acceleration ?? ((_, _) => Vector3.Zero);
++        _acceleration = args.Acceleration;
+     }
+ 
+     public void FrameUpdate(FrameEventArgs args) {
+@@ -125,6 +143,9 @@ public sealed class ParticleSystem {
+         if (dt <= 0f || !float.IsFinite(dt) || _particles.Length == 0)
+             return;
+ 
++        if (_activeCount == 0 && _particlesPerSecond <= 0f)
++            return;
++
+         int toSpawn = 0;
+         if (_particlesPerSecond > 0f) {
+             _spawnAccumulator += _particlesPerSecond * dt;
+@@ -135,60 +156,87 @@ public sealed class ParticleSystem {
+             _spawnAccumulator -= toSpawn;
+         }
+ 
+-        int particlesSpawned = 0;
+-        for (int i = 0; i < _particles.Length; i++) {
++        // Update only live particles in [0 .. _activeCount), compacting dead entries via swap-remove.
++        for (int i = 0; i < _activeCount;) {
+             ref var p = ref _particles[i];
+-            if (p.Active) {
+-                p.Lifetime += dt;
+-
+-                var accel = _gravity + _acceleration(p.Lifetime, p.Velocity) - (p.Velocity * p.Friction);
+-                p.Velocity += accel * dt;
+-                p.Position += p.Velocity * dt;
+-                p.Scale += p.Growth * dt;
+-                p.Rotation += p.Spin * dt;
+-
+-                UpdateParticleVisuals(ref p);
+-
+-                if (p.Lifetime > p.Lifespan ||
+-                    p.Position.X > _upperBound.X || p.Position.Y > _upperBound.Y || p.Position.Z > _upperBound.Z ||
+-                    p.Position.X < _lowerBound.X || p.Position.Y < _lowerBound.Y || p.Position.Z < _lowerBound.Z) {
+-                    p.Active = false;
+-                } else {
+-                    p.Texture ??= _icon();
+-                }
++            p.Lifetime += dt;
++
++            var accel = _gravity - (p.Velocity * p.Friction);
++            if (_acceleration != null)
++                accel += _acceleration(p.Lifetime, p.Velocity);
++
++            p.Velocity += accel * dt;
++            p.Position += p.Velocity * dt;
++            p.Scale += p.Growth * dt;
++            p.Rotation += p.Spin * dt;
++
++            if (p.Lifetime > p.Lifespan ||
++                p.Position.X > _upperBound.X || p.Position.Y > _upperBound.Y || p.Position.Z > _upperBound.Z ||
++                p.Position.X < _lowerBound.X || p.Position.Y < _lowerBound.Y || p.Position.Z < _lowerBound.Z) {
++                int last = --_activeCount;
++                if (i < last)
++                    _particles[i] = _particles[last];
++                _particles[last] = default;
++                continue;
+             }
+ 
+-            if (!p.Active && particlesSpawned < toSpawn) {
+-                p.Lifetime = 0f;
+-                p.Lifespan = Math.Max(0f, _lifespan());
+-                p.Fadein = Math.Max(0f, _fadein());
+-                p.Fadeout = Math.Max(0f, _fadeout());
+-                p.Texture = _icon();
+-                p.Position = _spawnPosition();
+-                p.Velocity = _spawnVelocity();
+-                p.Scale = _spawnScale();
+-                p.Growth = _spawnGrowth();
+-                p.Rotation = _spawnRotation();
+-                p.Spin = _spawnSpin();
+-                p.Friction = _spawnFriction();
+-                p.Active = true;
+-
+-                UpdateParticleVisuals(ref p);
+-                particlesSpawned++;
+-            }
++            UpdateParticleVisuals(ref p);
++            p.Texture ??= _icon();
++            i++;
++        }
++
++        // Spawn newly emitted particles into the dense tail.
++        int canSpawn = Math.Min(toSpawn, _particles.Length - _activeCount);
++        for (int s = 0; s < canSpawn; s++) {
++            ref var p = ref _particles[_activeCount++];
++            p.Lifetime = 0f;
++            p.Lifespan = Math.Max(0f, _lifespan());
++            p.Fadein = Math.Max(0f, _fadein());
++            p.Fadeout = Math.Max(0f, _fadeout());
++            p.Texture = _icon();
++            p.Position = _spawnPosition();
++            p.Velocity = _spawnVelocity();
++            p.Scale = _spawnScale();
++            p.Growth = _spawnGrowth();
++            p.Rotation = _spawnRotation();
++            p.Spin = _spawnSpin();
++            p.Friction = _spawnFriction();
++
++            UpdateParticleVisuals(ref p);
+         }
+     }
+ 
+     private void UpdateParticleVisuals(ref Particle p) {
+-        var localTransform = Matrix3x2.CreateScale(p.Scale) * Matrix3x2.CreateRotation(p.Rotation);
+-        if (_transform != null)
+-            localTransform *= _transform(p.Lifetime);
+-        p.Transform = localTransform * _baseTransform;
++        bool hasScale = p.Scale.X != 1f || p.Scale.Y != 1f;
++        bool hasRot = p.Rotation != 0f;
++        Matrix3x2 localTransform;
++        if (!hasScale && !hasRot) {
++            localTransform = Matrix3x2.Identity;
++        } else if (!hasRot) {
++            localTransform = Matrix3x2.CreateScale(p.Scale);
++        } else if (!hasScale) {
++            localTransform = Matrix3x2.CreateRotation(p.Rotation);
++        } else {
++            localTransform = Matrix3x2.CreateScale(p.Scale) * Matrix3x2.CreateRotation(p.Rotation);
++        }
+ 
+-        float progress = p.Lifespan > 0f && float.IsFinite(p.Lifespan)
+-            ? Math.Clamp(p.Lifetime / p.Lifespan, 0f, 1f)
+-            : 0f;
+-        p.Color = _color(progress);
++        if (_transform != null) {
++            var extra = _transform(p.Lifetime);
++            localTransform = localTransform.IsIdentity ? extra : localTransform * extra;
++        }
++
++        p.Transform = _baseTransformIsIdentity
++            ? localTransform
++            : (localTransform.IsIdentity ? _baseTransform : localTransform * _baseTransform);
++
++        if (_color != null) {
++            float progress = p.Lifespan > 0f && float.IsFinite(p.Lifespan)
++                ? Math.Clamp(p.Lifetime / p.Lifespan, 0f, 1f)
++                : 0f;
++            p.Color = _color(progress);
++        } else {
++            p.Color = Color.White;
++        }
+ 
+         if (p.Fadein > 0f && p.Lifetime < p.Fadein)
+             p.Color.A *= Math.Clamp(p.Lifetime / p.Fadein, 0f, 1f);
+@@ -201,48 +249,43 @@ public sealed class ParticleSystem {
+     }
+ 
+     public void Draw(DrawingHandleWorld handle, Matrix3x2 transform) {
+-        if (_particles.Length == 0)
++        int activeCount = _activeCount;
++        if (activeCount == 0)
+             return;
+ 
+-        bool anyActive = false;
+-        bool needsSort = false;
+-        float firstZ = 0f;
+-
+-        for (int i = 0; i < _particles.Length; i++) {
+-            ref readonly var p = ref _particles[i];
+-            if (!p.Active)
+-                continue;
+-
+-            if (!anyActive) {
+-                anyActive = true;
+-                firstZ = p.Position.Z;
+-            } else if (p.Position.Z != firstZ) {
+-                needsSort = true;
+-                break;
++        if (activeCount > 1) {
++            bool needsSort = false;
++            float firstZ = _particles[0].Position.Z;
++            for (int i = 1; i < activeCount; i++) {
++                if (_particles[i].Position.Z != firstZ) {
++                    needsSort = true;
++                    break;
++                }
+             }
+-        }
+ 
+-        if (!anyActive)
+-            return;
+-
+-        if (needsSort)
+-            Array.Sort(_particles, ParticleZComparer.Instance);
++            if (needsSort)
++                Array.Sort(_particles, 0, activeCount, ParticleZComparer.Instance);
++        }
+ 
+-        for (int i = 0; i < _particles.Length; i++) {
++        for (int i = 0; i < activeCount; i++) {
+             ref readonly var particle = ref _particles[i];
+-            if (!particle.Active || particle.Texture == null)
++            var tex = particle.Texture;
++            if (tex == null)
+                 continue;
+ 
+-            var tex = particle.Texture;
+-            var halfSize = (Vector2)tex.Size * 0.5f;
+             var pos = new Vector2(particle.Position.X, particle.Position.Y);
+-
+-            // Rotate/scale around the particle's own center, then position inside emitter space
+-            var particleMatrix =
+-                Matrix3x2.CreateTranslation(-halfSize) *
+-                particle.Transform *
+-                Matrix3x2.CreateTranslation(pos + halfSize) *
+-                transform;
++            Matrix3x2 particleMatrix;
++            if (particle.Transform.IsIdentity) {
++                particleMatrix = Matrix3x2.CreateTranslation(pos) * transform;
++            } else {
++                var halfSize = (Vector2)tex.Size * 0.5f;
++                // Rotate/scale around the particle's own center, then position inside emitter space
++                particleMatrix =
++                    Matrix3x2.CreateTranslation(-halfSize) *
++                    particle.Transform *
++                    Matrix3x2.CreateTranslation(pos + halfSize) *
++                    transform;
++            }
+ 
+             handle.SetTransform(particleMatrix);
+             handle.DrawTextureRect(tex, new Box2(Vector2.Zero, tex.Size), particle.Color);
+@@ -265,5 +308,4 @@ internal struct Particle {
+     public float Lifespan;
+     public float Fadein;
+     public float Fadeout;
+-    public bool Active;
+ }

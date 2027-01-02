@@ -244,12 +244,57 @@ fn parse_text_number(text: &str, radix: u32) -> Option<f32> {
 }
 
 fn copy_slice(s: &str, start: f32, end: f32, chars: bool) -> Cow<'_, str> {
-    let bounds = if chars && !s.is_ascii() {
-        let indices = text_bounds(s.chars().count(), start, end);
-        char_offset(s, indices.start)..char_offset(s, indices.end)
-    } else {
-        text_bounds(s.len(), start, end)
-    };
+    if chars && !s.is_ascii() {
+        // Fast path: positive 1-based bounds (e.g. `copytext_char(msg, 1, MAX_MESSAGE_LEN)`).
+        // Since `s.chars().count() <= s.len()`, when `s.len() < end` and `start == 1`, the whole string fits.
+        let start_i = start as i64;
+        let end_i = end as i64;
+        if start_i >= 1 && (end_i == 0 || end_i >= 1) {
+            if start_i == 1 && (end_i == 0 || s.len() < end_i as usize) {
+                return Cow::Borrowed(s);
+            }
+            let from_idx = (start_i - 1) as usize;
+            let to_idx = if end_i == 0 { usize::MAX } else { (end_i - 1) as usize };
+            if from_idx >= to_idx {
+                return Cow::Borrowed("");
+            }
+            let mut from_byte = None;
+            let mut to_byte = s.len();
+            let mut count = 0usize;
+            for (b, _) in s.char_indices() {
+                if count == from_idx {
+                    from_byte = Some(b);
+                    if to_idx == usize::MAX {
+                        break;
+                    }
+                }
+                if count == to_idx {
+                    to_byte = b;
+                    break;
+                }
+                count += 1;
+            }
+            return match from_byte {
+                Some(fb) if fb <= to_byte => Cow::Borrowed(&s[fb..to_byte]),
+                _ => Cow::Borrowed(""),
+            };
+        }
+        let char_len = s.chars().count();
+        let indices = text_bounds(char_len, start, end);
+        if indices.start >= indices.end {
+            return Cow::Borrowed("");
+        }
+        if indices.start == 0 && indices.end == char_len {
+            return Cow::Borrowed(s);
+        }
+        let from = char_offset(s, indices.start);
+        let to = if indices.end == char_len { s.len() } else { char_offset(s, indices.end) };
+        return Cow::Borrowed(&s[from..to]);
+    }
+    let bounds = text_bounds(s.len(), start, end);
+    if bounds.start == 0 && bounds.end == s.len() {
+        return Cow::Borrowed(s);
+    }
     // BYOND can return partial UTF-8 bytes. Keep the existing lossy conversion
     // for those slices while borrowing slices that are already valid text.
     match s.as_bytes().get(bounds) {
@@ -339,23 +384,35 @@ fn unicode_match(hay: &str, needle: &str) -> Option<usize> {
 fn find_text(hay: &str, needle: &str, start: f32, end: f32, chars: bool, case_sensitive: bool) -> usize {
     let hay_ascii = hay.is_ascii();
     let char_positions = chars && !hay_ascii;
-    let len = if char_positions { hay.chars().count() } else { hay.len() };
-    let bounds = text_bounds(len, start, end);
-    if bounds.start > bounds.end {
-        return 0;
-    }
-    if needle.is_empty() {
-        return bounds.start + 1;
-    }
-    let (from, to) = if char_positions {
-        (char_offset(hay, bounds.start), char_offset(hay, bounds.end))
+    let (from, to) = if start == 1.0 && end == 0.0 {
+        if needle.is_empty() {
+            return 1;
+        }
+        (0, hay.len())
     } else {
-        (hay.ceil_char_boundary(bounds.start), hay.floor_char_boundary(bounds.end))
+        let len = if char_positions { hay.chars().count() } else { hay.len() };
+        let bounds = text_bounds(len, start, end);
+        if bounds.start > bounds.end {
+            return 0;
+        }
+        if needle.is_empty() {
+            return bounds.start + 1;
+        }
+        if char_positions {
+            (char_offset(hay, bounds.start), char_offset(hay, bounds.end))
+        } else {
+            (hay.ceil_char_boundary(bounds.start), hay.floor_char_boundary(bounds.end))
+        }
     };
     let Some(span) = hay.get(from..to) else { return 0 };
+    // Only U+0130 ('İ' -> 'i') and U+212A ('K' -> 'k') have non-ASCII uppercase code points
+    // whose `simple_lowercase` is ASCII; any ASCII needle without i/I/k/K can use byte-level
+    // `ascii_case_matches` even on CJK/UTF-8 haystacks.
+    let ascii_needle_safe = needle.is_ascii()
+        && (hay_ascii || !needle.bytes().any(|b| matches!(b, b'i' | b'I' | b'k' | b'K')));
     let relative = if case_sensitive {
         span.find(needle)
-    } else if hay_ascii && needle.is_ascii() {
+    } else if ascii_needle_safe {
         ascii_case_matches(span.as_bytes(), needle.as_bytes()).next()
     } else {
         span.char_indices().find_map(|(i, _)| unicode_match(&span[i..], needle).map(|_| i))
@@ -1227,6 +1284,44 @@ mod tests {
         let (out, allocs) = allocations(|| radix_text(-255.0, 16.0, 2));
         assert_eq!(out, "-0000000011111111");
         assert_eq!(allocs, 1);
+    }
+
+    #[test]
+    fn copy_slice_and_cjk_find_text_fast_paths() {
+        let cjk = "你好空间站: Open Airlock 广播";
+        // O(1) whole-string fast path for `copytext_char(msg, 1, MAX_MESSAGE_LEN)` allocates 0 times.
+        let ((s_all, s_cap, s_mid), allocs) = allocations(|| {
+            let h = black_box(cjk);
+            (
+                copy_slice(h, 1.0, 0.0, true),
+                copy_slice(h, 1.0, 1024.0, true),
+                copy_slice(h, 2.0, 5.0, true),
+            )
+        });
+        assert_eq!(s_all.as_ref(), cjk);
+        assert_eq!(s_cap.as_ref(), cjk);
+        assert_eq!(s_mid.as_ref(), "好空间");
+        assert!(matches!(s_all, Cow::Borrowed(_)));
+        assert!(matches!(s_cap, Cow::Borrowed(_)));
+        assert!(matches!(s_mid, Cow::Borrowed(_)));
+        assert_eq!(allocs, 0);
+
+        // Case-insensitive find_text on CJK haystack with ASCII needle without i/I/k/K: 0 allocations!
+        let ((p_byte, p_char), find_allocs) = allocations(|| {
+            let h = black_box(cjk);
+            (
+                find_text(h, black_box("OPEN"), 1.0, 0.0, false, false),
+                find_text(h, black_box("open"), 1.0, 0.0, true, false),
+            )
+        });
+        assert_eq!(p_byte, "你好空间站: ".len() + 1);
+        assert_eq!(p_char, 8);
+        assert_eq!(find_allocs, 0);
+
+        // Needles with 'i'/'k' still fall back to Unicode simple_lowercase for İ (U+0130) & K (U+212A).
+        assert_eq!(find_text("xİy", "i", 1.0, 0.0, true, false), 2);
+        assert_eq!(find_text("xKy", "k", 1.0, 0.0, true, false), 2);
+        assert_eq!(find_text(cjk, "airlock", 1.0, 0.0, true, false), 13);
     }
 
 }

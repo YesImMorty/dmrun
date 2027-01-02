@@ -7,6 +7,99 @@ use super::encoding::url_encode;
 use super::tables::UI_MARK;
 use super::util::arg;
 
+const JSON_HEX_LUT: &[u8; 16] = b"0123456789abcdef";
+
+/// Append a JSON-quoted string matching `serde_json::to_string` byte-for-byte
+/// (keeps non-ASCII UTF-8 verbatim, escapes `"`, `\`, `\b`, `\f`, `\n`, `\r`, `\t`, `< 0x20`).
+#[inline]
+fn push_json_escaped_str(out: &mut String, s: &str) {
+    out.push('"');
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut run_start = 0;
+    while i < len {
+        let b = bytes[i];
+        if b >= 0x20 && b != b'"' && b != b'\\' {
+            i += 1;
+            continue;
+        }
+        if run_start < i {
+            out.push_str(&s[run_start..i]);
+        }
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x08 => out.push_str("\\b"),
+            0x0c => out.push_str("\\f"),
+            _ => {
+                let esc = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    JSON_HEX_LUT[(b >> 4) as usize],
+                    JSON_HEX_LUT[(b & 0x0f) as usize],
+                ];
+                // SAFETY: `esc` is pure ASCII.
+                out.push_str(unsafe { std::str::from_utf8_unchecked(&esc) });
+            }
+        }
+        i += 1;
+        run_start = i;
+    }
+    if run_start < len {
+        out.push_str(&s[run_start..]);
+    }
+    out.push('"');
+}
+
+/// Direct encoder equivalent to `serde_json::json!({ "t": "msg", "text": text }).to_string()`.
+#[inline]
+pub(super) fn encode_msg_event_json(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().saturating_add(24));
+    out.push_str("{\"t\":\"msg\",\"text\":");
+    push_json_escaped_str(&mut out, text);
+    out.push('}');
+    out
+}
+
+/// Direct encoder equivalent to `serde_json::json!(...)` for `output`/`browse`/`link` UI events
+/// (preserves exact key order matching `serde_json/preserve_order`).
+#[inline]
+pub(super) fn encode_ui_event_json(kind: &str, arg1: &str, body: &str) -> String {
+    match kind {
+        "browse" => {
+            let mut out = String::with_capacity(arg1.len().saturating_add(body.len()).saturating_add(40));
+            out.push_str("{\"t\":\"browse\",\"options\":");
+            push_json_escaped_str(&mut out, arg1);
+            out.push_str(",\"html\":");
+            push_json_escaped_str(&mut out, body);
+            out.push('}');
+            out
+        }
+        "link" => {
+            let mut out = String::with_capacity(body.len().saturating_add(24));
+            out.push_str("{\"t\":\"link\",\"url\":");
+            push_json_escaped_str(&mut out, body);
+            out.push('}');
+            out
+        }
+        _ => {
+            let mut out = String::with_capacity(arg1.len().saturating_add(body.len()).saturating_add(40));
+            out.push_str("{\"t\":\"output\",\"control\":");
+            push_json_escaped_str(&mut out, arg1);
+            out.push_str(",\"text\":");
+            push_json_escaped_str(&mut out, body);
+            out.push('}');
+            out
+        }
+    }
+}
+
 // Only a DM builtin can authorize an output marker to publish a cache entry.
 fn resource_tag(kind: &str, argument: &str, body: &str) -> u64 {
     use std::collections::hash_map::RandomState;
@@ -176,7 +269,7 @@ impl Vm {
     }
 
     pub fn output(&mut self, target: &Value, msg: &Value) {
-        let is_ui_directive = matches!(msg, Value::Text(t) if t.flat().starts_with(UI_MARK));
+        let is_ui_directive = matches!(msg, Value::Text(t) if t.as_str().starts_with(UI_MARK));
         if self.standby_mode && matches!(target,Value::Resource(_)|Value::WorldLog){return}
         if let Value::Resource(path) = target {
             if is_ui_directive {
@@ -214,12 +307,12 @@ impl Vm {
         let origin = crate::replay_visual::origin(target);
         let public = target.as_ref() == Some(self.world) || origin.is_some();
         if crate::replay_visual::recording() && !is_ui_directive && matches!(msg, Value::Text(_)) {
-            let text = text::strip_markers(&self.flat(msg)).to_string();
+            let text = text::strip_markers(&self.flat(msg));
             let pos = origin.or_else(|| target.as_ref().and_then(|id| self.coords(id)));
             crate::replay_visual::record_chat(&text, public, pos);
         }
-        let mut clients = Vec::new();
-        self.collect_recipients(target, &mut clients, 0);
+        let mut clients: smallvec::SmallVec<[ObjId; 4]> = smallvec::SmallVec::new();
+        self.collect_recipients_small(target, &mut clients, 0);
         if let Value::Ref(id) = msg {
             if self.obj(*id).is_some_and(|o| o.kind != Kind::Appearance && self.has_type_flag(o.ty, tflags::IMAGE)) {
                 for client in clients {
@@ -351,8 +444,7 @@ impl Vm {
         }
         // browse()/output() markers become their own messages.
         if let Value::Text(t) = msg {
-            let flat = t.flat();
-            if let Some(rest) = flat.strip_prefix(UI_MARK) {
+            if let Some(rest) = t.as_str().strip_prefix(UI_MARK) {
                 let mut parts = rest.splitn(3, '\u{0}');
                 let (kind, arg1, body) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
                 if kind == "none" {
@@ -481,7 +573,7 @@ impl Vm {
                     let body: Arc<[u8]> = crate::byond_ui::encode_msg_body(&rendered).into();
                     cl.out.send_native_shared(crate::byond_ui::MSG, body);
                 } else {
-                    let _ = cl.out.send(serde_json::json!({ "t": "msg", "text": rendered }).to_string());
+                    let _ = cl.out.send(encode_msg_event_json(&rendered));
                 }
             }
             return;
@@ -509,9 +601,7 @@ impl Vm {
                 cl.out.send_native_shared(crate::byond_ui::MSG, Arc::clone(body));
             } else {
                 let json_msg = entry.2.get_or_insert_with(|| {
-                    serde_json::json!({ "t": "msg", "text": &entry.1 })
-                        .to_string()
-                        .into()
+                    encode_msg_event_json(&entry.1).into()
                 });
                 cl.out.broadcast_event(json_msg);
             }
@@ -867,6 +957,29 @@ impl Vm {
         }
     }
 
+    fn collect_recipients_small(&self, t: &Value, out: &mut smallvec::SmallVec<[ObjId; 4]>, depth: u32) {
+        match t {
+            Value::Ref(id) => match self.obj(*id).map(|o| o.kind) {
+                Some(Kind::Client) => out.push(*id),
+                Some(Kind::Mob) => {
+                    if let Some(Value::Ref(c)) = self.obj(*id).unwrap().vars.get_sym(sym::CLIENT) {
+                        if self.clients.contains_key(c) {
+                            out.push(*c);
+                        }
+                    }
+                }
+                Some(Kind::World) => out.extend(self.clients.keys().copied()),
+                _ => {}
+            },
+            Value::List(l) if depth == 0 => {
+                for item in &self.list_items_vec(l) {
+                    self.collect_recipients_small(item, out, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn catalog_for(&self, client: ObjId) -> Option<&crate::i18n::Catalog> {
         let locale = &self.clients.get(&client)?.locale;
         if locale == "en" {
@@ -924,13 +1037,7 @@ impl Vm {
                 cl.out.send_native_shared(*wire_kind, Arc::clone(wire_body));
             } else {
                 let msg = browser_msg.get_or_insert_with(|| {
-                    match kind {
-                        "browse" => serde_json::json!({ "t": "browse", "options": arg1, "html": body }),
-                        "link" => serde_json::json!({ "t": "link", "url": body }),
-                        _ => serde_json::json!({ "t": "output", "control": arg1, "text": body }),
-                    }
-                    .to_string()
-                    .into()
+                    encode_ui_event_json(kind, arg1, body).into()
                 });
                 cl.out.broadcast_event(msg);
             }
@@ -949,12 +1056,34 @@ impl Vm {
     pub(crate) fn global_output(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
         Ok(Some(match name {
             "output" => {
-                let control = self.flat(&arg(&a, 1)).to_string();
+                let control_owned;
+                let control: &str = match a.get(1) {
+                    Some(Value::Text(t)) => t.as_str(),
+                    Some(Value::Null) | None => "",
+                    Some(other) => {
+                        control_owned = self.flat(other);
+                        &control_owned
+                    }
+                };
                 if control.is_empty() {
-                    arg(&a, 0)
+                    a.first().cloned().unwrap_or(Value::Null)
                 } else {
-                    let msg = self.flat(&arg(&a, 0)).to_string();
-                    Value::str(&format!("{UI_MARK}output\u{0}{control}\u{0}{msg}"))
+                    let msg_owned;
+                    let msg: &str = match a.first() {
+                        Some(Value::Text(t)) => t.as_str(),
+                        Some(Value::Null) | None => "",
+                        Some(other) => {
+                            msg_owned = self.flat(other);
+                            &msg_owned
+                        }
+                    };
+                    let mut buf = String::with_capacity(UI_MARK.len() + 8 + control.len() + msg.len());
+                    buf.push_str(UI_MARK);
+                    buf.push_str("output\0");
+                    buf.push_str(control);
+                    buf.push('\0');
+                    buf.push_str(msg);
+                    Value::str(&buf)
                 }
             }
             _ => return Ok(None),
@@ -1727,5 +1856,32 @@ mod browser_resource_tests {
             format!("data/dmrun-rsc/snd-{md5_replaced}-39402a4cd6fba4ea5e43747b4921636c64c22507.12494.ogg")
         );
         assert_eq!(std::fs::read(root.path().join(&after)).unwrap(), replaced);
+    }
+
+    #[test]
+    fn direct_ui_and_msg_json_match_serde_json() {
+        let samples = [
+            ("tgui_panel.browser:update", r#"{"type":"chat/message","text":"你好 \"world\"\n\t\r\\end\u0001"}"#),
+            ("win1", "plain ascii 123"),
+            ("", "line\x08\x0c\x1f"),
+        ];
+        for (a, b) in samples {
+            assert_eq!(
+                encode_ui_event_json("output", a, b),
+                serde_json::json!({"t": "output", "control": a, "text": b}).to_string()
+            );
+            assert_eq!(
+                encode_ui_event_json("browse", a, b),
+                serde_json::json!({"t": "browse", "options": a, "html": b}).to_string()
+            );
+            assert_eq!(
+                encode_ui_event_json("link", a, b),
+                serde_json::json!({"t": "link", "url": b}).to_string()
+            );
+            assert_eq!(
+                encode_msg_event_json(b),
+                serde_json::json!({"t": "msg", "text": b}).to_string()
+            );
+        }
     }
 }

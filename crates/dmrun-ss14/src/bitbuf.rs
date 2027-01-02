@@ -47,6 +47,13 @@ impl BitWriter {
         self.buf
     }
 
+    /// Resets the writer to empty while retaining allocated buffer capacity for reuse.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.buf.clear();
+        self.bit_len = 0;
+    }
+
     #[inline]
     pub fn write_bit(&mut self, value: bool) {
         let byte_idx = self.bit_len >> 3;

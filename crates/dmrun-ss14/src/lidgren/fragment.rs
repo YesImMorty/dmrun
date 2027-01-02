@@ -282,6 +282,9 @@ impl FragmentReassembler {
 
     /// Drop any incomplete fragment groups older than `ttl`.
     pub fn evict_expired(&mut self, now: Instant) {
+        if self.groups.is_empty() {
+            return;
+        }
         let ttl = self.ttl;
         let mut removed_bytes = 0usize;
         self.groups.retain(|_, g| {

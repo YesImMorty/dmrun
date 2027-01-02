@@ -137,6 +137,29 @@ impl Vm {
         usr: Value,
         is_builtin: bool,
     ) -> RtResult<Value> {
+        // Fast leaf dispatch for `/regex` Replace/Find without callback ProcRef:
+        // never runs DM code or triggers GC, so skip TemporaryRoots & type_path lookup.
+        if let Value::Ref(id) = *src {
+            if matches!(name, "Replace_char" | "Replace" | "Find_char" | "Find")
+                && self.ext.regexes.contains_key(&id)
+                && !matches!(args.get(1), Some(Value::ProcRef(_)))
+            {
+                let res = match name {
+                    "Replace" | "Replace_char" => {
+                        let start = match args.get(2) { Some(Value::Num(n)) => *n, _ => 1.0 };
+                        let input = args.first().unwrap_or(&Value::Null);
+                        let rep = args.get(1).unwrap_or(&Value::Null);
+                        self.regex_replace(id, input, rep, usr, start, num(args, 3, 0.0), name == "Replace_char")
+                    }
+                    _ => {
+                        let hay = self.flat(args.first().unwrap_or(&Value::Null));
+                        let start = match args.get(1) { Some(Value::Num(n)) => Some(*n), _ => None };
+                        self.regex_find_rc(id, &hay, start, num(args, 2, 0.0), name == "Find_char")
+                    }
+                };
+                return res.and_then(|v| self.end_proc(v));
+            }
+        }
         let roots = crate::gc::TemporaryRoots::new(self);
         for value in [src, &usr].into_iter().chain(args.iter()) {
             if matches!(value, Value::Ref(_) | Value::Icon(_) | Value::List(_) | Value::Pointer(_)) {

@@ -127,23 +127,41 @@ impl Vm {
         let Some(ty) = self.ty_matrix else { return err("no builtin type /matrix") };
         let id = self.instantiate(ty)?;
         let vars = &mut self.obj_mut(id).unwrap().vars;
-        if vars.own.len() == 0
-            && MAT_SYMS.into_iter().zip(IDENTITY).all(|(s, d)| {
-                matches!(vars.defaults.get(s), Some(Value::Num(v)) if v.to_bits() == d.to_bits())
+        let is_identity_defaults = vars.own.len() == 0 && {
+            // Fast O(1) check via `low_slots` when a..f are low syms (always true in normal boots).
+            let low = vars.defaults.low_slots();
+            MAT_SYMS.into_iter().zip(IDENTITY).all(|(s, d)| {
+                let val = low
+                    .get(s.0 as usize)
+                    .copied()
+                    .filter(|&slot| slot != u16::MAX)
+                    .map(|slot| vars.defaults.at(slot as usize))
+                    .or_else(|| vars.defaults.get(s));
+                matches!(val, Some(Value::Num(v)) if v.to_bits() == d.to_bits())
             })
-        {
-            let mut mask = 0u8;
-            let mut vals = [0.0f32; 6];
-            let mut len = 0usize;
-            for i in 0..6 {
-                if m[i].to_bits() != IDENTITY[i].to_bits() {
-                    mask |= 1u8 << i;
-                    vals[len] = m[i];
-                    len += 1;
+        };
+        if is_identity_defaults {
+            // Fast path: identity matrix needs zero own-slot allocations.
+            if m[0].to_bits() != IDENTITY[0].to_bits()
+                || m[1].to_bits() != 0
+                || m[2].to_bits() != 0
+                || m[3].to_bits() != 0
+                || m[4].to_bits() != IDENTITY[4].to_bits()
+                || m[5].to_bits() != 0
+            {
+                let mut mask = 0u8;
+                let mut vals = [0.0f32; 6];
+                let mut len = 0usize;
+                for i in 0..6 {
+                    if m[i].to_bits() != IDENTITY[i].to_bits() {
+                        mask |= 1u8 << i;
+                        vals[len] = m[i];
+                        len += 1;
+                    }
                 }
-            }
-            if mask != 0 {
-                vars.init_matrix_subset(mask, &vals[..len]);
+                if mask != 0 {
+                    vars.init_matrix_subset(mask, &vals[..len]);
+                }
             }
         } else {
             for (sym, v) in MAT_SYMS.into_iter().zip(m) {

@@ -59,6 +59,9 @@ const OBJ_PAGE_MASK: i64 = (1 << 12) - 1;
 /// Sentinel `ObjId` value representing `Value::Null` in nullable `ValKind::Obj`.
 /// Guaranteed never to collide with a valid `ObjId` (`Vm::alloc` reserves `u32::MAX`).
 const NULL_OBJ_ID: u32 = u32::MAX;
+/// Sentinel `ObjId` representing an unallocated identity `/matrix` in non-escaping
+/// `ValKind::Transform`. Never collides with `NULL_OBJ_ID` or valid `ObjId`s.
+const IDENTITY_TRANSFORM_ID: u32 = u32::MAX - 1;
 
 const MONO_MODE_EMPTY: u8 = 0;
 const MONO_MODE_OWN: u8 = 1;
@@ -125,7 +128,7 @@ const MAX_JIT_PROCS_PER_THREAD: usize = 4096;
 const MAX_CONSECUTIVE_JIT_BAILOUTS: u8 = 8;
 
 const MAX_INLINE_DEPTH: usize = 2;
-const MAX_INLINE_OPS: usize = 64;
+const MAX_INLINE_OPS: usize = 96;
 const MAX_INLINE_SLOTS: usize = 16;
 
 const MAX_OSR_LOOPS_PER_PROC: usize = 8;
@@ -146,15 +149,17 @@ const SLOT_KIND_UNUSED: u8 = 0;
 const SLOT_KIND_NUM: u8 = 1;
 const SLOT_KIND_OBJ: u8 = 2;
 const SLOT_KIND_LIST: u8 = 3;
+const SLOT_KIND_TRANSFORM: u8 = 4;
 
 const FIELD_KIND_NONE: u8 = 0;
 const FIELD_KIND_NUM: u8 = 1;
 const FIELD_KIND_OBJ: u8 = 2;
 const FIELD_KIND_LIST: u8 = 3;
+const FIELD_KIND_TRANSFORM: u8 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ValKind {
-    /// Statically known `Value::Null`. Widens cleanly to `NumOrNull`, `Obj`, or `List` on CFG joins.
+    /// Statically known `Value::Null`. Widens cleanly to `NumOrNull`, `Obj`, `List`, or `Transform` on CFG joins.
     Null,
     /// Unboxed `f32` value paired with `I8` tag (`1 = Num`, `0 = Null`).
     /// Invariant: whenever `tag == 0`, `val == 0.0`.
@@ -165,6 +170,18 @@ enum ValKind {
     List,
     /// Compile-time constant DM type path (`NodeIndex::index() as u32`).
     Path(u32),
+    /// Non-escaping read-only `/matrix` handle from `atom.transform`: `IDENTITY_TRANSFORM_ID`
+    /// (zero-alloc identity), a live `/matrix` `ObjId`, or `NULL_OBJ_ID` (`Value::Null`).
+    Transform,
+}
+
+#[inline]
+fn matrix_component_default(sym: Sym) -> Option<f32> {
+    match sym {
+        sym::A | sym::E => Some(1.0),
+        sym::B | sym::C | sym::D | sym::F => Some(0.0),
+        _ => None,
+    }
 }
 
 #[inline]
@@ -173,8 +190,14 @@ fn join_val_kind(a: ValKind, b: ValKind) -> Option<ValKind> {
         Some(a)
     } else {
         match (a, b) {
-            (ValKind::Null, k @ (ValKind::NumOrNull | ValKind::Obj | ValKind::List))
-            | (k @ (ValKind::NumOrNull | ValKind::Obj | ValKind::List), ValKind::Null) => Some(k),
+            (
+                ValKind::Null,
+                k @ (ValKind::NumOrNull | ValKind::Obj | ValKind::List | ValKind::Transform),
+            )
+            | (
+                k @ (ValKind::NumOrNull | ValKind::Obj | ValKind::List | ValKind::Transform),
+                ValKind::Null,
+            ) => Some(k),
             _ => None,
         }
     }
@@ -418,6 +441,7 @@ struct OsrProcTable {
 #[inline]
 fn is_plain_field_obj(vm: &Vm, obj: &Obj) -> bool {
     obj.kind.is_atom()
+        || obj.kind == Kind::Client
         || (obj.kind == Kind::Datum
             && (vm.type_flags.get(obj.ty.index()).copied().unwrap_or(0)
                 & (tflags::PIXLOC | tflags::SAVEFILE | tflags::VECTOR | tflags::DM_FILTER))
@@ -870,6 +894,144 @@ unsafe extern "C" fn jit_read_list_field(
                 return 0;
             };
             *out_list = ptr;
+            1
+        }
+        _ => 0,
+    }
+}
+
+/// Zero-alloc read-only `atom.transform` lookup for non-escaping `ValKind::Transform`.
+/// Returns `1` (setting `*out_mat_id` to `IDENTITY_TRANSFORM_ID` or a live `/matrix` `ObjId`),
+/// or `0` (bail — e.g. null/deleted obj, custom datum, or 6-element list transform).
+unsafe extern "C" fn jit_read_transform_ro(
+    ctx: *mut JitCtx,
+    obj_id: u32,
+    out_mat_id: *mut u32,
+) -> i32 {
+    if obj_id == NULL_OBJ_ID {
+        return 0;
+    }
+    let vm = &*(*ctx).vm;
+    let Some(obj) = vm.obj(ObjId(obj_id)) else {
+        return 0;
+    };
+    if !(obj.kind.is_atom()
+        || obj.kind == Kind::Appearance
+        || vm.has_type_flag(obj.ty, tflags::IMAGE))
+    {
+        return 0;
+    }
+    match obj.vars.get_sym(sym::TRANSFORM) {
+        None | Some(Value::Null) => {
+            *out_mat_id = IDENTITY_TRANSFORM_ID;
+            1
+        }
+        Some(Value::Ref(mid)) => {
+            if let Some(mobj) = vm.obj(*mid) {
+                if vm.has_type_flag(mobj.ty, tflags::MATRIX) {
+                    if mid.0 >= IDENTITY_TRANSFORM_ID {
+                        return 0;
+                    }
+                    *out_mat_id = mid.0;
+                    return 1;
+                }
+            }
+            *out_mat_id = IDENTITY_TRANSFORM_ID;
+            1
+        }
+        Some(Value::List(_)) => 0,
+        Some(_) => {
+            *out_mat_id = IDENTITY_TRANSFORM_ID;
+            1
+        }
+    }
+}
+
+/// `get_step(A, dir)` (including `get_turf(A)` = `get_step(A, 0)`). Never bails.
+unsafe extern "C" fn jit_get_step(ctx: *mut JitCtx, obj_id: u32, dir: f32) -> u32 {
+    if obj_id == NULL_OBJ_ID {
+        return NULL_OBJ_ID;
+    }
+    let vm = &*(*ctx).vm;
+    let Some(p) = vm.coords(ObjId(obj_id)) else {
+        return NULL_OBJ_ID;
+    };
+    match vm.step_turf(p, dir as i32) {
+        Some(id) if id.0 != NULL_OBJ_ID => id.0,
+        _ => NULL_OBJ_ID,
+    }
+}
+
+/// `get_dist(A, B)` — bails cleanly to the interpreter when either argument is a `/pixloc`.
+unsafe extern "C" fn jit_get_dist(
+    ctx: *mut JitCtx,
+    id_a: u32,
+    id_b: u32,
+    out_num: *mut f32,
+) -> i32 {
+    let vm = &*(*ctx).vm;
+    let va = if id_a == NULL_OBJ_ID {
+        Value::Null
+    } else if let Some(o) = vm.obj(ObjId(id_a)) {
+        if vm.has_type_flag(o.ty, tflags::PIXLOC) {
+            return 0;
+        }
+        Value::Ref(ObjId(id_a))
+    } else {
+        Value::Null
+    };
+    let vb = if id_b == NULL_OBJ_ID {
+        Value::Null
+    } else if let Some(o) = vm.obj(ObjId(id_b)) {
+        if vm.has_type_flag(o.ty, tflags::PIXLOC) {
+            return 0;
+        }
+        Value::Ref(ObjId(id_b))
+    } else {
+        Value::Null
+    };
+    let args = [va, vb];
+    match vm.native_get_dist(&args) {
+        Value::Num(n) => {
+            *out_num = n;
+            1
+        }
+        _ => 0,
+    }
+}
+
+/// `get_dir(A, B)` — bails cleanly to the interpreter when either argument is a `/pixloc`.
+unsafe extern "C" fn jit_get_dir(
+    ctx: *mut JitCtx,
+    id_a: u32,
+    id_b: u32,
+    out_num: *mut f32,
+) -> i32 {
+    let vm = &*(*ctx).vm;
+    let va = if id_a == NULL_OBJ_ID {
+        Value::Null
+    } else if let Some(o) = vm.obj(ObjId(id_a)) {
+        if vm.has_type_flag(o.ty, tflags::PIXLOC) {
+            return 0;
+        }
+        Value::Ref(ObjId(id_a))
+    } else {
+        Value::Null
+    };
+    let vb = if id_b == NULL_OBJ_ID {
+        Value::Null
+    } else if let Some(o) = vm.obj(ObjId(id_b)) {
+        if vm.has_type_flag(o.ty, tflags::PIXLOC) {
+            return 0;
+        }
+        Value::Ref(ObjId(id_b))
+    } else {
+        Value::Null
+    };
+    let args = [va, vb];
+    match vm.native_get_dir(&args) {
+        Value::Num(n) => {
+            *out_num = n;
             1
         }
         _ => 0,
@@ -1543,6 +1705,10 @@ struct HelperIds {
     read_coord_field: FuncId,
     read_obj_field: FuncId,
     read_list_field: FuncId,
+    read_transform_ro: FuncId,
+    get_step: FuncId,
+    get_dist: FuncId,
+    get_dir: FuncId,
     read_global_num: FuncId,
     make_list_empty: FuncId,
     iter_start: FuncId,
@@ -1581,6 +1747,10 @@ struct LocalHelpers {
     read_coord_field: FuncRef,
     read_obj_field: FuncRef,
     read_list_field: FuncRef,
+    read_transform_ro: FuncRef,
+    get_step: FuncRef,
+    get_dist: FuncRef,
+    get_dir: FuncRef,
     read_global_num: FuncRef,
     make_list_empty: FuncRef,
     iter_start: FuncRef,
@@ -1621,6 +1791,10 @@ impl LocalHelpers {
             read_coord_field: module.declare_func_in_func(ids.read_coord_field, func),
             read_obj_field: module.declare_func_in_func(ids.read_obj_field, func),
             read_list_field: module.declare_func_in_func(ids.read_list_field, func),
+            read_transform_ro: module.declare_func_in_func(ids.read_transform_ro, func),
+            get_step: module.declare_func_in_func(ids.get_step, func),
+            get_dist: module.declare_func_in_func(ids.get_dist, func),
+            get_dir: module.declare_func_in_func(ids.get_dir, func),
             read_global_num: module.declare_func_in_func(ids.read_global_num, func),
             make_list_empty: module.declare_func_in_func(ids.make_list_empty, func),
             iter_start: module.declare_func_in_func(ids.iter_start, func),
@@ -1686,6 +1860,10 @@ impl JitEngine {
         builder.symbol("dmrun_jit_read_coord_field", jit_read_coord_field as *const u8);
         builder.symbol("dmrun_jit_read_obj_field", jit_read_obj_field as *const u8);
         builder.symbol("dmrun_jit_read_list_field", jit_read_list_field as *const u8);
+        builder.symbol("dmrun_jit_read_transform_ro", jit_read_transform_ro as *const u8);
+        builder.symbol("dmrun_jit_get_step", jit_get_step as *const u8);
+        builder.symbol("dmrun_jit_get_dist", jit_get_dist as *const u8);
+        builder.symbol("dmrun_jit_get_dir", jit_get_dir as *const u8);
         builder.symbol("dmrun_jit_read_global_num", jit_read_global_num as *const u8);
         builder.symbol("dmrun_jit_make_list_empty", jit_make_list_empty as *const u8);
         builder.symbol("dmrun_jit_iter_start", jit_iter_start as *const u8);
@@ -1760,6 +1938,30 @@ impl JitEngine {
             read_list_field: decl(
                 &mut module,
                 "dmrun_jit_read_list_field",
+                &[ptr_ty, types::I32, types::I32, ptr_ty],
+                types::I32,
+            )?,
+            read_transform_ro: decl(
+                &mut module,
+                "dmrun_jit_read_transform_ro",
+                &[ptr_ty, types::I32, ptr_ty],
+                types::I32,
+            )?,
+            get_step: decl(
+                &mut module,
+                "dmrun_jit_get_step",
+                &[ptr_ty, types::I32, types::F32],
+                types::I32,
+            )?,
+            get_dist: decl(
+                &mut module,
+                "dmrun_jit_get_dist",
+                &[ptr_ty, types::I32, types::I32, ptr_ty],
+                types::I32,
+            )?,
+            get_dir: decl(
+                &mut module,
+                "dmrun_jit_get_dir",
                 &[ptr_ty, types::I32, types::I32, ptr_ty],
                 types::I32,
             )?,
@@ -2091,7 +2293,7 @@ fn val_kind_to_infer(vk: ValKind) -> InferSrc {
         ValKind::Null => InferSrc::Null,
         ValKind::NumOrNull => InferSrc::Num,
         ValKind::Obj => InferSrc::Obj,
-        ValKind::List | ValKind::Path(_) => InferSrc::Unknown,
+        ValKind::List | ValKind::Path(_) | ValKind::Transform => InferSrc::Unknown,
     }
 }
 
@@ -2173,7 +2375,9 @@ fn op_can_bail(
                 && matches!(declared_ty, Some(Some(_)))
         }
         Op::CallNative(nop, argc) => match nop {
-            NativeOp::Sqrt | NativeOp::Log | NativeOp::Clamp => true,
+            NativeOp::Sqrt | NativeOp::Log | NativeOp::Clamp | NativeOp::GetDist | NativeOp::GetDir => {
+                true
+            }
             NativeOp::Round => argc == 2,
             NativeOp::Length => {
                 matches!(
@@ -2393,7 +2597,43 @@ fn resolve_inline_candidate(
         SinglePassOutcome::Ready(a) => a,
         SinglePassOutcome::DeferForWarmIC => return InlineLookup::Unwarmed,
         SinglePassOutcome::PruneAt(_) | SinglePassOutcome::Reject => {
-            return InlineLookup::NotInlinable;
+            // Read-only cold-branch pruning fallback for small callees (e.g. lazy-init guards).
+            let cn = callee_ops.len();
+            let mut cold_exits = vec![false; cn];
+            let mut pruned = None;
+            for _round in 0..4 {
+                match analyze_body_single_pass(
+                    vm,
+                    callee,
+                    &callee_ops,
+                    BodyMode::Inlined {
+                        depth: cur_depth + 1,
+                    },
+                    &next_stack,
+                    Some(&cold_exits),
+                    None,
+                ) {
+                    SinglePassOutcome::Ready(a) if !a.has_writes => {
+                        pruned = Some(a);
+                        break;
+                    }
+                    SinglePassOutcome::PruneAt(boundary)
+                        if boundary > 0 && boundary < cn && !cold_exits[boundary] =>
+                    {
+                        cold_exits[boundary] = true;
+                        if boundary >= 2
+                            && matches!(canonical_op(callee_ops[boundary - 1]), Op::Stmt(_))
+                        {
+                            cold_exits[boundary - 1] = true;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            let Some(a) = pruned else {
+                return InlineLookup::NotInlinable;
+            };
+            a
         }
     };
     if analyzed.max_iters > 0 {
@@ -2511,11 +2751,56 @@ fn analyze_proc(vm: &Vm, cp: &CProc, ops: &[Op]) -> AnalyzeOutcome<AnalyzedBody>
         SinglePassOutcome::Ready(mut analyzed) => {
             let mut next_cache = 0u32;
             assign_mono_caches(&mut analyzed, cp, ops, &mut next_cache);
-            AnalyzeOutcome::Ready(analyzed)
+            return AnalyzeOutcome::Ready(analyzed);
         }
-        SinglePassOutcome::DeferForWarmIC => AnalyzeOutcome::DeferForWarmIC,
-        SinglePassOutcome::PruneAt(_) | SinglePassOutcome::Reject => AnalyzeOutcome::Reject,
+        SinglePassOutcome::DeferForWarmIC if cp.call_count.get() < 2 => {
+            return AnalyzeOutcome::DeferForWarmIC;
+        }
+        SinglePassOutcome::DeferForWarmIC
+        | SinglePassOutcome::PruneAt(_)
+        | SinglePassOutcome::Reject => {}
     }
+
+    // Read-only WholeProc cold-branch bailout pruning: prune unsupported cold branches
+    // (e.g. rare visual-box fallback or lazy cache init) straight to `bailout_blk` while
+    // guaranteeing zero VM mutations before any bailout.
+    let n = ops.len();
+    if n == 0 || n > MAX_JIT_OPS {
+        return AnalyzeOutcome::Reject;
+    }
+    let mut cold_exits = vec![false; n];
+    for _round in 0..16 {
+        match analyze_body_single_pass(
+            vm,
+            cp,
+            ops,
+            BodyMode::WholeProc,
+            &inline_stack,
+            Some(&cold_exits),
+            None,
+        ) {
+            SinglePassOutcome::Ready(mut analyzed) => {
+                if analyzed.has_writes {
+                    return AnalyzeOutcome::Reject;
+                }
+                let mut next_cache = 0u32;
+                assign_mono_caches(&mut analyzed, cp, ops, &mut next_cache);
+                return AnalyzeOutcome::Ready(analyzed);
+            }
+            SinglePassOutcome::PruneAt(boundary) => {
+                if boundary == 0 || boundary >= n || cold_exits[boundary] {
+                    return AnalyzeOutcome::Reject;
+                }
+                cold_exits[boundary] = true;
+                if boundary >= 2 && matches!(canonical_op(ops[boundary - 1]), Op::Stmt(_)) {
+                    cold_exits[boundary - 1] = true;
+                }
+            }
+            SinglePassOutcome::DeferForWarmIC => return AnalyzeOutcome::DeferForWarmIC,
+            SinglePassOutcome::Reject => return AnalyzeOutcome::Reject,
+        }
+    }
+    AnalyzeOutcome::Reject
 }
 
 fn analyze_osr_loop(
@@ -2823,7 +3108,10 @@ fn analyze_body_single_pass(
         if s == sym::LEN {
             return Some((s, flags));
         }
-        if !vm.static_member_names.contains(&s) && (s == sym::LOC || coord_index_for_sym(s).is_some())
+        if !vm.static_member_names.contains(&s)
+            && (s == sym::LOC
+                || coord_index_for_sym(s).is_some()
+                || (!is_osr && s == sym::TRANSFORM))
         {
             return Some((s, flags));
         }
@@ -2876,7 +3164,10 @@ fn analyze_body_single_pass(
                 | NativeOp::ArcTan
                 | NativeOp::Log
                 | NativeOp::IsType
-                | NativeOp::IsPath,
+                | NativeOp::IsPath
+                | NativeOp::GetStep
+                | NativeOp::GetDist
+                | NativeOp::GetDir,
                 2,
             ) => true,
             (NativeOp::Min | NativeOp::Max, a) if (2..=MAX_JIT_STACK as u8).contains(&a) => true,
@@ -3205,7 +3496,7 @@ fn analyze_body_single_pass(
                         return prune_or_reject(clean_pc);
                     };
                     osr_try!(
-                        !crate::vm_exec::is_special_field_sym(sym)
+                        !crate::vm_exec::is_special_read_field_sym(sym)
                             && !vm.static_member_names.contains(&sym)
                     );
                     needs_src_obj = true;
@@ -3531,6 +3822,638 @@ fn analyze_body_single_pass(
                 }
             }
         }
+    } else if cold_exits.is_some() {
+        // Read-only WholeProc / Inlined CFG Pass 1 with cold-branch pruning.
+        let prune_or_reject = |boundary: usize| -> SinglePassOutcome {
+            if boundary <= entry_pc {
+                SinglePassOutcome::Reject
+            } else {
+                SinglePassOutcome::PruneAt(boundary)
+            }
+        };
+
+        let mut cfg_states: Vec<Option<(usize, usize, usize, usize, usize)>> = vec![None; n];
+        cfg_states[entry_pc] = Some((0, 0, 0, 0, entry_pc));
+        let mut cfg_wl = VecDeque::new();
+        cfg_wl.push_back(entry_pc);
+
+        let push_cfg = |target: usize,
+                        sp: usize,
+                        rd: usize,
+                        id: usize,
+                        swd: usize,
+                        clean_pc: usize,
+                        cfg_states: &mut [Option<(usize, usize, usize, usize, usize)>],
+                        cfg_wl: &mut VecDeque<usize>|
+         -> Result<(), usize> {
+            if sp > MAX_JIT_STACK
+                || rd > MAX_JIT_RANGES
+                || id > MAX_JIT_ITERS
+                || swd > MAX_JIT_SWITCHES
+                || target >= n
+            {
+                return Err(clean_pc);
+            }
+            if is_cold(target) {
+                return Ok(());
+            }
+            let next_clean = if sp == 0 && swd == 0 {
+                target
+            } else {
+                clean_pc
+            };
+            match &mut cfg_states[target] {
+                None => {
+                    cfg_states[target] = Some((sp, rd, id, swd, next_clean));
+                    cfg_wl.push_back(target);
+                    Ok(())
+                }
+                Some((esp, erd, eid, eswd, eclean)) => {
+                    if *esp != sp || *erd != rd || *eid != id || *eswd != swd {
+                        Err(clean_pc)
+                    } else {
+                        if next_clean < *eclean {
+                            *eclean = next_clean;
+                            cfg_wl.push_back(target);
+                        }
+                        Ok(())
+                    }
+                }
+            }
+        };
+
+        while let Some(pc) = cfg_wl.pop_front() {
+            if is_cold(pc) {
+                continue;
+            }
+            let (mut sp, mut rdepth, mut idepth, mut swdepth, mut clean_pc) =
+                cfg_states[pc].unwrap();
+            if sp == 0 && swdepth == 0 {
+                clean_pc = pc;
+            }
+            reachable_hot[pc] = true;
+            let op = canonical_op(ops[pc]);
+            let next_pc = pc + 1;
+
+            macro_rules! wp_try {
+                ($cond:expr) => {
+                    if !($cond) {
+                        return prune_or_reject(clean_pc);
+                    }
+                };
+            }
+            macro_rules! wp_edge {
+                ($t:expr, $sp:expr, $rd:expr, $id:expr, $swd:expr) => {
+                    if let Err(b) = push_cfg(
+                        $t,
+                        $sp,
+                        $rd,
+                        $id,
+                        $swd,
+                        clean_pc,
+                        &mut cfg_states,
+                        &mut cfg_wl,
+                    ) {
+                        return prune_or_reject(b);
+                    }
+                };
+            }
+
+            match op {
+                Op::SavefileCheck(not_sf_pc) => {
+                    let target = not_sf_pc as usize;
+                    wp_try!(sp >= 1 && target > pc && target < n);
+                    has_interesting_work = true;
+                    wp_edge!(target, sp, rdepth, idepth, swdepth);
+                    continue;
+                }
+                Op::LoadNull | Op::LoadNum(_) | Op::LoadDot => {
+                    sp += 1;
+                }
+                Op::LoadGlobal(_) => {
+                    has_interesting_work = true;
+                    sp += 1;
+                }
+                Op::LoadConst(ci) => {
+                    wp_try!(matches!(
+                        cp.consts.get(ci as usize),
+                        Some(ConstVal::Path(_) | ConstVal::As(_))
+                    ));
+                    sp += 1;
+                }
+                Op::LoadSrc => {
+                    needs_src_obj = true;
+                    has_interesting_work = true;
+                    sp += 1;
+                }
+                Op::LoadSlot(s) | Op::LoadSlotRoot(s) => {
+                    wp_try!((s as usize) < num_slots);
+                    touched_slots[s as usize] = true;
+                    sp += 1;
+                }
+                Op::StoreSlot(s) | Op::InitSlot(s) => {
+                    wp_try!(sp >= 1 && (s as usize) < num_slots);
+                    touched_slots[s as usize] = true;
+                    sp -= 1;
+                }
+                Op::StoreSlotKeep(s) => {
+                    wp_try!(sp >= 1 && (s as usize) < num_slots);
+                    touched_slots[s as usize] = true;
+                }
+                Op::StoreDot => {
+                    wp_try!(sp >= 1);
+                }
+                Op::StoreDotPop => {
+                    wp_try!(sp >= 1);
+                    sp -= 1;
+                }
+                Op::IncrSlot(s, _) => {
+                    wp_try!(set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_NUM).is_some());
+                    touched_slots[s as usize] = true;
+                    has_interesting_work = true;
+                    sp += 1;
+                }
+                Op::IncrSlotPop(s, _) => {
+                    wp_try!(set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_NUM).is_some());
+                    touched_slots[s as usize] = true;
+                    has_interesting_work = true;
+                }
+                Op::SlotAddConst(s, _) => {
+                    wp_try!(set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_NUM).is_some());
+                    touched_slots[s as usize] = true;
+                    has_interesting_work = true;
+                }
+                Op::SlotAddNum(s) | Op::SlotSubNum(s) => {
+                    wp_try!(
+                        sp >= 1
+                            && set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_NUM).is_some()
+                    );
+                    touched_slots[s as usize] = true;
+                    has_interesting_work = true;
+                    sp -= 1;
+                }
+                Op::SlotAddSlot(dst, src) => {
+                    wp_try!(
+                        set_slot_kind(&mut slot_kinds, dst as usize, SLOT_KIND_NUM).is_some()
+                            && set_slot_kind(&mut slot_kinds, src as usize, SLOT_KIND_NUM).is_some()
+                    );
+                    touched_slots[dst as usize] = true;
+                    touched_slots[src as usize] = true;
+                    has_interesting_work = true;
+                }
+                Op::SlotCompound(packed) => {
+                    let (slot, aop) = unpack_slot_op(packed);
+                    wp_try!(
+                        sp >= 1
+                            && !matches!(aop, AssignOp::AndAssign | AssignOp::OrAssign)
+                            && set_slot_kind(&mut slot_kinds, slot, SLOT_KIND_NUM).is_some()
+                    );
+                    touched_slots[slot] = true;
+                    has_interesting_work = true;
+                }
+                Op::Pop | Op::PopStmtEnd | Op::PopNextStmt(_) => {
+                    wp_try!(sp >= 1);
+                    sp -= 1;
+                }
+                Op::KeepExprRoot | Op::Stmt(_) | Op::StmtEnd | Op::NextStmt(_) => {}
+                Op::LoadSlotField(s, ic) => {
+                    wp_try!((s as usize) < num_slots);
+                    let Some((sym, flags)) = allowed_field_ic(ic) else {
+                        return prune_or_reject(clean_pc);
+                    };
+                    touched_slots[s as usize] = true;
+                    if sym == sym::LEN {
+                        wp_try!(
+                            set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_LIST).is_some()
+                                && set_field_kind(&mut field_kinds, pc, FIELD_KIND_NUM).is_some()
+                        );
+                    } else if sym == sym::TRANSFORM {
+                        wp_try!(
+                            set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_OBJ).is_some()
+                                && set_field_kind(&mut field_kinds, pc, FIELD_KIND_TRANSFORM)
+                                    .is_some()
+                        );
+                    } else {
+                        if matrix_component_default(sym).is_none() {
+                            wp_try!(
+                                set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_OBJ).is_some()
+                            );
+                        }
+                        if sym == sym::LOC {
+                            wp_try!(set_field_kind(&mut field_kinds, pc, FIELD_KIND_OBJ).is_some());
+                        } else if coord_index_for_sym(sym).is_some()
+                            && (flags & FIELD_IC_PLAIN_READ) == 0
+                        {
+                            wp_try!(set_field_kind(&mut field_kinds, pc, FIELD_KIND_NUM).is_some());
+                        }
+                    }
+                    has_interesting_work = true;
+                    sp += 1;
+                }
+                Op::AddSlotField(s, ic) => {
+                    wp_try!(sp >= 1 && (s as usize) < num_slots);
+                    let Some((sym, flags)) = allowed_field_ic(ic) else {
+                        return prune_or_reject(clean_pc);
+                    };
+                    if sym == sym::LEN {
+                        wp_try!(
+                            set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_LIST).is_some()
+                                && set_field_kind(&mut field_kinds, pc, FIELD_KIND_NUM).is_some()
+                        );
+                    } else {
+                        wp_try!(
+                            sym != sym::LOC
+                                && sym != sym::TRANSFORM
+                                && ((flags & FIELD_IC_PLAIN_READ) != 0
+                                    || coord_index_for_sym(sym).is_some())
+                                && set_field_kind(&mut field_kinds, pc, FIELD_KIND_NUM).is_some()
+                        );
+                        if matrix_component_default(sym).is_none() {
+                            wp_try!(
+                                set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_OBJ).is_some()
+                            );
+                        }
+                    }
+                    touched_slots[s as usize] = true;
+                    has_interesting_work = true;
+                }
+                Op::LoadSelfField(ic) => {
+                    let Some((sym, flags)) = allowed_field_ic(ic) else {
+                        return prune_or_reject(clean_pc);
+                    };
+                    wp_try!(sym != sym::LEN);
+                    if sym == sym::TRANSFORM {
+                        wp_try!(
+                            set_field_kind(&mut field_kinds, pc, FIELD_KIND_TRANSFORM).is_some()
+                        );
+                    } else if sym == sym::LOC {
+                        wp_try!(set_field_kind(&mut field_kinds, pc, FIELD_KIND_OBJ).is_some());
+                    } else if coord_index_for_sym(sym).is_some()
+                        && (flags & FIELD_IC_PLAIN_READ) == 0
+                    {
+                        wp_try!(set_field_kind(&mut field_kinds, pc, FIELD_KIND_NUM).is_some());
+                    }
+                    needs_src_obj = true;
+                    has_interesting_work = true;
+                    sp += 1;
+                }
+                Op::LoadInstanceVar(si) => {
+                    let Some(sym) = cp.syms.get(si as usize).map(|x| x.0) else {
+                        return prune_or_reject(clean_pc);
+                    };
+                    wp_try!(
+                        !crate::vm_exec::is_special_read_field_sym(sym)
+                            && !vm.static_member_names.contains(&sym)
+                    );
+                    needs_src_obj = true;
+                    has_interesting_work = true;
+                    sp += 1;
+                }
+                Op::GetField(ic) => {
+                    wp_try!(sp >= 1);
+                    let Some((sym, flags)) = allowed_field_ic(ic) else {
+                        return prune_or_reject(clean_pc);
+                    };
+                    if sym == sym::TRANSFORM {
+                        wp_try!(
+                            set_field_kind(&mut field_kinds, pc, FIELD_KIND_TRANSFORM).is_some()
+                        );
+                    } else if sym == sym::LOC {
+                        wp_try!(set_field_kind(&mut field_kinds, pc, FIELD_KIND_OBJ).is_some());
+                    } else if sym == sym::LEN
+                        || (coord_index_for_sym(sym).is_some()
+                            && (flags & FIELD_IC_PLAIN_READ) == 0)
+                    {
+                        wp_try!(set_field_kind(&mut field_kinds, pc, FIELD_KIND_NUM).is_some());
+                    }
+                    has_interesting_work = true;
+                }
+                Op::GetIndex => {
+                    wp_try!(sp >= 2);
+                    has_interesting_work = true;
+                    sp -= 1;
+                }
+                Op::LoadSlotIndex(l, i) => {
+                    wp_try!(
+                        set_slot_kind(&mut slot_kinds, l as usize, SLOT_KIND_LIST).is_some()
+                            && set_slot_kind(&mut slot_kinds, i as usize, SLOT_KIND_NUM).is_some()
+                    );
+                    touched_slots[l as usize] = true;
+                    touched_slots[i as usize] = true;
+                    has_interesting_work = true;
+                    sp += 1;
+                }
+                Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Pow | Op::Mod | Op::FloatMod
+                | Op::BitAnd | Op::BitOr | Op::BitXor | Op::LShift | Op::RShift | Op::Eq
+                | Op::NotEq | Op::Equiv | Op::NotEquiv | Op::Less | Op::Greater | Op::LessEq
+                | Op::GreaterEq | Op::LessOrGreater => {
+                    wp_try!(sp >= 2);
+                    has_interesting_work = true;
+                    sp -= 1;
+                }
+                Op::InRange => {
+                    wp_try!(sp >= 3);
+                    has_interesting_work = true;
+                    sp -= 2;
+                }
+                Op::Neg | Op::Not | Op::BitNot => {
+                    wp_try!(sp >= 1);
+                    has_interesting_work = true;
+                }
+                Op::IsTypeDeclared(idx) => {
+                    wp_try!(sp >= 1);
+                    let Some(expr) = cp.exprs.get(idx as usize) else {
+                        return prune_or_reject(clean_pc);
+                    };
+                    let prev_slot = if pc > 0 && reachable_hot[pc - 1] {
+                        match canonical_op(ops[pc - 1]) {
+                            Op::LoadSlot(s) | Op::LoadSlotRoot(s) => Some(s as usize),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let Some(resolved) = resolve_static_decl_type(vm, cp, expr, prev_slot) else {
+                        return prune_or_reject(clean_pc);
+                    };
+                    declared_types[pc] = Some(resolved);
+                    has_interesting_work = true;
+                }
+                Op::CallNative(nop, argc) => {
+                    wp_try!(sp >= argc as usize && native_op_ok(nop, argc));
+                    has_interesting_work = true;
+                    sp = sp - argc as usize + 1;
+                }
+                Op::CallGlobalPos(packed) | Op::CallUnscopedPos(packed) => {
+                    let (_, argc) = unpack_u24_u8(packed);
+                    wp_try!(sp >= argc);
+                    let plan = match resolve_inline_candidate(
+                        vm,
+                        cp,
+                        op,
+                        cur_inline_depth,
+                        inline_stack,
+                    ) {
+                        InlineLookup::Ready(p) => p,
+                        InlineLookup::Unwarmed if cp.call_count.get() < 2 => {
+                            return SinglePassOutcome::DeferForWarmIC;
+                        }
+                        InlineLookup::Unwarmed | InlineLookup::NotInlinable => {
+                            return prune_or_reject(clean_pc);
+                        }
+                    };
+                    wp_try!(!plan.analyzed.has_writes);
+                    if matches!(
+                        plan.guard,
+                        ReceiverGuard::CallerSrcNull | ReceiverGuard::CallerSrcTypeGlobal(_)
+                    ) || (matches!(op, Op::CallUnscopedPos(_))
+                        && matches!(plan.guard, ReceiverGuard::RecvObjType(_)))
+                    {
+                        needs_src_obj = true;
+                    }
+                    inlined_calls[pc] = Some(plan);
+                    has_interesting_work = true;
+                    sp = sp - argc + 1;
+                }
+                Op::CallProcPos(packed) => {
+                    let (_, argc) = unpack_u24_u8(packed);
+                    wp_try!(sp >= argc + 1);
+                    let plan = match resolve_inline_candidate(
+                        vm,
+                        cp,
+                        op,
+                        cur_inline_depth,
+                        inline_stack,
+                    ) {
+                        InlineLookup::Ready(p) => p,
+                        InlineLookup::Unwarmed if cp.call_count.get() < 2 => {
+                            return SinglePassOutcome::DeferForWarmIC;
+                        }
+                        InlineLookup::Unwarmed | InlineLookup::NotInlinable => {
+                            return prune_or_reject(clean_pc);
+                        }
+                    };
+                    wp_try!(!plan.analyzed.has_writes);
+                    inlined_calls[pc] = Some(plan);
+                    has_interesting_work = true;
+                    sp -= argc;
+                }
+                Op::SelfMethod0(_) => {
+                    let plan = match resolve_inline_candidate(
+                        vm,
+                        cp,
+                        op,
+                        cur_inline_depth,
+                        inline_stack,
+                    ) {
+                        InlineLookup::Ready(p) => p,
+                        InlineLookup::Unwarmed if cp.call_count.get() < 2 => {
+                            return SinglePassOutcome::DeferForWarmIC;
+                        }
+                        InlineLookup::Unwarmed | InlineLookup::NotInlinable => {
+                            return prune_or_reject(clean_pc);
+                        }
+                    };
+                    wp_try!(!plan.analyzed.has_writes);
+                    needs_src_obj = true;
+                    inlined_calls[pc] = Some(plan);
+                    has_interesting_work = true;
+                    sp += 1;
+                }
+                Op::SlotMethod0(s, _) => {
+                    wp_try!((s as usize) < num_slots);
+                    let plan = match resolve_inline_candidate(
+                        vm,
+                        cp,
+                        op,
+                        cur_inline_depth,
+                        inline_stack,
+                    ) {
+                        InlineLookup::Ready(p) => p,
+                        InlineLookup::Unwarmed if cp.call_count.get() < 2 => {
+                            return SinglePassOutcome::DeferForWarmIC;
+                        }
+                        InlineLookup::Unwarmed | InlineLookup::NotInlinable => {
+                            return prune_or_reject(clean_pc);
+                        }
+                    };
+                    wp_try!(
+                        !plan.analyzed.has_writes
+                            && set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_OBJ).is_some()
+                    );
+                    touched_slots[s as usize] = true;
+                    inlined_calls[pc] = Some(plan);
+                    has_interesting_work = true;
+                    sp += 1;
+                }
+                Op::RangeInit => {
+                    wp_try!(sp >= 3);
+                    sp -= 3;
+                    rdepth += 1;
+                }
+                Op::RangePop(cnt) => {
+                    wp_try!(rdepth >= cnt as usize);
+                    rdepth -= cnt as usize;
+                }
+                Op::RangeNext(exit_pc) => {
+                    wp_try!(rdepth >= 1);
+                    has_interesting_work = true;
+                    wp_edge!(exit_pc as usize, sp, rdepth, idepth, swdepth);
+                    wp_edge!(next_pc, sp + 1, rdepth, idepth, swdepth);
+                    continue;
+                }
+                Op::RangeNextSlot(s, exit_pc) => {
+                    wp_try!(
+                        rdepth >= 1
+                            && set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_NUM).is_some()
+                    );
+                    touched_slots[s as usize] = true;
+                    has_interesting_work = true;
+                    wp_edge!(exit_pc as usize, sp, rdepth, idepth, swdepth);
+                    wp_edge!(next_pc, sp, rdepth, idepth, swdepth);
+                    continue;
+                }
+                Op::IterStart(spec_idx) => {
+                    wp_try!(cur_inline_depth == 0 && sp >= 1);
+                    let Some(spec) = cp.iter_lists.get(spec_idx as usize) else {
+                        return prune_or_reject(clean_pc);
+                    };
+                    wp_try!(spec.has_in_list);
+                    let Some(Op::IterNextSlot(next_s, _)) =
+                        ops.get(pc + 1).map(|&raw| canonical_op(raw))
+                    else {
+                        return prune_or_reject(clean_pc);
+                    };
+                    if spec.filter_ty.is_some() || spec.input_type.is_some() {
+                        wp_try!(
+                            set_slot_kind(&mut slot_kinds, next_s as usize, SLOT_KIND_OBJ).is_some()
+                        );
+                    }
+                    has_interesting_work = true;
+                    sp -= 1;
+                    idepth += 1;
+                }
+                Op::IterPop(cnt) => {
+                    wp_try!(cur_inline_depth == 0 && idepth >= cnt as usize);
+                    idepth -= cnt as usize;
+                }
+                Op::IterNextSlot(s, exit_pc) => {
+                    wp_try!(cur_inline_depth == 0 && idepth >= 1 && (s as usize) < num_slots);
+                    touched_slots[s as usize] = true;
+                    has_interesting_work = true;
+                    wp_edge!(exit_pc as usize, sp, rdepth, idepth, swdepth);
+                    wp_edge!(next_pc, sp, rdepth, idepth, swdepth);
+                    continue;
+                }
+                Op::SwitchPush => {
+                    wp_try!(sp >= 1);
+                    sp -= 1;
+                    swdepth += 1;
+                }
+                Op::SwitchPop => {
+                    wp_try!(swdepth >= 1);
+                    swdepth -= 1;
+                }
+                Op::SwitchMatchExact(t) => {
+                    wp_try!(sp >= 1 && swdepth >= 1);
+                    sp -= 1;
+                    has_interesting_work = true;
+                    wp_edge!(next_pc, sp, rdepth, idepth, swdepth);
+                    wp_edge!(t as usize, sp, rdepth, idepth, swdepth - 1);
+                    continue;
+                }
+                Op::SwitchMatchRange(t) => {
+                    wp_try!(sp >= 2 && swdepth >= 1);
+                    sp -= 2;
+                    has_interesting_work = true;
+                    wp_edge!(next_pc, sp, rdepth, idepth, swdepth);
+                    wp_edge!(t as usize, sp, rdepth, idepth, swdepth - 1);
+                    continue;
+                }
+                Op::SwitchTable(idx) => {
+                    let Some(tab) = cp.switch_tables.get(idx as usize) else {
+                        return prune_or_reject(clean_pc);
+                    };
+                    wp_try!(swdepth >= 1 && tab.nums.len() <= MAX_JIT_SWITCH_TABLE_ARMS);
+                    let next_sw = swdepth - 1;
+                    has_interesting_work = true;
+                    for &t in tab.nums.values() {
+                        wp_edge!(t as usize, sp, rdepth, idepth, next_sw);
+                    }
+                    if let Some(t) = tab.null_target {
+                        wp_edge!(t as usize, sp, rdepth, idepth, next_sw);
+                    }
+                    wp_edge!(tab.default_target as usize, sp, rdepth, idepth, next_sw);
+                    continue;
+                }
+                Op::Jump(t) => {
+                    if (t as usize) <= pc {
+                        has_interesting_work = true;
+                    }
+                    wp_edge!(t as usize, sp, rdepth, idepth, swdepth);
+                    continue;
+                }
+                Op::JumpIfFalse(t) | Op::NotJumpIfFalse(t) => {
+                    wp_try!(sp >= 1);
+                    sp -= 1;
+                    has_interesting_work = true;
+                    wp_edge!(t as usize, sp, rdepth, idepth, swdepth);
+                    wp_edge!(next_pc, sp, rdepth, idepth, swdepth);
+                    continue;
+                }
+                Op::SlotJumpIfFalse(s, t) => {
+                    wp_try!((s as usize) < num_slots);
+                    touched_slots[s as usize] = true;
+                    has_interesting_work = true;
+                    wp_edge!(t as usize, sp, rdepth, idepth, swdepth);
+                    wp_edge!(next_pc, sp, rdepth, idepth, swdepth);
+                    continue;
+                }
+                Op::JumpIfFalseKeep(t) | Op::JumpIfTrueKeep(t) => {
+                    wp_try!(sp >= 1);
+                    has_interesting_work = true;
+                    wp_edge!(t as usize, sp, rdepth, idepth, swdepth);
+                    wp_edge!(next_pc, sp - 1, rdepth, idepth, swdepth);
+                    continue;
+                }
+                Op::JumpIfNullKeep(t) => {
+                    wp_try!(sp >= 1);
+                    has_interesting_work = true;
+                    wp_edge!(t as usize, sp, rdepth, idepth, swdepth);
+                    wp_edge!(next_pc, sp, rdepth, idepth, swdepth);
+                    continue;
+                }
+                Op::JumpIfEq(t)
+                | Op::JumpIfNotEq(t)
+                | Op::JumpIfNotLess(t)
+                | Op::JumpIfNotLessEq(t)
+                | Op::JumpIfNotGreater(t)
+                | Op::JumpIfNotGreaterEq(t) => {
+                    wp_try!(sp >= 2);
+                    sp -= 2;
+                    has_interesting_work = true;
+                    wp_edge!(t as usize, sp, rdepth, idepth, swdepth);
+                    wp_edge!(next_pc, sp, rdepth, idepth, swdepth);
+                    continue;
+                }
+                Op::Ret => {
+                    wp_try!(sp >= 1);
+                    continue;
+                }
+                Op::RetVoid => {
+                    continue;
+                }
+                _ => return prune_or_reject(clean_pc),
+            }
+
+            if next_pc < n {
+                wp_edge!(next_pc, sp, rdepth, idepth, swdepth);
+            }
+        }
+
+        if matches!(mode, BodyMode::WholeProc) && !has_interesting_work {
+            return SinglePassOutcome::Reject;
+        }
     } else {
         // Non-OSR (WholeProc / Inlined): linear Pass 1 over `0..n`.
         let mut pc = 0usize;
@@ -3737,8 +4660,16 @@ fn analyze_body_single_pass(
                         {
                             return SinglePassOutcome::Reject;
                         }
+                    } else if sym == sym::TRANSFORM {
+                        if set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_OBJ).is_none()
+                            || set_field_kind(&mut field_kinds, pc, FIELD_KIND_TRANSFORM).is_none()
+                        {
+                            return SinglePassOutcome::Reject;
+                        }
                     } else {
-                        if set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_OBJ).is_none() {
+                        if matrix_component_default(sym).is_none()
+                            && set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_OBJ).is_none()
+                        {
                             return SinglePassOutcome::Reject;
                         }
                         if sym == sym::LOC {
@@ -3768,9 +4699,11 @@ fn analyze_body_single_pass(
                             return SinglePassOutcome::Reject;
                         }
                     } else if sym == sym::LOC
+                        || sym == sym::TRANSFORM
                         || ((flags & FIELD_IC_PLAIN_READ) == 0
                             && coord_index_for_sym(sym).is_none())
-                        || set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_OBJ).is_none()
+                        || (matrix_component_default(sym).is_none()
+                            && set_slot_kind(&mut slot_kinds, s as usize, SLOT_KIND_OBJ).is_none())
                         || set_field_kind(&mut field_kinds, pc, FIELD_KIND_NUM).is_none()
                     {
                         return SinglePassOutcome::Reject;
@@ -3785,7 +4718,11 @@ fn analyze_body_single_pass(
                     if sym == sym::LEN {
                         return SinglePassOutcome::Reject;
                     }
-                    if sym == sym::LOC {
+                    if sym == sym::TRANSFORM {
+                        if set_field_kind(&mut field_kinds, pc, FIELD_KIND_TRANSFORM).is_none() {
+                            return SinglePassOutcome::Reject;
+                        }
+                    } else if sym == sym::LOC {
                         if set_field_kind(&mut field_kinds, pc, FIELD_KIND_OBJ).is_none() {
                             return SinglePassOutcome::Reject;
                         }
@@ -3802,7 +4739,7 @@ fn analyze_body_single_pass(
                     let Some(sym) = cp.syms.get(si as usize).map(|x| x.0) else {
                         return SinglePassOutcome::Reject;
                     };
-                    if crate::vm_exec::is_special_field_sym(sym)
+                    if crate::vm_exec::is_special_read_field_sym(sym)
                         || vm.static_member_names.contains(&sym)
                     {
                         return SinglePassOutcome::Reject;
@@ -3814,7 +4751,11 @@ fn analyze_body_single_pass(
                     let Some((sym, flags)) = allowed_field_ic(ic) else {
                         return SinglePassOutcome::Reject;
                     };
-                    if sym == sym::LOC {
+                    if sym == sym::TRANSFORM {
+                        if set_field_kind(&mut field_kinds, pc, FIELD_KIND_TRANSFORM).is_none() {
+                            return SinglePassOutcome::Reject;
+                        }
+                    } else if sym == sym::LOC {
                         if set_field_kind(&mut field_kinds, pc, FIELD_KIND_OBJ).is_none() {
                             return SinglePassOutcome::Reject;
                         }
@@ -4085,10 +5026,21 @@ fn analyze_body_single_pass(
                     st.pop()?;
                 }
                 Op::KeepExprRoot | Op::Stmt(_) | Op::StmtEnd | Op::NextStmt(_) => {}
-                Op::LoadSlotField(_, _) | Op::LoadSelfField(_) | Op::LoadInstanceVar(_) => {
+                Op::LoadSlotField(s, ic) => {
+                    let sym = cp.field_ics.read(ic as usize, |x| x.sym);
+                    if !is_osr && matrix_component_default(sym).is_some() {
+                        soft_constraints.push((InferSrc::Slot(s), SLOT_KIND_OBJ));
+                    }
                     st.push(InferSrc::Field(pc as u16));
                 }
-                Op::AddSlotField(_, _) => {
+                Op::LoadSelfField(_) | Op::LoadInstanceVar(_) => {
+                    st.push(InferSrc::Field(pc as u16));
+                }
+                Op::AddSlotField(s, ic) => {
+                    let sym = cp.field_ics.read(ic as usize, |x| x.sym);
+                    if !is_osr && matrix_component_default(sym).is_some() {
+                        soft_constraints.push((InferSrc::Slot(s), SLOT_KIND_OBJ));
+                    }
                     let v = *st.last()?;
                     direct_constraints.push((v, SLOT_KIND_NUM));
                     *st.last_mut()? = InferSrc::Num;
@@ -4098,6 +5050,8 @@ fn analyze_body_single_pass(
                     let sym = cp.field_ics.read(ic as usize, |x| x.sym);
                     if sym == sym::LEN {
                         direct_constraints.push((base, SLOT_KIND_LIST));
+                    } else if !is_osr && matrix_component_default(sym).is_some() {
+                        soft_constraints.push((base, SLOT_KIND_OBJ));
                     } else {
                         direct_constraints.push((base, SLOT_KIND_OBJ));
                     }
@@ -4268,6 +5222,14 @@ fn analyze_body_single_pass(
                     NativeOp::ValuesSum | NativeOp::Length | NativeOp::IsList => {
                         soft_constraints.push((args[0], SLOT_KIND_LIST));
                     }
+                    NativeOp::GetStep => {
+                        direct_constraints.push((args[0], SLOT_KIND_OBJ));
+                        direct_constraints.push((args[1], SLOT_KIND_NUM));
+                    }
+                    NativeOp::GetDist | NativeOp::GetDir => {
+                        direct_constraints.push((args[0], SLOT_KIND_OBJ));
+                        direct_constraints.push((args[1], SLOT_KIND_OBJ));
+                    }
                     NativeOp::IsNull | NativeOp::IsNum | NativeOp::IsText | NativeOp::IsPath => {}
                     _ => {
                         for &a in &args[..argc as usize] {
@@ -4275,7 +5237,11 @@ fn analyze_body_single_pass(
                         }
                     }
                 }
-                st.push(InferSrc::Num);
+                st.push(if matches!(nop, NativeOp::GetStep) {
+                    InferSrc::Obj
+                } else {
+                    InferSrc::Num
+                });
             }
             Op::RangeInit => {
                 let c = st.pop()?;
@@ -4414,6 +5380,32 @@ fn analyze_body_single_pass(
     })();
     if infer_ok.is_none() {
         return SinglePassOutcome::Reject;
+    }
+
+    // Propagate `FIELD_KIND_TRANSFORM` / `SLOT_KIND_TRANSFORM` forward along slot assignments
+    // BEFORE `direct_constraints` and `cp.slot_types`, so `var/matrix/M = A.transform` keeps
+    // `SLOT_KIND_TRANSFORM` even when followed by `istype(M)` or `M.a..f` reads.
+    if !is_osr {
+        for _ in 0..8 {
+            let mut changed = false;
+            for &(dst_s, src) in &slot_store_edges {
+                if !touched_slots[dst_s] || slot_kinds[dst_s] != SLOT_KIND_UNUSED {
+                    continue;
+                }
+                let src_is_tf = match src {
+                    InferSrc::Field(fpc) => field_kinds[fpc as usize] == FIELD_KIND_TRANSFORM,
+                    InferSrc::Slot(s2) => slot_kinds[s2 as usize] == SLOT_KIND_TRANSFORM,
+                    _ => false,
+                };
+                if src_is_tf {
+                    slot_kinds[dst_s] = SLOT_KIND_TRANSFORM;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     // Apply hard direct constraints first, then soft hints (e.g., `length`/`values_sum`/`islist`),
@@ -4631,7 +5623,7 @@ fn analyze_body_single_pass(
     let mut has_val_iters = false;
 
     let fail_p2 = |clean_pc: usize| -> SinglePassOutcome {
-        if is_osr && clean_pc > entry_pc {
+        if (is_osr || cold_exits.is_some()) && clean_pc > entry_pc {
             SinglePassOutcome::PruneAt(clean_pc)
         } else {
             SinglePassOutcome::Reject
@@ -4653,6 +5645,9 @@ fn analyze_body_single_pass(
             return None;
         }
         if is_ext_exit(target) || is_cold(target) {
+            if !is_osr && is_cold(target) {
+                return Some(());
+            }
             if st.stack.is_empty()
                 && st.switch_stack.is_empty()
                 && st.range_depth == entry_rdepth
@@ -4677,6 +5672,12 @@ fn analyze_body_single_pass(
         {
             next_st.clean_pc = target;
             next_st.written = false;
+        } else if !is_osr
+            && cold_exits.is_some()
+            && next_st.stack.is_empty()
+            && next_st.switch_stack.is_empty()
+        {
+            next_st.clean_pc = target;
         }
         match &mut entry_states[target] {
             None => {
@@ -4699,6 +5700,10 @@ fn analyze_body_single_pass(
                     return None;
                 }
                 let mut changed = false;
+                if !is_osr && cold_exits.is_some() && next_st.clean_pc < existing.clean_pc {
+                    existing.clean_pc = next_st.clean_pc;
+                    changed = true;
+                }
                 for (ex, &inc) in existing.stack.iter_mut().zip(next_st.stack.iter()) {
                     let joined = join_val_kind(*ex, inc)?;
                     if *ex != joined {
@@ -4734,6 +5739,7 @@ fn analyze_body_single_pass(
             FIELD_KIND_NUM => Some(ValKind::NumOrNull),
             FIELD_KIND_OBJ => Some(ValKind::Obj),
             FIELD_KIND_LIST => Some(ValKind::List),
+            FIELD_KIND_TRANSFORM => Some(ValKind::Transform),
             _ => None,
         }
     };
@@ -4751,6 +5757,12 @@ fn analyze_body_single_pass(
         {
             st.clean_pc = pc;
             st.written = false;
+        } else if !is_osr
+            && cold_exits.is_some()
+            && st.stack.is_empty()
+            && st.switch_stack.is_empty()
+        {
+            st.clean_pc = pc;
         }
         let cur_clean = st.clean_pc;
         let op = canonical_op(ops[pc]);
@@ -4781,7 +5793,7 @@ fn analyze_body_single_pass(
                         merge_edge(t, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
                         return Some(());
                     }
-                    ValKind::Obj | ValKind::Path(_) => return None,
+                    ValKind::Obj | ValKind::Path(_) | ValKind::Transform => return None,
                 },
                 Op::LoadNull => st.stack.push(ValKind::Null),
                 Op::LoadNum(_) | Op::LoadDot | Op::LoadGlobal(_) => {
@@ -4797,6 +5809,7 @@ fn analyze_body_single_pass(
                     SLOT_KIND_NUM => st.stack.push(ValKind::NumOrNull),
                     SLOT_KIND_OBJ => st.stack.push(ValKind::Obj),
                     SLOT_KIND_LIST => st.stack.push(ValKind::List),
+                    SLOT_KIND_TRANSFORM => st.stack.push(ValKind::Transform),
                     _ => return None,
                 },
                 Op::StoreSlot(s) | Op::InitSlot(s) => {
@@ -4808,7 +5821,8 @@ fn analyze_body_single_pass(
                     match (sk, v) {
                         (SLOT_KIND_NUM, ValKind::NumOrNull | ValKind::Null)
                         | (SLOT_KIND_OBJ, ValKind::Obj | ValKind::Null)
-                        | (SLOT_KIND_LIST, ValKind::List | ValKind::Null) => {}
+                        | (SLOT_KIND_LIST, ValKind::List | ValKind::Null)
+                        | (SLOT_KIND_TRANSFORM, ValKind::Transform | ValKind::Null) => {}
                         _ => return None,
                     }
                     if is_osr {
@@ -4824,7 +5838,8 @@ fn analyze_body_single_pass(
                     match (sk, v) {
                         (SLOT_KIND_NUM, ValKind::NumOrNull | ValKind::Null)
                         | (SLOT_KIND_OBJ, ValKind::Obj | ValKind::Null)
-                        | (SLOT_KIND_LIST, ValKind::List | ValKind::Null) => {}
+                        | (SLOT_KIND_LIST, ValKind::List | ValKind::Null)
+                        | (SLOT_KIND_TRANSFORM, ValKind::Transform | ValKind::Null) => {}
                         _ => return None,
                     }
                     if is_osr {
@@ -4958,6 +5973,12 @@ fn analyze_body_single_pass(
                         SLOT_KIND_OBJ if sym != sym::LEN => {
                             st.stack.push(field_val_kind(field_kinds[pc])?);
                         }
+                        SLOT_KIND_TRANSFORM
+                            if matrix_component_default(sym).is_some()
+                                && field_kinds[pc] == FIELD_KIND_NUM =>
+                        {
+                            st.stack.push(ValKind::NumOrNull);
+                        }
                         _ => return None,
                     }
                 }
@@ -4965,6 +5986,8 @@ fn analyze_body_single_pass(
                     let sym = cp.field_ics.read(ic as usize, |x| x.sym);
                     let ok = if sym == sym::LEN {
                         slot_kinds[s as usize] == SLOT_KIND_LIST
+                    } else if matrix_component_default(sym).is_some() {
+                        matches!(slot_kinds[s as usize], SLOT_KIND_OBJ | SLOT_KIND_TRANSFORM)
                     } else {
                         slot_kinds[s as usize] == SLOT_KIND_OBJ
                     };
@@ -4985,6 +6008,12 @@ fn analyze_body_single_pass(
                         ValKind::List if sym == sym::LEN => st.stack.push(ValKind::NumOrNull),
                         ValKind::Obj if sym != sym::LEN => {
                             st.stack.push(field_val_kind(field_kinds[pc])?);
+                        }
+                        ValKind::Transform
+                            if matrix_component_default(sym).is_some()
+                                && field_kinds[pc] == FIELD_KIND_NUM =>
+                        {
+                            st.stack.push(ValKind::NumOrNull);
                         }
                         ValKind::Null => {
                             st.stack.push(field_val_kind(field_kinds[pc])?);
@@ -5144,8 +6173,10 @@ fn analyze_body_single_pass(
                 Op::Eq | Op::NotEq => {
                     let r = st.stack.pop()?;
                     let l = st.stack.pop()?;
-                    let ok = !matches!(l, ValKind::Path(_)) && !matches!(r, ValKind::Path(_))
-                        || matches!((l, r), (ValKind::Path(_), ValKind::Path(_)));
+                    let ok = !matches!(l, ValKind::Transform)
+                        && !matches!(r, ValKind::Transform)
+                        && (!matches!(l, ValKind::Path(_)) && !matches!(r, ValKind::Path(_))
+                            || matches!((l, r), (ValKind::Path(_), ValKind::Path(_))));
                     if !ok {
                         return None;
                     }
@@ -5198,15 +6229,25 @@ fn analyze_body_single_pass(
                         | NativeOp::IsObj
                         | NativeOp::IsArea
                         | NativeOp::IsLoc
-                        | NativeOp::IsMovable
-                        | NativeOp::ValuesSum
-                        | NativeOp::Length => {}
+                        | NativeOp::IsMovable => {}
+                        NativeOp::ValuesSum | NativeOp::Length => {
+                            if matches!(args[0], ValKind::Transform) {
+                                return None;
+                            }
+                        }
                         NativeOp::IsPath => {
                             if argc == 2
                                 && !matches!(
                                     (args[0], args[1]),
                                     (ValKind::Path(_), ValKind::Path(_))
-                                        | (ValKind::Null | ValKind::NumOrNull | ValKind::Obj | ValKind::List, _)
+                                        | (
+                                            ValKind::Null
+                                                | ValKind::NumOrNull
+                                                | ValKind::Obj
+                                                | ValKind::List
+                                                | ValKind::Transform,
+                                            _
+                                        )
                                 )
                             {
                                 return None;
@@ -5216,9 +6257,24 @@ fn analyze_body_single_pass(
                             (
                                 ValKind::Obj | ValKind::List | ValKind::NumOrNull | ValKind::Null,
                                 ValKind::Path(_) | ValKind::Obj | ValKind::Null,
-                            ) => {}
+                            )
+                            | (ValKind::Transform, ValKind::Path(_) | ValKind::Null) => {}
                             _ => return None,
                         },
+                        NativeOp::GetStep => {
+                            if !matches!(args[0], ValKind::Obj | ValKind::Null)
+                                || !matches!(args[1], ValKind::NumOrNull | ValKind::Null)
+                            {
+                                return None;
+                            }
+                        }
+                        NativeOp::GetDist | NativeOp::GetDir => {
+                            if !matches!(args[0], ValKind::Obj | ValKind::Null)
+                                || !matches!(args[1], ValKind::Obj | ValKind::Null)
+                            {
+                                return None;
+                            }
+                        }
                         _ => {
                             for &a in &args[..argc as usize] {
                                 if !matches!(a, ValKind::NumOrNull | ValKind::Null) {
@@ -5227,7 +6283,11 @@ fn analyze_body_single_pass(
                             }
                         }
                     }
-                    st.stack.push(ValKind::NumOrNull);
+                    st.stack.push(if matches!(nop, NativeOp::GetStep) {
+                        ValKind::Obj
+                    } else {
+                        ValKind::NumOrNull
+                    });
                 }
 
                 Op::RangeInit => {
@@ -5460,7 +6520,7 @@ fn analyze_body_single_pass(
                         ValKind::Null => {
                             merge_edge(t, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
                         }
-                        ValKind::Obj | ValKind::List => {
+                        ValKind::Obj | ValKind::List | ValKind::Transform => {
                             let mut taken = st.clone();
                             *taken.stack.last_mut().unwrap() = ValKind::Null;
                             merge_edge(t, &taken, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
@@ -5491,7 +6551,7 @@ fn analyze_body_single_pass(
                         ValKind::Path(_) => {
                             merge_edge(t, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
                         }
-                        ValKind::NumOrNull | ValKind::Obj | ValKind::List => {
+                        ValKind::NumOrNull | ValKind::Obj | ValKind::List | ValKind::Transform => {
                             merge_edge(t, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
                             st.stack.pop()?;
                             merge_edge(next_pc, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
@@ -5515,7 +6575,7 @@ fn analyze_body_single_pass(
                         ValKind::Path(_) => {
                             merge_edge(next_pc, &st, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
                         }
-                        ValKind::NumOrNull | ValKind::Obj | ValKind::List => {
+                        ValKind::NumOrNull | ValKind::Obj | ValKind::List | ValKind::Transform => {
                             let mut taken = st.clone();
                             *taken.stack.last_mut().unwrap() = ValKind::Null;
                             merge_edge(t, &taken, &mut entry_states, &mut worklist, &mut saw_backedge_p2)?;
@@ -5527,8 +6587,10 @@ fn analyze_body_single_pass(
                 Op::JumpIfEq(target) | Op::JumpIfNotEq(target) => {
                     let r = st.stack.pop()?;
                     let l = st.stack.pop()?;
-                    let ok = !matches!(l, ValKind::Path(_)) && !matches!(r, ValKind::Path(_))
-                        || matches!((l, r), (ValKind::Path(_), ValKind::Path(_)));
+                    let ok = !matches!(l, ValKind::Transform)
+                        && !matches!(r, ValKind::Transform)
+                        && (!matches!(l, ValKind::Path(_)) && !matches!(r, ValKind::Path(_))
+                            || matches!((l, r), (ValKind::Path(_), ValKind::Path(_))));
                     if !ok {
                         return None;
                     }
@@ -5612,6 +6674,9 @@ fn analyze_body_single_pass(
     if is_osr && !saw_backedge_p2 {
         return SinglePassOutcome::Reject;
     }
+    if !is_osr && cold_exits.is_some() && (has_writes || (!saw_ret_void && !saw_fallthrough_end && joined_ret.is_none())) {
+        return SinglePassOutcome::Reject;
+    }
 
     let ret_kind = if is_osr {
         ValKind::Null
@@ -5672,6 +6737,9 @@ fn analyze_body_single_pass(
         .take(cp.fixed_params.min(MAX_JIT_PARAMS))
         .enumerate()
     {
+        if *slot_kind == SLOT_KIND_TRANSFORM {
+            return SinglePassOutcome::Reject;
+        }
         param_kinds[i] = *slot_kind;
     }
 
@@ -7241,6 +8309,42 @@ impl EmitShared {
         b.ins().fcvt_from_sint(types::F32, masked)
     }
 
+    /// Read a `/matrix` component (`a`..`f`) from a non-escaping `ValKind::Transform` handle.
+    /// Fast path: `mat_id == IDENTITY_TRANSFORM_ID` returns the compile-time identity constant
+    /// with zero FFI and zero memory reads; otherwise delegates to `emit_read_field_inline`
+    /// and forces `tag = 1` (matching `mat_of`: stored `Null` coerces to `0.0`).
+    fn emit_read_transform_component(
+        &self,
+        b: &mut FunctionBuilder<'_>,
+        mat_id: ClifVal,
+        sym: Sym,
+        cache_idx: u32,
+        fail_blk: Block,
+    ) -> (ClifVal, ClifVal) {
+        let def = matrix_component_default(sym).unwrap();
+        let is_ident = b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, mat_id, IDENTITY_TRANSFORM_ID as i64);
+        let ident_blk = b.create_block();
+        let mat_blk = b.create_block();
+        let done_blk = b.create_block();
+        b.ins().brif(is_ident, ident_blk, &[], mat_blk, &[]);
+
+        b.switch_to_block(ident_blk);
+        let fv = b.ins().f32const(def);
+        b.def_var(self.field_tmp_val, fv);
+        b.ins().jump(done_blk, &[]);
+
+        b.switch_to_block(mat_blk);
+        let (lv, _lt) = self.emit_read_field_inline(b, mat_id, sym, cache_idx, fail_blk);
+        b.def_var(self.field_tmp_val, lv);
+        b.ins().jump(done_blk, &[]);
+
+        b.switch_to_block(done_blk);
+        let o8 = b.ins().iconst(types::I8, 1);
+        (b.use_var(self.field_tmp_val), o8)
+    }
+
     /// Recursively emit Cranelift IR for a whole-proc JIT, an inlined callee (depth 1..2),
     /// or a Loop OSR body. Caller initializes `vars` (`slot_*`, `r_*`) and jumps into
     /// the entry block returned by `pc_blocks[entry_pc]` (or switches into `entry_blk`).
@@ -7274,6 +8378,10 @@ impl EmitShared {
 
         let fn_read_obj_field = self.helpers.read_obj_field;
         let fn_read_list_field = self.helpers.read_list_field;
+        let fn_read_transform_ro = self.helpers.read_transform_ro;
+        let fn_get_step = self.helpers.get_step;
+        let fn_get_dist = self.helpers.get_dist;
+        let fn_get_dir = self.helpers.get_dir;
         let fn_read_global = self.helpers.read_global_num;
         let fn_make_list_empty = self.helpers.make_list_empty;
         let fn_iter_start = self.helpers.iter_start;
@@ -7428,7 +8536,7 @@ impl EmitShared {
                         let t = b.use_var(stack_tag[d]);
                         emit_truthy_num(b, v, t)
                     }
-                    ValKind::Obj => {
+                    ValKind::Obj | ValKind::Transform => {
                         let id = b.use_var(stack_obj[d]);
                         b.ins()
                             .icmp_imm_s(IntCC::NotEqual, id, NULL_OBJ_ID as i64)
@@ -7552,7 +8660,20 @@ impl EmitShared {
                         pc_blocks[target].unwrap()
                     }
                 }
-                _ => pc_blocks[target].unwrap(),
+                ExitMode::WholeProc { bailout_blk } => {
+                    if analyzed.cold_exits[target] {
+                        *bailout_blk
+                    } else {
+                        pc_blocks[target].unwrap()
+                    }
+                }
+                ExitMode::Inlined { fail_blk, .. } => {
+                    if analyzed.cold_exits[target] {
+                        *fail_blk
+                    } else {
+                        pc_blocks[target].unwrap()
+                    }
+                }
             }
         };
 
@@ -7715,7 +8836,7 @@ impl EmitShared {
                             let t = b.use_var(slot_tag[idx]);
                             push_val_tag(&mut b, sp, v, t);
                         }
-                        SLOT_KIND_OBJ => {
+                        SLOT_KIND_OBJ | SLOT_KIND_TRANSFORM => {
                             let id = b.use_var(slot_obj[idx]);
                             b.def_var(stack_obj[sp], id);
                         }
@@ -7736,7 +8857,7 @@ impl EmitShared {
                             b.def_var(slot_tag[idx], t);
                             mark_slot_dirty(&mut b, &exit_mode, idx);
                         }
-                        SLOT_KIND_OBJ => {
+                        SLOT_KIND_OBJ | SLOT_KIND_TRANSFORM => {
                             let id = read_obj_or_null(&mut b, sp - 1, src_k);
                             b.def_var(slot_obj[idx], id);
                         }
@@ -7998,6 +9119,16 @@ impl EmitShared {
                         let lp = b.use_var(slot_list[idx]);
                         let loaded = self.emit_list_len_inline(b, lp, bailout_block);
                         push_num(&mut b, sp, loaded);
+                    } else if analyzed.slot_kinds[idx] == SLOT_KIND_TRANSFORM {
+                        let mat_id = b.use_var(slot_obj[idx]);
+                        let (lv, lt) = self.emit_read_transform_component(
+                            b,
+                            mat_id,
+                            sym,
+                            analyzed.mono_cache_slots[pc],
+                            bailout_block,
+                        );
+                        push_val_tag(&mut b, sp, lv, lt);
                     } else {
                         let obj_id = b.use_var(slot_obj[idx]);
                         match analyzed.field_kinds[pc] {
@@ -8047,6 +9178,20 @@ impl EmitShared {
                                     b.ins().load(ptr_ty, MemFlagsData::trusted(), out_addr, 0);
                                 b.def_var(stack_list[sp], loaded);
                             }
+                            FIELD_KIND_TRANSFORM => {
+                                let out_addr = b.ins().stack_addr(ptr_ty, out_slot, 0);
+                                let call = b
+                                    .ins()
+                                    .call(fn_read_transform_ro, &[ctx_ptr, obj_id, out_addr]);
+                                let ok = b.inst_results(call)[0];
+                                let ok_flag = b.ins().icmp_imm_s(IntCC::NotEqual, ok, 0);
+                                let cont = b.create_block();
+                                b.ins().brif(ok_flag, cont, &[], bailout_block, &[]);
+                                b.switch_to_block(cont);
+                                let loaded =
+                                    b.ins().load(types::I32, MemFlagsData::trusted(), out_addr, 0);
+                                b.def_var(stack_obj[sp], loaded);
+                            }
                             _ => unreachable!(),
                         }
                     }
@@ -8059,6 +9204,16 @@ impl EmitShared {
                     let loaded_v = if sym == sym::LEN {
                         let lp = b.use_var(slot_list[idx]);
                         self.emit_list_len_inline(b, lp, bailout_block)
+                    } else if analyzed.slot_kinds[idx] == SLOT_KIND_TRANSFORM {
+                        let mat_id = b.use_var(slot_obj[idx]);
+                        let (lv, _lt) = self.emit_read_transform_component(
+                            b,
+                            mat_id,
+                            sym,
+                            analyzed.mono_cache_slots[pc],
+                            bailout_block,
+                        );
+                        lv
                     } else {
                         let obj_id = b.use_var(slot_obj[idx]);
                         let (lv, lt) = if let Some(ci) = coord_index_for_sym(sym) {
@@ -8128,6 +9283,20 @@ impl EmitShared {
                                 b.ins().load(ptr_ty, MemFlagsData::trusted(), out_addr, 0);
                             b.def_var(stack_list[sp], loaded);
                         }
+                        FIELD_KIND_TRANSFORM => {
+                            let out_addr = b.ins().stack_addr(ptr_ty, out_slot, 0);
+                            let call = b
+                                .ins()
+                                .call(fn_read_transform_ro, &[ctx_ptr, obj_id, out_addr]);
+                            let ok = b.inst_results(call)[0];
+                            let ok_flag = b.ins().icmp_imm_s(IntCC::NotEqual, ok, 0);
+                            let cont = b.create_block();
+                            b.ins().brif(ok_flag, cont, &[], bailout_block, &[]);
+                            b.switch_to_block(cont);
+                            let loaded =
+                                b.ins().load(types::I32, MemFlagsData::trusted(), out_addr, 0);
+                            b.def_var(stack_obj[sp], loaded);
+                        }
                         _ => unreachable!(),
                     }
                 }
@@ -8186,6 +9355,16 @@ impl EmitShared {
                         let lp = b.use_var(stack_list[sp - 1]);
                         let loaded = self.emit_list_len_inline(b, lp, bailout_block);
                         push_num(&mut b, sp - 1, loaded);
+                    } else if base_k == ValKind::Transform {
+                        let mat_id = b.use_var(stack_obj[sp - 1]);
+                        let (lv, lt) = self.emit_read_transform_component(
+                            b,
+                            mat_id,
+                            sym,
+                            analyzed.mono_cache_slots[pc],
+                            bailout_block,
+                        );
+                        push_val_tag(&mut b, sp - 1, lv, lt);
                     } else {
                         let obj_id = b.use_var(stack_obj[sp - 1]);
                         match analyzed.field_kinds[pc] {
@@ -8234,6 +9413,20 @@ impl EmitShared {
                                 let loaded =
                                     b.ins().load(ptr_ty, MemFlagsData::trusted(), out_addr, 0);
                                 b.def_var(stack_list[sp - 1], loaded);
+                            }
+                            FIELD_KIND_TRANSFORM => {
+                                let out_addr = b.ins().stack_addr(ptr_ty, out_slot, 0);
+                                let call = b
+                                    .ins()
+                                    .call(fn_read_transform_ro, &[ctx_ptr, obj_id, out_addr]);
+                                let ok = b.inst_results(call)[0];
+                                let ok_flag = b.ins().icmp_imm_s(IntCC::NotEqual, ok, 0);
+                                let cont = b.create_block();
+                                b.ins().brif(ok_flag, cont, &[], bailout_block, &[]);
+                                b.switch_to_block(cont);
+                                let loaded =
+                                    b.ins().load(types::I32, MemFlagsData::trusted(), out_addr, 0);
+                                b.def_var(stack_obj[sp - 1], loaded);
                             }
                             _ => unreachable!(),
                         }
@@ -8753,6 +9946,17 @@ impl EmitShared {
                                     let lp = b.use_var(stack_list[sp - 1]);
                                     self.emit_istype_list_path(b, lp, ty_idx, bailout_block)
                                 }
+                                ValKind::Transform => {
+                                    if vm.ty_matrix.is_some_and(|mt| vm.is_subtype(mt, ty)) {
+                                        let id = b.use_var(stack_obj[sp - 1]);
+                                        let nn = b
+                                            .ins()
+                                            .icmp_imm_s(IntCC::NotEqual, id, NULL_OBJ_ID as i64);
+                                        b.ins().select(nn, f1, f0)
+                                    } else {
+                                        f0
+                                    }
+                                }
                                 ValKind::Null | ValKind::NumOrNull => f0,
                                 ValKind::Path(_) => unreachable!(),
                             }
@@ -8764,7 +9968,7 @@ impl EmitShared {
                                 let nn = b.ins().icmp_imm_s(IntCC::NotEqual, t, 0);
                                 b.ins().select(nn, f1, f0)
                             }
-                            ValKind::Obj => {
+                            ValKind::Obj | ValKind::Transform => {
                                 let id = b.use_var(stack_obj[sp - 1]);
                                 let nn = b
                                     .ins()
@@ -8822,7 +10026,7 @@ impl EmitShared {
                                     let isn = b.ins().icmp_imm_s(IntCC::Equal, t, 0);
                                     b.ins().select(isn, f1, f0)
                                 }
-                                ValKind::Obj => {
+                                ValKind::Obj | ValKind::Transform => {
                                     let id = b.use_var(stack_obj[base]);
                                     let isn = b
                                         .ins()
@@ -8949,9 +10153,50 @@ impl EmitShared {
                                     let lp = b.use_var(stack_list[base]);
                                     self.emit_istype_list_path(b, lp, ty_idx, bailout_block)
                                 }
+                                (ValKind::Transform, ValKind::Path(ty_idx)) => {
+                                    let ty = NodeIndex::new(ty_idx as usize);
+                                    if vm.ty_matrix.is_some_and(|mt| vm.is_subtype(mt, ty)) {
+                                        let id = b.use_var(stack_obj[base]);
+                                        let nn = b
+                                            .ins()
+                                            .icmp_imm_s(IntCC::NotEqual, id, NULL_OBJ_ID as i64);
+                                        b.ins().select(nn, f1, f0)
+                                    } else {
+                                        f0
+                                    }
+                                }
                                 _ => f0,
                             };
                             push_num(&mut b, base, out);
+                        }
+                        NativeOp::GetStep => {
+                            let obj_id = read_obj_or_null(&mut b, base, entry_st.stack[base]);
+                            let (dir_v, _) =
+                                read_num_or_null(&mut b, base + 1, entry_st.stack[base + 1]);
+                            let call = b.ins().call(fn_get_step, &[ctx_ptr, obj_id, dir_v]);
+                            let res_id = b.inst_results(call)[0];
+                            b.def_var(stack_obj[base], res_id);
+                        }
+                        NativeOp::GetDist | NativeOp::GetDir => {
+                            let id_a = read_obj_or_null(&mut b, base, entry_st.stack[base]);
+                            let id_b =
+                                read_obj_or_null(&mut b, base + 1, entry_st.stack[base + 1]);
+                            let out_addr = b.ins().stack_addr(ptr_ty, out_slot, 0);
+                            let func = if matches!(nop, NativeOp::GetDist) {
+                                fn_get_dist
+                            } else {
+                                fn_get_dir
+                            };
+                            let call = b.ins().call(func, &[ctx_ptr, id_a, id_b, out_addr]);
+                            let ok = b.inst_results(call)[0];
+                            let ok_flag = b.ins().icmp_imm_s(IntCC::NotEqual, ok, 0);
+                            let cont = b.create_block();
+                            b.ins().brif(ok_flag, cont, &[], bailout_block, &[]);
+                            b.switch_to_block(cont);
+                            let loaded = b
+                                .ins()
+                                .load(types::F32, MemFlagsData::trusted(), out_addr, 0);
+                            push_num(&mut b, base, loaded);
                         }
                         NativeOp::Length => {
                             let out = match entry_st.stack[base] {
@@ -9477,7 +10722,7 @@ impl EmitShared {
                             let t = b.use_var(slot_tag[s]);
                             emit_truthy_num(&mut b, v, t)
                         }
-                        SLOT_KIND_OBJ => {
+                        SLOT_KIND_OBJ | SLOT_KIND_TRANSFORM => {
                             let id = b.use_var(slot_obj[s]);
                             b.ins()
                                 .icmp_imm_s(IntCC::NotEqual, id, NULL_OBJ_ID as i64)
@@ -9549,7 +10794,7 @@ impl EmitShared {
                             let next_blk = resolve_target(&mut b, &mut exit_mode, next_pc);
                             b.ins().brif(truthy, next_blk, &[], target_blk, &[]);
                         }
-                        ValKind::Obj | ValKind::List => {
+                        ValKind::Obj | ValKind::List | ValKind::Transform => {
                             let truthy = emit_stack_truthy(&mut b, sp - 1, top);
                             let next_blk = resolve_target(&mut b, &mut exit_mode, next_pc);
                             let falsy_blk = b.create_block();
@@ -9596,7 +10841,7 @@ impl EmitShared {
                         ValKind::Path(_) => {
                             b.ins().jump(target_blk, &[]);
                         }
-                        ValKind::NumOrNull | ValKind::Obj | ValKind::List => {
+                        ValKind::NumOrNull | ValKind::Obj | ValKind::List | ValKind::Transform => {
                             let truthy = emit_stack_truthy(&mut b, sp - 1, top);
                             let next_blk = resolve_target(&mut b, &mut exit_mode, next_pc);
                             b.ins().brif(truthy, target_blk, &[], next_blk, &[]);
@@ -9640,13 +10885,13 @@ impl EmitShared {
                             let next_blk = resolve_target(&mut b, &mut exit_mode, next_pc);
                             b.ins().jump(next_blk, &[]);
                         }
-                        ValKind::NumOrNull | ValKind::Obj | ValKind::List => {
+                        ValKind::NumOrNull | ValKind::Obj | ValKind::List | ValKind::Transform => {
                             let is_null = match top {
                                 ValKind::NumOrNull => {
                                     let tag = b.use_var(stack_tag[sp - 1]);
                                     b.ins().icmp_imm_s(IntCC::Equal, tag, 0)
                                 }
-                                ValKind::Obj => {
+                                ValKind::Obj | ValKind::Transform => {
                                     let id = b.use_var(stack_obj[sp - 1]);
                                     b.ins()
                                         .icmp_imm_s(IntCC::Equal, id, NULL_OBJ_ID as i64)
@@ -9908,11 +11153,25 @@ impl EmitShared {
             }
 
             if !terminated {
-                if let ExitMode::Osr(osr) = &mut exit_mode {
-                    if next_pc > osr.latch_pc || analyzed.cold_exits[next_pc] {
-                        let target_blk = resolve_target(&mut b, &mut exit_mode, next_pc);
-                        b.ins().jump(target_blk, &[]);
-                        terminated = true;
+                match &mut exit_mode {
+                    ExitMode::Osr(osr) => {
+                        if next_pc > osr.latch_pc || analyzed.cold_exits[next_pc] {
+                            let target_blk = resolve_target(&mut b, &mut exit_mode, next_pc);
+                            b.ins().jump(target_blk, &[]);
+                            terminated = true;
+                        }
+                    }
+                    ExitMode::WholeProc { bailout_blk } => {
+                        if next_pc < n && analyzed.cold_exits[next_pc] {
+                            b.ins().jump(*bailout_blk, &[]);
+                            terminated = true;
+                        }
+                    }
+                    ExitMode::Inlined { fail_blk, .. } => {
+                        if next_pc < n && analyzed.cold_exits[next_pc] {
+                            b.ins().jump(*fail_blk, &[]);
+                            terminated = true;
+                        }
                     }
                 }
             }
@@ -13022,5 +14281,218 @@ var/global/OUT = ""
     OUT = "[r1]#[r2]#[r3]#[r4]#[r5]#[r6]"
 "#;
         assert_three_tier_parity(src, &["iter_append_local"], &[], None);
+    }
+
+    #[test]
+    fn pixel_move_transform_spatial_and_cold_branch_jit_parity() {
+        // Verifies:
+        // 1. Plain-read FieldIC & JIT for `step_x`/`step_y`/`bound_width`/`bound_height` (while writes stay special).
+        // 2. Native JIT `get_step`/`get_turf`/`get_dist`/`get_dir` (including `pixloc` bailout parity).
+        // 3. Zero-alloc non-escaping `atom.transform` (`ValKind::Transform`) with identity, scaled,
+        //    translated, null-field matrix, and non-atom custom `var/transform` bailout.
+        // 4. Read-only WholeProc cold-branch bailout pruning (`dmrun_pixel_dist`-style + early-return
+        //    `dmrun_is_generic_floor_trigger`-style + inlined cold lazy-init guard).
+        let src = r#"
+var/global/OUT = ""
+var/global/ops_ver = 5
+
+/world
+    maxx = 10
+    maxy = 10
+    maxz = 1
+
+/datum/custom_tf
+    var/transform = 123
+
+/obj/mover
+    var/flag = 0
+    var/list/tags = null
+
+/proc/has_v5()
+    if(!ops_ver)
+        ops_ver = text2num("5")
+    return ops_ver >= 5
+
+/proc/is_oversized_tf(atom/A)
+    if(!A)
+        return 0
+    var/matrix/M = A.transform
+    if(!M || !istype(M))
+        return 0
+    return (M.a * M.a + M.d * M.d > 1.5625) || (M.b * M.b + M.e * M.e > 1.5625) || abs(M.c) > 8 || abs(M.f) > 8
+
+/proc/carrier_of(atom/A)
+    if(!A || isturf(A))
+        return A
+    var/atom/cur = A
+    var/hops = 0
+    while(cur && !isturf(cur.loc) && hops < 8)
+        cur = cur.loc
+        hops++
+    return cur
+
+/proc/slow_visual_box(atom/A)
+    return list("tag" = "[A.x],[A.y]", "val" = A.x * 10 + A.y)
+
+/proc/pixel_dist_like(atom/A, atom/B)
+    if(!A || !B)
+        return 999999
+    if(A == B)
+        return 0
+    var/turf/TA = get_step(A, 0)
+    var/turf/TB = get_step(B, 0)
+    if(!TA || !TB || TA.z != TB.z)
+        return 999999
+    var/atom/CA = carrier_of(A)
+    var/atom/CB = carrier_of(B)
+    var/a_over = (!isturf(CA) && is_oversized_tf(CA))
+    var/b_over = (!isturf(CB) && is_oversized_tf(CB))
+    if(a_over || b_over)
+        var/list/ba = slow_visual_box(CA)
+        var/list/bb = slow_visual_box(CB)
+        return ba["val"] + bb["val"] + 1000
+    var/ax = (TA.x - 1) * 32
+    var/ay = (TA.y - 1) * 32
+    if(ismovable(CA))
+        var/atom/movable/MA = CA
+        ax += MA.step_x + (MA.bound_width > 32 ? MA.bound_width - 32 : 0)
+        ay += MA.step_y + (MA.bound_height > 32 ? MA.bound_height - 32 : 0)
+    var/bx = (TB.x - 1) * 32
+    var/by = (TB.y - 1) * 32
+    if(ismovable(CB))
+        var/atom/movable/MB = CB
+        bx += MB.step_x + (MB.bound_width > 32 ? MB.bound_width - 32 : 0)
+        by += MB.step_y + (MB.bound_height > 32 ? MB.bound_height - 32 : 0)
+    var/dx = bx - ax
+    var/dy = by - ay
+    return sqrt(dx * dx + dy * dy) + (has_v5() ? 0 : 10000)
+
+/proc/early_filter_like(obj/mover/M)
+    if(!M || !M.flag || !isturf(M.loc))
+        return 0
+    return M.tags["hit"] ? 1 : 0
+
+/proc/spatial_pair(A, B)
+    var/turf/T = get_step(A, 4)
+    var/d1 = get_dist(A, B)
+    var/d2 = get_dir(A, B)
+    return (T ? T.x : -1) * 1000 + d1 * 10 + d2
+
+/world/New()
+    var/obj/mover/A = new(locate(2, 2, 1))
+    var/obj/mover/B = new(locate(5, 6, 1))
+    A.step_x = 4
+    A.step_y = 0
+    B.step_x = 4
+    B.step_y = 0
+    B.bound_width = 40
+    B.bound_height = 32
+    var/obj/mover/C = new(A)
+    var/obj/mover/S = new(locate(3, 3, 1))
+    S.transform = matrix(2, 0, 0, 0, 2, 0)
+    var/obj/mover/T = new(locate(4, 4, 1))
+    var/matrix/MN = matrix()
+    MN.a = null
+    MN.c = 12
+    T.transform = MN
+    var/obj/mover/F = new(locate(2, 2, 1))
+    F.flag = 1
+    F.tags = list("hit" = 1)
+    var/datum/custom_tf/DT = new()
+
+    // Warm up and exercise JIT hot paths (no bailouts)
+    var/hot_d = 0
+    var/hot_c = 0
+    var/hot_sp = 0
+    var/hot_ef = 0
+    var/hot_tf = 0
+    for(var/i = 1 to 10)
+        hot_d = pixel_dist_like(A, B)
+        hot_c = pixel_dist_like(C, B)
+        hot_sp = spatial_pair(A, B)
+        hot_ef += early_filter_like(A)
+        hot_tf += is_oversized_tf(A)
+
+    // Exercise cold-branch bailouts & edge cases (scaled transform, null matrix component,
+    // custom datum transform, pixloc get_dist/get_dir, cold string-lookup path in early_filter_like)
+    var/cold_s = pixel_dist_like(S, B)
+    var/cold_t = is_oversized_tf(T)
+    var/cold_dt = is_oversized_tf(DT)
+    var/cold_ef = early_filter_like(F)
+    var/pixloc/PA = new(A)
+    var/pixloc/PB = new(B)
+    var/cold_pix = spatial_pair(PA, PB)
+    OUT = "[round(hot_d, 0.01)]|[round(hot_c, 0.01)]|[hot_sp]|[hot_ef]|[hot_tf]|[cold_s]|[cold_t]|[cold_dt]|[cold_ef]|[cold_pix]"
+"#;
+        let (vm, out) = assert_three_tier_parity(
+            src,
+            &[
+                "is_oversized_tf",
+                "carrier_of",
+                "pixel_dist_like",
+                "early_filter_like",
+                "spatial_pair",
+            ],
+            &[],
+            None,
+        );
+        assert!(vm.vm_stats.jit_calls >= 30, "expected hot JIT calls, got {}", vm.vm_stats.jit_calls);
+        assert!(vm.vm_stats.jit_inlined_calls >= 20, "expected inlined calls in pixel_dist_like, got {}", vm.vm_stats.jit_inlined_calls);
+        assert!(out.contains("|0|0|"), "expected hot_ef=0 and hot_tf=0 in {out}");
+
+        // Verify zero `/matrix` heap allocations during 50 consecutive JIT calls to `is_oversized_tf`
+        // on an atom with unset (identity) transform!
+        let zero_src = r#"
+/obj/mover
+var/global/obj/mover/TEST_A
+/world/New()
+    TEST_A = new
+/proc/is_oversized_tf(atom/A)
+    if(!A)
+        return 0
+    var/matrix/M = A.transform
+    if(!M || !istype(M))
+        return 0
+    return (M.a * M.a + M.d * M.d > 1.5625) || (M.b * M.b + M.e * M.e > 1.5625) || abs(M.c) > 8 || abs(M.f) > 8
+"#;
+        with_jit_override(true, 1, || {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("zero_alloc_tf.dme");
+            std::fs::write(&dme, zero_src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = true;
+            vm.boot(&[]).unwrap();
+            let sym_a = vm.intern("TEST_A");
+            let atom_val = vm.get_global_sym(sym_a).unwrap().unwrap();
+            let mut f = Frame::new(Value::Null, Value::Null);
+            // Warm up 2 calls so JIT is compiled
+            for _ in 0..2 {
+                let r = vm
+                    .call_global_pub(&mut f, "is_oversized_tf", vec![(None, atom_val.clone())])
+                    .unwrap();
+                assert_eq!(r.as_num(), Some(0.0));
+            }
+            let objs_before = vm.objs.len();
+            let calls_before = vm.vm_stats.jit_calls;
+            let bailouts_before = vm.vm_stats.jit_bailouts;
+            for _ in 0..50 {
+                let r = vm
+                    .call_global_pub(&mut f, "is_oversized_tf", vec![(None, atom_val.clone())])
+                    .unwrap();
+                assert_eq!(r.as_num(), Some(0.0));
+            }
+            assert_eq!(
+                vm.vm_stats.jit_calls,
+                calls_before + 50,
+                "all 50 calls to is_oversized_tf must execute via Cranelift JIT"
+            );
+            assert_eq!(
+                vm.objs.len(),
+                objs_before,
+                "JIT is_oversized_tf on identity transform must allocate ZERO /matrix objects"
+            );
+            assert_eq!(vm.vm_stats.jit_bailouts, bailouts_before);
+        });
     }
 }

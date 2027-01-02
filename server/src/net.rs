@@ -100,12 +100,89 @@ pub(crate) fn client_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../client")
 }
 
+/// Pre-parsed, immutable SS14 appearance payload shared zero-copy across all SS14
+/// clients and identical rows sharing a `CachedAppearance`.
+#[derive(Debug)]
+pub struct Ss14AppData {
+    /// Monotonic `CachedAppearance` identity; equal `uid` implies byte-identical appearance JSON.
+    pub uid: u64,
+    /// Shared raw appearance JSON slice (no retained `serde_json::Value` DOM tree).
+    pub raw_json: Arc<str>,
+    /// Precomputed FNV-1a hash of `raw_json` bytes for zero-parse raw-cache lookups across UIDs.
+    pub raw_hash: u64,
+    pub step_xy: (f32, f32),
+    pub has_img_flag: bool,
+    pub img_json_loc: Option<u32>,
+}
+
+/// Pre-extracted immutable SS14 world atom / `client.image` row shared zero-copy across peers.
+#[derive(Debug)]
+pub struct Ss14AtomRowData {
+    pub id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub rank: u8,
+    pub name: Box<str>,
+    pub app: Arc<Ss14AppData>,
+    pub glide: f32,
+    pub is_image: bool,
+    pub image_loc_id: Option<u32>,
+    pub image_anchor_x: f32,
+    pub image_anchor_y: f32,
+    pub image_mouse: Option<u8>,
+    pub image_loc_plane: Option<i32>,
+}
+
+/// Pre-extracted immutable SS14 screen / HUD row shared zero-copy across peers.
+#[derive(Debug)]
+pub struct Ss14ScreenRowData {
+    pub id: u32,
+    pub screen_loc: Box<str>,
+    pub name: Box<str>,
+    pub app: Arc<Ss14AppData>,
+}
+
+/// Position/sub-tile-step-only update for an SS14 movable whose OpenDream `DreamAppearance`
+/// (`dir`, `glide`, `pixel_offset`, overlays, etc.) is completely unchanged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ss14PoseUpdate {
+    pub id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub step_x: f32,
+    pub step_y: f32,
+}
+
+/// Zero-JSON structured view packet sent directly from `view.rs` Phase 2 workers to `dmrun-ss14`.
+#[derive(Debug)]
+pub struct Ss14ViewPacket {
+    pub is_delta: bool,
+    pub cx: i32,
+    pub cy: i32,
+    pub cz: i32,
+    pub rx: i32,
+    pub ry: i32,
+    pub tick_lag: f32,
+    pub world_time: Option<f32>,
+    pub eye_id: u32,
+    pub eye_step: [f32; 2],
+    pub eye_pixel: [f32; 2],
+    pub sight_flags: i32,
+    pub removed_atoms: Vec<u32>,
+    pub removed_screen: Vec<u32>,
+    pub pose_deltas: Vec<Ss14PoseUpdate>,
+    pub atoms: Vec<Arc<Ss14AtomRowData>>,
+    pub screen: Vec<Arc<Ss14ScreenRowData>>,
+}
+
 /// One queued outbound message: UTF-8 JSON for browsers, or a native BYOND
 /// message body `(kind, body)` for a DreamSeeker session. The native transport
 /// owns framing and RUNSUB encryption; the VM only produces body bytes.
 #[derive(Debug)]
 pub enum WsPayload {
     Json(String),
+    /// Shared pre-serialized JSON broadcast (e.g. chat/output) avoiding per-peer `String` clones.
+    SharedJson(Arc<str>),
     Native(u16, Vec<u8>),
     /// Shared pre-encoded native BYOND frame body (e.g. broadcast chat/output/browse/link)
     /// so many DreamSeeker connections reuse one encoded body without per-client JSON parsing.
@@ -118,6 +195,8 @@ pub enum WsPayload {
         filename: String,
         data: Arc<[u8]>,
     },
+    /// Structured zero-JSON view frame for an SS14/OpenDream client session.
+    Ss14View(Box<Ss14ViewPacket>),
 }
 
 impl WsPayload {
@@ -125,6 +204,7 @@ impl WsPayload {
     pub(crate) fn queued_bytes(&self) -> usize {
         match self {
             Self::Json(text) => text.len(),
+            Self::SharedJson(text) => text.len(),
             Self::Native(_, body) => body.len().saturating_add(16),
             Self::NativeShared(_, body) => body.len().saturating_add(16),
             Self::NativeBatch(frames) => frames.iter().fold(
@@ -146,6 +226,12 @@ impl WsPayload {
             Self::Ss14BrowseResource { filename, data } => {
                 filename.len().saturating_add(data.len())
             }
+            Self::Ss14View(pkt) => std::mem::size_of::<Ss14ViewPacket>()
+                .saturating_add(pkt.atoms.len().saturating_mul(std::mem::size_of::<Arc<Ss14AtomRowData>>()))
+                .saturating_add(pkt.screen.len().saturating_mul(std::mem::size_of::<Arc<Ss14ScreenRowData>>()))
+                .saturating_add(pkt.pose_deltas.len().saturating_mul(std::mem::size_of::<Ss14PoseUpdate>()))
+                .saturating_add(pkt.removed_atoms.len().saturating_mul(std::mem::size_of::<u32>()))
+                .saturating_add(pkt.removed_screen.len().saturating_mul(std::mem::size_of::<u32>())),
         }
     }
 }
@@ -422,29 +508,43 @@ impl WsOut {
             },
             #[cfg(test)]
             OutSink::Text(tx) => tx.send(msg),
-            OutSink::Payload(tx) => tx.send(WsPayload::Json(msg)).map_err(|e| match e.0 {
-                WsPayload::Json(msg) => std::sync::mpsc::SendError(msg),
-                _ => unreachable!("only JSON was sent"),
-            }),
+            OutSink::Payload(tx) => {
+                if self.ss14 && is_ss14_ignored_message_type(message_type(&msg).as_deref()) {
+                    return Ok(());
+                }
+                tx.send(WsPayload::Json(msg)).map_err(|e| match e.0 {
+                    WsPayload::Json(msg) => std::sync::mpsc::SendError(msg),
+                    _ => unreachable!("only JSON was sent"),
+                })
+            }
         }
     }
 
     pub(crate) fn broadcast_event(&self, msg: &Arc<str>) {
-        if let OutSink::Browser(out) = &self.sink {
-            let (kind, follow_ui) = match message_type(msg).as_deref() {
-                Some("clock" | "stats" | "server_stats") => (Kind::Telemetry, false),
-                Some("statpanels") => (Kind::Bulk(outbound::BulkKind::StatPanels), false),
-                Some("verbs") => (Kind::Bulk(outbound::BulkKind::Verbs), false),
-                Some("browse" | "output" | "msg" | "font_resource" | "preload") => {
-                    (Kind::Bulk(outbound::BulkKind::Ui), false)
+        match &self.sink {
+            OutSink::Browser(out) => {
+                let (kind, follow_ui) = match message_type(msg).as_deref() {
+                    Some("clock" | "stats" | "server_stats") => (Kind::Telemetry, false),
+                    Some("statpanels") => (Kind::Bulk(outbound::BulkKind::StatPanels), false),
+                    Some("verbs") => (Kind::Bulk(outbound::BulkKind::Verbs), false),
+                    Some("browse" | "output" | "msg" | "font_resource" | "preload") => {
+                        (Kind::Bulk(outbound::BulkKind::Ui), false)
+                    }
+                    Some("winset" | "winclone") => (Kind::Event, true),
+                    Some("flick") => (Kind::ViewBarrier, false),
+                    _ => (Kind::Event, false),
+                };
+                let _ = out.send_event_ordered(kind, outbound::Payload::Shared(msg.clone()), follow_ui);
+            }
+            OutSink::Payload(tx) if self.ss14 => {
+                if is_ss14_ignored_message_type(message_type(msg).as_deref()) {
+                    return;
                 }
-                Some("winset" | "winclone") => (Kind::Event, true),
-                Some("flick") => (Kind::ViewBarrier, false),
-                _ => (Kind::Event, false),
-            };
-            let _ = out.send_event_ordered(kind, outbound::Payload::Shared(msg.clone()), follow_ui);
-        } else {
-            let _ = self.send(msg.to_string());
+                let _ = tx.send(WsPayload::SharedJson(Arc::clone(msg)));
+            }
+            _ => {
+                let _ = self.send(msg.to_string());
+            }
         }
     }
 
@@ -690,6 +790,16 @@ impl WsOut {
         }
     }
 
+    /// Queue a structured zero-JSON view frame for an SS14/OpenDream client session.
+    #[inline]
+    pub(crate) fn send_ss14_view(&self, pkt: Box<Ss14ViewPacket>) -> bool {
+        if !self.ss14 {
+            return false;
+        }
+        let OutSink::Payload(tx) = &self.sink else { return false };
+        tx.send(WsPayload::Ss14View(pkt)).is_ok()
+    }
+
     /// Construct an outbound channel for an SS14/OpenDream client session.
     pub(crate) fn from_ss14(tx: Sender<WsPayload>, auth_verified: bool) -> Self {
         Self {
@@ -719,6 +829,14 @@ impl WsOut {
     pub(crate) fn with_native_catalog(tx: impl Into<NativeSender>, catalog: Arc<std::sync::Mutex<Catalog>>) -> Self {
         Self { sink: OutSink::Payload(tx.into()), native_catalog: Some(catalog), ss14: false, auth_verified: false, supports_sight_turf: false, byond_hub_info: None }
     }
+}
+
+#[inline]
+fn is_ss14_ignored_message_type(kind: Option<&str>) -> bool {
+    matches!(
+        kind,
+        Some("clock" | "stats" | "server_stats" | "preload" | "map_format")
+    )
 }
 
 fn message_type(text: &str) -> Option<std::borrow::Cow<'_, str>> {

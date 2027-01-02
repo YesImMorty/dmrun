@@ -2083,3 +2083,289 @@ fn jitter_buffer_removal_ticks_handshake_timeout_verb_isolation_redial_json_and_
     auth_handle.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn queued_batch_senders_mtu_pack_datagrams_and_coalesce_animation_appearances() {
+    use dmrun_ss14::opendream::{
+        FlickEvent, MsgBrowse, MsgSound, MsgWinClone, MsgWinSet,
+    };
+
+    let dir = temp_test_dir("queued-batch");
+    let zip_path = dir.join("Content.Client.zip");
+    write_synthetic_client_pack_zip(&zip_path);
+
+    let mut cfg = Ss14ServerConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &zip_path);
+    cfg.auth_mode = AuthMode::Disabled;
+    let mut server = Ss14Server::start(cfg).expect("start Ss14Server");
+    let addr = server.local_addr();
+    let schema = server.schema();
+
+    let mut client = SimClient::connect(&mut server, addr, 9001);
+    let mut events = Vec::new();
+    client.send_reliable(
+        &MsgLoginStart {
+            user_name: "BatchTester".into(),
+            can_auth: false,
+            need_pub_key: false,
+            encrypt: false,
+        }
+        .encode(),
+    );
+    let _ = MsgLoginSuccess::decode(&client.recv_next(&mut server, &mut events), true).unwrap();
+    let dict = drive_post_login_bootstrap_to_in_game(&mut client, &mut server, schema, &mut events);
+    let peer_id = events
+        .drain(..)
+        .find_map(|ev| match ev {
+            Ss14ClientEvent::Joined { peer_id, .. } => Some(peer_id),
+            _ => None,
+        })
+        .expect("Joined");
+
+    // 1. Queue 20 MsgOutputs + MsgWinSet + MsgWinClone + MsgSound + MsgBrowse and flush ONCE.
+    //    All 24 messages (~600B total) MUST coalesce into at most 2 MTU-packed UDP datagrams!
+    let dgrams_before = server.perf_stats().datagrams_sent;
+    for i in 0..20 {
+        server
+            .queue_output(
+                peer_id,
+                &MsgOutput {
+                    value: format!("chat-line-{i}"),
+                    control: None,
+                },
+            )
+            .unwrap();
+    }
+    server
+        .queue_winset(peer_id, "mapwindow.map".into(), "focus=true".into())
+        .unwrap();
+    server
+        .queue_winclone(peer_id, "browser".into(), "browser_1".into())
+        .unwrap();
+    server
+        .queue_sound(peer_id, &MsgSound::stop_channel(3))
+        .unwrap();
+    server
+        .queue_browse(
+            peer_id,
+            &MsgBrowse {
+                size: (400, 300),
+                window: Some("browser_1".into()),
+                html_source: Some("<b>hi</b>".into()),
+            },
+        )
+        .unwrap();
+
+    // Nothing transmitted until flush_peer_now!
+    assert_eq!(
+        server.perf_stats().datagrams_sent,
+        dgrams_before,
+        "queue_* must not transmit UDP datagrams before flush_peer_now"
+    );
+
+    let (flushed_dgrams, flushed_bytes) = server.flush_peer_now(peer_id);
+    assert!(flushed_bytes > 0);
+    assert!(
+        flushed_dgrams <= 2,
+        "expected 24 small queued messages to MTU-pack into <= 2 datagrams, got {flushed_dgrams}"
+    );
+
+    // Verify all 24 messages arrive and decode in exact order
+    for i in 0..20 {
+        let out = MsgOutput::decode(&client.recv_next(&mut server, &mut events), schema).unwrap();
+        assert_eq!(out.value, format!("chat-line-{i}"));
+    }
+    let ws = MsgWinSet::decode(&client.recv_next(&mut server, &mut events), schema).unwrap();
+    assert_eq!(ws.control_id, "mapwindow.map");
+    assert_eq!(ws.params, "focus=true");
+    let wc = MsgWinClone::decode(&client.recv_next(&mut server, &mut events), schema).unwrap();
+    assert_eq!(wc.control_id, "browser");
+    assert_eq!(wc.clone_id, "browser_1");
+    let snd = MsgSound::decode(&client.recv_next(&mut server, &mut events), schema).unwrap();
+    assert_eq!(snd.sound_data.channel, 3);
+    assert_eq!(snd.resource, None);
+    let br = MsgBrowse::decode(&client.recv_next(&mut server, &mut events), schema).unwrap();
+    assert_eq!(br.window.as_deref(), Some("browser_1"));
+    assert_eq!(br.html_source.as_deref(), Some("<b>hi</b>"));
+
+    // 2. Test queue_all_states + queue_animations (3 distinct unsent target appearances + nested overlay)
+    //    + queue_flicks + flush_all_peers -> ONE coalesced NewAppearancesEvent before all 3 AnimationEvents,
+    //    all packed into minimal UDP datagrams!
+    let base_app = server.intern_appearance(DreamAppearance {
+        name: "BaseAtom".into(),
+        icon: Some(1),
+        icon_state: Some("base".into()),
+        ..Default::default()
+    });
+    let nested_ov = server.intern_appearance(DreamAppearance {
+        name: "AnimOverlay".into(),
+        icon: Some(1),
+        icon_state: Some("ov".into()),
+        ..Default::default()
+    });
+    let anim_app1 = server.intern_appearance(DreamAppearance {
+        name: "Anim1".into(),
+        icon: Some(1),
+        icon_state: Some("a1".into()),
+        overlays: vec![nested_ov],
+        ..Default::default()
+    });
+    let anim_app2 = server.intern_appearance(DreamAppearance {
+        name: "Anim2".into(),
+        icon: Some(1),
+        icon_state: Some("a2".into()),
+        ..Default::default()
+    });
+    let anim_app3 = server.intern_appearance(DreamAppearance {
+        name: "Anim3".into(),
+        icon: Some(1),
+        icon_state: Some("a3".into()),
+        ..Default::default()
+    });
+
+    {
+        let sc = server.scene_mut(peer_id).unwrap();
+        sc.upsert_atom(
+            10_050,
+            SceneAtom {
+                name: "Actor".into(),
+                position: [5.0, 5.0],
+                appearance_id: base_app,
+            },
+        );
+    }
+
+    let anims = vec![
+        AnimationEvent {
+            entity: 10_050,
+            turf_id: None,
+            target_appearance_id: anim_app1,
+            duration_ticks_100ns: 2_000_000,
+            easing: 1,
+            loop_count: 1,
+            flags: 0,
+            delay: 0,
+            chain_anim: false,
+        },
+        AnimationEvent {
+            entity: 10_050,
+            turf_id: None,
+            target_appearance_id: anim_app2,
+            duration_ticks_100ns: 2_000_000,
+            easing: 1,
+            loop_count: 1,
+            flags: 0,
+            delay: 0,
+            chain_anim: true,
+        },
+        AnimationEvent {
+            entity: 10_050,
+            turf_id: None,
+            target_appearance_id: anim_app3,
+            duration_ticks_100ns: 2_000_000,
+            easing: 1,
+            loop_count: 1,
+            flags: 0,
+            delay: 0,
+            chain_anim: true,
+        },
+    ];
+    let flicks = vec![
+        FlickEvent {
+            client_ref: ClientObjectReference::entity(10_050),
+            icon_id: 1,
+            icon_state: Some("spark".into()),
+        },
+        FlickEvent {
+            client_ref: ClientObjectReference::turf(5, 5, 1),
+            icon_id: 1,
+            icon_state: Some("flash".into()),
+        },
+    ];
+
+    assert_eq!(server.queue_all_states().unwrap(), 1);
+    assert_eq!(server.queue_animations(peer_id, &anims).unwrap(), 3);
+    assert_eq!(server.queue_flicks(peer_id, &flicks).unwrap(), 2);
+    let (tick_dgrams, _) = server.flush_all_peers();
+    assert!(
+        tick_dgrams <= 2,
+        "expected full state + coalesced animations + flicks to pack into <= 2 datagrams, got {tick_dgrams}"
+    );
+
+    // Expected exact wire sequence:
+    //   1. NewAppearancesEvent (base_app) [source_tick = 0]
+    //   2. MsgState (spawns entity 10_050)
+    //   3. ONE coalesced NewAppearancesEvent (nested_ov before anim_app1, plus anim_app2, anim_app3) [source_tick = 0]
+    //   4..6. AnimationEvent 1..3
+    //   7..8. FlickEvent 1..2
+    let m1 = MsgEntity::decode(&client.recv_next(&mut server, &mut events), schema).unwrap();
+    assert_eq!(m1.source_tick, 0);
+    let mut r1 = NetSerReader::new(&m1.payload, &dict);
+    assert_eq!(
+        r1.read_polymorphic_type_id().unwrap(),
+        Some(schema.core.new_appearances_event)
+    );
+    let apps1 = decompress_appearances(&NewAppearancesEvent::decode_body(&mut r1).unwrap().data)
+        .unwrap();
+    assert_eq!(apps1.len(), 1);
+    assert_eq!(apps1[0].0, base_app);
+
+    let m2 = MsgState::decode(&client.recv_next(&mut server, &mut events), schema, &dict).unwrap();
+    assert!(m2
+        .state
+        .entity_states
+        .as_ref()
+        .unwrap()
+        .iter()
+        .any(|e| e.net_entity == 10_050));
+
+    let m3 = MsgEntity::decode(&client.recv_next(&mut server, &mut events), schema).unwrap();
+    assert_eq!(m3.source_tick, 0);
+    let mut r3 = NetSerReader::new(&m3.payload, &dict);
+    assert_eq!(
+        r3.read_polymorphic_type_id().unwrap(),
+        Some(schema.core.new_appearances_event)
+    );
+    let anim_app_ids: Vec<u32> =
+        decompress_appearances(&NewAppearancesEvent::decode_body(&mut r3).unwrap().data)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+    assert_eq!(
+        anim_app_ids.len(),
+        4,
+        "all 3 animation targets + nested overlay must coalesce into ONE NewAppearancesEvent: {anim_app_ids:?}"
+    );
+    let pos_ov = anim_app_ids.iter().position(|&id| id == nested_ov).unwrap();
+    let pos_a1 = anim_app_ids.iter().position(|&id| id == anim_app1).unwrap();
+    assert!(
+        pos_ov < pos_a1,
+        "nested overlay must precede parent animation appearance"
+    );
+
+    for expected_target in [anim_app1, anim_app2, anim_app3] {
+        let ma = MsgEntity::decode(&client.recv_next(&mut server, &mut events), schema).unwrap();
+        let mut ra = NetSerReader::new(&ma.payload, &dict);
+        assert_eq!(
+            ra.read_polymorphic_type_id().unwrap(),
+            Some(schema.core.animation_event)
+        );
+        let decoded = AnimationEvent::decode_body(&mut ra).unwrap();
+        assert_eq!(decoded.entity, 10_050);
+        assert_eq!(decoded.target_appearance_id, expected_target);
+    }
+
+    for expected_state in ["spark", "flash"] {
+        let mf = MsgEntity::decode(&client.recv_next(&mut server, &mut events), schema).unwrap();
+        let mut rf = NetSerReader::new(&mf.payload, &dict);
+        assert_eq!(
+            rf.read_polymorphic_type_id().unwrap(),
+            Some(schema.core.flick_event)
+        );
+        let decoded = FlickEvent::decode_body(&mut rf, schema).unwrap();
+        assert_eq!(decoded.icon_state.as_deref(), Some(expected_state));
+    }
+
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

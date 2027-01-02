@@ -844,8 +844,9 @@ where
         w.write_bits_from(tlv_bytes, tlv_bit_len);
     }
 
-    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
-    enc.write_all(w.as_bytes())
+    let raw = w.as_bytes();
+    let mut enc = DeflateEncoder::new(Vec::with_capacity(raw.len() / 2 + 16), Compression::fast());
+    enc.write_all(raw)
         .context("failed to Deflate-compress appearances")?;
     enc.finish().context("failed to finish Deflate appearances stream")
 }
@@ -983,8 +984,10 @@ fn unique_child_appearance_ids(app: &DreamAppearance, self_id: u32) -> Vec<u32> 
 pub struct AppearanceInterner {
     next_id: u32,
     by_key: HashMap<Arc<[u8]>, u32>,
-    by_id: BTreeMap<u32, InternedAppearance>,
+    by_id: HashMap<u32, InternedAppearance>,
     client_sent: HashMap<u64, HashSet<u32>>,
+    scratch_tlv: BitWriter,
+    scratch_batch: BitWriter,
     interned_count: u64,
     cache_hits: u64,
 }
@@ -1002,7 +1005,7 @@ impl AppearanceInterner {
         let (tlv_bytes, tlv_bit_len) = build_cached_tlv(0, &fields_bytes, fields_bit_len);
         let key: Arc<[u8]> = Arc::from(fields_bytes);
         let mut by_key = HashMap::new();
-        let mut by_id = BTreeMap::new();
+        let mut by_id = HashMap::new();
         by_key.insert(Arc::clone(&key), 0);
         by_id.insert(
             0,
@@ -1019,6 +1022,8 @@ impl AppearanceInterner {
             by_key,
             by_id,
             client_sent: HashMap::new(),
+            scratch_tlv: BitWriter::with_capacity_bytes(64),
+            scratch_batch: BitWriter::with_capacity_bytes(256),
             interned_count: 0,
             cache_hits: 0,
         }
@@ -1027,12 +1032,14 @@ impl AppearanceInterner {
     /// Interns an appearance and increments its refcount (deduplicating identical
     /// appearances to the same `u32` ID). `id = 0` is always the blank appearance.
     ///
-    /// Encodes the canonical TLV fields once and caches the complete `(Id + fields + End)`
-    /// bit-packed TLV bytes so `MsgAllAppearances` and `NewAppearancesEvent` reuse them
+    /// Reuses an internal scratch `BitWriter` so cache hits perform zero heap
+    /// allocations, and caches the complete `(Id + fields + End)` bit-packed TLV
+    /// bytes on miss so `MsgAllAppearances` and `NewAppearancesEvent` reuse them
     /// without re-serializing.
     pub fn intern(&mut self, appearance: DreamAppearance) -> u32 {
-        let (fields_bytes, fields_bit_len) = appearance.encode_tlv_fields();
-        if let Some(&existing_id) = self.by_key.get(fields_bytes.as_slice()) {
+        self.scratch_tlv.clear();
+        appearance.write_tlv_fields_without_id(&mut self.scratch_tlv);
+        if let Some(&existing_id) = self.by_key.get(self.scratch_tlv.as_bytes()) {
             if let Some(entry) = self.by_id.get_mut(&existing_id) {
                 entry.refcount = entry.refcount.saturating_add(1);
             }
@@ -1041,7 +1048,9 @@ impl AppearanceInterner {
         }
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).expect("appearance ID space exhausted");
-        let (tlv_bytes, tlv_bit_len) = build_cached_tlv(id, &fields_bytes, fields_bit_len);
+        let fields_bytes = self.scratch_tlv.as_bytes();
+        let fields_bit_len = self.scratch_tlv.bit_len();
+        let (tlv_bytes, tlv_bit_len) = build_cached_tlv(id, fields_bytes, fields_bit_len);
         let child_ids = unique_child_appearance_ids(&appearance, id);
         let key: Arc<[u8]> = Arc::from(fields_bytes);
         self.by_key.insert(Arc::clone(&key), id);
@@ -1106,36 +1115,51 @@ impl AppearanceInterner {
         }
     }
 
-    /// Sweeps all appearances whose refcount dropped to `0` (never sweeps `id = 0`)
-    /// using a fixed-point loop that releases child overlay/underlay refcounts held
-    /// by swept parents, removes them from all client sent sets, and returns the
-    /// swept IDs for [`RemoveAppearancesEvent`].
-    pub fn sweep_unused(&mut self) -> Vec<u32> {
-        let mut removed: Vec<u32> = Vec::new();
-        loop {
-            let pass: Vec<u32> = self
+    /// Internal O(N + removed) worklist sweep removing all appearances whose refcount
+    /// dropped to `0` (never sweeps `id = 0`) and cascading child refcount decrements.
+    fn sweep_unused_ids(&mut self) -> Vec<u32> {
+        let mut worklist: Vec<u32> = self
+            .by_id
+            .iter()
+            .filter(|(&id, entry)| id != 0 && entry.refcount == 0)
+            .map(|(&id, _)| id)
+            .collect();
+        if worklist.is_empty() {
+            return Vec::new();
+        }
+        let mut removed: Vec<u32> = Vec::with_capacity(worklist.len());
+        while let Some(id) = worklist.pop() {
+            let should_remove = self
                 .by_id
-                .iter()
-                .filter(|(&id, entry)| id != 0 && entry.refcount == 0)
-                .map(|(&id, _)| id)
-                .collect();
-            if pass.is_empty() {
-                break;
+                .get(&id)
+                .is_some_and(|e| id != 0 && e.refcount == 0);
+            if !should_remove {
+                continue;
             }
-            for id in pass {
-                if let Some(entry) = self.by_id.remove(&id) {
-                    self.by_key.remove(&entry.key);
-                    let child_ids = unique_child_appearance_ids(&entry.appearance, id);
-                    for cid in child_ids {
-                        if let Some(child) = self.by_id.get_mut(&cid) {
-                            child.refcount = child.refcount.saturating_sub(1);
+            if let Some(entry) = self.by_id.remove(&id) {
+                self.by_key.remove(&entry.key);
+                let child_ids = unique_child_appearance_ids(&entry.appearance, id);
+                for cid in child_ids {
+                    if let Some(child) = self.by_id.get_mut(&cid) {
+                        child.refcount = child.refcount.saturating_sub(1);
+                        if cid != 0 && child.refcount == 0 {
+                            worklist.push(cid);
                         }
                     }
-                    removed.push(id);
                 }
+                removed.push(id);
             }
         }
         removed.sort_unstable();
+        removed
+    }
+
+    /// Sweeps all appearances whose refcount dropped to `0` (never sweeps `id = 0`)
+    /// using an O(N + removed) worklist loop that releases child overlay/underlay
+    /// refcounts held by swept parents, removes them from all client sent sets,
+    /// and returns the swept IDs for [`RemoveAppearancesEvent`].
+    pub fn sweep_unused(&mut self) -> Vec<u32> {
+        let removed = self.sweep_unused_ids();
         if !removed.is_empty() {
             for sent in self.client_sent.values_mut() {
                 for &id in &removed {
@@ -1144,6 +1168,30 @@ impl AppearanceInterner {
             }
         }
         removed
+    }
+
+    /// Like [`Self::sweep_unused`], but also returns only the swept appearance IDs
+    /// that each tracked client had actually received (avoiding redundant
+    /// `RemoveAppearancesEvent` packets to peers that never saw those appearances).
+    pub fn sweep_unused_for_clients(&mut self) -> (usize, HashMap<u64, Vec<u32>>) {
+        let removed = self.sweep_unused_ids();
+        let count = removed.len();
+        if count == 0 {
+            return (0, HashMap::new());
+        }
+        let mut per_client: HashMap<u64, Vec<u32>> = HashMap::new();
+        for (&client_id, sent) in &mut self.client_sent {
+            let mut client_removed: Vec<u32> = Vec::new();
+            for &id in &removed {
+                if sent.remove(&id) {
+                    client_removed.push(id);
+                }
+            }
+            if !client_removed.is_empty() {
+                per_client.insert(client_id, client_removed);
+            }
+        }
+        (count, per_client)
     }
 
     #[inline]
@@ -1226,6 +1274,32 @@ impl AppearanceInterner {
         order
     }
 
+    /// Compress an ordered slice of interned appearance IDs using `self.scratch_batch`
+    /// without allocating an intermediate `Vec<(&[u8], usize)>`.
+    fn compress_ordered_ids(&mut self, ordered: &[u32]) -> Result<Vec<u8>> {
+        self.scratch_batch.clear();
+        let mut count = 0i32;
+        for &id in ordered {
+            if self.by_id.contains_key(&id) {
+                count += 1;
+            }
+        }
+        self.scratch_batch.write_i32(count);
+        for &id in ordered {
+            if let Some(e) = self.by_id.get(&id) {
+                self.scratch_batch
+                    .write_bits_from(&e.tlv_bytes, e.tlv_bit_len);
+            }
+        }
+        let raw = self.scratch_batch.as_bytes();
+        let mut enc =
+            DeflateEncoder::new(Vec::with_capacity(raw.len() / 2 + 16), Compression::fast());
+        enc.write_all(raw)
+            .context("failed to Deflate-compress appearances")?;
+        enc.finish()
+            .context("failed to finish Deflate appearances stream")
+    }
+
     /// Directly encodes a wire `MsgAllAppearances` packet for `client_id` from the
     /// interner's pre-encoded TLV cache without cloning any [`DreamAppearance`] or
     /// re-serializing TLV fields, skipping `refcount == 0` entries and ordering
@@ -1236,12 +1310,13 @@ impl AppearanceInterner {
         schema: &ProtocolSchema,
     ) -> Result<Vec<u8>> {
         let msg_id = schema.require_msg_id("MsgAllAppearances")?;
-        let live_roots: Vec<u32> = self
+        let mut live_roots: Vec<u32> = self
             .by_id
             .iter()
             .filter(|(&id, e)| id == 0 || e.refcount > 0)
             .map(|(&id, _)| id)
             .collect();
+        live_roots.sort_unstable();
         let ordered = self.topological_post_order(live_roots, None);
         let sent = self.client_sent.entry(client_id).or_default();
         sent.clear();
@@ -1249,15 +1324,7 @@ impl AppearanceInterner {
         for &id in &ordered {
             sent.insert(id);
         }
-        let entries: Vec<(&[u8], usize)> = ordered
-            .iter()
-            .filter_map(|&id| {
-                self.by_id
-                    .get(&id)
-                    .map(|e| (e.tlv_bytes.as_slice(), e.tlv_bit_len))
-            })
-            .collect();
-        let compressed = compress_preencoded_appearances(entries)?;
+        let compressed = self.compress_ordered_ids(&ordered)?;
         let mut out = Vec::with_capacity(1 + compressed.len());
         out.push(msg_id);
         out.extend_from_slice(&compressed);
@@ -1269,7 +1336,11 @@ impl AppearanceInterner {
     /// ordered in topological post-order (children strictly before parents, breaking
     /// cycles defensively). Returns `None` if the client already has all of them.
     ///
-    /// Reuses pre-encoded cached TLV bytes directly instead of re-encoding each appearance.
+    /// Fast paths:
+    /// - Zero-allocation O(k) check when all `required_ids` are already sent to `client_id`.
+    /// - Skips topological DFS/HashSet allocations when all unsent IDs are leaves (no
+    ///   unsent overlay/underlay children).
+    /// - Reuses pre-encoded cached TLV bytes and internal `BitWriter` scratch buffer.
     pub fn drain_new_for_client(
         &mut self,
         client_id: u64,
@@ -1277,9 +1348,9 @@ impl AppearanceInterner {
     ) -> Result<Option<NewAppearancesEvent>> {
         let mut roots: Vec<u32> = Vec::new();
         {
-            let sent = self.client_sent.entry(client_id).or_default();
+            let sent = self.client_sent.get(&client_id);
             for id in required_ids {
-                if !sent.contains(&id) && self.by_id.contains_key(&id) {
+                if !sent.is_some_and(|s| s.contains(&id)) && self.by_id.contains_key(&id) {
                     roots.push(id);
                 }
             }
@@ -1287,12 +1358,33 @@ impl AppearanceInterner {
         if roots.is_empty() {
             return Ok(None);
         }
-        roots.sort_unstable();
-        roots.dedup();
+        if roots.len() > 1 {
+            roots.sort_unstable();
+            roots.dedup();
+        }
 
-        let pending_order = {
+        // Fast path: skip HashSet + DFS stack allocation when all roots have no unsent children.
+        let needs_topo = {
+            let sent = self.client_sent.get(&client_id);
+            roots.iter().any(|&id| {
+                self.by_id.get(&id).is_some_and(|e| {
+                    e.appearance
+                        .overlays
+                        .iter()
+                        .chain(e.appearance.underlays.iter())
+                        .any(|&child| {
+                            !sent.is_some_and(|s| s.contains(&child))
+                                && self.by_id.contains_key(&child)
+                        })
+                })
+            })
+        };
+
+        let pending_order = if needs_topo {
             let sent = self.client_sent.get(&client_id);
             self.topological_post_order(roots, sent)
+        } else {
+            roots
         };
         if pending_order.is_empty() {
             return Ok(None);
@@ -1303,15 +1395,7 @@ impl AppearanceInterner {
             sent.insert(id);
         }
 
-        let entries: Vec<(&[u8], usize)> = pending_order
-            .iter()
-            .filter_map(|&id| {
-                self.by_id
-                    .get(&id)
-                    .map(|e| (e.tlv_bytes.as_slice(), e.tlv_bit_len))
-            })
-            .collect();
-        let data = compress_preencoded_appearances(entries)?;
+        let data = self.compress_ordered_ids(&pending_order)?;
         Ok(Some(NewAppearancesEvent { data }))
     }
 
@@ -3427,6 +3511,23 @@ pub enum ClientImageTarget {
 }
 
 impl ClientImageTarget {
+    /// Sentinel target for nullspace-only child entities (such as clickable `vis_contents`
+    /// children) that `OpenDreamClient` resolves directly via `EntityManager` rather than
+    /// `ClientImagesSystem`. Spawns/updates/deletes the nullspace entity in `MsgState`
+    /// without emitting redundant `AddClientImageEvent` / `RemoveClientImageEvent` packets.
+    pub const NULLSPACE_ONLY: Self = Self::Turf {
+        x: -1_000_000,
+        y: -1_000_000,
+        z: -1,
+    };
+
+    /// Returns `true` when this target is an unrenderable nullspace-only sentinel
+    /// (`Turf` with `z < 0`, which can never match any real 1-based BYOND/OpenDream `MapId`).
+    #[inline]
+    pub const fn is_nullspace_only(self) -> bool {
+        matches!(self, Self::Turf { z, .. } if z < 0)
+    }
+
     #[inline]
     pub const fn to_add_event(self, image_entity: i32) -> AddClientImageEvent {
         match self {
@@ -3535,7 +3636,7 @@ pub struct Ss14PlayerScene {
     sent_grid_entity: Option<i32>,
 
     // Grid 16x16 chunk storage + dirty tracker
-    chunks: BTreeMap<(i32, i32), SceneChunk>,
+    chunks: HashMap<(i32, i32), SceneChunk>,
     dirty_chunks: HashSet<(i32, i32)>,
     last_tile_modified_tick: u32,
 
@@ -3551,23 +3652,26 @@ pub struct Ss14PlayerScene {
     eye_dirty_particles: bool,
 
     // Desired vs sent movable atoms + incremental dirty set
-    desired_atoms: BTreeMap<i32, SceneAtom>,
-    sent_atoms: BTreeMap<i32, SentAtom>,
+    desired_atoms: HashMap<i32, SceneAtom>,
+    sent_atoms: HashMap<i32, SentAtom>,
     dirty_atoms: HashSet<i32>,
 
     // Optional DreamParticlesComponent state keyed by NetEntity (atoms or Eye)
-    desired_particles: BTreeMap<i32, ParticleData>,
-    sent_particles: BTreeMap<i32, ParticleData>,
+    desired_particles: HashMap<i32, ParticleData>,
+    sent_particles: HashMap<i32, ParticleData>,
 
     // Desired vs sent nullspace HUD screen objects + incremental dirty set
-    desired_screen: BTreeMap<i32, SceneScreenObject>,
-    sent_screen: BTreeMap<i32, SentScreenObject>,
+    desired_screen: HashMap<i32, SceneScreenObject>,
+    sent_screen: HashMap<i32, SentScreenObject>,
     dirty_screen: HashSet<i32>,
 
     // Desired vs sent nullspace BYOND client.images + incremental dirty set
-    desired_client_images: BTreeMap<i32, SceneClientImage>,
-    sent_client_images: BTreeMap<i32, SentClientImage>,
+    desired_client_images: HashMap<i32, SceneClientImage>,
+    sent_client_images: HashMap<i32, SentClientImage>,
     dirty_client_images: HashSet<i32>,
+    /// Reverse index `attached_entity -> [client_image_net_entity]` for O(1) detachment
+    /// when a movable atom is removed instead of scanning all `desired_client_images`.
+    images_by_entity: HashMap<i32, Vec<i32>>,
 
     // Incremental appearance IDs introduced/changed since last delta drain
     dirty_appearance_ids: HashSet<u32>,
@@ -3597,7 +3701,7 @@ impl Ss14PlayerScene {
             sent_map_id: None,
             sent_map_entity: None,
             sent_grid_entity: None,
-            chunks: BTreeMap::new(),
+            chunks: HashMap::new(),
             dirty_chunks: HashSet::new(),
             last_tile_modified_tick: 0,
             eye_name: "Eye".to_string(),
@@ -3609,17 +3713,18 @@ impl Ss14PlayerScene {
             eye_dirty_sprite: true,
             eye_dirty_sight: true,
             eye_dirty_particles: false,
-            desired_atoms: BTreeMap::new(),
-            sent_atoms: BTreeMap::new(),
+            desired_atoms: HashMap::new(),
+            sent_atoms: HashMap::new(),
             dirty_atoms: HashSet::new(),
-            desired_particles: BTreeMap::new(),
-            sent_particles: BTreeMap::new(),
-            desired_screen: BTreeMap::new(),
-            sent_screen: BTreeMap::new(),
+            desired_particles: HashMap::new(),
+            sent_particles: HashMap::new(),
+            desired_screen: HashMap::new(),
+            sent_screen: HashMap::new(),
             dirty_screen: HashSet::new(),
-            desired_client_images: BTreeMap::new(),
-            sent_client_images: BTreeMap::new(),
+            desired_client_images: HashMap::new(),
+            sent_client_images: HashMap::new(),
             dirty_client_images: HashSet::new(),
+            images_by_entity: HashMap::new(),
             dirty_appearance_ids: HashSet::new(),
             has_sent_initial: false,
             last_sent_tick: 0,
@@ -3752,7 +3857,9 @@ impl Ss14PlayerScene {
             keep
         });
         for id in removed_ids {
-            self.desired_particles.remove(&id);
+            if !self.desired_particles.is_empty() {
+                self.desired_particles.remove(&id);
+            }
             if self.sent_atoms.contains_key(&id) {
                 self.dirty_atoms.insert(id);
             } else {
@@ -3781,17 +3888,39 @@ impl Ss14PlayerScene {
         }
     }
 
+    #[inline]
+    fn index_client_image_target(&mut self, img_id: i32, target: ClientImageTarget) {
+        if let ClientImageTarget::Entity(ent) = target {
+            self.images_by_entity.entry(ent).or_default().push(img_id);
+        }
+    }
+
+    #[inline]
+    fn unindex_client_image_target(&mut self, img_id: i32, target: ClientImageTarget) {
+        if let ClientImageTarget::Entity(ent) = target {
+            if let Some(list) = self.images_by_entity.get_mut(&ent) {
+                if let Some(pos) = list.iter().position(|&id| id == img_id) {
+                    list.swap_remove(pos);
+                }
+                if list.is_empty() {
+                    self.images_by_entity.remove(&ent);
+                }
+            }
+        }
+    }
+
     /// Removes any BYOND `client.images` overlay whose `net_entity` does not satisfy `predicate`.
     pub fn retain_client_images(&mut self, mut predicate: impl FnMut(i32) -> bool) {
-        let mut removed_ids = Vec::new();
-        self.desired_client_images.retain(|&id, _| {
+        let mut removed = Vec::new();
+        self.desired_client_images.retain(|&id, img| {
             let keep = predicate(id);
             if !keep {
-                removed_ids.push(id);
+                removed.push((id, img.target));
             }
             keep
         });
-        for id in removed_ids {
+        for (id, target) in removed {
+            self.unindex_client_image_target(id, target);
             if self.sent_client_images.contains_key(&id) {
                 self.dirty_client_images.insert(id);
             } else {
@@ -3801,22 +3930,16 @@ impl Ss14PlayerScene {
     }
 
     fn detach_client_images_for_entity(&mut self, attached_entity: i32) {
-        if self.desired_client_images.is_empty() {
+        let Some(detached) = self.images_by_entity.remove(&attached_entity) else {
             return;
-        }
-        let mut detached = Vec::new();
-        self.desired_client_images.retain(|&img_id, img| {
-            let drop_it = img.target == ClientImageTarget::Entity(attached_entity);
-            if drop_it {
-                detached.push(img_id);
-            }
-            !drop_it
-        });
+        };
         for img_id in detached {
-            if self.sent_client_images.contains_key(&img_id) {
-                self.dirty_client_images.insert(img_id);
-            } else {
-                self.dirty_client_images.remove(&img_id);
+            if self.desired_client_images.remove(&img_id).is_some() {
+                if self.sent_client_images.contains_key(&img_id) {
+                    self.dirty_client_images.insert(img_id);
+                } else {
+                    self.dirty_client_images.remove(&img_id);
+                }
             }
         }
     }
@@ -3857,6 +3980,13 @@ impl Ss14PlayerScene {
             return Vec::new();
         }
         self.dirty_appearance_ids.drain().collect()
+    }
+
+    /// Zero-allocation iterator draining all non-zero appearance IDs added or changed
+    /// since the last drain.
+    #[inline]
+    pub fn drain_dirty_appearance_ids(&mut self) -> std::collections::hash_set::Drain<'_, u32> {
+        self.dirty_appearance_ids.drain()
     }
 
     /// Clears the incremental dirty appearance set (called when performing a full resync).
@@ -3993,11 +4123,13 @@ impl Ss14PlayerScene {
         if appearance_changed && atom.appearance_id != 0 {
             self.dirty_appearance_ids.insert(atom.appearance_id);
         }
-        let matches_sent = self
-            .sent_atoms
-            .get(&net_entity)
-            .is_some_and(|prev| scene_atom_eq(&prev.state, &atom))
-            && self.desired_particles.get(&net_entity) == self.sent_particles.get(&net_entity);
+        let particles_match = (self.desired_particles.is_empty() && self.sent_particles.is_empty())
+            || self.desired_particles.get(&net_entity) == self.sent_particles.get(&net_entity);
+        let matches_sent = particles_match
+            && self
+                .sent_atoms
+                .get(&net_entity)
+                .is_some_and(|prev| scene_atom_eq(&prev.state, &atom));
         self.desired_atoms.insert(net_entity, atom);
         if matches_sent {
             self.dirty_atoms.remove(&net_entity);
@@ -4054,7 +4186,8 @@ impl Ss14PlayerScene {
     /// and cleans up any attached particles or client images.
     pub fn remove_atom(&mut self, net_entity: i32) {
         let removed_atom = self.desired_atoms.remove(&net_entity).is_some();
-        let removed_particles = self.desired_particles.remove(&net_entity).is_some();
+        let removed_particles = !self.desired_particles.is_empty()
+            && self.desired_particles.remove(&net_entity).is_some();
         if removed_atom || removed_particles {
             if self.sent_atoms.contains_key(&net_entity) {
                 self.dirty_atoms.insert(net_entity);
@@ -4104,13 +4237,19 @@ impl Ss14PlayerScene {
     /// `DMISprite` in `MsgState` and emits [`AddClientImageEvent`] / [`RemoveClientImageEvent`]
     /// in [`SceneTickDiff`].
     pub fn upsert_client_image(&mut self, net_entity: i32, image: SceneClientImage) {
-        let appearance_changed = match self.desired_client_images.get(&net_entity) {
+        let (appearance_changed, prev_target) = match self.desired_client_images.get(&net_entity) {
             Some(cur) if *cur == image => return,
-            Some(cur) => cur.appearance_id != image.appearance_id,
-            None => true,
+            Some(cur) => (cur.appearance_id != image.appearance_id, Some(cur.target)),
+            None => (true, None),
         };
         if appearance_changed && image.appearance_id != 0 {
             self.dirty_appearance_ids.insert(image.appearance_id);
+        }
+        if prev_target != Some(image.target) {
+            if let Some(old_target) = prev_target {
+                self.unindex_client_image_target(net_entity, old_target);
+            }
+            self.index_client_image_target(net_entity, image.target);
         }
         let matches_sent = self
             .sent_client_images
@@ -4127,7 +4266,8 @@ impl Ss14PlayerScene {
     /// Removes a nullspace BYOND `client.images` overlay entity (emits
     /// [`RemoveClientImageEvent`] before `entity_deletions`).
     pub fn remove_client_image(&mut self, net_entity: i32) {
-        if self.desired_client_images.remove(&net_entity).is_some() {
+        if let Some(removed) = self.desired_client_images.remove(&net_entity) {
+            self.unindex_client_image_target(net_entity, removed.target);
             if self.sent_client_images.contains_key(&net_entity) {
                 self.dirty_client_images.insert(net_entity);
             } else {
@@ -4159,18 +4299,28 @@ impl Ss14PlayerScene {
             // On a full resync of an already-initialized client, detach previously sent
             // client images so OpenDreamClient's List<NetEntity> never accumulates duplicates.
             if self.has_sent_initial && !self.sent_client_images.is_empty() {
-                for (id, prev) in std::mem::take(&mut self.sent_client_images) {
-                    client_image_removes.push(prev.state.target.to_remove_event(id));
+                let mut prev_imgs: Vec<(i32, ClientImageTarget)> =
+                    std::mem::take(&mut self.sent_client_images)
+                        .into_iter()
+                        .filter(|(_, prev)| !prev.state.target.is_nullspace_only())
+                        .map(|(id, prev)| (id, prev.state.target))
+                        .collect();
+                prev_imgs.sort_unstable_by_key(|&(id, _)| id);
+                for (id, target) in prev_imgs {
+                    client_image_removes.push(target.to_remove_event(id));
                 }
             } else {
                 self.sent_client_images.clear();
             }
             // Also emit RemoveScreenObjectEvent for previously sent screen objects no longer in desired_screen.
             if self.has_sent_initial && !self.sent_screen.is_empty() {
-                for (id, _) in std::mem::take(&mut self.sent_screen) {
-                    if !self.desired_screen.contains_key(&id) {
-                        screen_removes.push(RemoveScreenObjectEvent { screen_object: id });
-                    }
+                let mut removed_scr: Vec<i32> = std::mem::take(&mut self.sent_screen)
+                    .into_keys()
+                    .filter(|id| !self.desired_screen.contains_key(id))
+                    .collect();
+                removed_scr.sort_unstable();
+                for id in removed_scr {
+                    screen_removes.push(RemoveScreenObjectEvent { screen_object: id });
                 }
             } else {
                 self.sent_screen.clear();
@@ -4229,8 +4379,13 @@ impl Ss14PlayerScene {
         }
 
         if emit_full_grid {
-            let mut full_grid_data = Vec::with_capacity(self.chunks.len());
-            for (&coords, chunk) in &self.chunks {
+            let mut chunk_coords: Vec<(i32, i32)> = self.chunks.keys().copied().collect();
+            chunk_coords.sort_unstable();
+            let mut full_grid_data = Vec::with_capacity(chunk_coords.len());
+            for coords in chunk_coords {
+                let Some(chunk) = self.chunks.get(&coords) else {
+                    continue;
+                };
                 if chunk.non_empty_count == 0 {
                     continue;
                 }
@@ -4486,23 +4641,34 @@ impl Ss14PlayerScene {
         // 3. Movable atoms: full/reparent pass or O(dirty) incremental pass
         let reparent_atoms = !full && self.atoms_need_reparent;
         self.atoms_need_reparent = false;
+        let has_particles = !self.desired_particles.is_empty() || !self.sent_particles.is_empty();
 
         if full || reparent_atoms {
             self.dirty_atoms.clear();
-            let removed_atoms: Vec<i32> = self
+            let mut removed_atoms: Vec<i32> = self
                 .sent_atoms
                 .keys()
                 .copied()
                 .filter(|id| !self.desired_atoms.contains_key(id))
                 .collect();
+            removed_atoms.sort_unstable();
             for id in removed_atoms {
                 self.sent_atoms.remove(&id);
-                self.sent_particles.remove(&id);
+                if has_particles {
+                    self.sent_particles.remove(&id);
+                }
                 entity_deletions.push(id);
             }
 
-            for (&id, desired) in &self.desired_atoms {
-                let desired_p = self.desired_particles.get(&id);
+            let mut desired_ids: Vec<i32> = self.desired_atoms.keys().copied().collect();
+            desired_ids.sort_unstable();
+            for id in desired_ids {
+                let desired = &self.desired_atoms[&id];
+                let desired_p = if has_particles {
+                    self.desired_particles.get(&id)
+                } else {
+                    None
+                };
                 match self.sent_atoms.get_mut(&id) {
                     None => {
                         let mut comps = vec![comp.metadata, comp.transform, comp.dmi_sprite];
@@ -4591,7 +4757,7 @@ impl Ss14PlayerScene {
                                 )),
                             ));
                         }
-                        if self.sent_particles.get(&id) != desired_p {
+                        if has_particles && self.sent_particles.get(&id) != desired_p {
                             let had_p = self.sent_particles.contains_key(&id);
                             match desired_p {
                                 Some(p) => {
@@ -4638,12 +4804,18 @@ impl Ss14PlayerScene {
                 match self.desired_atoms.get(&id) {
                     None => {
                         if self.sent_atoms.remove(&id).is_some() {
-                            self.sent_particles.remove(&id);
+                            if has_particles {
+                                self.sent_particles.remove(&id);
+                            }
                             entity_deletions.push(id);
                         }
                     }
                     Some(desired) => {
-                        let desired_p = self.desired_particles.get(&id);
+                        let desired_p = if has_particles {
+                            self.desired_particles.get(&id)
+                        } else {
+                            None
+                        };
                         match self.sent_atoms.get_mut(&id) {
                             None => {
                                 let mut comps =
@@ -4740,7 +4912,7 @@ impl Ss14PlayerScene {
                                         ),
                                     ));
                                 }
-                                if self.sent_particles.get(&id) != desired_p {
+                                if has_particles && self.sent_particles.get(&id) != desired_p {
                                     let had_p = self.sent_particles.contains_key(&id);
                                     match desired_p {
                                         Some(p) => {
@@ -4795,7 +4967,10 @@ impl Ss14PlayerScene {
 
         // 4. Nullspace HUD screen objects (parent_id = 0)
         if full {
-            for (&id, desired) in &self.desired_screen {
+            let mut screen_ids: Vec<i32> = self.desired_screen.keys().copied().collect();
+            screen_ids.sort_unstable();
+            for id in screen_ids {
+                let desired = &self.desired_screen[&id];
                 entity_states.push(EntityState {
                     net_entity: id,
                     entity_last_modified: tick,
@@ -4941,8 +5116,15 @@ impl Ss14PlayerScene {
         }
 
         // 5. Nullspace BYOND client.images (parent_id = 0 + Add/RemoveClientImageEvent)
+        // Entities whose target is `is_nullspace_only()` (e.g. `vis_contents` nullspace
+        // children) are still synced via `GameState` so `OpenDreamClient` can resolve
+        // `vis_contents` NetEntities, without emitting pointless `Add/RemoveClientImageEvent`
+        // `MsgEntity` frames.
         if full {
-            for (&id, desired) in &self.desired_client_images {
+            let mut img_ids: Vec<i32> = self.desired_client_images.keys().copied().collect();
+            img_ids.sort_unstable();
+            for id in img_ids {
+                let desired = &self.desired_client_images[&id];
                 entity_states.push(EntityState {
                     net_entity: id,
                     entity_last_modified: tick,
@@ -4975,7 +5157,9 @@ impl Ss14PlayerScene {
                         ),
                     ]),
                 });
-                client_image_adds.push(desired.target.to_add_event(id));
+                if !desired.target.is_nullspace_only() {
+                    client_image_adds.push(desired.target.to_add_event(id));
+                }
                 self.sent_client_images.insert(
                     id,
                     SentClientImage {
@@ -4991,7 +5175,9 @@ impl Ss14PlayerScene {
                 match self.desired_client_images.get(&id) {
                     None => {
                         if let Some(prev) = self.sent_client_images.remove(&id) {
-                            client_image_removes.push(prev.state.target.to_remove_event(id));
+                            if !prev.state.target.is_nullspace_only() {
+                                client_image_removes.push(prev.state.target.to_remove_event(id));
+                            }
                             entity_deletions.push(id);
                         }
                     }
@@ -5035,7 +5221,9 @@ impl Ss14PlayerScene {
                                     ),
                                 ]),
                             });
-                            client_image_adds.push(desired.target.to_add_event(id));
+                            if !desired.target.is_nullspace_only() {
+                                client_image_adds.push(desired.target.to_add_event(id));
+                            }
                             self.sent_client_images.insert(
                                 id,
                                 SentClientImage {
@@ -5068,8 +5256,13 @@ impl Ss14PlayerScene {
                             }
                             let target_changed = prev.state.target != desired.target;
                             if target_changed {
-                                client_image_removes.push(prev.state.target.to_remove_event(id));
-                                client_image_adds.push(desired.target.to_add_event(id));
+                                if !prev.state.target.is_nullspace_only() {
+                                    client_image_removes
+                                        .push(prev.state.target.to_remove_event(id));
+                                }
+                                if !desired.target.is_nullspace_only() {
+                                    client_image_adds.push(desired.target.to_add_event(id));
+                                }
                             }
                             if !changes.is_empty() || target_changed {
                                 prev.state = desired.clone();
@@ -5099,8 +5292,12 @@ impl Ss14PlayerScene {
 
         // Structural invariant: entity_deletions must never overlap entity_states.
         if !entity_deletions.is_empty() && !entity_states.is_empty() {
-            let state_ids: HashSet<i32> = entity_states.iter().map(|e| e.net_entity).collect();
-            entity_deletions.retain(|id| !state_ids.contains(id));
+            if entity_deletions.len() * entity_states.len() <= 64 {
+                entity_deletions.retain(|id| !entity_states.iter().any(|e| e.net_entity == *id));
+            } else {
+                let state_ids: HashSet<i32> = entity_states.iter().map(|e| e.net_entity).collect();
+                entity_deletions.retain(|id| !state_ids.contains(id));
+            }
         }
 
         let player_states = if full || self.ping_ms.abs_diff(self.sent_ping_ms) >= 5 {
@@ -6694,5 +6891,248 @@ mod tests {
                 screen_object: 20_001
             }]
         );
+    }
+
+    #[test]
+    fn appearance_interner_fast_paths_and_per_client_sweep() {
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let mut interner = AppearanceInterner::new();
+
+        // Simulate initial MsgAllAppearances handshake (sends pinned id = 0) for clients 1, 2, 3
+        let _ = interner.encode_all_for_client(1, schema).unwrap();
+        let _ = interner.encode_all_for_client(2, schema).unwrap();
+        let _ = interner.encode_all_for_client(3, schema).unwrap();
+
+        let leaf_a = interner.intern(DreamAppearance {
+            name: "leaf_a".into(),
+            icon: Some(1),
+            icon_state: Some("a".into()),
+            ..Default::default()
+        });
+        // Cache hit reuses scratch TLV buffer and increments cache_hits
+        let leaf_a_dup = interner.intern(DreamAppearance {
+            name: "leaf_a".into(),
+            icon: Some(1),
+            icon_state: Some("a".into()),
+            ..Default::default()
+        });
+        assert_eq!(leaf_a, leaf_a_dup);
+        assert_eq!(interner.cache_hits(), 1);
+        interner.release(leaf_a_dup);
+
+        let leaf_b = interner.intern(DreamAppearance {
+            name: "leaf_b".into(),
+            icon: Some(1),
+            icon_state: Some("b".into()),
+            ..Default::default()
+        });
+        let parent_c = interner.intern(DreamAppearance {
+            name: "parent_c".into(),
+            icon: Some(1),
+            icon_state: Some("c".into()),
+            overlays: vec![leaf_b],
+            ..Default::default()
+        });
+
+        // Client 1 receives leaf_a only (leaf fast path)
+        let ev1 = interner
+            .drain_new_for_client(1, [leaf_a, 0])
+            .unwrap()
+            .expect("client 1 receives leaf_a");
+        let ids1: Vec<u32> = decompress_appearances(&ev1.data)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids1, vec![leaf_a]);
+
+        // Re-draining already-sent IDs hits the zero-alloc fast path and returns None
+        assert!(interner
+            .drain_new_for_client(1, [0, leaf_a, leaf_a])
+            .unwrap()
+            .is_none());
+
+        // Client 2 receives parent_c (pulls leaf_b first in topological order), NOT leaf_a
+        let ev2 = interner
+            .drain_new_for_client(2, [parent_c])
+            .unwrap()
+            .expect("client 2 receives leaf_b + parent_c");
+        let ids2: Vec<u32> = decompress_appearances(&ev2.data)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids2, vec![leaf_b, parent_c]);
+        assert!(interner
+            .drain_new_for_client(2, [leaf_b, parent_c])
+            .unwrap()
+            .is_none());
+
+        // Client 3 receives nothing yet
+        assert!(interner.drain_new_for_client(3, [0]).unwrap().is_none());
+
+        // Release leaf_a + parent_c + leaf_b -> sweep_unused_for_clients notifies each peer ONLY for IDs it saw!
+        interner.release(leaf_a);
+        interner.release(parent_c);
+        interner.release(leaf_b);
+
+        let (swept, per_client) = interner.sweep_unused_for_clients();
+        assert_eq!(swept, 3);
+        let map: HashMap<u64, Vec<u32>> = per_client.into_iter().collect();
+        assert_eq!(map.get(&1), Some(&vec![leaf_a]));
+        let mut c2 = map.get(&2).cloned().unwrap_or_default();
+        c2.sort_unstable();
+        let mut expected_c2 = vec![leaf_b, parent_c];
+        expected_c2.sort_unstable();
+        assert_eq!(c2, expected_c2);
+        assert!(
+            !map.contains_key(&3),
+            "client 3 never received swept IDs and must not receive RemoveAppearancesEvent"
+        );
+    }
+
+    #[test]
+    fn player_scene_nullspace_only_vis_contents_suppresses_msg_entity_and_reverse_index_detaches() {
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let mut scene = Ss14PlayerScene::new(Uuid::nil(), "VisTester", 1);
+
+        scene.upsert_atom(
+            10_001,
+            SceneAtom {
+                name: "AtomA".into(),
+                position: [1.0, 1.0],
+                appearance_id: 10,
+            },
+        );
+        scene.upsert_atom(
+            10_002,
+            SceneAtom {
+                name: "AtomB".into(),
+                position: [2.0, 2.0],
+                appearance_id: 11,
+            },
+        );
+
+        // Nullspace-only vis_contents child (z < 0 sentinel) MUST sync as a GameState entity
+        // WITHOUT emitting any Add/RemoveClientImageEvent MsgEntity!
+        scene.upsert_client_image(
+            30_001,
+            SceneClientImage {
+                name: "VisChild".into(),
+                appearance_id: 50,
+                target: ClientImageTarget::NULLSPACE_ONLY,
+            },
+        );
+        // Real client.image attached to AtomA MUST still emit AddClientImageEvent
+        scene.upsert_client_image(
+            30_002,
+            SceneClientImage {
+                name: "RealOverlay".into(),
+                appearance_id: 51,
+                target: ClientImageTarget::Entity(10_001),
+            },
+        );
+
+        let d1 = scene.build_tick_diff(1, 0, false, schema);
+        let ents1 = d1.game_state.entity_states.as_ref().unwrap();
+        assert!(
+            ents1.iter().any(|e| e.net_entity == 30_001),
+            "nullspace-only vis_contents child must still spawn in GameState"
+        );
+        assert!(ents1.iter().any(|e| e.net_entity == 30_002));
+        assert_eq!(
+            d1.client_image_adds,
+            vec![AddClientImageEvent::for_entity(10_001, 30_002)],
+            "nullspace-only vis_contents child must NOT emit AddClientImageEvent"
+        );
+        assert!(d1.client_image_removes.is_empty());
+
+        // Delta add + update + delete of nullspace-only vis_contents children emit ZERO MsgEntity events
+        scene.upsert_client_image(
+            30_003,
+            SceneClientImage {
+                name: "VisChild2".into(),
+                appearance_id: 52,
+                target: ClientImageTarget::Turf {
+                    x: -99,
+                    y: -99,
+                    z: -1,
+                },
+            },
+        );
+        scene.upsert_client_image(
+            30_001,
+            SceneClientImage {
+                name: "VisChild".into(),
+                appearance_id: 53,
+                target: ClientImageTarget::NULLSPACE_ONLY,
+            },
+        );
+        let d2 = scene.build_tick_diff(2, 0, false, schema);
+        assert!(d2.client_image_adds.is_empty());
+        assert!(d2.client_image_removes.is_empty());
+        let ents2 = d2.game_state.entity_states.as_ref().unwrap();
+        assert!(ents2.iter().any(|e| e.net_entity == 30_001));
+        assert!(ents2.iter().any(|e| e.net_entity == 30_003));
+
+        // Remove 30_003 -> deletes entity in GameState, emits ZERO RemoveClientImageEvent
+        scene.remove_client_image(30_003);
+        let d3 = scene.build_tick_diff(3, 0, false, schema);
+        assert!(d3.client_image_removes.is_empty());
+        assert!(d3
+            .game_state
+            .entity_deletions
+            .as_ref()
+            .unwrap()
+            .contains(&30_003));
+
+        // Retarget 30_002 from AtomA (10_001) -> AtomB (10_002), then delete AtomA:
+        // reverse index MUST keep 30_002 alive on AtomB and detach it only when AtomB is removed!
+        scene.upsert_client_image(
+            30_002,
+            SceneClientImage {
+                name: "RealOverlay".into(),
+                appearance_id: 51,
+                target: ClientImageTarget::Entity(10_002),
+            },
+        );
+        let d4 = scene.build_tick_diff(4, 0, false, schema);
+        assert_eq!(
+            d4.client_image_removes,
+            vec![RemoveClientImageEvent::for_entity(10_001, 30_002)]
+        );
+        assert_eq!(
+            d4.client_image_adds,
+            vec![AddClientImageEvent::for_entity(10_002, 30_002)]
+        );
+
+        scene.remove_atom(10_001);
+        let d5 = scene.build_tick_diff(5, 0, false, schema);
+        assert!(
+            d5.client_image_removes.is_empty(),
+            "30_002 was moved to AtomB so removing AtomA must not detach it"
+        );
+
+        // force_full resync must only emit remove+re-add for real client image 30_002, NOT 30_001
+        let d6 = scene.build_tick_diff(6, 0, true, schema);
+        assert_eq!(
+            d6.client_image_removes,
+            vec![RemoveClientImageEvent::for_entity(10_002, 30_002)]
+        );
+        assert_eq!(
+            d6.client_image_adds,
+            vec![AddClientImageEvent::for_entity(10_002, 30_002)]
+        );
+
+        // Now removing AtomB via retain_atoms must detach 30_002 via reverse index
+        scene.retain_atoms(|id| id != 10_002);
+        let d7 = scene.build_tick_diff(7, 0, false, schema);
+        assert_eq!(
+            d7.client_image_removes,
+            vec![RemoveClientImageEvent::for_entity(10_002, 30_002)]
+        );
+        let dels7 = d7.game_state.entity_deletions.unwrap();
+        assert!(dels7.contains(&10_002));
+        assert!(dels7.contains(&30_002));
     }
 }

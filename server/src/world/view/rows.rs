@@ -5,7 +5,10 @@ use super::*;
 use crate::appearance::TurfVisibility;
 use std::cell::Cell;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+
+static NEXT_APP_CACHE_UID: AtomicU64 = AtomicU64::new(1);
 
 pub(super) const CACHE_BYTES: usize = 96 << 20;
 pub(super) const CACHE_ROWS: usize = 262_144;
@@ -368,15 +371,284 @@ fn app_eq_ignoring_pose(a: &str, b: &str) -> bool {
 }
 
 /// Shared, thread-safe lazily-derived appearance caches (`slot_tag`, JSON layer spans,
-/// parsed `BinaryApp`, and DMRB `LayerTemplate`). Every field is a pure deterministic
-/// function of the serialized appearance JSON slice, so identical appearances (tile
-/// crossings, `common_appearance` clones, and `GLIDE_SIZE`-only updates) share one `Arc`.
-#[derive(Default)]
+/// parsed `BinaryApp`, DMRB `LayerTemplate`, and SS14 parsed appearance data). Every field
+/// is a pure deterministic function of the serialized appearance JSON slice, so identical
+/// appearances (tile crossings, `common_appearance` clones, and `GLIDE_SIZE`-only updates)
+/// share one `Arc` and monotonic `uid`.
 pub(super) struct CachedAppearance {
+    pub(super) uid: u64,
     pub(super) slot_tag: OnceLock<dictionary::SlotTag>,
     pub(super) layers: OnceLock<Box<[dictionary::Layer]>>,
     pub(super) binary_app: OnceLock<Option<dmrun_protocol::binary_view::BinaryApp>>,
     pub(super) binary_layers: OnceLock<Option<Box<super::binary_wire::LayerTemplate>>>,
+    pub(super) ss14_app: OnceLock<Option<Arc<crate::net::Ss14AppData>>>,
+}
+
+impl CachedAppearance {
+    #[inline]
+    pub(super) fn new() -> Self {
+        Self {
+            uid: NEXT_APP_CACHE_UID.fetch_add(1, Ordering::Relaxed),
+            slot_tag: OnceLock::new(),
+            layers: OnceLock::new(),
+            binary_app: OnceLock::new(),
+            binary_layers: OnceLock::new(),
+            ss14_app: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn ss14_app(&self, raw_app_json: &str) -> Option<Arc<crate::net::Ss14AppData>> {
+        self.ss14_app
+            .get_or_init(|| crate::net::ss14::build_ss14_app_data(self.uid, raw_app_json).map(Arc::new))
+            .clone()
+    }
+}
+
+impl Default for CachedAppearance {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum Ss14CachedRow {
+    Atom(Arc<crate::net::Ss14AtomRowData>),
+    Screen(Arc<crate::net::Ss14ScreenRowData>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PoseMode {
+    None,
+    Browser,
+    Ss14 { tl_unchanged: bool },
+}
+
+#[inline]
+fn parse_ss14_json_str_token(s: &str) -> Option<(String, &str)> {
+    let bytes = s.as_bytes();
+    if *bytes.first()? != b'"' {
+        return None;
+    }
+    let mut i = 1;
+    let mut has_escape = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                has_escape = true;
+                i += 2;
+            }
+            b'"' => {
+                let text = if !has_escape {
+                    s[1..i].to_owned()
+                } else {
+                    serde_json::from_str::<String>(&s[..=i]).ok()?
+                };
+                return Some((text, &s[i + 1..]));
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+#[inline]
+fn parse_ss14_opt_f32_token(tok: &str) -> Option<Option<f32>> {
+    if tok == "null" {
+        return Some(None);
+    }
+    tok.parse::<f32>().ok().map(Some)
+}
+
+#[inline]
+fn ss14_f32_to_opt_i32(v: Option<f32>) -> Option<i32> {
+    v.filter(|n| n.is_finite())
+        .map(|n| f64::from(n).round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
+}
+
+fn parse_ss14_atom_row_fast(row: &WireRow) -> Option<crate::net::Ss14AtomRowData> {
+    let json = &row.json;
+    if row.appearance.start < 2 || row.appearance.end >= json.len() {
+        return None;
+    }
+    let prefix = &json[1..row.appearance.start - 1];
+    let (_, rest) = prefix.split_once(',')?;
+    let (xs, rest) = rest.split_once(',')?;
+    let (ys, rest) = rest.split_once(',')?;
+    let (rs, name_tok) = rest.split_once(',')?;
+    let x: i32 = xs.parse().ok()?;
+    let y: i32 = ys.parse().ok()?;
+    let rank: u8 = rs.parse().ok()?;
+    let (name, _) = parse_ss14_json_str_token(name_tok)?;
+    let app = row.app_cache.ss14_app(&json[row.appearance.clone()])?;
+
+    let suffix = &json[row.appearance.end..json.len() - 1];
+    let (glide, is_image, image_loc_id, image_anchor_x, image_anchor_y, image_mouse, image_loc_plane) =
+        if suffix.is_empty() {
+            if app.has_img_flag {
+                (0.0, true, app.img_json_loc, 0.0, 0.0, None, None)
+            } else {
+                (0.0, false, None, 0.0, 0.0, None, None)
+            }
+        } else if let Some(tail) = suffix.strip_prefix(',') {
+            let mut parts = tail.split(',');
+            let g = parse_ss14_opt_f32_token(parts.next()?)?.filter(|n| n.is_finite()).unwrap_or(0.0);
+            if let Some(loc_s) = parts.next() {
+                let loc_id = loc_s.parse::<u32>().ok().filter(|&n| n != 0);
+                let anchor_x = parts
+                    .next()
+                    .and_then(|s| parse_ss14_opt_f32_token(s).flatten())
+                    .filter(|n| n.is_finite())
+                    .unwrap_or(0.0);
+                let anchor_y = parts
+                    .next()
+                    .and_then(|s| parse_ss14_opt_f32_token(s).flatten())
+                    .filter(|n| n.is_finite())
+                    .unwrap_or(0.0);
+                let mouse = parts
+                    .next()
+                    .and_then(|s| parse_ss14_opt_f32_token(s).flatten())
+                    .filter(|n| n.is_finite())
+                    .map(|n| (n.round().clamp(0.0, 255.0) as u8).min(2));
+                let loc_plane = ss14_f32_to_opt_i32(
+                    parts.next().and_then(|s| parse_ss14_opt_f32_token(s).flatten()),
+                );
+                (g, true, loc_id, anchor_x, anchor_y, mouse, loc_plane)
+            } else if app.has_img_flag {
+                (g, true, app.img_json_loc, 0.0, 0.0, None, None)
+            } else {
+                (g, false, None, 0.0, 0.0, None, None)
+            }
+        } else if app.has_img_flag {
+            (0.0, true, app.img_json_loc, 0.0, 0.0, None, None)
+        } else {
+            (0.0, false, None, 0.0, 0.0, None, None)
+        };
+
+    Some(crate::net::Ss14AtomRowData {
+        id: row.id.0,
+        x,
+        y,
+        rank,
+        name: name.into_boxed_str(),
+        app,
+        glide,
+        is_image,
+        image_loc_id,
+        image_anchor_x,
+        image_anchor_y,
+        image_mouse,
+        image_loc_plane,
+    })
+}
+
+fn parse_ss14_atom_row_fallback(row: &WireRow) -> Option<crate::net::Ss14AtomRowData> {
+    let val: serde_json::Value = serde_json::from_str(&row.json).ok()?;
+    let arr = val.as_array()?;
+    if arr.len() < 6 {
+        return None;
+    }
+    let id = u32::try_from(arr[0].as_u64()?).ok()?;
+    let x = arr[1].as_i64()? as i32;
+    let y = arr[2].as_i64()? as i32;
+    let rank = arr[3].as_u64().unwrap_or(1) as u8;
+    let name = arr[4].as_str().unwrap_or("").to_owned();
+    let app = if !row.appearance.is_empty() {
+        row.app_cache.ss14_app(&row.json[row.appearance.clone()])?
+    } else {
+        Arc::new(crate::net::ss14::build_ss14_app_data_from_value(row.app_cache.uid, arr[5].clone()))
+    };
+    let glide = arr.get(6).and_then(serde_json::Value::as_f64).unwrap_or(0.0) as f32;
+    let (is_image, image_loc_id, image_anchor_x, image_anchor_y, image_mouse, image_loc_plane) =
+        if arr.len() >= 8 {
+            let loc_id = arr
+                .get(7)
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n != 0);
+            let anchor_x = arr
+                .get(8)
+                .and_then(serde_json::Value::as_f64)
+                .filter(|n| n.is_finite())
+                .map_or(0.0, |n| n as f32);
+            let anchor_y = arr
+                .get(9)
+                .and_then(serde_json::Value::as_f64)
+                .filter(|n| n.is_finite())
+                .map_or(0.0, |n| n as f32);
+            let mouse = arr
+                .get(10)
+                .and_then(serde_json::Value::as_f64)
+                .filter(|n| n.is_finite())
+                .map(|n| (n.round().clamp(0.0, 255.0) as u8).min(2));
+            let loc_plane = arr
+                .get(11)
+                .and_then(serde_json::Value::as_f64)
+                .filter(|n| n.is_finite())
+                .map(|n| n.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32);
+            (true, loc_id, anchor_x, anchor_y, mouse, loc_plane)
+        } else if app.has_img_flag {
+            (true, app.img_json_loc, 0.0, 0.0, None, None)
+        } else {
+            (false, None, 0.0, 0.0, None, None)
+        };
+    Some(crate::net::Ss14AtomRowData {
+        id,
+        x,
+        y,
+        rank,
+        name: name.into_boxed_str(),
+        app,
+        glide,
+        is_image,
+        image_loc_id,
+        image_anchor_x,
+        image_anchor_y,
+        image_mouse,
+        image_loc_plane,
+    })
+}
+
+fn parse_ss14_screen_row_fast(row: &WireRow) -> Option<crate::net::Ss14ScreenRowData> {
+    let json = &row.json;
+    if row.appearance.start < 2 || row.appearance.end >= json.len() {
+        return None;
+    }
+    let prefix = &json[1..row.appearance.start - 1];
+    let (_, rest) = prefix.split_once(',')?;
+    let (screen_loc, rest) = parse_ss14_json_str_token(rest)?;
+    let rest = rest.strip_prefix(',')?;
+    let (name, _) = parse_ss14_json_str_token(rest)?;
+    let app = row.app_cache.ss14_app(&json[row.appearance.clone()])?;
+    Some(crate::net::Ss14ScreenRowData {
+        id: row.id.0,
+        screen_loc: screen_loc.into_boxed_str(),
+        name: name.into_boxed_str(),
+        app,
+    })
+}
+
+fn parse_ss14_screen_row_fallback(row: &WireRow) -> Option<crate::net::Ss14ScreenRowData> {
+    let val: serde_json::Value = serde_json::from_str(&row.json).ok()?;
+    let arr = val.as_array()?;
+    if arr.len() < 4 {
+        return None;
+    }
+    let id = u32::try_from(arr[0].as_u64()?).ok()?;
+    let screen_loc = arr[1].as_str().unwrap_or("").to_owned();
+    let name = arr[2].as_str().unwrap_or("").to_owned();
+    let app = if !row.appearance.is_empty() {
+        row.app_cache.ss14_app(&row.json[row.appearance.clone()])?
+    } else {
+        Arc::new(crate::net::ss14::build_ss14_app_data_from_value(row.app_cache.uid, arr[3].clone()))
+    };
+    Some(crate::net::Ss14ScreenRowData {
+        id,
+        screen_loc: screen_loc.into_boxed_str(),
+        name: name.into_boxed_str(),
+        app,
+    })
 }
 
 /// Rewrite ONLY the top-level pose fields (`"d"`, `"step"`, `"x"`, `"y"`) in the
@@ -572,10 +844,60 @@ pub(super) struct WireRow {
     /// and tile crossings) enabling O(1) `Arc::ptr_eq` in `pose_delta`.
     pub(super) pose_base: Arc<CachedAppearance>,
     pub(super) binary_cache: OnceLock<Box<super::binary_wire::CachedWireBinary>>,
+    pub(super) ss14_cache: OnceLock<Option<Ss14CachedRow>>,
     pose: Option<Pose>,
 }
 
 impl WireRow {
+    /// Lazily build/share the structured SS14 world atom row for this `WireRow`.
+    #[inline]
+    pub(super) fn ss14_atom(&self) -> Option<Arc<crate::net::Ss14AtomRowData>> {
+        match self.ss14_cache.get_or_init(|| {
+            parse_ss14_atom_row_fast(self)
+                .or_else(|| parse_ss14_atom_row_fallback(self))
+                .map(|r| Ss14CachedRow::Atom(Arc::new(r)))
+        }) {
+            Some(Ss14CachedRow::Atom(arc)) => Some(Arc::clone(arc)),
+            _ => None,
+        }
+    }
+
+    /// Lazily build/share the structured SS14 screen/HUD row for this `WireRow`.
+    #[inline]
+    pub(super) fn ss14_screen(&self) -> Option<Arc<crate::net::Ss14ScreenRowData>> {
+        match self.ss14_cache.get_or_init(|| {
+            parse_ss14_screen_row_fast(self)
+                .or_else(|| parse_ss14_screen_row_fallback(self))
+                .map(|r| Ss14CachedRow::Screen(Arc::new(r)))
+        }) {
+            Some(Ss14CachedRow::Screen(arc)) => Some(Arc::clone(arc)),
+            _ => None,
+        }
+    }
+
+    /// SS14 pose-only delta: ONLY when a movable changed `(x, y, step_x, step_y)` with
+    /// identical `dir`, `glide` (and `tick_lag` when `glide != 0`), `pixel_x/y`, `name`,
+    /// and appearance — guaranteeing OpenDream's `DreamAppearance` is 100% unchanged.
+    #[inline]
+    pub(super) fn ss14_pose_delta(&self, new: &WireRow, tl_unchanged: bool) -> Option<PoseDelta> {
+        let (Some(a), Some(b)) = (self.pose, new.pose) else { return None };
+        if a.rank == 0 || a.dir != b.dir || a.glide != b.glide {
+            return None;
+        }
+        if !tl_unchanged && a.glide != 0.0_f32.to_bits() {
+            return None;
+        }
+        self.pose_delta(new)
+    }
+
+    #[inline]
+    fn pose_delta_for_mode(&self, new: &WireRow, mode: PoseMode) -> Option<PoseDelta> {
+        match mode {
+            PoseMode::None => None,
+            PoseMode::Browser => self.pose_delta(new),
+            PoseMode::Ss14 { tl_unchanged } => self.ss14_pose_delta(new, tl_unchanged),
+        }
+    }
     pub(super) fn pose_delta(&self, new: &WireRow) -> Option<PoseDelta> {
         let (Some(a), Some(b)) = (self.pose, new.pose) else { return None };
         if self.id != new.id || a.rank != b.rank || a.px != b.px || a.py != b.py {
@@ -618,6 +940,7 @@ impl WireRow {
             pose_base: Arc::clone(&app_cache),
             app_cache,
             binary_cache: OnceLock::new(),
+            ss14_cache: OnceLock::new(),
             pose: None,
         }
     }
@@ -696,21 +1019,33 @@ impl Row {
         })
     }
 
-    /// Extract flat dependency checks for a retained screen HUD row (also verifies `Placement::Screen`).
-    pub(super) fn extract_screen_flat_deps(
+    /// Extract flat dependency checks for a HUD row (`Placement::Screen`, or optionally
+    /// `Placement::ScreenImage` when the caller watches image candidates and chains).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn extract_hud_flat_deps(
         &self,
         vm: &Vm,
         icon_size: (u16, u16),
+        allow_screen_image: bool,
         lists: &mut Vec<Rc<std::cell::Cell<bool>>>,
         children: &mut Vec<(ObjId, proof::Stamp)>,
         interned: &mut Vec<(ObjId, proof::Stamp)>,
         icon_resources: &mut Vec<(ObjId, ResourceFile)>,
     ) -> bool {
         self.witness.as_deref().is_some_and(|w| {
-            w.placement == Placement::Screen
+            let placement_ok = w.placement == Placement::Screen
+                || (allow_screen_image && matches!(w.placement, Placement::ScreenImage { .. }));
+            placement_ok
                 && w.icon_size == icon_size
                 && w.inputs.extract_flat_deps(vm, lists, children, None, interned, icon_resources)
         })
+    }
+
+    #[inline]
+    pub(super) fn is_plain_screen(&self) -> bool {
+        self.witness
+            .as_deref()
+            .is_some_and(|w| w.placement == Placement::Screen)
     }
 
     /// Return the simple revision stamp of a screen row when it has no extra
@@ -949,6 +1284,7 @@ impl Rows {
         self.update_with_binary_order(incoming, patches, changed, order, None, poses)
     }
 
+    #[cfg(test)]
     pub fn update_with_binary_order(
         &mut self,
         incoming: &mut Vec<Handle>,
@@ -956,7 +1292,23 @@ impl Rows {
         changed: &mut Vec<Handle>,
         order: Option<&mut String>,
         binary_order: Option<&mut dmrun_protocol::binary_view::OrderUpdate>,
+        poses: Option<&mut Vec<PoseDelta>>,
+    ) -> bool {
+        let mode = if poses.is_some() { PoseMode::Browser } else { PoseMode::None };
+        self.update_with_options(incoming, patches, changed, order, binary_order, poses, mode, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_with_options(
+        &mut self,
+        incoming: &mut Vec<Handle>,
+        patches: &mut Vec<(usize, Handle)>,
+        changed: &mut Vec<Handle>,
+        order: Option<&mut String>,
+        binary_order: Option<&mut dmrun_protocol::binary_view::OrderUpdate>,
         mut poses: Option<&mut Vec<PoseDelta>>,
+        pose_mode: PoseMode,
+        removed: Option<&mut Vec<u32>>,
     ) -> bool {
         changed.clear();
         if let Some(p) = poses.as_deref_mut() { p.clear(); }
@@ -964,11 +1316,14 @@ impl Rows {
             if let Some(bo) = binary_order {
                 *bo = dmrun_protocol::binary_view::OrderUpdate::Unchanged;
             }
+            if let Some(rem) = removed {
+                rem.clear();
+            }
             for (i, row) in patches.drain(..) {
                 let old = &self.order[i];
                 if old.json != row.json {
                     if let Some((out, pose)) = poses.as_deref_mut().and_then(|out| {
-                        old.wire.pose_delta(&row.wire).map(|pose| (out, pose))
+                        old.wire.pose_delta_for_mode(&row.wire, pose_mode).map(|pose| (out, pose))
                     }) {
                         out.push(pose);
                     } else {
@@ -1000,7 +1355,7 @@ impl Rows {
             if let Some(old) = old {
                 if !Rc::ptr_eq(old, row) && old.json != row.json {
                     if let Some((out, pose)) = poses.as_deref_mut().and_then(|out| {
-                        old.wire.pose_delta(&row.wire).map(|pose| (out, pose))
+                        old.wire.pose_delta_for_mode(&row.wire, pose_mode).map(|pose| (out, pose))
                     }) {
                         out.push(pose);
                     } else {
@@ -1022,10 +1377,20 @@ impl Rows {
             };
         }
         std::mem::swap(&mut self.order, incoming);
-        incoming.clear();
         if reordered {
             self.reindex();
         }
+        if let Some(rem) = removed {
+            rem.clear();
+            if reordered {
+                for old_row in incoming.iter() {
+                    if !self.index.contains_key(&old_row.id) {
+                        rem.push(old_row.id.0);
+                    }
+                }
+            }
+        }
+        incoming.clear();
         reordered || !changed.is_empty() || poses.as_deref().is_some_and(|p| !p.is_empty())
     }
 }
@@ -1059,6 +1424,7 @@ fn write_order_runs_handles(out: &mut String, old: &[Handle], index: &HashMap<Ob
 
 /// Parallel-safe equivalent of `Rows::update` operating purely on read-only
 /// `HandleSlice`/`PatchSlice` inputs and an owned `index`.
+#[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn update_wire(
     old_order: HandleSlice,
     index: &mut HashMap<ObjId, usize>,
@@ -1068,6 +1434,8 @@ pub(super) unsafe fn update_wire(
     order_runs: Option<&mut String>,
     binary_order: Option<&mut dmrun_protocol::binary_view::OrderUpdate>,
     mut poses: Option<&mut Vec<PoseDelta>>,
+    pose_mode: PoseMode,
+    removed: Option<&mut Vec<u32>>,
 ) -> (bool, bool, WireSeq) {
     changed.clear();
     if let Some(p) = poses.as_deref_mut() { p.clear(); }
@@ -1075,13 +1443,16 @@ pub(super) unsafe fn update_wire(
         if let Some(bo) = binary_order {
             *bo = dmrun_protocol::binary_view::OrderUpdate::Unchanged;
         }
+        if let Some(rem) = removed {
+            rem.clear();
+        }
         for k in 0..patches.len() {
             let (i, row_ref) = patches.at(k);
             let old = old_order.wire_at(i);
             let row = row_ref.get();
             if old.json != row.json {
                 if let Some(out) = poses.as_deref_mut() {
-                    if let Some(pose) = old.pose_delta(row) {
+                    if let Some(pose) = old.pose_delta_for_mode(row, pose_mode) {
                         out.push(pose);
                         continue;
                     }
@@ -1121,7 +1492,7 @@ pub(super) unsafe fn update_wire(
         let old = old_ref.get();
         if old.json != row.json {
             if let Some(out) = poses.as_deref_mut() {
-                if let Some(pose) = old.pose_delta(row) {
+                if let Some(pose) = old.pose_delta_for_mode(row, pose_mode) {
                     out.push(pose);
                     continue;
                 }
@@ -1170,6 +1541,17 @@ pub(super) unsafe fn update_wire(
         for i in 0..new_len {
             index.insert(incoming.wire_at(i).id, i);
         }
+        if let Some(rem) = removed {
+            rem.clear();
+            for i in 0..old_len {
+                let id = old_order.wire_at(i).id;
+                if !index.contains_key(&id) {
+                    rem.push(id.0);
+                }
+            }
+        }
+    } else if let Some(rem) = removed {
+        rem.clear();
     }
     let any = reordered || !changed.is_empty() || poses.as_deref().is_some_and(|p| !p.is_empty());
     (any, reordered, WireSeq::Slice(incoming))
@@ -2037,6 +2419,7 @@ impl Builder {
                 app_cache,
                 pose_base,
                 binary_cache: OnceLock::new(),
+                ss14_cache: OnceLock::new(),
             },
             witness,
         }))
@@ -2301,6 +2684,176 @@ pub(super) fn full_len(atoms: &[Handle], screen: &[Handle]) -> usize {
         + screen.len().saturating_sub(1)
 }
 
+/// Build a zero-JSON `Ss14ViewPacket` from parallel `WireSeq`/`&[WireRef]` slices.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn encode_ss14_wire(
+    header: Header,
+    eye: Eye,
+    time: Option<f32>,
+    sight_flags: i32,
+    atoms_seq: WireSeq,
+    screen_seq: WireSeq,
+    delta: Option<(&[WireRef], &[WireRef])>,
+    poses: &[PoseDelta],
+    removed_atoms: Vec<u32>,
+    removed_screen: Vec<u32>,
+) -> Box<crate::net::Ss14ViewPacket> {
+    let tl = f32::from_bits(header.tl);
+    let tick_lag = if tl.is_finite() { tl } else { 0.5 };
+    let px = f32::from_bits(eye.pixel[0]);
+    let py = f32::from_bits(eye.pixel[1]);
+    let eye_pixel = if px.is_finite() && py.is_finite() && (px != 0.0 || py != 0.0) {
+        [px, py]
+    } else {
+        [0.0, 0.0]
+    };
+    let is_delta = delta.is_some();
+    let (atoms, screen, pose_deltas, removed_atoms, removed_screen) =
+        if let Some((changed_atoms, changed_screen)) = delta {
+            let mut out_atoms = Vec::with_capacity(changed_atoms.len());
+            for &r in changed_atoms {
+                if let Some(atom) = r.get().ss14_atom() {
+                    out_atoms.push(atom);
+                }
+            }
+            let mut out_screen = Vec::with_capacity(changed_screen.len());
+            for &r in changed_screen {
+                if let Some(scr) = r.get().ss14_screen() {
+                    out_screen.push(scr);
+                }
+            }
+            let out_poses = poses
+                .iter()
+                .map(|p| crate::net::Ss14PoseUpdate {
+                    id: p.id.0,
+                    x: p.x,
+                    y: p.y,
+                    step_x: p.sx as f32,
+                    step_y: p.sy as f32,
+                })
+                .collect();
+            (out_atoms, out_screen, out_poses, removed_atoms, removed_screen)
+        } else {
+            let mut out_atoms = Vec::with_capacity(atoms_seq.len());
+            atoms_seq.for_each(|_, row| {
+                if let Some(atom) = row.ss14_atom() {
+                    out_atoms.push(atom);
+                }
+            });
+            let mut out_screen = Vec::with_capacity(screen_seq.len());
+            screen_seq.for_each(|_, row| {
+                if let Some(scr) = row.ss14_screen() {
+                    out_screen.push(scr);
+                }
+            });
+            (out_atoms, out_screen, Vec::new(), Vec::new(), Vec::new())
+        };
+    Box::new(crate::net::Ss14ViewPacket {
+        is_delta,
+        cx: header.cx,
+        cy: header.cy,
+        cz: eye.z.max(1),
+        rx: header.rx,
+        ry: header.ry,
+        tick_lag,
+        world_time: time.filter(|t| t.is_finite()),
+        eye_id: eye.id.0,
+        eye_step: [eye.step[0] as f32, eye.step[1] as f32],
+        eye_pixel,
+        sight_flags,
+        removed_atoms,
+        removed_screen,
+        pose_deltas,
+        atoms,
+        screen,
+    })
+}
+
+/// Build a zero-JSON `Ss14ViewPacket` from single-threaded `&[Handle]` slices.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn encode_ss14_handles(
+    header: Header,
+    eye: Eye,
+    time: Option<f32>,
+    sight_flags: i32,
+    atoms: &[Handle],
+    screen: &[Handle],
+    delta: Option<(&[Handle], &[Handle])>,
+    poses: &[PoseDelta],
+    removed_atoms: Vec<u32>,
+    removed_screen: Vec<u32>,
+) -> Box<crate::net::Ss14ViewPacket> {
+    let tl = f32::from_bits(header.tl);
+    let tick_lag = if tl.is_finite() { tl } else { 0.5 };
+    let px = f32::from_bits(eye.pixel[0]);
+    let py = f32::from_bits(eye.pixel[1]);
+    let eye_pixel = if px.is_finite() && py.is_finite() && (px != 0.0 || py != 0.0) {
+        [px, py]
+    } else {
+        [0.0, 0.0]
+    };
+    let is_delta = delta.is_some();
+    let (out_atoms, out_screen, pose_deltas, removed_atoms, removed_screen) =
+        if let Some((changed_atoms, changed_screen)) = delta {
+            let mut oa = Vec::with_capacity(changed_atoms.len());
+            for h in changed_atoms {
+                if let Some(atom) = h.wire.ss14_atom() {
+                    oa.push(atom);
+                }
+            }
+            let mut os = Vec::with_capacity(changed_screen.len());
+            for h in changed_screen {
+                if let Some(scr) = h.wire.ss14_screen() {
+                    os.push(scr);
+                }
+            }
+            let op = poses
+                .iter()
+                .map(|p| crate::net::Ss14PoseUpdate {
+                    id: p.id.0,
+                    x: p.x,
+                    y: p.y,
+                    step_x: p.sx as f32,
+                    step_y: p.sy as f32,
+                })
+                .collect();
+            (oa, os, op, removed_atoms, removed_screen)
+        } else {
+            let mut oa = Vec::with_capacity(atoms.len());
+            for h in atoms {
+                if let Some(atom) = h.wire.ss14_atom() {
+                    oa.push(atom);
+                }
+            }
+            let mut os = Vec::with_capacity(screen.len());
+            for h in screen {
+                if let Some(scr) = h.wire.ss14_screen() {
+                    os.push(scr);
+                }
+            }
+            (oa, os, Vec::new(), Vec::new(), Vec::new())
+        };
+    Box::new(crate::net::Ss14ViewPacket {
+        is_delta,
+        cx: header.cx,
+        cy: header.cy,
+        cz: eye.z.max(1),
+        rx: header.rx,
+        ry: header.ry,
+        tick_lag,
+        world_time: time.filter(|t| t.is_finite()),
+        eye_id: eye.id.0,
+        eye_step: [eye.step[0] as f32, eye.step[1] as f32],
+        eye_pixel,
+        sight_flags,
+        removed_atoms,
+        removed_screen,
+        pose_deltas,
+        atoms: out_atoms,
+        screen: out_screen,
+    })
+}
+
 #[cfg(test)]
 pub(super) fn test_row(id: ObjId, wire: String) -> Handle {
     let app_cache = Arc::new(CachedAppearance::default());
@@ -2314,6 +2867,7 @@ pub(super) fn test_row(id: ObjId, wire: String) -> Handle {
             pose_base: Arc::clone(&app_cache),
             app_cache,
             binary_cache: OnceLock::new(),
+            ss14_cache: OnceLock::new(),
         },
         witness: None,
     })

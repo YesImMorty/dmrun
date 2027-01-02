@@ -1149,7 +1149,7 @@ impl CProc {
                     flags |= FIELD_IC_NOT_CONST;
                 }
                 if !vm.static_member_names.contains(&sym) {
-                    if !crate::vm_exec::is_special_field_sym(sym) {
+                    if !crate::vm_exec::is_special_read_field_sym(sym) {
                         flags |= FIELD_IC_PLAIN_READ;
                     }
                     if crate::vm_exec::is_plain_writable_field_sym(sym)

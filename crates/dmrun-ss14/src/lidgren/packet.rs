@@ -283,11 +283,57 @@ pub fn encode_datagrams(frames: &[LidgrenFrame], mtu: usize) -> Result<Vec<Vec<u
     Ok(datagrams)
 }
 
-/// Decode all concatenated `LidgrenFrame`s from a single incoming UDP datagram.
-pub fn decode_datagram(bytes: &[u8]) -> Result<Vec<LidgrenFrame>> {
-    let mut frames = Vec::new();
-    let mut offset = 0usize;
+/// Zero-copy borrowed view of a single framed message inside an incoming UDP datagram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LidgrenFrameRef<'a> {
+    pub msg_type: NetMessageType,
+    pub is_fragment: bool,
+    pub seq: u16,
+    pub payload_bit_len: u16,
+    pub payload: &'a [u8],
+}
 
+/// Append a raw frame header + payload slice directly into `dst` without allocating an intermediate `LidgrenFrame`.
+#[inline]
+pub fn encode_frame_parts_into(
+    msg_type: NetMessageType,
+    is_fragment: bool,
+    seq: u16,
+    payload_bit_len: u16,
+    payload: &[u8],
+    dst: &mut Vec<u8>,
+) -> Result<()> {
+    if seq >= 0x8000 {
+        bail!("LidgrenFrame seq {seq} exceeds 15-bit wire field");
+    }
+    let payload_bytes = (payload_bit_len as usize).div_ceil(8);
+    if payload.len() < payload_bytes {
+        bail!(
+            "LidgrenFrame payload has {} bytes, expected at least {} for {} bits",
+            payload.len(),
+            payload_bytes,
+            payload_bit_len
+        );
+    }
+    let seq_and_frag = (seq << 1) | u16::from(is_fragment);
+    dst.reserve(FRAME_HEADER_BYTES + payload_bytes);
+    dst.push(msg_type.to_u8());
+    dst.extend_from_slice(&seq_and_frag.to_le_bytes());
+    dst.extend_from_slice(&payload_bit_len.to_le_bytes());
+    dst.extend_from_slice(&payload[..payload_bytes]);
+    Ok(())
+}
+
+/// Zero-copy all-or-nothing datagram frame decoder invoking `f` for each non-ignored frame.
+///
+/// Validates all frame headers and lengths in a zero-allocation first pass before invoking
+/// `f`, matching [`decode_datagram`]'s all-or-nothing rejection on truncated/invalid datagrams.
+pub fn for_each_datagram_frame<'a>(
+    bytes: &'a [u8],
+    mut f: impl FnMut(LidgrenFrameRef<'a>),
+) -> Result<()> {
+    // Pass 1: validate all frame headers and payload bounds (zero allocation).
+    let mut offset = 0usize;
     while offset < bytes.len() {
         if bytes.len() - offset < FRAME_HEADER_BYTES {
             bail!(
@@ -296,36 +342,60 @@ pub fn decode_datagram(bytes: &[u8]) -> Result<Vec<LidgrenFrame>> {
                 bytes.len() - offset
             );
         }
-        let msg_type = NetMessageType::from_u8(bytes[offset])?;
-        let seq_and_frag = u16::from_le_bytes([bytes[offset + 1], bytes[offset + 2]]);
-        let is_fragment = (seq_and_frag & 1) != 0;
-        let seq = seq_and_frag >> 1;
+        let _ = NetMessageType::from_u8(bytes[offset])?;
         let payload_bit_len = u16::from_le_bytes([bytes[offset + 3], bytes[offset + 4]]);
         let payload_byte_len = (payload_bit_len as usize).div_ceil(8);
-
-        let payload_start = offset + FRAME_HEADER_BYTES;
-        let payload_end = payload_start + payload_byte_len;
+        let payload_end = offset + FRAME_HEADER_BYTES + payload_byte_len;
         if payload_end > bytes.len() {
             bail!(
                 "truncated Lidgren frame payload at offset {}: need {} bytes ({} bits), only {} bytes left",
                 offset,
                 payload_byte_len,
                 payload_bit_len,
-                bytes.len() - payload_start
+                bytes.len() - (offset + FRAME_HEADER_BYTES)
             );
         }
+        offset = payload_end;
+    }
+
+    // Pass 2: dispatch borrowed frame slices.
+    offset = 0;
+    while offset < bytes.len() {
+        let msg_type = NetMessageType::from_u8(bytes[offset])?;
+        let seq_and_frag = u16::from_le_bytes([bytes[offset + 1], bytes[offset + 2]]);
+        let is_fragment = (seq_and_frag & 1) != 0;
+        let seq = seq_and_frag >> 1;
+        let payload_bit_len = u16::from_le_bytes([bytes[offset + 3], bytes[offset + 4]]);
+        let payload_byte_len = (payload_bit_len as usize).div_ceil(8);
+        let payload_start = offset + FRAME_HEADER_BYTES;
+        let payload_end = payload_start + payload_byte_len;
         if !matches!(msg_type, NetMessageType::OtherLibrary(_)) {
-            frames.push(LidgrenFrame {
+            f(LidgrenFrameRef {
                 msg_type,
                 is_fragment,
                 seq,
                 payload_bit_len,
-                payload: bytes[payload_start..payload_end].to_vec(),
+                payload: &bytes[payload_start..payload_end],
             });
         }
         offset = payload_end;
     }
 
+    Ok(())
+}
+
+/// Decode all concatenated `LidgrenFrame`s from a single incoming UDP datagram.
+pub fn decode_datagram(bytes: &[u8]) -> Result<Vec<LidgrenFrame>> {
+    let mut frames = Vec::new();
+    for_each_datagram_frame(bytes, |fr| {
+        frames.push(LidgrenFrame {
+            msg_type: fr.msg_type,
+            is_fragment: fr.is_fragment,
+            seq: fr.seq,
+            payload_bit_len: fr.payload_bit_len,
+            payload: fr.payload.to_vec(),
+        });
+    })?;
     Ok(frames)
 }
 

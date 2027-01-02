@@ -231,6 +231,16 @@ impl<'a> NetSerWriter<'a> {
         }
     }
 
+    /// Creates a writer reusing a caller-owned buffer (clears existing contents while keeping capacity).
+    #[inline]
+    pub fn from_vec(mapped_strings: &'a MappedStrings, mut buf: Vec<u8>) -> Self {
+        buf.clear();
+        Self {
+            buf,
+            mapped_strings,
+        }
+    }
+
     #[inline]
     pub fn mapped_strings(&self) -> &'a MappedStrings {
         self.mapped_strings

@@ -453,60 +453,67 @@ pub(super) unsafe fn run_prephase_jobs(
 
     let vm_ptr = SyncPtr(vm as *const Vm);
     let mt_ptr = SyncPtr(multi_turfs as *const crate::fast::HashSet<ObjId>);
-    pool.install(|| {
-        rayon::join(
-            || {
-                if los_jobs.len() >= 2 {
-                    los_jobs.par_iter_mut().for_each(LosJob::compute);
-                } else {
-                    for job in los_jobs {
-                        job.compute();
+    let run_chunks = || {
+        if chunk_jobs.len() >= 4 {
+            let batch = chunk_jobs
+                .len()
+                .div_ceil(pool.current_num_threads() * 4)
+                .clamp(1, 8);
+            chunk_jobs.par_chunks_mut(batch).for_each(|slice| {
+                PREVAL_SCRATCH.with_borrow_mut(|scratch| {
+                    let vm = vm_ptr.as_ref();
+                    let mt = mt_ptr.as_ref();
+                    for job in slice {
+                        job.run(vm, mt, scratch);
                     }
+                });
+            });
+        } else {
+            PREVAL_SCRATCH.with_borrow_mut(|scratch| {
+                let vm = vm_ptr.as_ref();
+                let mt = mt_ptr.as_ref();
+                for job in chunk_jobs {
+                    job.run(vm, mt, scratch);
                 }
-            },
-            || {
-                rayon::join(
-                    || {
-                        if chunk_jobs.len() >= 4 {
-                            let batch = chunk_jobs
-                                .len()
-                                .div_ceil(pool.current_num_threads() * 4)
-                                .clamp(1, 8);
-                            chunk_jobs.par_chunks_mut(batch).for_each(|slice| {
-                                PREVAL_SCRATCH.with_borrow_mut(|scratch| {
-                                    let vm = vm_ptr.as_ref();
-                                    let mt = mt_ptr.as_ref();
-                                    for job in slice {
-                                        job.run(vm, mt, scratch);
-                                    }
-                                });
-                            });
-                        } else {
-                            PREVAL_SCRATCH.with_borrow_mut(|scratch| {
-                                let vm = vm_ptr.as_ref();
-                                let mt = mt_ptr.as_ref();
-                                for job in chunk_jobs {
-                                    job.run(vm, mt, scratch);
-                                }
-                            });
-                        }
-                    },
-                    || {
-                        if image_jobs.len() >= 2 && total_imgs >= 512 {
-                            image_jobs.par_iter_mut().for_each(|job| {
-                                let vm = vm_ptr.as_ref();
-                                job.run(vm);
-                            });
-                        } else {
-                            let vm = vm_ptr.as_ref();
-                            for job in image_jobs {
-                                job.run(vm);
-                            }
-                        }
-                    },
-                );
-            },
-        );
+            });
+        }
+    };
+    let los_empty = los_jobs.is_empty();
+    let images_empty = image_jobs.is_empty();
+    let run_images = || {
+        if image_jobs.len() >= 2 && total_imgs >= 512 {
+            image_jobs.par_iter_mut().for_each(|job| {
+                let vm = vm_ptr.as_ref();
+                job.run(vm);
+            });
+        } else {
+            let vm = vm_ptr.as_ref();
+            for job in image_jobs {
+                job.run(vm);
+            }
+        }
+    };
+    let run_los = || {
+        if los_jobs.len() >= 2 {
+            los_jobs.par_iter_mut().for_each(LosJob::compute);
+        } else {
+            for job in los_jobs {
+                job.compute();
+            }
+        }
+    };
+    pool.install(|| {
+        if los_empty && images_empty {
+            run_chunks();
+        } else if los_empty {
+            rayon::join(run_chunks, run_images);
+        } else if images_empty {
+            rayon::join(run_los, run_chunks);
+        } else {
+            rayon::join(run_los, || {
+                rayon::join(run_chunks, run_images);
+            });
+        }
     });
 }
 
@@ -554,6 +561,7 @@ pub(super) struct MainCommit<T> {
 pub(super) enum Phase2Output {
     Text(bool, String),
     Binary(bool, Vec<u8>),
+    Ss14(Box<crate::net::Ss14ViewPacket>),
 }
 
 #[derive(Default)]
@@ -612,6 +620,8 @@ pub(super) struct Phase2Job {
     pub runs: bool,
     pub layer_cache: bool,
     pub send_poses: bool,
+    pub ss14: bool,
+    pub old_header_tl: u32,
     pub view_binary: bool,
     pub supports_sight_turf: bool,
     pub ws_deflate: bool,
@@ -641,6 +651,16 @@ impl Phase2Job {
         scratch.screen_runs.clear();
         scratch.pose_deltas.clear();
         let compact_delta = self.runs && !self.first && self.delta_enabled;
+        let ss14_delta = self.ss14 && !self.first && self.delta_enabled;
+        let pose_mode = if !self.send_poses {
+            rows::PoseMode::None
+        } else if self.ss14 {
+            rows::PoseMode::Ss14 { tl_unchanged: self.old_header_tl == self.header.tl }
+        } else {
+            rows::PoseMode::Browser
+        };
+        let mut removed_atoms = Vec::new();
+        let mut removed_screen = Vec::new();
         let (atoms_changed, _, atoms_seq) = if self.same_atoms {
             self.atom_order = dmrun_protocol::binary_view::OrderUpdate::Unchanged;
             (false, false, WireSeq::Slice(self.old_atoms))
@@ -651,9 +671,11 @@ impl Phase2Job {
                 self.incoming_atoms,
                 self.atom_patches,
                 &mut scratch.changed_atoms,
-                (!self.view_binary && compact_delta).then_some(&mut scratch.atom_runs),
+                (!self.view_binary && !self.ss14 && compact_delta).then_some(&mut scratch.atom_runs),
                 (self.view_binary && compact_delta).then_some(&mut self.atom_order),
                 self.send_poses.then_some(&mut scratch.pose_deltas),
+                pose_mode,
+                ss14_delta.then_some(&mut removed_atoms),
             )
         };
 
@@ -667,9 +689,11 @@ impl Phase2Job {
                 self.incoming_screen,
                 self.screen_patches,
                 &mut scratch.changed_screen,
-                (!self.view_binary && compact_delta).then_some(&mut scratch.screen_runs),
+                (!self.view_binary && !self.ss14 && compact_delta).then_some(&mut scratch.screen_runs),
                 (self.view_binary && compact_delta).then_some(&mut self.screen_order),
                 None,
+                rows::PoseMode::None,
+                ss14_delta.then_some(&mut removed_screen),
             )
         };
 
@@ -687,6 +711,24 @@ impl Phase2Job {
 
         let changes = (self.delta_enabled && !self.first)
             .then_some((scratch.changed_atoms.as_slice(), scratch.changed_screen.as_slice()));
+
+        if self.ss14 {
+            let pkt = rows::encode_ss14_wire(
+                self.header,
+                self.eye_state,
+                self.time,
+                self.sight_flags,
+                atoms_seq,
+                screen_seq,
+                changes,
+                if self.send_poses { &scratch.pose_deltas } else { &[] },
+                removed_atoms,
+                removed_screen,
+            );
+            self.output = Some(Phase2Output::Ss14(pkt));
+            return;
+        }
+
         let shade = self.sight_shade.map(|s| s.as_slice());
         let opaque = self.sight_opaque.map(|s| s.as_slice());
         let turf_opaque = self.sight_turf_opaque.map(|s| s.as_slice());

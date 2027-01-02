@@ -2714,6 +2714,101 @@ impl MsgState {
         self.encode_inner(schema, dict, Some(compressor))
     }
 
+    /// Zero-allocation-after-warmup variant of [`Self::encode_with_compressor`] that
+    /// reuses caller-owned scratch buffers for raw `NetSerializer` bytes, Zstd output,
+    /// and the final `MsgState` wire frame.
+    pub fn encode_with_compressor_into(
+        &self,
+        schema: &ProtocolSchema,
+        dict: &MappedStrings,
+        compressor: &mut zstd::bulk::Compressor<'_>,
+        raw_scratch: &mut Vec<u8>,
+        comp_scratch: &mut Vec<u8>,
+        wire_out: &mut Vec<u8>,
+    ) -> Result<()> {
+        wire_out.clear();
+        if self.state.entity_deletions.is_none()
+            && self.state.entity_states.is_none()
+            && self.state.player_states.is_none()
+            && !self.state.force_send_reliably
+        {
+            let mut buf = [0u8; 32];
+            let len = Self::encode_empty_delta_into(
+                self.state.from_sequence,
+                self.state.to_sequence,
+                self.state.last_processed_input,
+                schema,
+                &mut buf,
+            )?;
+            wire_out.extend_from_slice(&buf[..len]);
+            return Ok(());
+        }
+
+        #[inline]
+        fn push_varint32(dst: &mut Vec<u8>, value: i32) {
+            let mut zz = ((value << 1) ^ (value >> 31)) as u32;
+            loop {
+                let mut byte = (zz & 0x7F) as u8;
+                zz >>= 7;
+                if zz != 0 {
+                    byte |= 0x80;
+                }
+                dst.push(byte);
+                if zz == 0 {
+                    break;
+                }
+            }
+        }
+
+        let id = schema.require_msg_id("MsgState")?;
+        let mut nw = NetSerWriter::from_vec(dict, std::mem::take(raw_scratch));
+        self.state.write_direct(&mut nw, schema);
+        *raw_scratch = nw.into_bytes();
+        let uncomp_len = raw_scratch.len();
+
+        if uncomp_len > MSG_STATE_COMPRESSION_THRESHOLD {
+            // Conservative ZSTD_compressBound upper bound without needing direct zstd_safe dep.
+            let bound = uncomp_len
+                .saturating_add(uncomp_len >> 7)
+                .saturating_add(512);
+            comp_scratch.clear();
+            if comp_scratch.capacity() < bound {
+                comp_scratch.reserve(bound - comp_scratch.len());
+            }
+            let comp_res = compressor.compress_to_buffer(raw_scratch, comp_scratch);
+            let used_compressed = match comp_res {
+                Ok(_) => comp_scratch.len() < uncomp_len,
+                Err(_) => {
+                    *comp_scratch = compressor
+                        .compress(raw_scratch)
+                        .context("MsgState Zstd compression failed")?;
+                    comp_scratch.len() < uncomp_len
+                }
+            };
+            if used_compressed {
+                wire_out.reserve(11 + comp_scratch.len());
+                wire_out.push(id);
+                push_varint32(wire_out, uncomp_len as i32);
+                push_varint32(wire_out, comp_scratch.len() as i32);
+                wire_out.extend_from_slice(comp_scratch);
+            } else {
+                wire_out.reserve(11 + uncomp_len);
+                wire_out.push(id);
+                push_varint32(wire_out, uncomp_len as i32);
+                push_varint32(wire_out, 0);
+                wire_out.extend_from_slice(raw_scratch);
+            }
+        } else {
+            wire_out.reserve(11 + uncomp_len);
+            wire_out.push(id);
+            push_varint32(wire_out, uncomp_len as i32);
+            push_varint32(wire_out, 0);
+            wire_out.extend_from_slice(raw_scratch);
+        }
+
+        Ok(())
+    }
+
     fn encode_inner(
         &self,
         schema: &ProtocolSchema,
@@ -3729,5 +3824,78 @@ mod tests {
         // Incompressible data should fall back to uncompressed (comp_len == 0)
         assert_eq!(comp, 0);
         assert_eq!(MsgState::decode(&wire, schema, &dict).unwrap(), msg);
+    }
+
+    #[test]
+    fn msg_state_encode_with_compressor_into_matches_encode_across_all_modes() {
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let dict = MappedStrings::new_empty();
+        let mut comp_a = zstd::bulk::Compressor::new(0).unwrap();
+        let mut comp_b = zstd::bulk::Compressor::new(0).unwrap();
+
+        let mut raw_scratch = Vec::new();
+        let mut comp_scratch = Vec::new();
+        let mut wire_out = Vec::new();
+
+        // 1. Empty heartbeat delta
+        let empty = MsgState::new(GameState {
+            from_sequence: 10,
+            to_sequence: 11,
+            last_processed_input: 4,
+            ..Default::default()
+        });
+
+        // 2. Small uncompressed delta (< 256B)
+        let small = MsgState::new(GameState {
+            from_sequence: 11,
+            to_sequence: 12,
+            entity_deletions: Some(vec![100, 101, 102]),
+            ..Default::default()
+        });
+
+        // 3. Large highly compressible state (> 256B, Zstd compressed)
+        let compressible = MsgState::new(GameState {
+            from_sequence: 12,
+            to_sequence: 13,
+            entity_deletions: Some((1..=400).collect()),
+            ..Default::default()
+        });
+
+        // 4. Large incompressible state (> 256B, falls back to comp_len == 0)
+        let mut x: u32 = 0x1234_5678;
+        let rand_dels: Vec<i32> = (0..120)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as i32
+            })
+            .collect();
+        let incompressible = MsgState::new(GameState {
+            from_sequence: 13,
+            to_sequence: 14,
+            entity_deletions: Some(rand_dels),
+            ..Default::default()
+        });
+
+        // Re-run all 4 cases twice with the same scratch buffers to ensure clean resets & capacity reuse
+        for _round in 0..2 {
+            for msg in [&empty, &small, &compressible, &incompressible] {
+                let expected = msg
+                    .encode_with_compressor(schema, &dict, &mut comp_a)
+                    .unwrap();
+                msg.encode_with_compressor_into(
+                    schema,
+                    &dict,
+                    &mut comp_b,
+                    &mut raw_scratch,
+                    &mut comp_scratch,
+                    &mut wire_out,
+                )
+                .unwrap();
+                assert_eq!(wire_out, expected);
+                assert_eq!(MsgState::decode(&wire_out, schema, &dict).unwrap(), *msg);
+            }
+        }
     }
 }

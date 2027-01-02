@@ -1,9 +1,40 @@
+use std::borrow::Cow;
 use crate::interp::*;
 use crate::text;
 use crate::value::*;
-use super::util::arg;
 
 const HEX_LUT: &[u8; 16] = b"0123456789abcdef";
+
+const fn build_url_safe_table(full_url: bool) -> [bool; 256] {
+    let mut table = [false; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        let basic = b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.';
+        let extra = full_url
+            && matches!(
+                b,
+                b'!' | b'&' | b'*' | b'+' | b',' | b'/' | b':' | b';' | b'=' | b'?' | b'@' | b'~'
+            );
+        table[i] = basic || extra;
+        i += 1;
+    }
+    table
+}
+
+const URL_SAFE_NORMAL: [bool; 256] = build_url_safe_table(false);
+const URL_SAFE_FULL: [bool; 256] = build_url_safe_table(true);
+
+#[inline]
+fn strip_markers_cow(s: &str) -> Cow<'_, str> {
+    let bytes = s.as_bytes();
+    // LEGACY_ESCAPE is '\0'; IMPROPER (U+E001) and PROPER (U+E002) both start with 0xEE in UTF-8.
+    if !bytes.contains(&0) && !bytes.contains(&0xEE) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(text::strip_markers(s))
+    }
+}
 
 #[inline]
 fn hex(bytes: &[u8]) -> String {
@@ -14,13 +45,6 @@ fn hex(bytes: &[u8]) -> String {
     }
     // SAFETY: HEX_LUT contains only ASCII hex digits.
     unsafe { String::from_utf8_unchecked(out) }
-}
-
-#[inline]
-fn push_pct_hex(out: &mut String, byte: u8) {
-    out.push('%');
-    out.push(HEX_LUT[(byte >> 4) as usize] as char);
-    out.push(HEX_LUT[(byte & 0x0f) as usize] as char);
 }
 
 pub fn hash(alg: &str, data: &[u8]) -> Option<String> {
@@ -106,23 +130,51 @@ fn hex_pair(pair: &[u8]) -> Option<u8> {
 
 pub(super) fn byond_url_encode(input: &str, full_url: bool) -> String {
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(bytes.len());
-    for (i, &byte) in bytes.iter().enumerate() {
-        if byte.is_ascii_alphanumeric() || b"-_.".contains(&byte)
-            || full_url && (b"!&*+,/:;=?@~".contains(&byte)
-                || byte == b'%' && bytes.get(i + 1..i + 3).is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit)))
+    let len = bytes.len();
+    let safe = if full_url { &URL_SAFE_FULL } else { &URL_SAFE_NORMAL };
+    // JSON payloads expand heavily due to quotes/braces/backslashes; pre-sizing to 1.5x avoids realloc churn.
+    let cap = if full_url { len } else { len.saturating_add(len >> 1) };
+    let mut out = Vec::with_capacity(cap);
+    let mut i = 0;
+    let mut run_start = 0;
+    while i < len {
+        let byte = bytes[i];
+        if safe[byte as usize] {
+            i += 1;
+            continue;
+        }
+        if full_url
+            && byte == b'%'
+            && i + 2 < len
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
         {
-            out.push(char::from(byte));
-        } else if !full_url && byte == b' ' {
-            out.push('+');
+            i += 3;
+            continue;
+        }
+        if run_start < i {
+            out.extend_from_slice(&bytes[run_start..i]);
+        }
+        if !full_url && byte == b' ' {
+            out.push(b'+');
         } else {
             if !full_url && byte == b'\n' {
-                out.push_str("%0d");
+                out.extend_from_slice(b"%0d");
             }
-            push_pct_hex(&mut out, byte);
+            out.extend_from_slice(&[
+                b'%',
+                HEX_LUT[(byte >> 4) as usize],
+                HEX_LUT[(byte & 0x0f) as usize],
+            ]);
         }
+        i += 1;
+        run_start = i;
     }
-    out
+    if run_start < len {
+        out.extend_from_slice(&bytes[run_start..]);
+    }
+    // SAFETY: `safe` only passes ASCII bytes, and percent-escapes / '+' are pure ASCII.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 pub(super) fn byond_url_decode(input: &str) -> text::Text {
@@ -364,7 +416,8 @@ impl Vm {
         Ok(Some(match name {
             "json_encode" => {
                 let pretty = super::util::num(a, 1, 0.0) as i32 & 1 != 0;
-                Value::str(&super::json::encode(self, &arg(a, 0), pretty))
+                let val = a.first().unwrap_or(&Value::Null);
+                Value::str(&super::json::encode(self, val, pretty))
             }
             "json_decode" => {
                 let input = match a.first() {
@@ -379,15 +432,50 @@ impl Vm {
     }
 
     pub(crate) fn ext_url(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
-        let flat = || self.flat(&arg(a, 0));
         Ok(Some(match name {
-            "url_encode" => Value::str(&byond_url_encode(&text::strip_markers(&flat()), super::util::num(a, 1, 0.0) != 0.0)),
+            "url_encode" => {
+                let full_url = super::util::num(a, 1, 0.0) != 0.0;
+                let owned;
+                let raw: &str = match a.first() {
+                    Some(Value::Text(t)) => t.as_str(),
+                    Some(Value::Null) | None => "",
+                    Some(other) => {
+                        owned = self.flat(other);
+                        &owned
+                    }
+                };
+                let stripped = strip_markers_cow(raw);
+                Value::str(&byond_url_encode(&stripped, full_url))
+            }
             "url_decode" => match a.first() {
                 Some(Value::Text(text)) => Value::Text(byond_url_decode(text.as_str())),
                 _ => Value::str(""),
             },
-            "html_encode" => Value::str(&html_encode(&text::strip_markers(&flat()))),
-            "html_decode" => Value::Text(html_decode(&flat())),
+            "html_encode" => {
+                let owned;
+                let raw: &str = match a.first() {
+                    Some(Value::Text(t)) => t.as_str(),
+                    Some(Value::Null) | None => "",
+                    Some(other) => {
+                        owned = self.flat(other);
+                        &owned
+                    }
+                };
+                let stripped = strip_markers_cow(raw);
+                Value::str(&html_encode(&stripped))
+            }
+            "html_decode" => {
+                let owned;
+                let raw: &str = match a.first() {
+                    Some(Value::Text(t)) => t.as_str(),
+                    Some(Value::Null) | None => "",
+                    Some(other) => {
+                        owned = self.flat(other);
+                        &owned
+                    }
+                };
+                Value::Text(html_decode(raw))
+            }
             _ => return Ok(None),
         }))
     }
@@ -500,5 +588,19 @@ mod tests {
         assert_eq!(url_encode("a b+c%"), "a+b%2bc%25");
         assert_eq!(byond_url_encode("a b+c%", false), "a+b%2bc%25");
         assert_eq!(byond_url_encode("a b+c%", true), "a%20b+c%25");
+
+        // Zero-alloc Cow::Borrowed fast path when no DM markers exist.
+        assert!(matches!(strip_markers_cow("hello 你好世界"), Cow::Borrowed(_)));
+        let with_markers = format!("a{}b{}c\0\x05d", text::IMPROPER, text::PROPER);
+        assert_eq!(strip_markers_cow(&with_markers).as_ref(), "abcd");
+
+        // Full URL preserves %XX escapes and URL punctuation; normal mode escapes them + \n -> %0d%0a.
+        assert_eq!(
+            byond_url_encode(r#"{"type":"chat/message","text":"a\nb"}"#, false),
+            "%7b%22type%22%3a%22chat%2fmessage%22%2c%22text%22%3a%22a%5cnb%22%7d"
+        );
+        assert_eq!(byond_url_encode("line1\nline2\r\n", false), "line1%0d%0aline2%0d%0d%0a");
+        assert_eq!(byond_url_encode("https://example.com/a%20b?x=1&y=2", true), "https://example.com/a%20b?x=1&y=2");
+        assert_eq!(byond_url_encode("你好", false), "%e4%bd%a0%e5%a5%bd");
     }
 }
