@@ -629,6 +629,10 @@ pub struct ViewSnapshot {
 }
 
 impl ViewSnapshot {
+    pub(super) fn invalidate_los(&mut self) {
+        self.cached_los = None;
+    }
+
     fn rebuild_screen_fast(&mut self, icon_size: (u16, u16)) {
         self.hud_valid.take();
         self.hud_watch_failed = false;

@@ -2124,6 +2124,8 @@ pub enum ClientPacket {
     },
     #[serde(rename = "locale")]
     Locale { locale: String },
+    #[serde(rename = "sight")]
+    Sight { shade: bool },
     #[serde(rename = "byond_ad_done")]
     ByondAdDone,
 }

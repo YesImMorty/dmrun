@@ -5016,6 +5016,7 @@ impl DmrunApp {
             },
             rejoin_from: self.warm_rejoin.and_then(|n| n.previous_boot),
             locale: self.config.locale.clone(),
+            sight_shade: self.config.render.fog_of_war,
             compress_deflate: !is_loopback_bridge,
             delegate_winget_to_ui: self.ui_bridge.is_some(),
             ..WsConnectOptions::default()
@@ -10668,6 +10669,7 @@ impl DmrunApp {
                 size_bytes: self.cache_size_bytes,
                 size_scanning: self.cache_size_scanning,
             };
+            let prev_fog_of_war = self.config.render.fog_of_war;
             let outcome = self.settings_drawer.show(
                 ctx,
                 dt,
@@ -10689,6 +10691,11 @@ impl DmrunApp {
                 self.workspace.locale = locale;
                 workspace_actions.push(WorkspaceAction::SendPacket(ClientPacket::Locale {
                     locale: self.config.locale.clone(),
+                }));
+            }
+            if self.config.render.fog_of_war != prev_fog_of_war {
+                workspace_actions.push(WorkspaceAction::SendPacket(ClientPacket::Sight {
+                    shade: self.config.render.fog_of_war,
                 }));
             }
             settings_changed = outcome.changed;
@@ -13718,6 +13725,7 @@ impl HeadlessAgentRuntime {
                 size_bytes: self.app.cache_size_bytes,
                 size_scanning: self.app.cache_size_scanning,
             };
+            let prev_fog_of_war = self.app.config.render.fog_of_war;
             let outcome = self.app.settings_drawer.show(
                 ctx,
                 dt,
@@ -13739,6 +13747,11 @@ impl HeadlessAgentRuntime {
                 self.app.workspace.locale = locale;
                 workspace_actions.push(WorkspaceAction::SendPacket(ClientPacket::Locale {
                     locale: self.app.config.locale.clone(),
+                }));
+            }
+            if self.app.config.render.fog_of_war != prev_fog_of_war {
+                workspace_actions.push(WorkspaceAction::SendPacket(ClientPacket::Sight {
+                    shade: self.app.config.render.fog_of_war,
                 }));
             }
             settings_changed = outcome.changed;
@@ -17110,6 +17123,42 @@ mod tests {
         assert_eq!(app.config.render.preset, GraphicsPreset::High);
         assert!(!app.config.render.radiance_cascades);
         assert!(!app.config.render.reduce_plane_filters);
+
+        // Toggling fogOfWar (directly or via presets) emits ClientPacket::Sight { shade }.
+        assert!(ws_actions.iter().any(|a| matches!(
+            a,
+            WorkspaceAction::SendPacket(ClientPacket::Sight { shade: false })
+        )));
+        assert!(ws_actions.iter().any(|a| matches!(
+            a,
+            WorkspaceAction::SendPacket(ClientPacket::Sight { shade: true })
+        )));
+        ws_actions.clear();
+        app.apply_settings_patch(
+            &serde_json::json!({ "render": { "fogOfWar": false } }),
+            &mut ws_actions,
+        );
+        assert!(!app.config.render.fog_of_war);
+        assert!(matches!(
+            ws_actions.as_slice(),
+            [WorkspaceAction::SendPacket(ClientPacket::Sight { shade: false })]
+        ));
+        // Redundant patch with same value must not emit a duplicate packet.
+        ws_actions.clear();
+        app.apply_settings_patch(
+            &serde_json::json!({ "render": { "fogOfWar": false } }),
+            &mut ws_actions,
+        );
+        assert!(ws_actions.is_empty());
+        app.apply_settings_patch(
+            &serde_json::json!({ "render": { "fogOfWar": true } }),
+            &mut ws_actions,
+        );
+        assert!(app.config.render.fog_of_war);
+        assert!(matches!(
+            ws_actions.as_slice(),
+            [WorkspaceAction::SendPacket(ClientPacket::Sight { shade: true })]
+        ));
     }
 
     #[test]

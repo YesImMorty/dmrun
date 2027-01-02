@@ -1837,6 +1837,38 @@ mod tests {
         );
         handle.disconnect();
     }
+
+    #[test]
+    fn build_ws_url_and_sight_packet_reflect_fog_of_war_state() {
+        let ep = ServerEndpoint {
+            http_base: "http://127.0.0.1:8380/".into(),
+            ws_base: "ws://127.0.0.1:8380/".into(),
+            ws_port_override: None,
+            display_host: "127.0.0.1:8380".into(),
+            secure: false,
+        };
+        let off_opts = WsConnectOptions {
+            sight_shade: false,
+            ..WsConnectOptions::default()
+        };
+        let url_off = build_ws_url(&ep, &off_opts, true).unwrap();
+        assert!(!url_off.as_str().contains("sight=shade"));
+        assert!(url_off.as_str().contains("sight_turf=1"));
+        assert!(url_off.as_str().contains("view=bin"));
+
+        let on_opts = WsConnectOptions {
+            sight_shade: true,
+            ..WsConnectOptions::default()
+        };
+        let url_on = build_ws_url(&ep, &on_opts, true).unwrap();
+        assert!(url_on.as_str().contains("sight=shade"));
+        assert!(url_on.as_str().contains("sight_turf=1"));
+
+        let pkt_off = serde_json::to_value(ClientPacket::Sight { shade: false }).unwrap();
+        assert_eq!(pkt_off, serde_json::json!({ "t": "sight", "shade": false }));
+        let pkt_on = serde_json::to_value(ClientPacket::Sight { shade: true }).unwrap();
+        assert_eq!(pkt_on, serde_json::json!({ "t": "sight", "shade": true }));
+    }
 }
 
 #[cfg(test)]

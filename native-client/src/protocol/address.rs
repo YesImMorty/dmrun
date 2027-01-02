@@ -196,8 +196,8 @@ impl ServerEndpoint {
             }
             if opts.sight_shade {
                 q.append_pair("sight", "shade");
-                q.append_pair("sight_turf", "1");
             }
+            q.append_pair("sight_turf", "1");
             if opts.poses {
                 q.append_pair("poses", "1");
             }
@@ -529,5 +529,30 @@ mod tests {
             .contains("token=0123456789abcdef0123456789abcdef"));
         unregister_loopback_bridge_token(&ep.http_base);
         assert!(ep.bridge_token().is_none());
+    }
+
+    #[test]
+    fn ws_url_syncs_sight_shade_query_param_while_preserving_sight_turf() {
+        let ep = match parse_address("https://station.example.org/play").unwrap() {
+            ParsedAddress::Dmrun(ep) => ep,
+            other => panic!("expected Dmrun, got {other:?}"),
+        };
+        let on_url = ep
+            .ws_url(&WsConnectOptions {
+                sight_shade: true,
+                ..WsConnectOptions::default()
+            })
+            .unwrap();
+        assert!(on_url.as_str().contains("sight=shade"));
+        assert!(on_url.as_str().contains("sight_turf=1"));
+
+        let off_url = ep
+            .ws_url(&WsConnectOptions {
+                sight_shade: false,
+                ..WsConnectOptions::default()
+            })
+            .unwrap();
+        assert!(!off_url.as_str().contains("sight=shade"));
+        assert!(off_url.as_str().contains("sight_turf=1"));
     }
 }

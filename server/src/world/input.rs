@@ -759,6 +759,28 @@ impl Vm {
                 }
                 return false;
             }
+            Some("sight") => {
+                if let Some(shade) = msg["shade"].as_bool() {
+                    let needs_refresh = if let Some(c) = self.clients.get_mut(&client) {
+                        if c.out.set_sight_shade(shade) {
+                            if let Some(snap) = c.last_snapshot.as_mut() {
+                                snap.invalidate_los();
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if needs_refresh {
+                        self.send_views_for(Some(client));
+                    }
+                }
+                return false;
+            }
             _ => {}
         }
         if matches!(msg["t"].as_str(), Some("move" | "native_verb" | "command" | "topic" | "native_click" | "native_dblclick"

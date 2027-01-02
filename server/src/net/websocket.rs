@@ -177,7 +177,7 @@ fn ws_session<S: Read + Write>(mut ws: tungstenite::WebSocket<S>, query: String,
     outbound.rejoin_from = query_param(&query, "rejoin_from").parse().ok();
     outbound.resume = query_param(&query,"resume").parse().ok();
     outbound.edge_guard = query_param(&query, "edge") == "guard";
-    outbound.sight_shade = query_param(&query, "sight") == "shade";
+    outbound.sight_shade.store(query_param(&query, "sight") == "shade", Ordering::Relaxed);
     outbound.pose_deltas = query_param(&query, "poses") == "1"
         || (view_binary && query_param(&query, "poses") != "0");
     outbound.view_binary = view_binary;

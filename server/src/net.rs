@@ -566,7 +566,14 @@ impl WsOut {
     }
 
     pub(crate) fn sight_shade(&self) -> bool {
-        matches!(&self.sink, OutSink::Browser(out) if out.sight_shade)
+        matches!(&self.sink, OutSink::Browser(out) if out.sight_shade.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn set_sight_shade(&self, enabled: bool) -> bool {
+        match &self.sink {
+            OutSink::Browser(out) => out.sight_shade.swap(enabled, Ordering::Relaxed) != enabled,
+            _ => false,
+        }
     }
 
     /// Whether this WebSocket client negotiated `?sight_turf=1` (`EXTRA_SIGHT_TURF_OPAQUE` in DMRB).
@@ -647,7 +654,7 @@ impl WsOut {
         let mut out = BrowserOut::new(true, true, true);
         out.view_binary = true;
         out.edge_guard = true;
-        out.sight_shade = true;
+        out.sight_shade.store(true, Ordering::Relaxed);
         out.ext2 = true;
         Self {
             sink: OutSink::Browser(Arc::new(out)),

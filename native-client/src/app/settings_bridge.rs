@@ -129,6 +129,7 @@ impl DmrunApp {
         let mut launcher_dirty = false;
         let prev_vsync = self.config.render.vsync;
         let prev_max_fps = self.config.render.max_fps;
+        let prev_fog_of_war = self.config.render.fog_of_war;
         let prev_effective_vsync =
             effective_swapchain_vsync(self.config.render.vsync, self.config.render.max_fps);
         let prev_prefer_binary = self.config.prefer_binary_view;
@@ -466,6 +467,11 @@ impl DmrunApp {
             self.next_redraw_at = None;
             self.frame_deadline = None;
             self.scene_pace.bump_inputs();
+        }
+        if self.config.render.fog_of_war != prev_fog_of_war {
+            ws_actions.push(WorkspaceAction::SendPacket(ClientPacket::Sight {
+                shade: self.config.render.fog_of_war,
+            }));
         }
 
         if let Some(audio) = payload.get("audio").and_then(serde_json::Value::as_object) {

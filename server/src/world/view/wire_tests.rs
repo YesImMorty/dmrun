@@ -6230,3 +6230,201 @@ fn multiz_openspace_vis_contents_deduplicates_multitile_movable_and_invalidates_
         "new anchor openspace turf must serialize BSA once"
     );
 }
+
+#[test]
+fn sight_shade_follows_ws_query_and_live_sight_toggle_without_reconnect() {
+    use dmrun_protocol::binary_view::{BinaryViewFrame, OrderOp, OrderUpdate, decode_view_frame};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, atomic::AtomicU64, mpsc};
+    use std::time::Duration;
+    use tungstenite::Message;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("sight_toggle.dme");
+    // 9x9 grid, player at (5, 5) with view=4 (covers 1..=9 x 1..=9).
+    // Wall at (7, 5) (2 tiles east of player) blocks center-to-center visual_visibility
+    // to (9, 6), while ray_line_of_sight reveals partially-lit (9, 6) for the GPU FoW shader.
+    std::fs::write(
+        &dme,
+        r#"
+/world
+    maxx = 9
+    maxy = 9
+    maxz = 1
+    view = 4
+    turf = /turf/floor
+/turf/floor
+    icon = 'floor.dmi'
+    opacity = 0
+/turf/wall
+    icon = 'wall.dmi'
+    opacity = 1
+/obj/marker
+    icon = 'marker.dmi'
+    name = "corner-marker"
+/mob/Login()
+    ..()
+    loc = locate(5, 5, 1)
+/world/New()
+    ..()
+    new /turf/wall(locate(7, 5, 1))
+    new /obj/marker(locate(9, 6, 1))
+"#,
+    )
+    .unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+    vm.boot(&[]).unwrap();
+    let marker_id = vm
+        .obj(*vm.grid.get(&(9, 6, 1)).unwrap())
+        .unwrap()
+        .contents
+        .iter()
+        .next()
+        .expect("corner marker at (9,6)");
+
+    let (events, recv) = mpsc::channel();
+    let addr = (0..5)
+        .find_map(|_| {
+            let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+            crate::net::spawn_ws(addr, events.clone(), Arc::new(AtomicU64::new(1)))
+                .ok()
+                .map(|_| addr)
+        })
+        .expect("loopback listener");
+    let timeout = Duration::from_secs(4);
+    let open = |q: &str| {
+        let stream = TcpStream::connect_timeout(&addr, timeout).unwrap();
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        tungstenite::client(format!("ws://{addr}/?{q}"), stream).unwrap().0
+    };
+
+    // Connect two clients: FoWOff without `?sight=shade` (but with `sight_turf=1`),
+    // and FoWOn with `?sight=shade&sight_turf=1`.
+    let mut ws_off = open("key=FoWOff&view=bin&sight_turf=1");
+    let mut ws_on = open("key=FoWOn&view=bin&sight=shade&sight_turf=1");
+    let mut conn_clients = std::collections::HashMap::new();
+    let mut off_client = None;
+    let mut on_client = None;
+    for _ in 0..2 {
+        let crate::net::NetEvent::Connect { conn, login, out } = recv.recv_timeout(timeout).unwrap() else {
+            panic!("expected connect");
+        };
+        let key = login.key.clone();
+        let cid = vm.connect(&login, out);
+        conn_clients.insert(conn, cid);
+        if key == "FoWOff" {
+            off_client = Some(cid);
+        } else {
+            on_client = Some(cid);
+        }
+    }
+    let off_client = off_client.unwrap();
+    let on_client = on_client.unwrap();
+    assert!(!vm.clients[&off_client].out.sight_shade());
+    assert!(vm.clients[&on_client].out.sight_shade());
+
+    let read_dmrb = |ws: &mut tungstenite::WebSocket<TcpStream>| -> BinaryViewFrame {
+        loop {
+            if let Message::Binary(b) = ws.read().unwrap() {
+                if b.starts_with(b"DMRB") {
+                    break decode_view_frame(&b).unwrap();
+                }
+            }
+        }
+    };
+    let apply_order = |order: &mut Vec<u32>, frame: &BinaryViewFrame| {
+        if !frame.header.is_delta {
+            *order = frame.atoms.iter().map(|a| a.id).collect();
+            return;
+        }
+        match &frame.atom_order {
+            OrderUpdate::Full(ids) => {
+                *order = ids.clone();
+            }
+            OrderUpdate::Runs(ops) => {
+                let mut next = Vec::new();
+                for op in ops {
+                    match op {
+                        OrderOp::CopyRun { start, len } => {
+                            let s = *start as usize;
+                            let e = s + *len as usize;
+                            next.extend_from_slice(&order[s..e]);
+                        }
+                        OrderOp::Literal(id) => {
+                            next.push(*id);
+                        }
+                    }
+                }
+                *order = next;
+            }
+            OrderUpdate::Unchanged => {}
+        }
+    };
+
+    vm.send_views();
+    let f_off0 = read_dmrb(&mut ws_off);
+    let f_on0 = read_dmrb(&mut ws_on);
+    let mut off_ids = Vec::new();
+    let mut on_ids = Vec::new();
+    apply_order(&mut off_ids, &f_off0);
+    apply_order(&mut on_ids, &f_on0);
+
+    // Initially: FoWOff uses exact visual_visibility (no shade masks, marker at (9,6) culled),
+    // while FoWOn uses ray_line_of_sight (all 3 FoW masks present, partially-lit (9,6) sent).
+    assert_eq!(f_off0.extras.sight_shade, None);
+    assert_eq!(f_off0.extras.sight_opaque, None);
+    assert_eq!(f_off0.extras.sight_turf_opaque, None);
+    assert!(
+        !off_ids.contains(&marker_id.0),
+        "FoWOff client must use exact visual_visibility and NOT receive unmasked partially-lit (9,6)"
+    );
+
+    assert!(f_on0.extras.sight_shade.is_some());
+    assert!(f_on0.extras.sight_opaque.is_some());
+    assert!(f_on0.extras.sight_turf_opaque.is_some());
+    assert!(
+        on_ids.contains(&marker_id.0),
+        "FoWOn client must use ray_line_of_sight and receive partially-lit (9,6) for GPU FoW"
+    );
+
+    // Live runtime toggle without reconnecting: FoWOff -> ON, FoWOn -> OFF!
+    ws_off.send(Message::Text(r#"{"t":"sight","shade":true}"#.into())).unwrap();
+    ws_on.send(Message::Text(r#"{"t":"sight","shade":false}"#.into())).unwrap();
+    for _ in 0..2 {
+        let crate::net::NetEvent::Input { conn, text } = recv.recv_timeout(timeout).unwrap() else {
+            panic!("expected sight toggle input");
+        };
+        vm.handle_input(conn_clients[&conn], &text);
+    }
+    assert!(vm.clients[&off_client].out.sight_shade());
+    assert!(!vm.clients[&on_client].out.sight_shade());
+
+    // handle_input must have immediately pushed refreshed views without waiting for another tick!
+    let f_off1 = read_dmrb(&mut ws_off);
+    let f_on1 = read_dmrb(&mut ws_on);
+    apply_order(&mut off_ids, &f_off1);
+    apply_order(&mut on_ids, &f_on1);
+
+    assert!(f_off1.extras.sight_shade.is_some(), "toggling FoW ON must send sight_shade");
+    assert!(f_off1.extras.sight_opaque.is_some(), "toggling FoW ON must send sight_opaque");
+    assert!(
+        f_off1.extras.sight_turf_opaque.is_some(),
+        "toggling FoW ON must send sight_turf_opaque when sight_turf=1 was negotiated on connect"
+    );
+    assert!(
+        off_ids.contains(&marker_id.0),
+        "toggling FoW ON must immediately reveal partially-lit (9,6)"
+    );
+
+    assert_eq!(f_on1.extras.sight_shade, None, "toggling FoW OFF must stop sending sight_shade");
+    assert_eq!(f_on1.extras.sight_opaque, None, "toggling FoW OFF must stop sending sight_opaque");
+    assert_eq!(f_on1.extras.sight_turf_opaque, None, "toggling FoW OFF must stop sending sight_turf_opaque");
+    assert!(
+        !on_ids.contains(&marker_id.0),
+        "toggling FoW OFF must immediately switch back to exact visual_visibility and hide (9,6)"
+    );
+
+    let _ = ws_off.close(None);
+    let _ = ws_on.close(None);
+}
