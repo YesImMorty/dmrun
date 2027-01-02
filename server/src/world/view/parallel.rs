@@ -722,6 +722,7 @@ impl Phase2Job {
                 screen_seq,
                 changes,
                 if self.send_poses { &scratch.pose_deltas } else { &[] },
+                std::mem::take(&mut self.edge_forget),
                 removed_atoms,
                 removed_screen,
             );

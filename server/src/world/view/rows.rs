@@ -2695,6 +2695,7 @@ pub(super) unsafe fn encode_ss14_wire(
     screen_seq: WireSeq,
     delta: Option<(&[WireRef], &[WireRef])>,
     poses: &[PoseDelta],
+    edge_forget: Vec<(i32, i32)>,
     removed_atoms: Vec<u32>,
     removed_screen: Vec<u32>,
 ) -> Box<crate::net::Ss14ViewPacket> {
@@ -2761,6 +2762,7 @@ pub(super) unsafe fn encode_ss14_wire(
         eye_step: [eye.step[0] as f32, eye.step[1] as f32],
         eye_pixel,
         sight_flags,
+        edge_forget,
         removed_atoms,
         removed_screen,
         pose_deltas,
@@ -2780,6 +2782,7 @@ pub(super) fn encode_ss14_handles(
     screen: &[Handle],
     delta: Option<(&[Handle], &[Handle])>,
     poses: &[PoseDelta],
+    edge_forget: Vec<(i32, i32)>,
     removed_atoms: Vec<u32>,
     removed_screen: Vec<u32>,
 ) -> Box<crate::net::Ss14ViewPacket> {
@@ -2846,6 +2849,7 @@ pub(super) fn encode_ss14_handles(
         eye_step: [eye.step[0] as f32, eye.step[1] as f32],
         eye_pixel,
         sight_flags,
+        edge_forget,
         removed_atoms,
         removed_screen,
         pose_deltas,

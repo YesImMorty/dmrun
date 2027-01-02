@@ -3633,11 +3633,10 @@ fn convert_appearance_json(
     if depth == 0 {
         if let Some(me) = json_num_u8(map.get("me").or_else(|| map.get("mouse_events"))) {
             app.enabled_mouse_events = me;
-        } else if app.mouse_opacity != 0
-            && (is_screen || app.mouse_drag_pointer != 0 || app.mouse_drop_zone)
-        {
-            // Enable hover Enter/Exit events on interactive HUD screen controls and
-            // draggable/drop-zone world atoms without enabling per-pixel Move spam.
+        } else if app.mouse_opacity != 0 {
+            // Enable hover Enter/Exit events on all mouse-interactive atoms (world
+            // objects, turfs, mobs, and HUD controls) so `/atom/MouseEntered()`
+            // hover tooltips work without enabling per-pixel Move spam.
             app.enabled_mouse_events = atom_mouse_events::HOVER;
         }
     }
@@ -3803,16 +3802,11 @@ fn convert_appearance_json(
                 );
                 if let (Some(child_dm_id), Some(vc)) = (child_vi, vis_collector.as_deref_mut()) {
                     // Overlay vis_contents child: ensure VIS_UNDERLAY (0x40) is cleared,
-                    // enable hover events on interactive HUD/draggable children, spawn a
+                    // enable hover events on mouse-interactive children, spawn a
                     // dedicated nullspace NetEntity mapped to `child_dm_id`, and reference
                     // it in `app.vis_contents` so clicks route straight to `child_dm_id`.
                     child_app.vis_flags &= !0x40;
-                    if child_app.mouse_opacity != 0
-                        && child_app.enabled_mouse_events == 0
-                        && (is_screen
-                            || child_app.mouse_drag_pointer != 0
-                            || child_app.mouse_drop_zone)
-                    {
+                    if child_app.mouse_opacity != 0 && child_app.enabled_mouse_events == 0 {
                         child_app.enabled_mouse_events = atom_mouse_events::HOVER;
                     }
                     let id = server.intern_appearance(child_app);
@@ -3860,12 +3854,7 @@ fn convert_appearance_json(
                     // Underlay vis_contents child: set VIS_UNDERLAY (0x40) so OpenDreamClient
                     // renders it behind parent underlays while routing clicks to `child_dm_id`.
                     child_app.vis_flags |= 0x40;
-                    if child_app.mouse_opacity != 0
-                        && child_app.enabled_mouse_events == 0
-                        && (is_screen
-                            || child_app.mouse_drag_pointer != 0
-                            || child_app.mouse_drop_zone)
-                    {
+                    if child_app.mouse_opacity != 0 && child_app.enabled_mouse_events == 0 {
                         child_app.enabled_mouse_events = atom_mouse_events::HOVER;
                     }
                     let id = server.intern_appearance(child_app);
@@ -5033,6 +5022,43 @@ impl RawAtomRow {
             out.push(id);
         }
     }
+
+    fn drain_non_base_held_into(&mut self, out: &mut Vec<u32>) {
+        out.append(&mut self.cached.anim_held_ids);
+        out.append(&mut self.cached.particle_held_ids);
+        if let Some(id) = self.standalone_app_id.take() {
+            out.push(id);
+        }
+    }
+}
+
+/// Extra tile margin retained around the active `[cx-rx..=cx+rx] x [cy-ry..=cy+ry]` view
+/// for scrolled-off trailing-edge turfs and movables while `AtomGlideSystem` smoothly glides
+/// the client camera away from the previous tile (prevents black border flicker on movement).
+const TRAILING_EDGE_MARGIN_TILES: i32 = 2;
+
+#[inline]
+fn is_in_trailing_edge_ring(x: i32, y: i32, cx: i32, cy: i32, rx: i32, ry: i32) -> bool {
+    let dx = (x - cx).abs();
+    let dy = (y - cy).abs();
+    (dx > rx || dy > ry)
+        && dx <= rx + TRAILING_EDGE_MARGIN_TILES
+        && dy <= ry + TRAILING_EDGE_MARGIN_TILES
+}
+
+#[derive(Debug)]
+struct TrailingTurf {
+    app_id: u32,
+    held_ids: Vec<u32>,
+}
+
+#[derive(Debug)]
+struct TrailingMovable {
+    net_entity: i32,
+    x: i32,
+    y: i32,
+    held_ids: Vec<u32>,
+    vis_children: Vec<VisChildEntry>,
 }
 
 #[derive(Debug)]
@@ -5114,6 +5140,10 @@ struct ClientSession {
     active_turfs: HashMap<(i32, i32), (u32, u32)>,
     turf_coords_to_obj: HashMap<(i32, i32, i32), u32>,
     active_turf_coords: HashSet<(i32, i32)>,
+    /// Scrolled-off trailing-edge turfs retained in the outer glide ring so moving never flashes black.
+    trailing_turfs: HashMap<(i32, i32), TrailingTurf>,
+    /// Scrolled-off trailing-edge movables retained in the outer glide ring (keyed by DM atom ID).
+    trailing_movables: HashMap<u32, TrailingMovable>,
     /// Active transparent placeholder tile `(x, y, app_id)` placed under eye when no real turf exists.
     placeholder_tile: Option<(i32, i32, u32)>,
     /// Currently attached BYOND `client.images`: `dm_img_id -> (net_entity, target)`.
@@ -5186,6 +5216,8 @@ impl ClientSession {
             active_turfs: HashMap::new(),
             turf_coords_to_obj: HashMap::new(),
             active_turf_coords: HashSet::new(),
+            trailing_turfs: HashMap::new(),
+            trailing_movables: HashMap::new(),
             placeholder_tile: None,
             active_client_images: HashMap::new(),
             active_standalone_images: HashMap::new(),
@@ -6013,6 +6045,16 @@ fn cleanup_session(
         }
         for ev in session.pending_animations {
             server.release_appearance(ev.target_appearance_id);
+        }
+        for (_, tt) in session.trailing_turfs {
+            for id in tt.held_ids {
+                server.release_appearance(id);
+            }
+        }
+        for (_, tm) in session.trailing_movables {
+            for id in tm.held_ids {
+                server.release_appearance(id);
+            }
         }
         if let Some((_, _, pid)) = session.placeholder_tile {
             server.release_appearance(pid);
@@ -8538,6 +8580,28 @@ fn apply_view_core(
     let mut eye_particles_dirty = !is_delta || eye_mode_changed;
     let mut movables_topology_changed = !is_delta || eye_mode_changed;
     let mut turfs_topology_changed = !is_delta || z_changed;
+    let mut edge_forget: HashSet<(i32, i32)> = HashSet::new();
+    match input {
+        ViewPayloadInput::Json { msg, .. } => {
+            if let Some(arr) = msg.get("edgeForget").and_then(Json::as_array) {
+                for pair in arr {
+                    if let Some(coords) = pair.as_array() {
+                        if let (Some(ex), Some(ey)) = (
+                            json_num_i32(coords.first()),
+                            json_num_i32(coords.get(1)),
+                        ) {
+                            edge_forget.insert((ex, ey));
+                        }
+                    }
+                }
+            }
+        }
+        ViewPayloadInput::Packet(pkt) => {
+            for &pos in &pkt.edge_forget {
+                edge_forget.insert(pos);
+            }
+        }
+    }
 
     // Helper: convert & intern one atom/screen row without cloning `serde_json::Value`.
     #[allow(clippy::too_many_arguments)]
@@ -8936,6 +9000,25 @@ fn apply_view_core(
                 dup.drain_all_held_into(&mut session.scratch_release_ids);
             }
 
+            if let Some(mut tm) = session.trailing_movables.remove(&raw.id) {
+                let keep_vis = session.atoms[&raw.id].cached.vis_children.clone();
+                release_stale_vis_children(
+                    session,
+                    &tm.vis_children,
+                    &keep_vis,
+                    &mut removed_vis_nets,
+                );
+                session.scratch_release_ids.append(&mut tm.held_ids);
+                if !is_turf && !is_image && !is_eye_ent {
+                    session
+                        .entity_key_to_net
+                        .insert(SceneEntityKey::Atom(raw.id), tm.net_entity);
+                    session.net_entity_to_obj.insert(tm.net_entity, raw.id);
+                } else {
+                    removed_atom_nets.push(tm.net_entity);
+                }
+            }
+
             if is_turf {
                 session.active_turfs.insert((raw.x, raw.y), (raw.id, app_id));
                 session.turf_coords_to_obj.insert((raw.x, raw.y, cz), raw.id);
@@ -9037,31 +9120,102 @@ fn apply_view_core(
         }
 
         for (old_id, mut old_row) in old_atoms {
-            if !old_row.cached.vis_children.is_empty() {
-                let keep_vis: Vec<VisChildEntry> = session
-                    .atoms
-                    .get(&old_id)
-                    .map(|r| r.cached.vis_children.clone())
-                    .unwrap_or_default();
-                release_stale_vis_children(
-                    session,
-                    &old_row.cached.vis_children,
-                    &keep_vis,
-                    &mut removed_vis_nets,
-                );
-            }
-            old_row.drain_all_held_into(&mut session.scratch_release_ids);
             let survives_as_movable = session
                 .atoms
                 .get(&old_id)
                 .is_some_and(|r| r.is_movable() && !(r.id == eye_id && cur_eye_on_ent3));
-            if !survives_as_movable {
-                if let Some(net_id) = session
+            let retain_trailing_turf = old_row.is_turf()
+                && !z_changed
+                && !session.active_turfs.contains_key(&(old_row.x, old_row.y))
+                && !edge_forget.contains(&(old_row.x, old_row.y))
+                && is_in_trailing_edge_ring(old_row.x, old_row.y, cx, cy, rx, ry);
+            let retain_trailing_movable = old_row.is_movable()
+                && !survives_as_movable
+                && !z_changed
+                && old_id != eye_id
+                && !session.atoms.contains_key(&old_id)
+                && !edge_forget.contains(&(old_row.x, old_row.y))
+                && is_in_trailing_edge_ring(old_row.x, old_row.y, cx, cy, rx, ry);
+
+            if retain_trailing_turf {
+                if !old_row.cached.vis_children.is_empty() {
+                    release_stale_vis_children(
+                        session,
+                        &old_row.cached.vis_children,
+                        &[],
+                        &mut removed_vis_nets,
+                    );
+                }
+                old_row.drain_non_base_held_into(&mut session.scratch_release_ids);
+                if let Some(mut prev_tt) = session.trailing_turfs.insert(
+                    (old_row.x, old_row.y),
+                    TrailingTurf {
+                        app_id: old_row.cached.app_id,
+                        held_ids: std::mem::take(&mut old_row.cached.held_ids),
+                    },
+                ) {
+                    session.scratch_release_ids.append(&mut prev_tt.held_ids);
+                }
+            } else if retain_trailing_movable {
+                if let Some(net_entity) = session
                     .entity_key_to_net
                     .remove(&SceneEntityKey::Atom(old_id))
                 {
-                    session.net_entity_to_obj.remove(&net_id);
-                    removed_atom_nets.push(net_id);
+                    session.net_entity_to_obj.remove(&net_entity);
+                    old_row.drain_non_base_held_into(&mut session.scratch_release_ids);
+                    if let Some(mut prev_tm) = session.trailing_movables.insert(
+                        old_id,
+                        TrailingMovable {
+                            net_entity,
+                            x: old_row.x,
+                            y: old_row.y,
+                            held_ids: std::mem::take(&mut old_row.cached.held_ids),
+                            vis_children: std::mem::take(&mut old_row.cached.vis_children),
+                        },
+                    ) {
+                        session.scratch_release_ids.append(&mut prev_tm.held_ids);
+                        release_stale_vis_children(
+                            session,
+                            &prev_tm.vis_children,
+                            &[],
+                            &mut removed_vis_nets,
+                        );
+                        removed_atom_nets.push(prev_tm.net_entity);
+                    }
+                } else {
+                    if !old_row.cached.vis_children.is_empty() {
+                        release_stale_vis_children(
+                            session,
+                            &old_row.cached.vis_children,
+                            &[],
+                            &mut removed_vis_nets,
+                        );
+                    }
+                    old_row.drain_all_held_into(&mut session.scratch_release_ids);
+                }
+            } else {
+                if !old_row.cached.vis_children.is_empty() {
+                    let keep_vis: Vec<VisChildEntry> = session
+                        .atoms
+                        .get(&old_id)
+                        .map(|r| r.cached.vis_children.clone())
+                        .unwrap_or_default();
+                    release_stale_vis_children(
+                        session,
+                        &old_row.cached.vis_children,
+                        &keep_vis,
+                        &mut removed_vis_nets,
+                    );
+                }
+                old_row.drain_all_held_into(&mut session.scratch_release_ids);
+                if !survives_as_movable {
+                    if let Some(net_id) = session
+                        .entity_key_to_net
+                        .remove(&SceneEntityKey::Atom(old_id))
+                    {
+                        session.net_entity_to_obj.remove(&net_id);
+                        removed_atom_nets.push(net_id);
+                    }
                 }
             }
             let survives_as_image = session.atoms.get(&old_id).is_some_and(|r| r.is_image);
@@ -9214,29 +9368,57 @@ fn apply_view_core(
         // and apply direct evictions & pose-only transform updates.
         let mut evict_atom_id = |session: &mut ClientSession, id: u32| {
             if let Some(mut old_row) = session.atoms.remove(&id) {
-                if !old_row.cached.vis_children.is_empty() {
-                    release_stale_vis_children(
-                        session,
-                        &old_row.cached.vis_children,
-                        &[],
-                        &mut removed_vis_nets,
-                    );
-                }
-                old_row.drain_all_held_into(&mut session.scratch_release_ids);
                 if old_row.is_turf() {
-                    if session
+                    if !old_row.cached.vis_children.is_empty() {
+                        release_stale_vis_children(
+                            session,
+                            &old_row.cached.vis_children,
+                            &[],
+                            &mut removed_vis_nets,
+                        );
+                    }
+                    let was_active = session
                         .active_turfs
                         .get(&(old_row.x, old_row.y))
-                        .is_some_and(|&(tid, _)| tid == old_row.id)
-                    {
+                        .is_some_and(|&(tid, _)| tid == old_row.id);
+                    if was_active {
                         session.active_turfs.remove(&(old_row.x, old_row.y));
                         session
                             .turf_coords_to_obj
                             .remove(&(old_row.x, old_row.y, prev_cz));
-                        session.scratch_dirty_turfs.insert((old_row.x, old_row.y));
                         turfs_topology_changed = true;
                     }
+                    if was_active
+                        && !z_changed
+                        && !edge_forget.contains(&(old_row.x, old_row.y))
+                        && is_in_trailing_edge_ring(old_row.x, old_row.y, cx, cy, rx, ry)
+                    {
+                        old_row.drain_non_base_held_into(&mut session.scratch_release_ids);
+                        if let Some(mut prev_tt) = session.trailing_turfs.insert(
+                            (old_row.x, old_row.y),
+                            TrailingTurf {
+                                app_id: old_row.cached.app_id,
+                                held_ids: std::mem::take(&mut old_row.cached.held_ids),
+                            },
+                        ) {
+                            session.scratch_release_ids.append(&mut prev_tt.held_ids);
+                        }
+                    } else {
+                        old_row.drain_all_held_into(&mut session.scratch_release_ids);
+                        if was_active {
+                            session.scratch_dirty_turfs.insert((old_row.x, old_row.y));
+                        }
+                    }
                 } else if old_row.is_image {
+                    if !old_row.cached.vis_children.is_empty() {
+                        release_stale_vis_children(
+                            session,
+                            &old_row.cached.vis_children,
+                            &[],
+                            &mut removed_vis_nets,
+                        );
+                    }
+                    old_row.drain_all_held_into(&mut session.scratch_release_ids);
                     session.active_client_images.remove(&old_row.id);
                     if let Some(net_id) = session
                         .entity_key_to_net
@@ -9256,6 +9438,49 @@ fn apply_view_core(
                     if old_row.id == eye_id && cur_eye_on_ent3 {
                         eye_particles_dirty = true;
                     }
+                    let retain_trailing = !z_changed
+                        && old_row.id != eye_id
+                        && !edge_forget.contains(&(old_row.x, old_row.y))
+                        && is_in_trailing_edge_ring(old_row.x, old_row.y, cx, cy, rx, ry);
+                    if retain_trailing {
+                        if let Some(net_entity) = session
+                            .entity_key_to_net
+                            .remove(&SceneEntityKey::Atom(old_row.id))
+                        {
+                            session.net_entity_to_obj.remove(&net_entity);
+                            movables_topology_changed = true;
+                            old_row.drain_non_base_held_into(&mut session.scratch_release_ids);
+                            if let Some(mut prev_tm) = session.trailing_movables.insert(
+                                old_row.id,
+                                TrailingMovable {
+                                    net_entity,
+                                    x: old_row.x,
+                                    y: old_row.y,
+                                    held_ids: std::mem::take(&mut old_row.cached.held_ids),
+                                    vis_children: std::mem::take(&mut old_row.cached.vis_children),
+                                },
+                            ) {
+                                session.scratch_release_ids.append(&mut prev_tm.held_ids);
+                                release_stale_vis_children(
+                                    session,
+                                    &prev_tm.vis_children,
+                                    &[],
+                                    &mut removed_vis_nets,
+                                );
+                                removed_atom_nets.push(prev_tm.net_entity);
+                            }
+                            return;
+                        }
+                    }
+                    if !old_row.cached.vis_children.is_empty() {
+                        release_stale_vis_children(
+                            session,
+                            &old_row.cached.vis_children,
+                            &[],
+                            &mut removed_vis_nets,
+                        );
+                    }
+                    old_row.drain_all_held_into(&mut session.scratch_release_ids);
                     if let Some(net_id) = session
                         .entity_key_to_net
                         .remove(&SceneEntityKey::Atom(old_row.id))
@@ -9462,6 +9687,25 @@ fn apply_view_core(
                         removed_atom_nets.push(net_id);
                         movables_topology_changed = true;
                     }
+                }
+            }
+
+            if let Some(mut tm) = session.trailing_movables.remove(&raw.id) {
+                let keep_vis = session.atoms[&raw.id].cached.vis_children.clone();
+                release_stale_vis_children(
+                    session,
+                    &tm.vis_children,
+                    &keep_vis,
+                    &mut removed_vis_nets,
+                );
+                session.scratch_release_ids.append(&mut tm.held_ids);
+                if !is_turf && !is_image && !is_eye_ent {
+                    session
+                        .entity_key_to_net
+                        .insert(SceneEntityKey::Atom(raw.id), tm.net_entity);
+                    session.net_entity_to_obj.insert(tm.net_entity, raw.id);
+                } else {
+                    removed_atom_nets.push(tm.net_entity);
                 }
             }
 
@@ -9782,6 +10026,55 @@ fn apply_view_core(
         }
     }
 
+    // Purge any trailing-edge retained turfs & movables that are superseded by live view,
+    // revoked by `edgeForget`, fell outside the 2-tile outer glide ring, or crossed Z-levels.
+    if !session.trailing_turfs.is_empty() {
+        let mut drop_turfs: Vec<(i32, i32)> = Vec::new();
+        for &(tx, ty) in session.trailing_turfs.keys() {
+            if z_changed
+                || session.active_turfs.contains_key(&(tx, ty))
+                || edge_forget.contains(&(tx, ty))
+                || !is_in_trailing_edge_ring(tx, ty, cx, cy, rx, ry)
+            {
+                drop_turfs.push((tx, ty));
+            }
+        }
+        for pos in drop_turfs {
+            if let Some(mut tt) = session.trailing_turfs.remove(&pos) {
+                session.scratch_release_ids.append(&mut tt.held_ids);
+                if !z_changed && !session.active_turfs.contains_key(&pos) {
+                    session.scratch_dirty_turfs.insert(pos);
+                }
+            }
+        }
+    }
+    if !session.trailing_movables.is_empty() {
+        let mut drop_movs: Vec<u32> = Vec::new();
+        for (&dm_id, tm) in &session.trailing_movables {
+            if z_changed
+                || session.atoms.contains_key(&dm_id)
+                || edge_forget.contains(&(tm.x, tm.y))
+                || !is_in_trailing_edge_ring(tm.x, tm.y, cx, cy, rx, ry)
+            {
+                drop_movs.push(dm_id);
+            }
+        }
+        for dm_id in drop_movs {
+            if let Some(mut tm) = session.trailing_movables.remove(&dm_id) {
+                session.scratch_release_ids.append(&mut tm.held_ids);
+                if !tm.vis_children.is_empty() {
+                    release_stale_vis_children(
+                        session,
+                        &tm.vis_children,
+                        &[],
+                        &mut removed_vis_nets,
+                    );
+                }
+                removed_atom_nets.push(tm.net_entity);
+            }
+        }
+    }
+
     // 2. Compute Eye camera/override & Empty-Grid placeholder tile (reusing placeholder appearance ID!)
     let fallback_eye_pos = [
         cx as f32 + (eye_step_x + eye_px) / icon_w,
@@ -9965,6 +10258,9 @@ fn apply_view_core(
         for &(tx, ty) in &session.scratch_dirty_turfs {
             if let Some(&(_, app_id)) = session.active_turfs.get(&(tx, ty)) {
                 scene.set_tile(tx, ty, Tile::from_appearance_id(app_id));
+                session.active_turf_coords.insert((tx, ty));
+            } else if let Some(tt) = session.trailing_turfs.get(&(tx, ty)) {
+                scene.set_tile(tx, ty, Tile::from_appearance_id(tt.app_id));
                 session.active_turf_coords.insert((tx, ty));
             } else if let Some((px, py, pid)) = session.placeholder_tile {
                 if px == tx && py == ty {
@@ -13561,7 +13857,13 @@ world
             &mut server, &rsc_ctx, &catalog, &mut missing, &mut dyn_cache, &mut held, None,
             "Floor", &json!({"s": "floor"}), 0.0, (32, 32), false, false, None, 0,
         );
-        assert_eq!(plain_turf.enabled_mouse_events, 0);
+        assert_eq!(plain_turf.enabled_mouse_events, atom_mouse_events::HOVER);
+
+        let transparent_fx = convert_appearance_json(
+            &mut server, &rsc_ctx, &catalog, &mut missing, &mut dyn_cache, &mut held, None,
+            "Glow", &json!({"s": "glow", "m": 0}), 0.0, (32, 32), false, false, None, 0,
+        );
+        assert_eq!(transparent_fx.enabled_mouse_events, 0);
 
         let interactive_crate = convert_appearance_json(
             &mut server, &rsc_ctx, &catalog, &mut missing, &mut dyn_cache, &mut held, None,
@@ -15799,6 +16101,7 @@ world
                 eye_step: [0.0, 0.0],
                 eye_pixel: [0.0, 0.0],
                 sight_flags: 0,
+                edge_forget: Vec::new(),
                 removed_atoms: Vec::new(),
                 removed_screen: Vec::new(),
                 pose_deltas: Vec::new(),
@@ -15914,6 +16217,7 @@ world
             eye_step: [0.0, 0.0],
             eye_pixel: [0.0, 0.0],
             sight_flags: 0,
+            edge_forget: Vec::new(),
             removed_atoms: vec![11],
             removed_screen: vec![500],
             pose_deltas: vec![crate::net::Ss14PoseUpdate {
@@ -16134,5 +16438,306 @@ world
                 );
             }
         }
+    }
+
+    #[test]
+    fn trailing_edge_glide_buffer_retains_evicts_and_cleans_up_refcounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("Content.Client.zip");
+        write_synthetic_client_pack(&pack);
+        let cfg = Ss14ServerConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &pack);
+        let mut server = Ss14Server::start(cfg).unwrap();
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let (peer_id, client, _dict) = connect_test_peer(&mut server, "EdgeTester", schema);
+
+        let (tx, rx) = channel();
+        let ss14_out = crate::net::WsOut::from_ss14(tx, true);
+        assert!(
+            ss14_out.edge_guard(),
+            "SS14 transport must opt into view.rs edge_guard leading strips"
+        );
+
+        let mut sessions = HashMap::new();
+        sessions.insert(peer_id, ClientSession::new(1, rx, (32, 32), (15, 15)));
+        let (net_tx, _net_rx) = channel();
+        let mut missing = HashSet::new();
+        let mut dyn_cache = DynamicIconCache::new();
+        let mut shared_app_cache = SharedAppearanceCache::default();
+        let rsc_cache = empty_rsc_cache();
+        let web_icons = empty_web_icons();
+        let rsc_ctx = test_rsc_ctx(dir.path(), &rsc_cache, &web_icons);
+        let catalog = WorldVerbCatalog::default();
+
+        let turf_app = Arc::new(build_ss14_app_data_from_value(
+            9101,
+            json!({"i": "room.dmi", "s": "floor"}),
+        ));
+        let obj_app = Arc::new(build_ss14_app_data_from_value(
+            9102,
+            json!({"i": "room.dmi", "s": "crate"}),
+        ));
+
+        let mk_turf = |id: u32, x: i32, y: i32| {
+            Arc::new(crate::net::Ss14AtomRowData {
+                id,
+                x,
+                y,
+                rank: 0,
+                name: "floor".into(),
+                app: Arc::clone(&turf_app),
+                glide: 0.0,
+                is_image: false,
+                image_loc_id: None,
+                image_anchor_x: 0.0,
+                image_anchor_y: 0.0,
+                image_mouse: None,
+                image_loc_plane: None,
+            })
+        };
+        let mk_obj = |id: u32, x: i32, y: i32, name: &str| {
+            Arc::new(crate::net::Ss14AtomRowData {
+                id,
+                x,
+                y,
+                rank: 1,
+                name: name.into(),
+                app: Arc::clone(&obj_app),
+                glide: 8.0,
+                is_image: false,
+                image_loc_id: None,
+                image_anchor_x: 0.0,
+                image_anchor_y: 0.0,
+                image_mouse: None,
+                image_loc_plane: None,
+            })
+        };
+
+        // Full view centered at (20, 20), rx=2, ry=2 -> visible x in [18..=22], y in [18..=22].
+        let full_pkt = crate::net::Ss14ViewPacket {
+            is_delta: false,
+            cx: 20,
+            cy: 20,
+            cz: 1,
+            rx: 2,
+            ry: 2,
+            tick_lag: 0.5,
+            world_time: Some(1.0),
+            eye_id: 0,
+            eye_step: [0.0, 0.0],
+            eye_pixel: [0.0, 0.0],
+            sight_flags: 0,
+            edge_forget: Vec::new(),
+            removed_atoms: Vec::new(),
+            removed_screen: Vec::new(),
+            pose_deltas: Vec::new(),
+            atoms: vec![
+                mk_turf(10, 18, 20),
+                mk_turf(11, 20, 20),
+                mk_obj(101, 18, 20, "EdgeCrate"),
+                mk_obj(102, 20, 20, "CenterCrate"),
+            ],
+            screen: Vec::new(),
+        };
+        apply_ss14_view_packet(
+            peer_id,
+            &full_pkt,
+            &mut server,
+            &mut sessions,
+            &rsc_ctx,
+            &catalog,
+            &mut missing,
+            &mut dyn_cache,
+            &mut shared_app_cache,
+        );
+        let crate_101_ent = sessions[&peer_id].entity_key_to_net[&SceneEntityKey::Atom(101)];
+        assert!(sessions[&peer_id].atoms.contains_key(&102));
+
+        // Delta 1: Eye pans 1 tile East to (21, 20) (visible x in [19..=23]).
+        // Turf 10 at (18, 20) and EdgeCrate 101 at (18, 20) leave the view on the trailing west edge,
+        // while CenterCrate 102 is deleted inside the viewport.
+        let delta_pan = crate::net::Ss14ViewPacket {
+            is_delta: true,
+            cx: 21,
+            cy: 20,
+            cz: 1,
+            rx: 2,
+            ry: 2,
+            tick_lag: 0.5,
+            world_time: Some(2.0),
+            eye_id: 0,
+            eye_step: [0.0, 0.0],
+            eye_pixel: [0.0, 0.0],
+            sight_flags: 0,
+            edge_forget: Vec::new(),
+            removed_atoms: vec![10, 101, 102],
+            removed_screen: Vec::new(),
+            pose_deltas: Vec::new(),
+            atoms: vec![mk_turf(12, 23, 20)],
+            screen: Vec::new(),
+        };
+        apply_ss14_view_packet(
+            peer_id,
+            &delta_pan,
+            &mut server,
+            &mut sessions,
+            &rsc_ctx,
+            &catalog,
+            &mut missing,
+            &mut dyn_cache,
+            &mut shared_app_cache,
+        );
+        {
+            let sess = &sessions[&peer_id];
+            assert!(
+                sess.trailing_turfs.contains_key(&(18, 20)),
+                "trailing-edge turf (18,20) must be retained during glide"
+            );
+            assert!(
+                sess.trailing_movables.contains_key(&101),
+                "trailing-edge movable 101 must be retained during glide"
+            );
+            assert!(
+                !sess.trailing_movables.contains_key(&102) && !sess.atoms.contains_key(&102),
+                "in-view deleted movable 102 must be removed immediately, not buffered"
+            );
+        }
+
+        // Delta 2: Eye steps 1 tile back West to (20, 20) -> EdgeCrate 101 re-enters view and MUST
+        // reuse its existing NetEntity instead of spawning a duplicate entity.
+        let delta_back = crate::net::Ss14ViewPacket {
+            is_delta: true,
+            cx: 20,
+            cy: 20,
+            cz: 1,
+            rx: 2,
+            ry: 2,
+            tick_lag: 0.5,
+            world_time: Some(3.0),
+            eye_id: 0,
+            eye_step: [0.0, 0.0],
+            eye_pixel: [0.0, 0.0],
+            sight_flags: 0,
+            edge_forget: Vec::new(),
+            removed_atoms: vec![12],
+            removed_screen: Vec::new(),
+            pose_deltas: Vec::new(),
+            atoms: vec![mk_turf(10, 18, 20), mk_obj(101, 18, 20, "EdgeCrate")],
+            screen: Vec::new(),
+        };
+        apply_ss14_view_packet(
+            peer_id,
+            &delta_back,
+            &mut server,
+            &mut sessions,
+            &rsc_ctx,
+            &catalog,
+            &mut missing,
+            &mut dyn_cache,
+            &mut shared_app_cache,
+        );
+        {
+            let sess = &sessions[&peer_id];
+            assert!(
+                !sess.trailing_turfs.contains_key(&(18, 20)),
+                "re-entered turf (18,20) must leave trailing_turfs"
+            );
+            assert!(
+                !sess.trailing_movables.contains_key(&101),
+                "re-entered movable 101 must leave trailing_movables"
+            );
+            assert_eq!(
+                sess.entity_key_to_net.get(&SceneEntityKey::Atom(101)).copied(),
+                Some(crate_101_ent),
+                "re-entered trailing movable must reuse its live NetEntity"
+            );
+            assert!(
+                sess.trailing_turfs.contains_key(&(23, 20)),
+                "newly departed east turf (23,20) must enter trailing_turfs"
+            );
+        }
+
+        // Delta 3: edge_forget explicitly revokes (23, 20).
+        let delta_forget = crate::net::Ss14ViewPacket {
+            is_delta: true,
+            cx: 20,
+            cy: 20,
+            cz: 1,
+            rx: 2,
+            ry: 2,
+            tick_lag: 0.5,
+            world_time: Some(4.0),
+            eye_id: 0,
+            eye_step: [0.0, 0.0],
+            eye_pixel: [0.0, 0.0],
+            sight_flags: 0,
+            edge_forget: vec![(23, 20)],
+            removed_atoms: Vec::new(),
+            removed_screen: Vec::new(),
+            pose_deltas: Vec::new(),
+            atoms: Vec::new(),
+            screen: Vec::new(),
+        };
+        apply_ss14_view_packet(
+            peer_id,
+            &delta_forget,
+            &mut server,
+            &mut sessions,
+            &rsc_ctx,
+            &catalog,
+            &mut missing,
+            &mut dyn_cache,
+            &mut shared_app_cache,
+        );
+        assert!(
+            !sessions[&peer_id].trailing_turfs.contains_key(&(23, 20)),
+            "edge_forget must immediately revoke trailing turf (23,20)"
+        );
+
+        // Delta 4: pan east again to repopulate trailing buffers, then cleanup_session must release
+        // all live + trailing appearance refcounts cleanly.
+        let delta_pan2 = crate::net::Ss14ViewPacket {
+            is_delta: true,
+            cx: 21,
+            cy: 20,
+            cz: 1,
+            rx: 2,
+            ry: 2,
+            tick_lag: 0.5,
+            world_time: Some(5.0),
+            eye_id: 0,
+            eye_step: [0.0, 0.0],
+            eye_pixel: [0.0, 0.0],
+            sight_flags: 0,
+            edge_forget: Vec::new(),
+            removed_atoms: vec![10, 101],
+            removed_screen: Vec::new(),
+            pose_deltas: Vec::new(),
+            atoms: Vec::new(),
+            screen: Vec::new(),
+        };
+        apply_ss14_view_packet(
+            peer_id,
+            &delta_pan2,
+            &mut server,
+            &mut sessions,
+            &rsc_ctx,
+            &catalog,
+            &mut missing,
+            &mut dyn_cache,
+            &mut shared_app_cache,
+        );
+        assert!(!sessions[&peer_id].trailing_turfs.is_empty());
+        assert!(!sessions[&peer_id].trailing_movables.is_empty());
+
+        cleanup_session(peer_id, &mut server, &mut sessions, &net_tx, false);
+        let _ = server.sweep_unused_appearances().unwrap();
+        assert_eq!(
+            server.appearances().len(),
+            1,
+            "cleanup_session must release all trailing and live appearance refcounts"
+        );
+
+        client.disconnect();
+        server.shutdown();
     }
 }

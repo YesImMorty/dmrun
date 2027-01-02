@@ -8302,6 +8302,7 @@ impl Vm {
                     screen,
                     changes,
                     if send_poses { &s.pose_deltas } else { &[] },
+                    edge_forget,
                     std::mem::take(&mut s.removed_atoms),
                     std::mem::take(&mut s.removed_screen),
                 );

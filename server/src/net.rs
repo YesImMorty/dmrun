@@ -168,6 +168,7 @@ pub struct Ss14ViewPacket {
     pub eye_step: [f32; 2],
     pub eye_pixel: [f32; 2],
     pub sight_flags: i32,
+    pub edge_forget: Vec<(i32, i32)>,
     pub removed_atoms: Vec<u32>,
     pub removed_screen: Vec<u32>,
     pub pose_deltas: Vec<Ss14PoseUpdate>,
@@ -561,7 +562,7 @@ impl WsOut {
     }
 
     pub(crate) fn edge_guard(&self) -> bool {
-        matches!(&self.sink, OutSink::Browser(out) if out.edge_guard)
+        self.ss14 || matches!(&self.sink, OutSink::Browser(out) if out.edge_guard)
     }
 
     pub(crate) fn sight_shade(&self) -> bool {

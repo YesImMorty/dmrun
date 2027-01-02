@@ -1,0 +1,251 @@
+# MIT-licensed OpenDreamClient patch (DMRun playtest fixes):
+# 1. ComputeClickablePlanes() in DreamViewOverlay: include *-prefixed render_target planes
+#    transitively relayed to directly-drawn planes via PASS_MOUSE render_source sprites
+#    (restoring MouseMap hit-testing for modern /tg/station plane_master relays while still
+#    excluding pure offscreen mask/filter planes).
+# 2. Modifier click support (Ctrl/Alt/Shift+Click, Ctrl+Shift+Click, modified right/middle):
+#    allowSubCombs on Use/UIRightClick/MouseMiddle in Resources/keybinds.yml, handle
+#    EditorLinePlace/EditorGridPlace in ControlMap & ControlInfo, and guard combo release
+#    in MouseInputSystem.OnRelease while the mouse button remains held.
+# 3. Widen DreamViewOverlay.TileVisibilityBuffer from 1 to 2 tiles per side to prevent
+#    black viewport border edges during smooth sub-tile gliding.
+
+diff --git a/OpenDreamClient/Input/MouseInputSystem.cs b/OpenDreamClient/Input/MouseInputSystem.cs
+index 1eb13545..01cbdad3 100644
+--- a/OpenDreamClient/Input/MouseInputSystem.cs
++++ b/OpenDreamClient/Input/MouseInputSystem.cs
+@@ -285,20 +285,19 @@ internal sealed partial class MouseInputSystem : SharedMouseInputSystem {
+     }
+ 
+     private bool OnRelease(ScalingViewport viewport, GUIBoundKeyEventArgs args) {
+-        // Releasing Shift during a Shift+Left click/drag fires TextCursorSelect Up while MouseLeft is still held
+-        if (args.Function == EngineKeyFunctions.TextCursorSelect &&
+-            _mouseLeftDown &&
+-            _inputManager.IsKeyDown(Keyboard.Key.MouseLeft)) {
+-            return false;
+-        }
+-
+         if (_selectedEntity == null) {
+             UpdateMouseCursor(viewport, null);
+             return false;
+         }
+ 
+         // Ignore releases from other mouse buttons
+-        if (GetMouseButton(args.Function) != _selectedEntity.MouseButton)
++        var mouseButton = GetMouseButton(args.Function);
++        if (mouseButton != _selectedEntity.MouseButton)
++            return false;
++
++        // Releasing Shift/Ctrl/Alt during a modified click/drag fires the combo function Up
++        // (e.g. TextCursorSelect, EditorLinePlace, EditorGridPlace) while the mouse button is still held.
++        if (_inputManager.IsKeyDown(mouseButton))
+             return false;
+ 
+         CompleteRelease(viewport, args.RelativePixelPosition, args.PointerLocation);
+diff --git a/OpenDreamClient/Interface/Controls/ControlInfo.cs b/OpenDreamClient/Interface/Controls/ControlInfo.cs
+index 90a65504..76814e0a 100644
+--- a/OpenDreamClient/Interface/Controls/ControlInfo.cs
++++ b/OpenDreamClient/Interface/Controls/ControlInfo.cs
+@@ -149,7 +149,9 @@ internal sealed class StatPanel : InfoPanel {
+             if (e.Function != EngineKeyFunctions.Use &&
+                 e.Function != EngineKeyFunctions.UIRightClick &&
+                 e.Function != OpenDreamKeyFunctions.MouseMiddle &&
+-                e.Function != EngineKeyFunctions.TextCursorSelect)
++                e.Function != EngineKeyFunctions.TextCursorSelect &&
++                e.Function != EngineKeyFunctions.EditorLinePlace &&
++                e.Function != EngineKeyFunctions.EditorGridPlace)
+                 return;
+             if (_atomRef == null)
+                 return;
+diff --git a/OpenDreamClient/Interface/Controls/ControlMap.cs b/OpenDreamClient/Interface/Controls/ControlMap.cs
+index 1d0e29a9..535f13ac 100644
+--- a/OpenDreamClient/Interface/Controls/ControlMap.cs
++++ b/OpenDreamClient/Interface/Controls/ControlMap.cs
+@@ -106,8 +106,12 @@ public sealed partial class ControlMap(ControlDescriptor controlDescriptor, Cont
+     }
+ 
+     private void OnViewportKeyBindEvent(GUIBoundKeyEventArgs e) {
+-        if (e.Function == EngineKeyFunctions.Use || e.Function == EngineKeyFunctions.TextCursorSelect ||
+-            e.Function == EngineKeyFunctions.UIRightClick || e.Function == OpenDreamKeyFunctions.MouseMiddle) {
++        if (e.Function == EngineKeyFunctions.Use ||
++            e.Function == EngineKeyFunctions.TextCursorSelect ||
++            e.Function == EngineKeyFunctions.EditorLinePlace ||
++            e.Function == EngineKeyFunctions.EditorGridPlace ||
++            e.Function == EngineKeyFunctions.UIRightClick ||
++            e.Function == OpenDreamKeyFunctions.MouseMiddle) {
+             if (_mouseInput == null && !_entitySystemManager.TryGetEntitySystem(out _mouseInput))
+                 return;
+ 
+diff --git a/OpenDreamClient/Rendering/DreamViewOverlay.TileVisibility.cs b/OpenDreamClient/Rendering/DreamViewOverlay.TileVisibility.cs
+index a809fdba..10e5a646 100644
+--- a/OpenDreamClient/Rendering/DreamViewOverlay.TileVisibility.cs
++++ b/OpenDreamClient/Rendering/DreamViewOverlay.TileVisibility.cs
+@@ -5,6 +5,8 @@ using Robust.Shared.Map.Components;
+ namespace OpenDreamClient.Rendering;
+ 
+ internal partial class DreamViewOverlay {
++    private const int TileVisibilityBuffer = 2;
++
+     private ViewAlgorithm.Tile?[,]? _tileInfo;
+     private ViewAlgorithm.Tile[,]? _tilePool;
+     private bool _tileInfoDirty = true;
+@@ -20,12 +22,12 @@ internal partial class DreamViewOverlay {
+         using var _ = _prof.Group("visible turfs");
+ 
+         var viewRange = _interfaceManager.View;
+-        var width = viewRange.Width + 2;
+-        var height = viewRange.Height + 2;
++        var width = viewRange.Width + TileVisibilityBuffer * 2;
++        var height = viewRange.Height + TileVisibilityBuffer * 2;
+         if (_tileInfo == null || _tilePool == null || _tileInfo.GetLength(0) != width ||
+             _tileInfo.GetLength(1) != height) {
+             // _tileInfo hasn't been created yet or view range has changed, so create a new array.
+-            // Leave a 1 tile buffer on each side
++            // Leave a 2-tile buffer on each side so fast glides never clip edge tiles
+             _tileInfo = new ViewAlgorithm.Tile?[width, height];
+             _tilePool = new ViewAlgorithm.Tile[width, height];
+             for (var x = 0; x < width; x++) {
+@@ -59,8 +61,8 @@ internal partial class DreamViewOverlay {
+                 continue;
+             }
+ 
+-            int xIndex = delta.X + viewRange.CenterX + 1;
+-            int yIndex = delta.Y + viewRange.CenterY + 1;
++            int xIndex = delta.X + viewRange.CenterX + TileVisibilityBuffer;
++            int yIndex = delta.Y + viewRange.CenterY + TileVisibilityBuffer;
+             if (xIndex < 0 || yIndex < 0 || xIndex >= width || yIndex >= height)
+                 continue;
+ 
+@@ -92,7 +94,7 @@ internal partial class DreamViewOverlay {
+                 continue;
+             }
+ 
+-            var tilePos = _mapSystem.WorldToTile(gridUid, grid, worldPos) - eyeTile.GridIndices + viewRange.Center + 1;
++            var tilePos = _mapSystem.WorldToTile(gridUid, grid, worldPos) - eyeTile.GridIndices + viewRange.Center + TileVisibilityBuffer;
+             if (tilePos.X < 0 || tilePos.Y < 0 || tilePos.X >= width || tilePos.Y >= height)
+                 continue;
+ 
+diff --git a/OpenDreamClient/Rendering/DreamViewOverlay.cs b/OpenDreamClient/Rendering/DreamViewOverlay.cs
+index 283d21d3..f42d238a 100644
+--- a/OpenDreamClient/Rendering/DreamViewOverlay.cs
++++ b/OpenDreamClient/Rendering/DreamViewOverlay.cs
+@@ -127,6 +127,8 @@ internal sealed partial class DreamViewOverlay : Overlay {
+     private readonly Dictionary<int, HashSet<int>> _planeDependents = new();
+     private readonly Dictionary<int, int> _planeInDegree = new();
+     private readonly List<int> _planeTopoReady = new();
++    private readonly HashSet<int> _clickablePlanes = new();
++    private readonly Queue<int> _clickablePlaneQueue = new();
+     private readonly List<RendererMetaData> _nonMasterRenderTargets = new();
+     private readonly HashSet<string> _nonMasterProducedTargets = new();
+     private bool[] _nonMasterDrawn = [];
+@@ -282,6 +284,8 @@ internal sealed partial class DreamViewOverlay : Overlay {
+         _spriteContainer.Clear();
+         _sortedPlaneIndices.Clear();
+         _drawOrderPlaneIndices.Clear();
++        _clickablePlanes.Clear();
++        _clickablePlaneQueue.Clear();
+         _visContentsActive.Clear();
+ 
+         base.DisposeBehavior();
+@@ -1326,14 +1330,13 @@ internal sealed partial class DreamViewOverlay : Overlay {
+         // Phase 3: MouseMap (skip in OpenGL ES compat mode unless explicitly previewing mousemap)
+         if (!_cfg.GetCVar(CVars.DisplayCompat) || MouseMapRenderEnabled) {
+             using (_prof.Group("draw planes mouse map")) {
++                ComputeClickablePlanes();
+                 handle.RenderInRenderTarget(_mouseMapRenderTarget!, () => {
+                     foreach (int planeIndex in _sortedPlaneIndices) {
+-                        var plane = Planes[planeIndex];
+-                        // Offscreen '*'-prefixed render_target planes are not directly visible and must not hijack clicks
+-                        if (plane.Master?.RenderTarget?.StartsWith('*') is true)
++                        if (!_clickablePlanes.Contains(planeIndex))
+                             continue;
+ 
+-                        plane.DrawMouseMap(handle, this, _mouseMapRenderTarget!.Size, worldAABB);
++                        Planes[planeIndex].DrawMouseMap(handle, this, _mouseMapRenderTarget!.Size, worldAABB);
+                     }
+                 }, new Color());
+ 
+@@ -1342,6 +1345,49 @@ internal sealed partial class DreamViewOverlay : Overlay {
+         }
+     }
+ 
++    /// <summary>
++    /// Computes which planes participate in MouseMap hit-testing.
++    /// Directly drawn planes (without a '*'-prefixed render_target) and any '*'-prefixed planes
++    /// transitively relayed to them via non-transparent PASS_MOUSE render_source sprites
++    /// (such as modern /tg/station plane_master render relays) are clickable unless their own
++    /// plane master is disabled or has MouseOpacity.Transparent. Pure offscreen mask/filter
++    /// planes remain excluded.
++    /// </summary>
++    private void ComputeClickablePlanes() {
++        _clickablePlanes.Clear();
++        _clickablePlaneQueue.Clear();
++
++        foreach (int planeIndex in _sortedPlaneIndices) {
++            var plane = Planes[planeIndex];
++            if (!plane.Enabled || plane.Master?.MouseOpacity == MouseOpacity.Transparent)
++                continue;
++
++            if (plane.Master?.RenderTarget?.StartsWith('*') is not true) {
++                if (_clickablePlanes.Add(planeIndex))
++                    _clickablePlaneQueue.Enqueue(planeIndex);
++            }
++        }
++
++        while (_clickablePlaneQueue.Count > 0) {
++            int consumerPlaneIndex = _clickablePlaneQueue.Dequeue();
++            var sprites = Planes[consumerPlaneIndex].Sprites;
++            for (int i = 0; i < sprites.Count; i++) {
++                var sprite = sprites[i];
++                if (!sprite.HasRenderSource || !sprite.ShouldPassMouse || sprite.MouseOpacity == MouseOpacity.Transparent)
++                    continue;
++
++                if (_planeRenderTargetProducers.TryGetValue(sprite.RenderSource!, out int producerPlaneIndex)) {
++                    var producerPlane = Planes[producerPlaneIndex];
++                    if (!producerPlane.Enabled || producerPlane.Master?.MouseOpacity == MouseOpacity.Transparent)
++                        continue;
++
++                    if (_clickablePlanes.Add(producerPlaneIndex))
++                        _clickablePlaneQueue.Enqueue(producerPlaneIndex);
++                }
++            }
++        }
++    }
++
+     private void CollectVisibleSprites(ViewAlgorithm.Tile?[,] tiles, EntityUid gridUid, MapGridComponent grid, TileRef eyeTile, sbyte seeVis, SightFlags sight, Box2 worldAABB) {
+         _spriteContainer.Clear();
+ 
+@@ -1377,7 +1423,7 @@ internal sealed partial class DreamViewOverlay : Overlay {
+ 
+                 // Check for visibility if the eye doesn't have SEE_OBJS or SEE_MOBS
+                 if ((sight & (SightFlags.SeeObjs | SightFlags.SeeMobs)) == 0 && _tileInfo != null) {
+-                    var tilePos = _mapSystem.WorldToTile(gridUid, grid, worldPos) - eyeTile.GridIndices + _interfaceManager.View.Center + 1;
++                    var tilePos = _mapSystem.WorldToTile(gridUid, grid, worldPos) - eyeTile.GridIndices + _interfaceManager.View.Center + TileVisibilityBuffer;
+                     if (tilePos.X < 0 || tilePos.Y < 0 || tilePos.X >= _tileInfo.GetLength(0) || tilePos.Y >= _tileInfo.GetLength(1))
+                         continue;
+ 
+diff --git a/Resources/keybinds.yml b/Resources/keybinds.yml
+index c1f0d968..34a5744e 100644
+--- a/Resources/keybinds.yml
++++ b/Resources/keybinds.yml
+@@ -8,10 +8,12 @@ binds: # These are all the current engine keybinds.
+   type: State
+   key: MouseMiddle
+   canFocus: true
++  allowSubCombs: true
+ - function: UIRightClick
+   type: State
+   key: MouseRight
+   canFocus: true
++  allowSubCombs: true
+   priority: 10
+ - function: CloseModals
+   type: State
+@@ -21,6 +23,7 @@ binds: # These are all the current engine keybinds.
+   type: State
+   key: MouseLeft
+   canFocus: true
++  allowSubCombs: true
+ - function: ShowDebugMonitors
+   type: Toggle
+   mod1: Shift  
