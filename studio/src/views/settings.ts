@@ -1,6 +1,6 @@
 import { studioPath } from "../paths.ts";
 import { api } from "../api";
-import { detectCommunityConflicts, resolveCommunityConflicts } from "../community-conflicts.ts";
+import { type CommunityConflict, detectCommunityConflicts, resolveCommunityConflicts } from "../community-conflicts.ts";
 import type { Context } from "../context";
 import type { Instance, SaveInstanceResult } from "../types";
 import { addMessages, t } from "../i18n";
@@ -345,8 +345,12 @@ export function configuration(
     if (cli) {
       nodes.push(el("p", "", t("communityConflictCli", { value: cli.value || '""' })));
     }
-    const activeEnv = conflicts.filter((c) => c.kind === "env" && c.effect === "active").map((c) => c.key);
-    const shadowedEnv = conflicts.filter((c) => c.kind === "env" && c.effect === "shadowed").map((c) => c.key);
+    const activeEnv = conflicts
+      .filter((c): c is Extract<CommunityConflict, { kind: "env" }> => c.kind === "env" && c.effect === "active")
+      .map((c) => c.key);
+    const shadowedEnv = conflicts
+      .filter((c): c is Extract<CommunityConflict, { kind: "env" }> => c.kind === "env" && c.effect === "shadowed")
+      .map((c) => c.key);
     if (activeEnv.length) {
       nodes.push(el("p", "", t("communityConflictEnvActive", { keys: activeEnv.join(", ") })));
     }

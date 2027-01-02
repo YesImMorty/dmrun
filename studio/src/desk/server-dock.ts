@@ -1,3 +1,4 @@
+import type { CommunityConflict } from "../community-conflicts";
 import type { Context } from "../context";
 import { clock as clockIn, nextPull, type ServerStatus } from "../server-state";
 import type { Hot, Instance, Merge, Sync } from "../types";
@@ -321,8 +322,12 @@ export function settingsDock({ ctx, instance, path, desk, edits, sync }: DockOpt
     if (cli) {
       nodes.push(el("p", "dk-srv-warn-line", t("srv_communityConflictCli", { value: cli.value || '""' })));
     }
-    const activeEnv = conflicts.filter((c) => c.kind === "env" && c.effect === "active").map((c) => c.key);
-    const shadowedEnv = conflicts.filter((c) => c.kind === "env" && c.effect === "shadowed").map((c) => c.key);
+    const activeEnv = conflicts
+      .filter((c): c is Extract<CommunityConflict, { kind: "env" }> => c.kind === "env" && c.effect === "active")
+      .map((c) => c.key);
+    const shadowedEnv = conflicts
+      .filter((c): c is Extract<CommunityConflict, { kind: "env" }> => c.kind === "env" && c.effect === "shadowed")
+      .map((c) => c.key);
     if (activeEnv.length) {
       nodes.push(el("p", "dk-srv-warn-line", t("srv_communityConflictEnvActive", { keys: activeEnv.join(", ") })));
     }
