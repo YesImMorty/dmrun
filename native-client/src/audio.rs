@@ -2712,6 +2712,21 @@ impl AudioHost {
         false
     }
 
+    /// Warm the audio cache in response to server `preload` hints
+    /// (`load_resource()` / `client.Export("##action=load_rsc", file)`).
+    pub fn preload_file(&mut self, raw_file: &str) {
+        let key = normalize_sound_path(raw_file);
+        if key.is_empty() || is_unsupported_tracker_module(&key) {
+            return;
+        }
+        if matches!(
+            sound_extension(&key).as_str(),
+            "ogg" | "wav" | "mp3" | "flac" | "m4a" | "aac" | "opus" | "webm" | "mid" | "midi" | "mod" | "xm" | "s3m"
+        ) {
+            self.enqueue_prefetch(key);
+        }
+    }
+
     fn enqueue_prefetch(&mut self, file_key: String) {
         if file_key.is_empty()
             || self.sound_cache.contains(&file_key)

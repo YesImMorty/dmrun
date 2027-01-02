@@ -6787,6 +6787,9 @@ impl DmrunApp {
                     self.settings_drawer
                         .set_acoustic_telemetry(self.audio.acoustic_telemetry());
                 }
+                SessionEvent::Preload { file, .. } => {
+                    self.audio.preload_file(&file);
+                }
                 SessionEvent::Prompt(p) => {
                     if self.launch_opts.auto_observe {
                         if let Some(ws) = &self.ws {

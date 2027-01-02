@@ -525,7 +525,7 @@ impl Vm {
     /// already content-hashed runtime files pass through untouched, while
     /// mutable runtime sounds (or any sound whose on-disk metadata changed)
     /// are snapshotted into `<rsc_root>/data/dmrun-rsc/snd-<md5>-<basename>`.
-    fn resolve_browser_sound_file<'a>(&mut self, file: &'a str, runtime_file: bool) -> std::borrow::Cow<'a, str> {
+    pub(crate) fn resolve_browser_sound_file<'a>(&mut self, file: &'a str, runtime_file: bool) -> std::borrow::Cow<'a, str> {
         use std::borrow::Cow;
         use std::io::Read;
         use std::path::Path;

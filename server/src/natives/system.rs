@@ -308,7 +308,7 @@ impl Vm {
         Ok(Value::Null)
     }
 
-    fn resolve_preload_resource(&mut self, value: &Value) -> Option<ResourceFile> {
+    pub(crate) fn resolve_preload_resource(&mut self, value: &Value) -> Option<ResourceFile> {
         let candidate = match value {
             Value::Resource(r) => r.normalized(),
             Value::Icon(_) => match self.icon_var_value(value.clone()) {
@@ -318,6 +318,20 @@ impl Vm {
             Value::Ref(id) if self.obj(*id).is_some_and(|o| Some(o.ty) == self.ty_icon) => {
                 match self.icon_var_value(Value::Ref(*id)) {
                     Value::Resource(r) => r.normalized(),
+                    _ => return None,
+                }
+            }
+            Value::Ref(id) if self.obj(*id).is_some_and(|o| self.type_path(o.ty) == "/sound") => {
+                let sound_file = self.obj(*id)?.vars.get_sym(sym::FILE).cloned()?;
+                match sound_file {
+                    Value::Resource(r) => r.normalized(),
+                    Value::Text(t) => {
+                        let raw = t.flat();
+                        if raw.is_empty() || raw.contains('\0') {
+                            return None;
+                        }
+                        ResourceFile::Filesystem(raw.to_string().into()).normalized()
+                    }
                     _ => return None,
                 }
             }
@@ -334,10 +348,13 @@ impl Vm {
             return None;
         }
         let path = candidate.as_ref();
+        if crate::prompt_upload::is_prompt_traversal(path) {
+            return None;
+        }
         let known = self.compiled_browser_resource(&candidate).ok().flatten().is_some()
             || self.ext.native_resources.as_ref().is_some_and(|r| r.slot(path).is_some())
-            || std::path::Path::new(path).is_file()
-            || self.rsc_root.join(path).is_file();
+            || crate::net::safe_join(&self.rsc_root, path, true).is_some_and(|p| p.is_file())
+            || std::path::Path::new(path).is_file();
         if !known {
             return None;
         }

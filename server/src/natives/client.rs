@@ -390,9 +390,27 @@ impl Vm {
         format!("{hub}:{ckey}")
     }
 
-    /// `client.Export(file)`: store or clear this client's hub-scoped exported file
-    /// and notify browser clients. Returns `null` as in BYOND 516.1689.
+    /// `client.Export(file)` or `client.Export("##action=load_rsc", file)`:
+    /// - Single-arg `client.Export(file)`: store or clear this client's hub-scoped
+    ///   exported file and notify browser clients.
+    /// - Two-arg `client.Export("##action=load_rsc", file)`: BYOND resource-cache
+    ///   preload directive (used by e.g. `SetRoundEndSound` and `preload_vox`) that
+    ///   pushes a resource preload hint to `client`.
+    /// Returns `null` as in BYOND 516.1689.
     pub(crate) fn client_export(&mut self, client: ObjId, args: &[Value]) -> RtResult<Value> {
+        if args.len() >= 2 && is_load_rsc_export_topic(&args[0]) {
+            if let Some(file) = self.resolve_preload_resource(&args[1]) {
+                let runtime_file = matches!(&file, ResourceFile::Filesystem(_));
+                let resolved = self.resolve_browser_sound_file(file.as_ref(), runtime_file);
+                let preload_file = if resolved.as_ref() != file.as_ref() {
+                    ResourceFile::Cached(resolved.into_owned().into())
+                } else {
+                    file
+                };
+                self.emit_preload(&[client], &[(preload_file, 0)]);
+            }
+            return Ok(Value::Null);
+        }
         let scope_key = self.client_export_scope(client);
         if args.is_empty() || matches!(args.first(), Some(Value::Null)) {
             self.ext.client_exports.remove(&scope_key);
@@ -778,6 +796,22 @@ impl Vm {
 
 }
 
+/// Recognizes BYOND's resource-cache preload directive passed as the first
+/// argument to `client.Export("##action=load_rsc", file)`.
+fn is_load_rsc_export_topic(value: &Value) -> bool {
+    let Value::Text(text) = value else {
+        return false;
+    };
+    let flat = text.flat();
+    let Some(rest) = flat.trim().strip_prefix("##") else {
+        return false;
+    };
+    rest.split('&').any(|pair| {
+        pair.split_once('=')
+            .is_some_and(|(k, v)| k.eq_ignore_ascii_case("action") && v.eq_ignore_ascii_case("load_rsc"))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1098,6 +1132,119 @@ window "panel_tpl"
         assert_eq!(sent.as_num(), Some(1.0));
         assert!(bob_rx.try_iter().any(|s| s.contains("\"t\":\"page\"") && s.contains("ping")));
         let _ = bob;
+    }
+
+    #[test]
+    fn client_export_load_rsc_preloads_audio_for_web_and_native_and_blocks_traversal() {
+        let (dir, mut vm) = test_world();
+        let cached_rel = "data/dmrun-rsc/0123456789abcdef0123456789abcdef-theme.ogg";
+        std::fs::create_dir_all(dir.path().join("data/dmrun-rsc")).unwrap();
+        std::fs::write(dir.path().join(cached_rel), b"OggS-fake-theme-bytes").unwrap();
+        std::fs::write(dir.path().join("mutable.ogg"), b"OggS-mutable-bytes").unwrap();
+
+        let (ws_client, ws_rx) = connect(&mut vm);
+        let (nat_tx, nat_rx) = mpsc::channel();
+        let nat_login = Login {
+            key: "NatBob".into(),
+            locale: "en".into(),
+            address: "127.0.0.1".into(),
+            token: String::new(),
+            cid: String::new(),
+            view_delta: false,
+        };
+        let nat_client = vm.connect(&nat_login, WsOut::from_native_channel(nat_tx));
+        ws_rx.try_iter().for_each(drop);
+        nat_rx.try_iter().for_each(drop);
+
+        // Typical BYOND / tgstation pattern: fcopy_rsc(file) then C.Export("##action=load_rsc", rsc).
+        let copied = Value::cached_resource(cached_rel);
+
+        assert!(matches!(
+            vm.native_method(
+                &Value::Ref(ws_client),
+                "Export",
+                vec![Value::str("##action=load_rsc"), copied.clone()],
+                Value::Null,
+            )
+            .unwrap(),
+            Value::Null
+        ));
+        assert!(matches!(
+            vm.native_method(
+                &Value::Ref(nat_client),
+                "Export",
+                vec![Value::str("##action=load_rsc"), copied],
+                Value::Null,
+            )
+            .unwrap(),
+            Value::Null
+        ));
+
+        let ws_preloads: Vec<serde_json::Value> = ws_rx
+            .try_iter()
+            .filter_map(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .filter(|m| m["t"] == "preload")
+            .collect();
+        assert_eq!(
+            ws_preloads,
+            [json!({"t": "preload", "file": cached_rel, "keep_time": 0})]
+        );
+
+        let mut saw_announced = false;
+        let mut saw_load_resource = false;
+        for payload in nat_rx.try_iter() {
+            match payload {
+                crate::net::WsPayload::BrowserResource(_) => saw_announced = true,
+                crate::net::WsPayload::Native(crate::byond_media::LOAD_RESOURCE, body) => {
+                    let entries = crate::byond_media::decode_load_resource(&body).unwrap();
+                    assert_eq!(entries.len(), 1);
+                    assert_eq!(entries[0].keep_time, 0);
+                    saw_load_resource = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_announced, "expected late sound resource announcement for native DreamSeeker");
+        assert!(saw_load_resource, "expected LOAD_RESOURCE packet for native DreamSeeker");
+
+        // Mutable runtime audio path snapshots identically to SEND_SOUND so the browser cache key matches.
+        assert!(matches!(
+            vm.native_method(
+                &Value::Ref(ws_client),
+                "Export",
+                vec![Value::str("##action=load_rsc"), Value::str("mutable.ogg")],
+                Value::Null,
+            )
+            .unwrap(),
+            Value::Null
+        ));
+        let mutable_preloads: Vec<serde_json::Value> = ws_rx
+            .try_iter()
+            .filter_map(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .filter(|m| m["t"] == "preload")
+            .collect();
+        assert_eq!(mutable_preloads.len(), 1);
+        let snap = mutable_preloads[0]["file"].as_str().unwrap();
+        assert!(snap.starts_with("data/dmrun-rsc/snd-") && snap.ends_with("-mutable.ogg"), "got {snap}");
+
+        // Must not clobber client.Import() hub export state.
+        assert!(matches!(
+            vm.native_method(&Value::Ref(ws_client), "Import", vec![], Value::Null).unwrap(),
+            Value::Null
+        ));
+
+        // Path traversal must be rejected cleanly.
+        assert!(matches!(
+            vm.native_method(
+                &Value::Ref(ws_client),
+                "Export",
+                vec![Value::str("##action=load_rsc"), Value::str("../etc/passwd")],
+                Value::Null,
+            )
+            .unwrap(),
+            Value::Null
+        ));
+        assert!(ws_rx.try_iter().all(|s| !s.contains("\"t\":\"preload\"")));
     }
 
     #[test]

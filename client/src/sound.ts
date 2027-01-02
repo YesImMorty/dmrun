@@ -38,11 +38,21 @@ const SOUND_MUTE = 1, SOUND_PAUSED = 2, SOUND_UPDATE = 16;
 
 /** BYOND's tracker music formats; browsers cannot decodeAudioData() these. */
 const TRACKER_EXT = new Set(['mod', 'xm', 's3m', 'it', 'oxm']);
+const AUDIO_EXT = new Set(['ogg', 'wav', 'mp3', 'flac', 'm4a', 'aac', 'opus', 'webm', 'mid', 'midi', ...TRACKER_EXT]);
+const MAX_PREFETCHED_AUDIO = 16;
 
-function isTracker(file: string): boolean {
+function fileExtension(file: string): string {
   const path = file.split(/[?#]/, 1)[0];
   const dot = path.lastIndexOf('.');
-  return dot > Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) && TRACKER_EXT.has(path.slice(dot + 1).toLowerCase());
+  return dot > Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) ? path.slice(dot + 1).toLowerCase() : '';
+}
+
+function isTracker(file: string): boolean {
+  return TRACKER_EXT.has(fileExtension(file));
+}
+
+export function isAudioFile(file: string): boolean {
+  return AUDIO_EXT.has(fileExtension(file));
 }
 
 function createFetchTimeoutSignal(ms: number): { signal?: AbortSignal; clear: () => void } {
@@ -338,6 +348,7 @@ export class SoundPlayer {
   private stallLastAdvanceAt = 0;
   private stallLastRecoverAt = 0;
   private buffers = new Map<string, Promise<AudioBuffer | null>>();
+  private prefetched = new Map<string, Promise<ArrayBuffer | null>>();
   private retryAt = new Map<string, number>();
   private trackerFiles = new Map<string, Promise<ArrayBuffer>>();
   private channels = new Map<number, Playing>();
@@ -378,9 +389,54 @@ export class SoundPlayer {
 
   invalidate(paths: readonly string[]) {
     const changed = new Set(paths.map(resourceKey));
-    for (const cache of [this.buffers, this.retryAt, this.trackerFiles, this.durations]) {
+    for (const cache of [this.buffers, this.prefetched, this.retryAt, this.trackerFiles, this.durations]) {
       for (const file of cache.keys()) if (changed.has(resourceKey(file))) cache.delete(file);
     }
+  }
+
+  /**
+   * Warm the local audio cache in response to server `preload` hints
+   * (`load_resource()` / `client.Export("##action=load_rsc", file)`).
+   * Safe to call before the AudioContext is unlocked by a user gesture.
+   */
+  preload(file: string) {
+    if (!file || !isAudioFile(file)) return;
+    const retry = this.retryAt.get(file);
+    if (retry !== undefined) {
+      if (performance.now() < retry) return;
+      this.retryAt.delete(file);
+    }
+    if (isTracker(file)) {
+      if (!this.trackerFiles.has(file)) void this.trackerBytes(file).catch(() => {});
+      return;
+    }
+    if (this.buffers.has(file) || this.prefetched.has(file)) return;
+    if (this.ctx) {
+      void this.buffer(file);
+      return;
+    }
+    while (this.prefetched.size >= MAX_PREFETCHED_AUDIO) {
+      const oldest = this.prefetched.keys().next().value;
+      if (oldest === undefined) break;
+      this.prefetched.delete(oldest);
+    }
+    const timeout = createFetchTimeoutSignal(15_000);
+    const pending = fetch(this.url(file), { headers: { Accept: audioAcceptHeader() }, signal: timeout.signal })
+      .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(String(r.status)))))
+      .finally(timeout.clear)
+      .then((data) => {
+        this.onResource?.(file, data);
+        return data;
+      })
+      .catch((e) => {
+        if (this.prefetched.get(file) === pending) {
+          this.prefetched.delete(file);
+          this.retryAt.set(file, performance.now() + 5000);
+        }
+        console.warn(`sound preload ${file}: ${e}`);
+        return null;
+      });
+    this.prefetched.set(file, pending);
   }
 
   private visibilityChanged = () => {
@@ -712,22 +768,37 @@ export class SoundPlayer {
     if (!b) {
       const ctx = this.context();
       if (!ctx) return Promise.resolve(null);
-      const timeout = createFetchTimeoutSignal(15_000);
-      b = fetch(this.url(file), { headers: { Accept: audioAcceptHeader() }, signal: timeout.signal })
-        .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(String(r.status)))))
-        .finally(timeout.clear)
-        .then(data => {
-          this.onResource?.(file,data);
-          return this.decodeBuffer(this.ctx ?? ctx, file, data);
-        })
-        .catch((e) => {
-          if (this.buffers.get(file) === b) {
-            this.buffers.delete(file);
-            this.retryAt.set(file, performance.now() + 5000);
-          }
-          console.warn(`sound ${file}: ${e}`);
-          return null;
-        });
+      const prefetched = this.prefetched.get(file);
+      if (prefetched) {
+        this.prefetched.delete(file);
+        b = prefetched
+          .then((data) => (data ? this.decodeBuffer(this.ctx ?? ctx, file, data) : null))
+          .catch((e) => {
+            if (this.buffers.get(file) === b) {
+              this.buffers.delete(file);
+              this.retryAt.set(file, performance.now() + 5000);
+            }
+            console.warn(`sound ${file}: ${e}`);
+            return null;
+          });
+      } else {
+        const timeout = createFetchTimeoutSignal(15_000);
+        b = fetch(this.url(file), { headers: { Accept: audioAcceptHeader() }, signal: timeout.signal })
+          .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(String(r.status)))))
+          .finally(timeout.clear)
+          .then(data => {
+            this.onResource?.(file,data);
+            return this.decodeBuffer(this.ctx ?? ctx, file, data);
+          })
+          .catch((e) => {
+            if (this.buffers.get(file) === b) {
+              this.buffers.delete(file);
+              this.retryAt.set(file, performance.now() + 5000);
+            }
+            console.warn(`sound ${file}: ${e}`);
+            return null;
+          });
+      }
       this.buffers.set(file, b);
     }
     return b;

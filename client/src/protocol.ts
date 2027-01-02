@@ -279,6 +279,7 @@ export type ServerMsg =
   | { t: 'output'; control: string; text: string; single?: boolean }
   | { t: 'winset'; control: string; params: string }
   | ({ t: 'sound' } & SoundCue)
+  | { t: 'preload'; file: string; keep_time?: number }
   | { t: 'winget'; id: number; controls: string[]; props: string[] }
   | { t: 'measure'; id: number; text: string; style: string; width: number }
   | { t: 'locale'; locale: 'zh-Hans' | 'en' }

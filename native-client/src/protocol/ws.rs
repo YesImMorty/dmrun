@@ -281,6 +281,7 @@ pub enum SessionEvent {
     Verbs(Vec<String>),
     StatPanels { active: Option<String>, panels: Vec<StatPanel> },
     Sound(SoundCue),
+    Preload { file: String, keep_time: i32 },
     Skin(Value),
     Prompt(PromptMsg),
     Flick(FlickMsg),
@@ -1051,6 +1052,9 @@ async fn run_ws_loop(
                     }
                     ServerPacket::Sound(s) => {
                         let _ = ev_tx.send(SessionEvent::Sound(s)).await;
+                    }
+                    ServerPacket::Preload { file, keep_time } => {
+                        let _ = ev_tx.send(SessionEvent::Preload { file, keep_time }).await;
                     }
                     ServerPacket::Skin(s) => {
                         skin_tree.write().load_skin_json(&s);

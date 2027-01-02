@@ -987,3 +987,28 @@ test('SOUND_UPDATE preserves pitched frequency on omitted or zero frequency for 
   player.play({ file: '', channel: 20, frequency: 1.0, status: 16 });
   assert.equal(source.playbackRate.value, 1.0);
 });
+
+test('preload warms audio bytes before AudioContext unlock and reuses them on play without refetching', async t => {
+  fakeAudio(t);
+  const calls = [];
+  mockGlobal(t, 'fetch', async url => {
+    calls.push(url);
+    return { ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(16) };
+  });
+  const player = new SoundPlayer(f => `/rsc/${f}`);
+
+  // Non-audio preload hints are ignored cleanly.
+  player.preload('icons/mob/human.dmi');
+  assert.deepEqual(calls, []);
+
+  // Preloading audio fetches bytes immediately even before any AudioContext exists.
+  player.preload('data/dmrun-rsc/deadbeef-theme.ogg');
+  player.preload('data/dmrun-rsc/deadbeef-theme.ogg');
+  await nextTurn();
+  assert.deepEqual(calls, ['/rsc/data/dmrun-rsc/deadbeef-theme.ogg']);
+
+  // Subsequent play consumes the prefetched ArrayBuffer without issuing a second fetch.
+  player.play({ file: 'data/dmrun-rsc/deadbeef-theme.ogg', channel: 1, volume: 50 });
+  await until(() => player.query().length === 1);
+  assert.deepEqual(calls, ['/rsc/data/dmrun-rsc/deadbeef-theme.ogg']);
+});

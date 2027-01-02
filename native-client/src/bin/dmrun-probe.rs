@@ -1019,6 +1019,9 @@ fn run_probe(args: CliArgs) -> Result<ProbeReport, String> {
                     sounds_received += 1;
                     audio.handle_cue(&cue, &config.audio);
                 }
+                SessionEvent::Preload { file, .. } => {
+                    audio.preload_file(&file);
+                }
                 SessionEvent::Prompt(p) => {
                     let pick = choose_prompt_reply(&p.choices, p.default.as_deref());
                     log(&format!(

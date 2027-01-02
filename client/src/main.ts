@@ -1559,6 +1559,9 @@ class Game extends InGameShellController {
       case 'sound':
         this.sounds.play(m);
         break;
+      case 'preload':
+        if (typeof m.file === 'string') this.sounds.preload(m.file);
+        break;
       case 'statpanels':
         this.renderStatPanels(m.panels, m.active);
         if (this.replayMode) showInitialStatusPanel();

@@ -1469,6 +1469,10 @@ pub enum ServerPacket {
         panels: Vec<StatPanel>,
     },
     Sound(SoundCue),
+    Preload {
+        file: String,
+        keep_time: i32,
+    },
     Skin(Value),
     Ping {
         id: u64,
@@ -1706,6 +1710,18 @@ impl ServerPacket {
                 let cue = serde_json::from_value::<SoundCue>(v).unwrap_or_default();
                 Self::Sound(cue)
             }
+            "preload" => Self::Preload {
+                file: v
+                    .get("file")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                keep_time: v
+                    .get("keep_time")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+            },
             "skin" => Self::Skin(v.get("skin").cloned().unwrap_or(Value::Null)),
             "ping" => Self::Ping {
                 id: v.get("id").and_then(json_as_u64).unwrap_or(0),
@@ -2439,6 +2455,18 @@ mod tests {
 
         assert_eq!(filters[2].filter_type.as_deref(), Some("rays"));
         assert_eq!(filters[2].transform, None);
+    }
+
+    #[test]
+    fn parse_preload_packet() {
+        let pkt = ServerPacket::from_json_str(r#"{"t":"preload","file":"data/dmrun-rsc/abc-theme.ogg","keep_time":0}"#).unwrap();
+        match pkt {
+            ServerPacket::Preload { file, keep_time } => {
+                assert_eq!(file, "data/dmrun-rsc/abc-theme.ogg");
+                assert_eq!(keep_time, 0);
+            }
+            other => panic!("expected Preload packet, got {other:?}"),
+        }
     }
 }
 
