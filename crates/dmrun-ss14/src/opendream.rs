@@ -3546,11 +3546,19 @@ impl ClientImageTarget {
 }
 
 /// Nullspace BYOND `client.images` overlay tracked in [`Ss14PlayerScene`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SceneClientImage {
     pub name: String,
     pub appearance_id: u32,
     pub target: ClientImageTarget,
+    pub particles: Option<ParticleData>,
+}
+
+impl SceneClientImage {
+    fn particle_textures(&self) -> impl Iterator<Item = u32> + '_ {
+        let textures = self.particles.iter().flat_map(|p| &p.texture_list);
+        textures.copied().filter(|&id| id != 0)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -4029,6 +4037,7 @@ impl Ss14PlayerScene {
             if img.appearance_id != 0 {
                 ids.push(img.appearance_id);
             }
+            ids.extend(img.particle_textures());
         }
         if include_all_chunks || !self.has_sent_initial || self.infra_dirty || self.grid_dirty {
             for chunk in self.chunks.values() {
@@ -4245,6 +4254,7 @@ impl Ss14PlayerScene {
         if appearance_changed && image.appearance_id != 0 {
             self.dirty_appearance_ids.insert(image.appearance_id);
         }
+        self.dirty_appearance_ids.extend(image.particle_textures());
         if prev_target != Some(image.target) {
             if let Some(old_target) = prev_target {
                 self.unindex_client_image_target(net_entity, old_target);
@@ -5125,38 +5135,7 @@ impl Ss14PlayerScene {
             img_ids.sort_unstable();
             for id in img_ids {
                 let desired = &self.desired_client_images[&id];
-                entity_states.push(EntityState {
-                    net_entity: id,
-                    entity_last_modified: tick,
-                    net_components: Some(vec![comp.metadata, comp.transform, comp.dmi_sprite]),
-                    component_changes: Some(vec![
-                        ComponentChange::new(
-                            tick,
-                            comp.metadata,
-                            ComponentState::MetaData(MetaDataComponentState::named(
-                                desired.name.clone(),
-                            )),
-                        ),
-                        ComponentChange::new(
-                            tick,
-                            comp.transform,
-                            ComponentState::Transform(TransformComponentState {
-                                anchored: false,
-                                local_position: [0.0, 0.0],
-                                no_local_rotation: true,
-                                parent_id: 0, // nullspace!
-                                rotation: 0.0,
-                            }),
-                        ),
-                        ComponentChange::new(
-                            tick,
-                            comp.dmi_sprite,
-                            ComponentState::DmiSprite(DmiSpriteComponentState::world_sprite(
-                                desired.appearance_id,
-                            )),
-                        ),
-                    ]),
-                });
+                entity_states.push(client_image_state(comp, id, desired, tick));
                 if !desired.target.is_nullspace_only() {
                     client_image_adds.push(desired.target.to_add_event(id));
                 }
@@ -5183,44 +5162,7 @@ impl Ss14PlayerScene {
                     }
                     Some(desired) => match self.sent_client_images.get_mut(&id) {
                         None => {
-                            entity_states.push(EntityState {
-                                net_entity: id,
-                                entity_last_modified: tick,
-                                net_components: Some(vec![
-                                    comp.metadata,
-                                    comp.transform,
-                                    comp.dmi_sprite,
-                                ]),
-                                component_changes: Some(vec![
-                                    ComponentChange::new(
-                                        tick,
-                                        comp.metadata,
-                                        ComponentState::MetaData(MetaDataComponentState::named(
-                                            desired.name.clone(),
-                                        )),
-                                    ),
-                                    ComponentChange::new(
-                                        tick,
-                                        comp.transform,
-                                        ComponentState::Transform(TransformComponentState {
-                                            anchored: false,
-                                            local_position: [0.0, 0.0],
-                                            no_local_rotation: true,
-                                            parent_id: 0, // nullspace!
-                                            rotation: 0.0,
-                                        }),
-                                    ),
-                                    ComponentChange::new(
-                                        tick,
-                                        comp.dmi_sprite,
-                                        ComponentState::DmiSprite(
-                                            DmiSpriteComponentState::world_sprite(
-                                                desired.appearance_id,
-                                            ),
-                                        ),
-                                    ),
-                                ]),
-                            });
+                            entity_states.push(client_image_state(comp, id, desired, tick));
                             if !desired.target.is_nullspace_only() {
                                 client_image_adds.push(desired.target.to_add_event(id));
                             }
@@ -5254,6 +5196,13 @@ impl Ss14PlayerScene {
                                     ),
                                 ));
                             }
+                            let mut net_components = None;
+                            if prev.state.particles != desired.particles {
+                                net_components = Some(client_image_components(comp, desired));
+                                if let Some(p) = &desired.particles {
+                                    changes.push(particles_change(comp, p, tick));
+                                }
+                            }
                             let target_changed = prev.state.target != desired.target;
                             if target_changed {
                                 if !prev.state.target.is_nullspace_only() {
@@ -5264,16 +5213,16 @@ impl Ss14PlayerScene {
                                     client_image_adds.push(desired.target.to_add_event(id));
                                 }
                             }
-                            if !changes.is_empty() || target_changed {
+                            if !changes.is_empty() || net_components.is_some() || target_changed {
                                 prev.state = desired.clone();
                                 prev.last_modified_tick = tick;
                             }
-                            if !changes.is_empty() {
+                            if !changes.is_empty() || net_components.is_some() {
                                 entity_states.push(EntityState {
                                     net_entity: id,
                                     entity_last_modified: tick,
-                                    net_components: None,
-                                    component_changes: Some(changes),
+                                    net_components,
+                                    component_changes: (!changes.is_empty()).then_some(changes),
                                 });
                             }
                         }
@@ -5370,6 +5319,62 @@ impl Ss14PlayerScene {
             to_sequence,
         }
     }
+}
+
+fn client_image_state(
+    comp: &crate::schema::CoreComponentIds,
+    id: i32,
+    image: &SceneClientImage,
+    tick: u32,
+) -> EntityState {
+    let mut changes = vec![
+        ComponentChange::new(
+            tick,
+            comp.metadata,
+            ComponentState::MetaData(MetaDataComponentState::named(image.name.clone())),
+        ),
+        ComponentChange::new(
+            tick,
+            comp.transform,
+            ComponentState::Transform(TransformComponentState {
+                anchored: false,
+                local_position: [0.0, 0.0],
+                no_local_rotation: true,
+                parent_id: 0, // nullspace!
+                rotation: 0.0,
+            }),
+        ),
+        ComponentChange::new(
+            tick,
+            comp.dmi_sprite,
+            ComponentState::DmiSprite(DmiSpriteComponentState::world_sprite(image.appearance_id)),
+        ),
+    ];
+    if let Some(particles) = &image.particles {
+        changes.push(particles_change(comp, particles, tick));
+    }
+    EntityState {
+        net_entity: id,
+        entity_last_modified: tick,
+        net_components: Some(client_image_components(comp, image)),
+        component_changes: Some(changes),
+    }
+}
+
+fn client_image_components(comp: &crate::schema::CoreComponentIds, image: &SceneClientImage) -> Vec<u16> {
+    let mut ids = vec![comp.metadata, comp.transform, comp.dmi_sprite];
+    if image.particles.is_some() {
+        ids.push(comp.dream_particles);
+    }
+    ids
+}
+
+fn particles_change(comp: &crate::schema::CoreComponentIds, particles: &ParticleData, tick: u32) -> ComponentChange {
+    ComponentChange::new(
+        tick,
+        comp.dream_particles,
+        ComponentState::DreamParticles(DreamParticlesComponentState::new(particles.clone())),
+    )
 }
 
 #[cfg(test)]
@@ -6611,6 +6616,7 @@ mod tests {
                 name: "EntityOverlay".into(),
                 appearance_id: 400,
                 target: ClientImageTarget::Entity(10_001),
+                particles: None,
             },
         );
         scene.upsert_client_image(
@@ -6619,6 +6625,7 @@ mod tests {
                 name: "TurfMarker".into(),
                 appearance_id: 401,
                 target: ClientImageTarget::Turf { x: 4, y: 5, z: 1 },
+                particles: None,
             },
         );
 
@@ -6708,6 +6715,7 @@ mod tests {
                 name: "TurfMarker".into(),
                 appearance_id: 402,
                 target: ClientImageTarget::Turf { x: 7, y: 8, z: 1 },
+                particles: None,
             },
         );
         assert_eq!(scene.take_dirty_appearance_ids(), vec![402]);
@@ -7021,6 +7029,7 @@ mod tests {
                 name: "VisChild".into(),
                 appearance_id: 50,
                 target: ClientImageTarget::NULLSPACE_ONLY,
+                particles: None,
             },
         );
         // Real client.image attached to AtomA MUST still emit AddClientImageEvent
@@ -7030,6 +7039,7 @@ mod tests {
                 name: "RealOverlay".into(),
                 appearance_id: 51,
                 target: ClientImageTarget::Entity(10_001),
+                particles: None,
             },
         );
 
@@ -7058,6 +7068,7 @@ mod tests {
                     y: -99,
                     z: -1,
                 },
+                particles: None,
             },
         );
         scene.upsert_client_image(
@@ -7066,6 +7077,7 @@ mod tests {
                 name: "VisChild".into(),
                 appearance_id: 53,
                 target: ClientImageTarget::NULLSPACE_ONLY,
+                particles: None,
             },
         );
         let d2 = scene.build_tick_diff(2, 0, false, schema);
@@ -7094,6 +7106,7 @@ mod tests {
                 name: "RealOverlay".into(),
                 appearance_id: 51,
                 target: ClientImageTarget::Entity(10_002),
+                particles: None,
             },
         );
         let d4 = scene.build_tick_diff(4, 0, false, schema);

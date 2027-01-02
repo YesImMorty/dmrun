@@ -1248,6 +1248,7 @@ fn reliable_unordered_resources_batched_tick_browse_dedup_dynamic_update_client_
                 name: "TargetHalo".into(),
                 appearance_id: app_client_img,
                 target: ClientImageTarget::Entity(10_100),
+                particles: None,
             },
         );
     }
@@ -1475,6 +1476,7 @@ fn benchmark_50_peers_500_atoms_delta_ticks() {
                     name: format!("Img_{ci}"),
                     appearance_id: palette[48 + (ci % 16)],
                     target: ClientImageTarget::Entity(10_000 + ci as i32),
+                    particles: None,
                 },
             );
         }
@@ -1980,6 +1982,7 @@ fn jitter_buffer_removal_ticks_handshake_timeout_verb_isolation_redial_json_and_
                 name: "CrateHalo".into(),
                 appearance_id: hud_app,
                 target: ClientImageTarget::Entity(10_500),
+                particles: None,
             },
         );
     }

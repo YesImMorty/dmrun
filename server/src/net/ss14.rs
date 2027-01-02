@@ -3176,6 +3176,7 @@ struct VisChildEntry {
     net_entity: i32,
     app_id: u32,
     name: String,
+    particles: Option<ParticleData>,
 }
 
 /// Allocates/reuses nullspace `NetEntity` IDs for clickable `"vi"` `vis_contents` children
@@ -3191,7 +3192,13 @@ struct VisChildCollector<'a> {
 }
 
 impl<'a> VisChildCollector<'a> {
-    fn alloc_vis_child(&mut self, child_dm_id: u32, app_id: u32, name: String) -> i32 {
+    fn alloc_vis_child(
+        &mut self,
+        child_dm_id: u32,
+        app_id: u32,
+        name: String,
+        particles: Option<ParticleData>,
+    ) -> i32 {
         let ord = self.ordinals.entry(child_dm_id).or_insert(0);
         let ordinal = *ord;
         *ord = ord.saturating_add(1);
@@ -3219,6 +3226,7 @@ impl<'a> VisChildCollector<'a> {
             net_entity,
             app_id,
             name,
+            particles,
         });
         net_entity
     }
@@ -3234,7 +3242,7 @@ fn appearance_json_is_static_cacheable(obj: &Json, depth: u8) -> bool {
     if depth == 0 && (map.contains_key("an") || map.contains_key("particles")) {
         return false;
     }
-    if depth > 0 && map.contains_key("vi") {
+    if depth > 0 && (map.contains_key("vi") || map.contains_key("particles")) {
         return false;
     }
     if let Some(icon_path) = map.get("i").and_then(Json::as_str) {
@@ -4130,11 +4138,7 @@ fn convert_appearance_json(
         if let Some(overlays) = map.get("o").and_then(Json::as_array) {
             app.overlays.reserve(overlays.len());
             for child in overlays {
-                let child_vi = child
-                    .get("vi")
-                    .and_then(Json::as_u64)
-                    .and_then(|n| u32::try_from(n).ok())
-                    .filter(|&n| n != 0);
+                let child_vi = vis_child_id(child);
                 let child_name = child
                     .get("n")
                     .or_else(|| child.get("name"))
@@ -4163,12 +4167,19 @@ fn convert_appearance_json(
                     // dedicated nullspace NetEntity mapped to `child_dm_id`, and reference
                     // it in `app.vis_contents` so clicks route straight to `child_dm_id`.
                     child_app.vis_flags &= !0x40;
+                    if child.get("vi").is_none() {
+                        child_app.vis_flags |= crate::appearance::VIS_INHERIT_ID as u8;
+                    }
                     if child_app.mouse_opacity != 0 && child_app.enabled_mouse_events == 0 {
                         child_app.enabled_mouse_events = atom_mouse_events::HOVER;
                     }
                     let id = server.intern_appearance(child_app);
                     held.push(id);
-                    let net_id = vc.alloc_vis_child(child_dm_id, id, child_name.to_string());
+                    let particles = child.get("particles").and_then(|p| {
+                        parse_particles_json(server, rsc_ctx, missing, dyn_cache, held, p)
+                    });
+                    let net_id =
+                        vc.alloc_vis_child(child_dm_id, id, child_name.to_string(), particles);
                     app.vis_contents.push(net_id);
                 } else {
                     let id = server.intern_appearance(child_app);
@@ -4180,11 +4191,7 @@ fn convert_appearance_json(
         if let Some(underlays) = map.get("u").and_then(Json::as_array) {
             app.underlays.reserve(underlays.len());
             for child in underlays {
-                let child_vi = child
-                    .get("vi")
-                    .and_then(Json::as_u64)
-                    .and_then(|n| u32::try_from(n).ok())
-                    .filter(|&n| n != 0);
+                let child_vi = vis_child_id(child);
                 let child_name = child
                     .get("n")
                     .or_else(|| child.get("name"))
@@ -4211,12 +4218,19 @@ fn convert_appearance_json(
                     // Underlay vis_contents child: set VIS_UNDERLAY (0x40) so OpenDreamClient
                     // renders it behind parent underlays while routing clicks to `child_dm_id`.
                     child_app.vis_flags |= 0x40;
+                    if child.get("vi").is_none() {
+                        child_app.vis_flags |= crate::appearance::VIS_INHERIT_ID as u8;
+                    }
                     if child_app.mouse_opacity != 0 && child_app.enabled_mouse_events == 0 {
                         child_app.enabled_mouse_events = atom_mouse_events::HOVER;
                     }
                     let id = server.intern_appearance(child_app);
                     held.push(id);
-                    let net_id = vc.alloc_vis_child(child_dm_id, id, child_name.to_string());
+                    let particles = child.get("particles").and_then(|p| {
+                        parse_particles_json(server, rsc_ctx, missing, dyn_cache, held, p)
+                    });
+                    let net_id =
+                        vc.alloc_vis_child(child_dm_id, id, child_name.to_string(), particles);
                     app.vis_contents.push(net_id);
                 } else {
                     let id = server.intern_appearance(child_app);
@@ -4273,6 +4287,16 @@ fn extract_step_xy(app_obj: &Json) -> (f32, f32) {
     let sx = step.first().and_then(Json::as_f64).unwrap_or(0.0) as f32;
     let sy = step.get(1).and_then(Json::as_f64).unwrap_or(0.0) as f32;
     (sx, sy)
+}
+
+/// A particle emitter needs its own entity even when clicks on it go to the parent, then only `"oid"` names it.
+fn vis_child_id(child: &Json) -> Option<u32> {
+    child
+        .get("vi")
+        .or_else(|| child.get("particles").and_then(|_| child.get("oid")))
+        .and_then(Json::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n != 0)
 }
 
 // ============================================================================
@@ -11056,6 +11080,7 @@ fn apply_view_core(
                     name: entry.name,
                     appearance_id: entry.app_id,
                     target: VIS_CONTENT_NULLSPACE_TARGET,
+                    particles: entry.particles,
                 },
             );
         }
@@ -11086,6 +11111,7 @@ fn apply_view_core(
                             name,
                             appearance_id,
                             target,
+                            particles: None,
                         },
                     );
                 }
@@ -16879,6 +16905,64 @@ world
             "zero leaked appearance refcounts for eye_pixel and clickable vis_contents"
         );
 
+        client.disconnect();
+        server.shutdown();
+    }
+
+    #[test]
+    fn vis_contents_particles_get_their_own_entity_and_component() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("Content.Client.zip");
+        write_synthetic_client_pack(&pack);
+        let cfg = Ss14ServerConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &pack);
+        let mut server = Ss14Server::start(cfg).unwrap();
+        let schema = ProtocolSchema::opendream_299_2_2();
+        let (peer_id, client, _dict) = connect_test_peer(&mut server, "RainTester", schema);
+        let (net_tx, _net_rx) = channel();
+        let (_ws_tx, ws_rx) = channel();
+        let mut sessions = HashMap::new();
+        sessions.insert(peer_id, ClientSession::new(1, ws_rx, (32, 32), (15, 15)));
+        let rsc_cache = empty_rsc_cache();
+        let web_icons = empty_web_icons();
+        let rsc_ctx = test_rsc_ctx(dir.path(), &rsc_cache, &web_icons);
+        let catalog = WorldVerbCatalog::default();
+        let mut missing = HashSet::new();
+        let mut dyn_cache = DynamicIconCache::new();
+        let mut shared_app_cache = SharedAppearanceCache::default();
+
+        let view = |count: i32| {
+            json!({
+                "t": "view", "cx": 5, "cy": 5, "cz": 1, "rx": 7, "ry": 7, "tl": 0.5, "wt": 1.0,
+                "eyeId": 0, "sightFlags": 0, "screen": [],
+                "atoms": [[20, 5, 5, 1, "Holder", {
+                    "o": [
+                        {"vi": 501, "oid": 501, "particles": {"id": 1, "count": count}},
+                        {"oid": 502, "particles": {"id": 2, "count": 7}}
+                    ]
+                }]]
+            })
+        };
+        for count in [5, 9] {
+            apply_view_message(
+                peer_id, &view(count), false, &mut server, &mut sessions,
+                &rsc_ctx, &catalog, &mut missing, &mut dyn_cache, &mut shared_app_cache,
+            );
+            let row = &sessions[&peer_id].atoms[&20].cached;
+            let children = &row.vis_children;
+            let counts: Vec<i32> =
+                children.iter().map(|c| c.particles.as_ref().unwrap().count).collect();
+            assert_eq!(counts, [count, 7]);
+            let parent = server.appearances().get(row.app_id).unwrap();
+            assert_eq!(parent.vis_contents, [children[0].net_entity, children[1].net_entity]);
+            let inherits_id = |i: usize| {
+                let app = server.appearances().get(children[i].app_id).unwrap();
+                i32::from(app.vis_flags) & crate::appearance::VIS_INHERIT_ID != 0
+            };
+            assert_eq!((inherits_id(0), inherits_id(1)), (false, true));
+            assert!(server.flush_peer_state(peer_id).unwrap());
+        }
+
+        cleanup_session(peer_id, &mut server, &mut sessions, &net_tx, false);
         client.disconnect();
         server.shutdown();
     }
