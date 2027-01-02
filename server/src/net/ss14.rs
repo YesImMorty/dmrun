@@ -6207,6 +6207,17 @@ fn run_bridge_loop(
         if !events.is_empty() {
             did_work = true;
             for ev in events {
+                if let Ss14ClientEvent::ResourceRefLookup { peer_id, reference } = ev {
+                    let found = resolve_icon_resource(
+                        &mut server,
+                        &rsc_ctx,
+                        &mut missing_resources,
+                        &mut dyn_icon_cache,
+                        &reference,
+                    );
+                    server.answer_resource_lookup(peer_id, reference, found);
+                    continue;
+                }
                 handle_ss14_client_event(
                     ev,
                     &mut server,
@@ -6583,6 +6594,7 @@ fn handle_ss14_client_event(
         Ss14ClientEvent::Disconnected { peer_id, .. } => {
             cleanup_session(peer_id, server, sessions, net_tx, true);
         }
+        Ss14ClientEvent::ResourceRefLookup { .. } => {} // Answered in run_bridge_loop
         Ss14ClientEvent::Topic { peer_id, query } => {
             if let Some(session) = sessions.get(&peer_id) {
                 let text = json!({ "t": "topic", "href": query }).to_string();

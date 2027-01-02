@@ -803,6 +803,11 @@ pub enum Ss14ClientEvent {
         peer_id: PeerId,
         query: String,
     },
+    /// `MsgLookupResource` for a DM reference like `[0xc000001]`, answered with `answer_resource_lookup`.
+    ResourceRefLookup {
+        peer_id: PeerId,
+        reference: String,
+    },
     /// `MsgPromptResponse` (answer to `MsgAlert`, `MsgPrompt`, `MsgPromptList`, `MsgWinGet`, or `MsgWinExists`).
     PromptResponse {
         peer_id: PeerId,
@@ -1499,6 +1504,22 @@ impl Ss14Server {
             self.notify_resource_update(res_id)?;
         }
         Ok((res_id, changed))
+    }
+
+    pub fn answer_resource_lookup(
+        &mut self,
+        peer_id: PeerId,
+        path_or_ref: String,
+        found: Option<i32>,
+    ) {
+        let resp = MsgLookupResourceResponse {
+            resource_id: found.unwrap_or(0),
+            resource_path_or_ref: path_or_ref,
+            success: found.is_some(),
+        };
+        if let Ok(wire) = resp.encode(self.schema) {
+            let _ = self.send_reliable_unordered(peer_id, &wire);
+        }
     }
 
     /// Intern an appearance in the server's content-addressed [`AppearanceInterner`].
@@ -3378,13 +3399,14 @@ impl Ss14Server {
             "MsgLookupResource" => {
                 if let Ok(req) = MsgLookupResource::decode(payload, self.schema) {
                     let found = self.resources.lookup_path(&req.resource_path_or_ref);
-                    let resp = MsgLookupResourceResponse {
-                        resource_id: found.unwrap_or(0) as i32,
-                        resource_path_or_ref: req.resource_path_or_ref,
-                        success: found.is_some(),
-                    };
-                    if let Ok(wire) = resp.encode(self.schema) {
-                        let _ = self.send_reliable_unordered(peer_id, &wire);
+                    if found.is_none() && req.resource_path_or_ref.starts_with("[0x") {
+                        out_events.push(Ss14ClientEvent::ResourceRefLookup {
+                            peer_id,
+                            reference: req.resource_path_or_ref,
+                        });
+                    } else {
+                        let found = found.map(|id| id as i32);
+                        self.answer_resource_lookup(peer_id, req.resource_path_or_ref, found);
                     }
                 }
             }

@@ -67,6 +67,7 @@ All patches under `patches/` are MIT-licensed, strictly scoped to `OpenDreamClie
 | `0015-map-parented-sprites-nested-planes-and-state-buffer.patch` | Keeps drawing movables (and listing them in the context menu and verb ranges) after Robust reparents them from the grid to the map because a neighbouring tile turned empty; sends children on another plane out of nested `KEEP_TOGETHER` groups, so emissive blockers no longer paint worn items black; turns off Robust interpolation and lowers `net.buffer_size` to 1, since `AtomGlideSystem` already smooths movement. |
 | `0016-southern-atoms-draw-on-top.patch` | Orders world sprites with the same plane and layer by tile row before creation order, so somebody standing one tile south is drawn in front as in BYOND. This only breaks ties: full `SIDE_MAP` ordering is not implemented. |
 | `0017-particles-of-vis-contents-children.patch` | Draws the particles of `vis_contents` children, which have their own entity; overlays still skip them, since they share the entity of their atom. |
+| `0018-icon-ref-links-in-browsers.patch` | Answers `[0x...]?state=...&dir=...&frame=...` links in browser windows: asks the server which DMI the ref stands for, loads it through the normal resource messages and returns the frame as a PNG. |
 
 ## How `crates/dmrun-ss14/` Consumes `schema/opendream_<ver>.json`
 
