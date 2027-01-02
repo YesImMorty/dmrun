@@ -2694,7 +2694,7 @@ async fn dispatch_http_request(
         let bytes = dmrun_protocol::byond_ui::TGUI_STORAGE_IFRAME_HTML.as_bytes();
         let is_head = req.method.eq_ignore_ascii_case("HEAD");
         let extra = [
-            ("Cache-Control", "public, max-age=3600"),
+            ("Cache-Control", "no-cache"),
             ("Access-Control-Allow-Origin", "*"),
             ("X-Content-Type-Options", "nosniff"),
         ];

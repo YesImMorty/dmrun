@@ -159,7 +159,7 @@ pub fn spawn_http(bind: std::net::SocketAddr, client_dir: PathBuf, rsc_root: Pat
                         let response = empty_cors(204)
                             .with_header(http_asset::header("Allow", "GET, HEAD, OPTIONS"))
                             .with_header(http_asset::header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS"))
-                            .with_header(http_asset::header("Cache-Control", "public, max-age=3600"));
+                            .with_header(http_asset::header("Cache-Control", "no-cache"));
                         let _ = req.respond(response);
                     }
                     tiny_http::Method::Head => {
@@ -167,7 +167,7 @@ pub fn spawn_http(bind: std::net::SocketAddr, client_dir: PathBuf, rsc_root: Pat
                         let response = tiny_http::Response::empty(200)
                             .with_header(http_asset::header("Content-Type", "text/html; charset=utf-8"))
                             .with_header(http_asset::header("Content-Length", &bytes.len().to_string()))
-                            .with_header(http_asset::header("Cache-Control", "public, max-age=3600"))
+                            .with_header(http_asset::header("Cache-Control", "no-cache"))
                             .with_header(http_asset::header("Access-Control-Allow-Origin", "*"));
                         let _ = req.respond(response);
                     }
@@ -177,7 +177,7 @@ pub fn spawn_http(bind: std::net::SocketAddr, client_dir: PathBuf, rsc_root: Pat
                         )
                         .with_status_code(200)
                         .with_header(http_asset::header("Content-Type", "text/html; charset=utf-8"))
-                        .with_header(http_asset::header("Cache-Control", "public, max-age=3600"))
+                        .with_header(http_asset::header("Cache-Control", "no-cache"))
                         .with_header(http_asset::header("Access-Control-Allow-Origin", "*"));
                         let _ = req.respond(response);
                     }

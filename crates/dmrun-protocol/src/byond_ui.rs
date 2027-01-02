@@ -20,6 +20,7 @@ pub const TGUI_STORAGE_IFRAME_HTML: &str = r#"<!doctype html>
     var d = ev.data;
     if (!d || typeof d !== 'object') return;
     if (d.__dmrunStorageReply) {
+      if (ev.source !== window.parent) return;
       var cb = pending[d.id];
       if (cb) {
         delete pending[d.id];
@@ -28,22 +29,26 @@ pub const TGUI_STORAGE_IFRAME_HTML: &str = r#"<!doctype html>
       return;
     }
     if (ev.source !== window.parent) return;
+    // Outbound __dmrunStorageReq payloads deliberately avoid a `key` property:
+    // TGUI's IFrameIndexedDbBackend.get(k) listens on window for any message
+    // from this iframe whose `data.key === k` and resolves with `data.value`.
     if (d.type === 'get' && typeof d.key === 'string') {
       if (d.key === 'byondstorage-migrated') {
         window.parent.postMessage({ key: d.key, value: true }, '*');
         return;
       }
+      var reqKey = d.key;
       var id = ++seq;
       pending[id] = function (val) {
-        window.parent.postMessage({ key: d.key, value: val }, '*');
+        window.parent.postMessage({ key: reqKey, value: val }, '*');
       };
-      window.parent.postMessage({ __dmrunStorageReq: true, id: id, type: 'get', key: d.key }, '*');
+      window.parent.postMessage({ __dmrunStorageReq: true, id: id, op: 'get', storageKey: reqKey }, '*');
     } else if (d.type === 'set' && typeof d.key === 'string') {
-      window.parent.postMessage({ __dmrunStorageReq: true, type: 'set', key: d.key, value: d.value }, '*');
+      window.parent.postMessage({ __dmrunStorageReq: true, op: 'set', storageKey: d.key, storageValue: d.value }, '*');
     } else if (d.type === 'remove' && typeof d.key === 'string') {
-      window.parent.postMessage({ __dmrunStorageReq: true, type: 'remove', key: d.key }, '*');
+      window.parent.postMessage({ __dmrunStorageReq: true, op: 'remove', storageKey: d.key }, '*');
     } else if (d.type === 'clear') {
-      window.parent.postMessage({ __dmrunStorageReq: true, type: 'clear' }, '*');
+      window.parent.postMessage({ __dmrunStorageReq: true, op: 'clear' }, '*');
     }
   });
   window.parent.postMessage('ready', '*');
@@ -788,5 +793,21 @@ mod tests {
                 Some((BROWSE, encode_browse_body(text, "window=tgui;size=400x300")))
             );
         }
+    }
+
+    #[test]
+    fn storage_iframe_req_avoids_key_property_collision() {
+        // Outbound __dmrunStorageReq messages must never include a `key` property,
+        // or TGUI's IFrameIndexedDbBackend.get(k) mistakes the request for a reply
+        // and resolves storage.get(k) to undefined.
+        for line in TGUI_STORAGE_IFRAME_HTML.lines() {
+            if line.contains("__dmrunStorageReq: true") {
+                assert!(
+                    !line.contains("key:"),
+                    "outbound __dmrunStorageReq must not set `key:` property: {line}"
+                );
+            }
+        }
+        assert!(TGUI_STORAGE_IFRAME_HTML.contains("storageKey: reqKey"));
     }
 }

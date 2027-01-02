@@ -1884,9 +1884,9 @@ class Game extends InGameShellController {
           try { localStorage.removeItem(key); } catch {}
           v = null;
         }
-        // Seed tg's first chat page. SPLURT's v5 migration expects an explicit
-        // boolean for every type in tgui-panel/chat/constants.ts's MESSAGE_TYPES.
-        if (v === null && String(st.key).endsWith('chat-state')) {
+        // Seed tg's first chat page when missing or corrupt/empty. SPLURT's v5
+        // migration expects an explicit boolean for every type in MESSAGE_TYPES.
+        if (String(st.key).endsWith('chat-state') && this.isMissingChatState(v)) {
           return JSON.stringify({
             version: 5,
             currentPageId: 'main',
@@ -1925,6 +1925,16 @@ class Game extends InGameShellController {
       // Storage blocked (private mode): windows just start with defaults.
     }
     return null;
+  }
+
+  private isMissingChatState(raw: string | null): boolean {
+    if (raw === null) return true;
+    try {
+      const parsed = JSON.parse(raw);
+      return !parsed || typeof parsed !== 'object' || Array.isArray(parsed) || Object.keys(parsed).length === 0;
+    } catch {
+      return true;
+    }
   }
 
   /** A byond:// call from a browser window: Topic(), winset or winget. */

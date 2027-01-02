@@ -462,6 +462,16 @@ export function defaultSplurtChatState(): string {
   });
 }
 
+function isMissingChatState(raw: string | null): boolean {
+  if (raw === null) return true;
+  try {
+    const parsed = JSON.parse(raw);
+    return !parsed || typeof parsed !== 'object' || Array.isArray(parsed) || Object.keys(parsed).length === 0;
+  } catch {
+    return true;
+  }
+}
+
 /** Compute the top inset reserved for the visible `#game-titlebar` in native desktop mode. */
 export function computeTitlebarTopInset(
   fullscreen: boolean,
@@ -3787,7 +3797,7 @@ export class NativeShell extends InGameShellController {
         this.send({ t: 'storage_remove', key: rawKey });
         v = null;
       }
-      if (v === null && rawKey.endsWith('chat-state')) {
+      if (rawKey.endsWith('chat-state') && isMissingChatState(v)) {
         return defaultSplurtChatState();
       }
       return v === null ? null : sanitizeTguiStorageValue(v, vw, vh, top);

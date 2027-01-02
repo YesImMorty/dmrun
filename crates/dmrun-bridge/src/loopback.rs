@@ -1464,7 +1464,7 @@ async fn handle_connection(
             && req.path == "/dmrun-storage-iframe"
         {
             let extra = vec![
-                ("Cache-Control", "public, max-age=3600".to_owned()),
+                ("Cache-Control", "no-cache".to_owned()),
                 ("Access-Control-Allow-Origin", "*".to_owned()),
             ];
             write_response(

@@ -1795,24 +1795,34 @@ window.__dmrunSeen = {};
   window.addEventListener('message', function (e) {
     var d = e.data;
     if (!d || typeof d !== 'object' || !d.__dmrunStorageReq || !e.source || e.source === window || e.source === parent) return;
-    var reply = function (val) {
-      try { e.source.postMessage({ __dmrunStorageReply: true, id: d.id, value: val }, '*'); } catch (_) {}
+    // Consume bridge requests before TGUI's IFrameIndexedDbBackend listeners run
+    // (defense-in-depth even if an older cached /dmrun-storage-iframe sends 'key').
+    if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+    var op = d.op || d.type;
+    var key = typeof d.storageKey === 'string' ? d.storageKey : d.key;
+    var hasVal = Object.prototype.hasOwnProperty.call(d, 'storageValue');
+    var val = hasVal ? d.storageValue : d.value;
+    var reply = function (replyVal) {
+      try { e.source.postMessage({ __dmrunStorageReply: true, id: d.id, value: replyVal }, '*'); } catch (_) {}
     };
     try {
-      if (d.type === 'get' && typeof d.key === 'string') {
-        Promise.resolve(window.hubStorage.getItem(d.key)).then(function (raw) {
+      if (op === 'get' && typeof key === 'string') {
+        Promise.resolve(window.hubStorage.getItem(key)).then(function (raw) {
           if (typeof raw !== 'string') { reply(undefined); return; }
           try { reply(JSON.parse(raw)); } catch (_) { reply(undefined); }
         }, function () { reply(undefined); });
-      } else if (d.type === 'set' && typeof d.key === 'string') {
-        if (d.key !== 'byondstorage-migrated') window.hubStorage.setItem(d.key, JSON.stringify(d.value));
-      } else if (d.type === 'remove' && typeof d.key === 'string') {
-        window.hubStorage.removeItem(d.key);
-      } else if (d.type === 'clear') {
+      } else if (op === 'set' && typeof key === 'string') {
+        if (key !== 'byondstorage-migrated') {
+          if (val === undefined) window.hubStorage.removeItem(key);
+          else window.hubStorage.setItem(key, JSON.stringify(val));
+        }
+      } else if (op === 'remove' && typeof key === 'string') {
+        window.hubStorage.removeItem(key);
+      } else if (op === 'clear') {
         window.hubStorage.clear();
       }
     } catch (_) {
-      if (d.type === 'get') reply(undefined);
+      if (op === 'get') reply(undefined);
     }
   });
 })();
@@ -3116,9 +3126,12 @@ addEventListener('message', function(e) {
   // "Chat storage problem" warning when storageCdn is blank or unreachable.
   // Point it at our lightweight local /dmrun-storage-iframe shim, which replies
   // "ready" immediately and delegates all reads/writes to window.hubStorage.
-  const storageCdn = /^https?:\/\//i.test(origin)
-    ? `${origin}${serverPath('/dmrun-storage-iframe')}`
-    : '';
+  const rawStorageCdnPath = serverPath('/dmrun-storage-iframe');
+  const storageCdn = /^https?:\/\//i.test(rawStorageCdnPath)
+    ? `${rawStorageCdnPath}?v=2`
+    : /^https?:\/\//i.test(origin)
+      ? `${origin}${rawStorageCdnPath}?v=2`
+      : '';
   html = html.replace(/(<meta id="tgui:storagecdn" content=")[^"]*"/, `$1${storageCdn}"`);
   return /<head\b[^>]*>/i.test(html) ? html.replace(/<head\b[^>]*>/i, (m) => m + head) : head + html;
 }

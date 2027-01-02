@@ -2186,6 +2186,13 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
         },
       },
     });
+    for (const corrupt of ['null', 'undefined', '', '{}', '{bad-json']) {
+      storage.setItem('dmrun-hub:tg-chat-state', corrupt);
+      const { createdAt: corruptCreatedAt, ...corruptPage } = JSON.parse(game.storage(request)).pageById.main;
+      assert.ok(Number.isFinite(corruptCreatedAt));
+      assert.deepEqual(corruptPage, page);
+    }
+    storage.removeItem('dmrun-hub:tg-chat-state');
     st.mock.method(storage, 'getItem', () => { throw new Error('storage denied'); });
     const { createdAt: blockedCreatedAt, ...blockedPage } = JSON.parse(game.storage(request)).pageById.main;
     assert.ok(Number.isFinite(blockedCreatedAt));

@@ -2400,7 +2400,7 @@ fn local_storage_iframe_url(base_url: &str) -> String {
         ""
     };
     format!(
-        "{}{}/dmrun-storage-iframe",
+        "{}{}/dmrun-storage-iframe?v=2",
         &trimmed[..path_start],
         prefix.trim_end_matches('/')
     )
@@ -2557,21 +2557,29 @@ try{{
   window.addEventListener("message",function(e){{
     var d=e.data;
     if(!d||typeof d!=="object"||!d.__dmrunStorageReq||!e.source||e.source===window)return;
-    var reply=function(val){{try{{e.source.postMessage({{__dmrunStorageReply:true,id:d.id,value:val}},"*");}}catch(_e){{}}}};
+    if(typeof e.stopImmediatePropagation==="function")e.stopImmediatePropagation();
+    var op=d.op||d.type;
+    var key=typeof d.storageKey==="string"?d.storageKey:d.key;
+    var hasVal=Object.prototype.hasOwnProperty.call(d,"storageValue");
+    var val=hasVal?d.storageValue:d.value;
+    var reply=function(replyVal){{try{{e.source.postMessage({{__dmrunStorageReply:true,id:d.id,value:replyVal}},"*");}}catch(_e){{}}}};
     try{{
-      if(d.type==="get"&&typeof d.key==="string"){{
-        Promise.resolve(window.hubStorage.getItem(d.key)).then(function(raw){{
+      if(op==="get"&&typeof key==="string"){{
+        Promise.resolve(window.hubStorage.getItem(key)).then(function(raw){{
           if(typeof raw!=="string"){{reply(undefined);return;}}
           try{{reply(JSON.parse(raw));}}catch(_e){{reply(undefined);}}
         }},function(){{reply(undefined);}});
-      }}else if(d.type==="set"&&typeof d.key==="string"){{
-        if(d.key!=="byondstorage-migrated")window.hubStorage.setItem(d.key,JSON.stringify(d.value));
-      }}else if(d.type==="remove"&&typeof d.key==="string"){{
-        window.hubStorage.removeItem(d.key);
-      }}else if(d.type==="clear"){{
+      }}else if(op==="set"&&typeof key==="string"){{
+        if(key!=="byondstorage-migrated"){{
+          if(val===undefined)window.hubStorage.removeItem(key);
+          else window.hubStorage.setItem(key,JSON.stringify(val));
+        }}
+      }}else if(op==="remove"&&typeof key==="string"){{
+        window.hubStorage.removeItem(key);
+      }}else if(op==="clear"){{
         window.hubStorage.clear();
       }}
-    }}catch(_e){{if(d.type==="get")reply(undefined);}}
+    }}catch(_e){{if(op==="get")reply(undefined);}}
   }});
 }})();
 function dmrunResolveOutput(root,path){{
@@ -3573,7 +3581,7 @@ mod tests {
         assert!(html.contains("document.documentElement.style.zoom"));
         assert!(html.contains("&&true;"));
         assert!(html.contains(
-            r#"<meta id="tgui:storagecdn" content="https://station.example.org/play/dmrun-storage-iframe" />"#
+            r#"<meta id="tgui:storagecdn" content="https://station.example.org/play/dmrun-storage-iframe?v=2" />"#
         ));
         assert!(html.contains("__dmrunStorageReq"));
 
