@@ -1,0 +1,44 @@
+diff --git a/OpenDreamClient/Rendering/DreamViewOverlay.cs b/OpenDreamClient/Rendering/DreamViewOverlay.cs
+index ad1cd94..40dfde7 100644
+--- a/OpenDreamClient/Rendering/DreamViewOverlay.cs
++++ b/OpenDreamClient/Rendering/DreamViewOverlay.cs
+@@ -592,6 +592,7 @@ internal sealed partial class DreamViewOverlay : Overlay {
+         RendererMetaData current = RentRendererMetaData();
+         current.MainIcon = icon;
+         current.Position = position + (appearance.TotalPixelOffset / (float)IconSize);
++        current.SortY = isScreen ? 0f : parentIcon?.SortY ?? position.Y;
+         current.Uid = uid;
+         current.ClickUid = uid;
+         current.IsScreen = isScreen;
+diff --git a/OpenDreamClient/Rendering/RendererMetaData.cs b/OpenDreamClient/Rendering/RendererMetaData.cs
+index bb5fc65..80870f3 100644
+--- a/OpenDreamClient/Rendering/RendererMetaData.cs
++++ b/OpenDreamClient/Rendering/RendererMetaData.cs
+@@ -11,6 +11,7 @@ internal sealed class RendererMetaData : IComparable<RendererMetaData> {
+     public float Layer; //ditto for layer
+     public sbyte SubLayerGroup; // -1 = underlay, 0 = main atom, 1 = overlay, 2 = maptext (ensures transitive FloatLayer sorting)
+     public float FloatLayer; // cached negative FLOAT_LAYER value (0 if non-floating), avoids calling Appearance during Sort
++    public float SortY; // Tile row of the root atom, 0 for screen objects
+     public EntityUid Uid;
+     public EntityUid ClickUid; //the UID of the object clicks on this should be passed to (ie, for overlays)
+     public bool IsScreen;
+@@ -53,6 +54,7 @@ internal sealed class RendererMetaData : IComparable<RendererMetaData> {
+         Layer = 0;
+         SubLayerGroup = 0;
+         FloatLayer = 0f;
++        SortY = 0f;
+         Uid = EntityUid.Invalid;
+         ClickUid = EntityUid.Invalid;
+         IsScreen = false;
+@@ -125,6 +127,11 @@ internal sealed class RendererMetaData : IComparable<RendererMetaData> {
+         if (val != 0)
+             return val;
+ 
++        // BYOND draws the southern atom on top when layers are equal
++        val = other.SortY.CompareTo(SortY);
++        if (val != 0)
++            return val;
++
+         // Entity creation order tie-breaker
+         val = Uid.CompareTo(other.Uid);
+         if (val != 0)
